@@ -367,23 +367,79 @@ template q2kAccumBlock(acc: var cfloat, wArr: untyped, bs: cint,
                   xSrc[eb + laneOff + 192'i32], xSrc[eb + laneOff + 224'i32])
 
 # ---------------------------------------------------------------------------
+# Common GEMV setup templates
+# ---------------------------------------------------------------------------
+
+template gemvWarpSetup() {.dirty.} =
+  let warpId = cint(threadIdx.x) div cint(mkc.WarpSize)
+  let laneId = cint(threadIdx.x) mod cint(mkc.WarpSize)
+  let warpsPerBlock = cint(blockDim.x) div cint(mkc.WarpSize)
+
+template q2kLaneSetup() {.dirty.} =
+  let sub = (laneId shr 4'i32) and 1'i32
+  let qsOff0 = 16'i32 + sub * 16'i32 + (laneId and 15'i32)
+  let qsOff1 = 48'i32 + sub * 16'i32 + (laneId and 15'i32)
+
+template q3kLaneSetup() {.dirty.} =
+  let tid = laneId
+  let sub = (tid shr 4'i32) and 1'i32
+  let qsOff0 = 32'i32 + sub * 16'i32 + (tid and 15'i32)
+  let qsOff1 = 64'i32 + sub * 16'i32 + (tid and 15'i32)
+  let hmOff = sub * 16'i32 + (tid and 15'i32)
+
+template q2kAccumAll(accVar: var cfloat, wArr: untyped, rowBase: cint,
+                     nBlocksPerRow: cint, sub, qsOff0, qsOff1, laneId: cint,
+                     xSrc: untyped) {.dirty.} =
+  block:
+    var blkIdx: cint = 0
+    while blkIdx < nBlocksPerRow:
+      let bs = rowBase + blkIdx * cint(BlockQ2KSize)
+      let eb = blkIdx * cint(QK_K)
+      var d, dm {.noinit.}: cfloat
+      var qb0, qb1 {.noinit.}: uint8
+      q2kLoadBlock(wArr, bs, qsOff0, qsOff1, d, dm, qb0, qb1)
+      q2kAccumBlock(accVar, wArr, bs, d, dm, qb0, qb1, sub, xSrc, eb, laneId)
+      blkIdx = blkIdx + 1'i32
+
+template q3kAccumAll(accVar: var cfloat, wArr: untyped, rowBase: cint,
+                     nBlocksPerRow: cint, sub, qsOff0, qsOff1, hmOff, laneId: cint,
+                     xSrc: untyped) {.dirty.} =
+  block:
+    var blkIdx: cint = 0
+    while blkIdx < nBlocksPerRow:
+      let bs = rowBase + blkIdx * 110'i32
+      let eb = blkIdx * 256'i32
+      q3kAccumBlockVec(accVar, wArr, bs, sub, qsOff0, qsOff1, hmOff,
+                        xSrc[eb + laneId], xSrc[eb + laneId + 32'i32],
+                        xSrc[eb + laneId + 64'i32], xSrc[eb + laneId + 96'i32],
+                        xSrc[eb + laneId + 128'i32], xSrc[eb + laneId + 160'i32],
+                        xSrc[eb + laneId + 192'i32], xSrc[eb + laneId + 224'i32])
+      blkIdx = blkIdx + 1'i32
+
+template ldsLoadActivation(x: ptr cfloat, inDim: cint) {.dirty.} =
+  var sAct {.hippoShared.}: array[2048, cfloat]
+  block:
+    let ldsSrc = cast[ptr UncheckedArray[cfloat]](x)
+    var ldsI = cint(threadIdx.x)
+    while ldsI < inDim:
+      sAct[ldsI] = ldsSrc[ldsI]
+      ldsI = ldsI + cint(blockDim.x)
+  hippoSyncthreads()
+
+# ---------------------------------------------------------------------------
 # GPU Kernels — individual launches for correctness verification
 # ---------------------------------------------------------------------------
 
 proc quantizeQ8_1Kernel(dst: ptr uint8, src: ptr cfloat, nElems: cint) {.hippoGlobal.} =
-  ## Quantize float32 to Q8_1: 1 warp (32 threads) per Q8_1 block (32 elements).
-  ## Q8_1 block layout: [d:fp16, s:fp16, qs:int8[32]] = 36 bytes
-  let tid = cint(threadIdx.x)
-  let warpId = cint(blockIdx.x) * (cint(blockDim.x) div 32'i32) + (tid div 32'i32)
-  let laneId = tid and 31'i32
-  let elemIdx = warpId * 32'i32 + laneId
+  gemvWarpSetup()
+  let globalWarpId = cint(blockIdx.x) * warpsPerBlock + warpId
+  let elemIdx = globalWarpId * 32'i32 + laneId
   if elemIdx >= nElems: return
 
   let srcArr = cast[ptr UncheckedArray[cfloat]](src)
   let dstArr = cast[ptr UncheckedArray[uint8]](dst)
   let val = srcArr[elemIdx]
 
-  # Warp reduce to find max absolute value
   var amax = hippoFabsf(val)
   warpReduceMax(amax)
   amax = hippoShfl(amax, 0)
@@ -393,11 +449,10 @@ proc quantizeQ8_1Kernel(dst: ptr uint8, src: ptr cfloat, nElems: cint) {.hippoGl
   let qi = cint(hippoRoundf(val * id))
   let qByte = cast[int8](max(-128'i32, min(127'i32, qi)))
 
-  # Compute sum(qi * d) for zero-point correction
   var sumQd = cfloat(qi) * d
   warpReduceSum(sumQd)
 
-  let blkBase = warpId * BlockQ8_1Size
+  let blkBase = globalWarpId * BlockQ8_1Size
   # Lane 0 writes d and s (as fp16 pair)
   if laneId == 0'i32:
     let dH = hippoFloatToHalf(d)
@@ -468,34 +523,17 @@ proc addKernel(dst: ptr cfloat, src: ptr cfloat, dim: cint) {.hippoGlobal.} =
 
 proc linearQ2KWarpKernel(dst: ptr cfloat, x: ptr cfloat, w: ptr uint8,
                          inDim: cint, outDim: cint) {.hippoGlobal.} =
-  let warpId = cint(threadIdx.x) div cint(mkc.WarpSize)
-  let laneId = cint(threadIdx.x) mod cint(mkc.WarpSize)
-  let warpsPerBlock = cint(blockDim.x) div cint(mkc.WarpSize)
+  gemvWarpSetup()
   let row = cint(blockIdx.x) * warpsPerBlock + warpId
   if row >= outDim: return
-
   let wArr = cast[ptr UncheckedArray[uint8]](w)
   let xArr = cast[ptr UncheckedArray[cfloat]](x)
   let outArr = cast[ptr UncheckedArray[cfloat]](dst)
   let nBlocksPerRow = inDim div cint(QK_K)
-  let rowSizeBytes = nBlocksPerRow * cint(BlockQ2KSize)
-  let rowBase = row * rowSizeBytes
-
-  let sub = (laneId shr 4'i32) and 1'i32
-  let qsOff0 = 16'i32 + sub * 16'i32 + (laneId and 15'i32)
-  let qsOff1 = 48'i32 + sub * 16'i32 + (laneId and 15'i32)
-
+  let rowBase = row * (nBlocksPerRow * cint(BlockQ2KSize))
+  q2kLaneSetup()
   var acc: cfloat = 0.0
-  var blkIdx: cint = 0
-  while blkIdx < nBlocksPerRow:
-    let bs = rowBase + blkIdx * cint(BlockQ2KSize)
-    let eb = blkIdx * cint(QK_K)
-    var d, dm {.noinit.}: cfloat
-    var qb0, qb1 {.noinit.}: uint8
-    q2kLoadBlock(wArr, bs, qsOff0, qsOff1, d, dm, qb0, qb1)
-    q2kAccumBlock(acc, wArr, bs, d, dm, qb0, qb1, sub, xArr, eb, laneId)
-    blkIdx = blkIdx + 1'i32
-
+  q2kAccumAll(acc, wArr, rowBase, nBlocksPerRow, sub, qsOff0, qsOff1, laneId, xArr)
   warpReduceSum(acc)
   if laneId == 0'i32:
     outArr[row] = acc
@@ -503,9 +541,7 @@ proc linearQ2KWarpKernel(dst: ptr cfloat, x: ptr cfloat, w: ptr uint8,
 proc linearQ2KDualWarpKernel(dst1: ptr cfloat, dst2: ptr cfloat, x: ptr cfloat,
                              w1: ptr uint8, w2: ptr uint8,
                              inDim: cint, outDim1: cint, outDim2: cint) {.hippoGlobal.} =
-  let warpId = cint(threadIdx.x) div cint(mkc.WarpSize)
-  let laneId = cint(threadIdx.x) mod cint(mkc.WarpSize)
-  let warpsPerBlock = cint(blockDim.x) div cint(mkc.WarpSize)
+  gemvWarpSetup()
   let rawRow = cint(blockIdx.x) * warpsPerBlock + warpId
   let isSecond = rawRow >= outDim1
   let row = if isSecond: rawRow - outDim1 else: rawRow
@@ -517,21 +553,10 @@ proc linearQ2KDualWarpKernel(dst1: ptr cfloat, dst2: ptr cfloat, x: ptr cfloat,
                else: cast[ptr UncheckedArray[cfloat]](dst1)
   let xArr = cast[ptr UncheckedArray[cfloat]](x)
   let nBlocksPerRow = inDim div cint(QK_K)
-  let rowSizeBytes = nBlocksPerRow * cint(BlockQ2KSize)
-  let rowBase = row * rowSizeBytes
-  let sub = (laneId shr 4'i32) and 1'i32
-  let qsOff0 = 16'i32 + sub * 16'i32 + (laneId and 15'i32)
-  let qsOff1 = 48'i32 + sub * 16'i32 + (laneId and 15'i32)
+  let rowBase = row * (nBlocksPerRow * cint(BlockQ2KSize))
+  q2kLaneSetup()
   var acc: cfloat = 0.0
-  var blkIdx: cint = 0
-  while blkIdx < nBlocksPerRow:
-    let bs = rowBase + blkIdx * cint(BlockQ2KSize)
-    let eb = blkIdx * cint(QK_K)
-    var d, dm {.noinit.}: cfloat
-    var qb0, qb1 {.noinit.}: uint8
-    q2kLoadBlock(wArr, bs, qsOff0, qsOff1, d, dm, qb0, qb1)
-    q2kAccumBlock(acc, wArr, bs, d, dm, qb0, qb1, sub, xArr, eb, laneId)
-    blkIdx = blkIdx + 1'i32
+  q2kAccumAll(acc, wArr, rowBase, nBlocksPerRow, sub, qsOff0, qsOff1, laneId, xArr)
   warpReduceSum(acc)
   if laneId == 0'i32:
     outArr[row] = acc
@@ -541,19 +566,12 @@ proc linearQ2KQ3KTripleWarpKernel(dst1: ptr cfloat, dst2: ptr cfloat, dst3: ptr 
                                    w1: ptr uint8, w2: ptr uint8, w3: ptr uint8,
                                    inDim: cint, outDim1: cint, outDim2: cint,
                                    outDim3: cint) {.hippoGlobal.} =
-  ## Triple GEMV: rows 0..outDim1-1 → Q2K w1→dst1, outDim1..outDim1+outDim2-1 → Q2K w2→dst2,
-  ## outDim1+outDim2..total-1 → Q3K w3→dst3.
-  let warpId = cint(threadIdx.x) div cint(mkc.WarpSize)
-  let laneId = cint(threadIdx.x) mod cint(mkc.WarpSize)
-  let warpsPerBlock = cint(blockDim.x) div cint(mkc.WarpSize)
+  gemvWarpSetup()
   let rawRow = cint(blockIdx.x) * warpsPerBlock + warpId
   let totalQ2K = outDim1 + outDim2
-  let totalRows = totalQ2K + outDim3
-  if rawRow >= totalRows: return
-
+  if rawRow >= totalQ2K + outDim3: return
   let xArr = cast[ptr UncheckedArray[cfloat]](x)
   let nBlocksPerRow = inDim div cint(QK_K)
-
   if rawRow < totalQ2K:
     let isSecond = rawRow >= outDim1
     let row = if isSecond: rawRow - outDim1 else: rawRow
@@ -563,21 +581,10 @@ proc linearQ2KQ3KTripleWarpKernel(dst1: ptr cfloat, dst2: ptr cfloat, dst3: ptr 
                else: cast[ptr UncheckedArray[uint8]](w1)
     let outArr = if isSecond: cast[ptr UncheckedArray[cfloat]](dst2)
                  else: cast[ptr UncheckedArray[cfloat]](dst1)
-    let rowSizeBytes = nBlocksPerRow * cint(BlockQ2KSize)
-    let rowBase = row * rowSizeBytes
-    let sub = (laneId shr 4'i32) and 1'i32
-    let qsOff0 = 16'i32 + sub * 16'i32 + (laneId and 15'i32)
-    let qsOff1 = 48'i32 + sub * 16'i32 + (laneId and 15'i32)
+    let rowBase = row * (nBlocksPerRow * cint(BlockQ2KSize))
+    q2kLaneSetup()
     var acc: cfloat = 0.0
-    var blkIdx: cint = 0
-    while blkIdx < nBlocksPerRow:
-      let bs = rowBase + blkIdx * cint(BlockQ2KSize)
-      let eb = blkIdx * cint(QK_K)
-      var d, dm {.noinit.}: cfloat
-      var qb0, qb1 {.noinit.}: uint8
-      q2kLoadBlock(wArr, bs, qsOff0, qsOff1, d, dm, qb0, qb1)
-      q2kAccumBlock(acc, wArr, bs, d, dm, qb0, qb1, sub, xArr, eb, laneId)
-      blkIdx = blkIdx + 1'i32
+    q2kAccumAll(acc, wArr, rowBase, nBlocksPerRow, sub, qsOff0, qsOff1, laneId, xArr)
     warpReduceSum(acc)
     if laneId == 0'i32:
       outArr[row] = acc
@@ -586,11 +593,7 @@ proc linearQ2KQ3KTripleWarpKernel(dst1: ptr cfloat, dst2: ptr cfloat, dst3: ptr 
     let wArr = cast[ptr UncheckedArray[uint8]](w3)
     let outArr = cast[ptr UncheckedArray[cfloat]](dst3)
     let rowBase = row * (nBlocksPerRow * 110'i32)
-    let tid = laneId
-    let sub = (tid shr 4'i32) and 1'i32
-    let qsOff0 = 32'i32 + sub * 16'i32 + (tid and 15'i32)
-    let qsOff1 = 64'i32 + sub * 16'i32 + (tid and 15'i32)
-    let hmOff = sub * 16'i32 + (tid and 15'i32)
+    q3kLaneSetup()
     var acc: cfloat = 0.0
     q3kILPAccumAll(acc, wArr, rowBase, nBlocksPerRow, sub, qsOff0, qsOff1, hmOff, tid, xArr)
     warpReduceSum(acc)
@@ -599,21 +602,15 @@ proc linearQ2KQ3KTripleWarpKernel(dst1: ptr cfloat, dst2: ptr cfloat, dst3: ptr 
 
 proc linearQ3KWarpKernel(dst: ptr cfloat, x: ptr cfloat, w: ptr uint8,
                          inDim: cint, outDim: cint) {.hippoGlobal.} =
-  let warpId = cint(threadIdx.x) div cint(mkc.WarpSize)
-  let laneId = cint(threadIdx.x) mod cint(mkc.WarpSize)
-  let warpsPerBlock = cint(blockDim.x) div cint(mkc.WarpSize)
+  gemvWarpSetup()
   let row = cint(blockIdx.x) * warpsPerBlock + warpId
-  let tid = laneId
   if row >= outDim: return
   let wArr = cast[ptr UncheckedArray[uint8]](w)
   let xArr = cast[ptr UncheckedArray[cfloat]](x)
   let outArr = cast[ptr UncheckedArray[cfloat]](dst)
   let nBlocksPerRow = inDim div 256'i32
   let rowBase = row * (nBlocksPerRow * 110'i32)
-  let sub = (tid shr 4'i32) and 1'i32
-  let qsOff0 = 32'i32 + sub * 16'i32 + (tid and 15'i32)
-  let qsOff1 = 64'i32 + sub * 16'i32 + (tid and 15'i32)
-  let hmOff = sub * 16'i32 + (tid and 15'i32)
+  q3kLaneSetup()
   var acc: cfloat = 0.0
   q3kILPAccumAll(acc, wArr, rowBase, nBlocksPerRow, sub, qsOff0, qsOff1, hmOff, tid, xArr)
   warpReduceSum(acc)
@@ -622,15 +619,10 @@ proc linearQ3KWarpKernel(dst: ptr cfloat, x: ptr cfloat, w: ptr uint8,
 
 proc linearQ3KDp4aWarpKernel(dst: ptr cfloat, xQ8: ptr uint8, w: ptr uint8,
                               inDim: cint, outDim: cint) {.hippoGlobal.} =
-  ## Q3K GEMV with dp4a: warp-per-row, uses pre-quantized Q8_1 activation.
-  ## QI3_K=16 threads per Q3K block, QR3_K=4 dp4a per thread, 4 elems per dp4a.
   const QI3_K = 16'i32
   const QR3_K = 4'i32
   const QI8_1 = 8'i32
-
-  let warpId = cint(threadIdx.x) div cint(mkc.WarpSize)
-  let laneId = cint(threadIdx.x) mod cint(mkc.WarpSize)
-  let warpsPerBlock = cint(blockDim.x) div cint(mkc.WarpSize)
+  gemvWarpSetup()
   let row = cint(blockIdx.x) * warpsPerBlock + warpId
   let tid = laneId
   if row >= outDim: return
@@ -701,27 +693,21 @@ proc linearQ3KDp4aWarpKernel(dst: ptr cfloat, xQ8: ptr uint8, w: ptr uint8,
 proc linearQ3KDualWarpKernel(dst1: ptr cfloat, dst2: ptr cfloat, x: ptr cfloat,
                              w1: ptr uint8, w2: ptr uint8,
                              inDim: cint, outDim: cint) {.hippoGlobal.} =
-  let warpId = cint(threadIdx.x) div cint(mkc.WarpSize)
-  let laneId = cint(threadIdx.x) mod cint(mkc.WarpSize)
-  let warpsPerBlock = cint(blockDim.x) div cint(mkc.WarpSize)
+  gemvWarpSetup()
   let rawRow = cint(blockIdx.x) * warpsPerBlock + warpId
-  let tid = laneId
   let isSecond = rawRow >= outDim
   let row = if isSecond: rawRow - outDim else: rawRow
   if row >= outDim: return
-  let w = if isSecond: cast[ptr UncheckedArray[uint8]](w2)
-          else: cast[ptr UncheckedArray[uint8]](w1)
+  let wArr = if isSecond: cast[ptr UncheckedArray[uint8]](w2)
+             else: cast[ptr UncheckedArray[uint8]](w1)
   let outArr = if isSecond: cast[ptr UncheckedArray[cfloat]](dst2)
                else: cast[ptr UncheckedArray[cfloat]](dst1)
   let xArr = cast[ptr UncheckedArray[cfloat]](x)
   let nBlocksPerRow = inDim div 256'i32
   let rowBase = row * (nBlocksPerRow * 110'i32)
-  let sub = (tid shr 4'i32) and 1'i32
-  let qsOff0 = 32'i32 + sub * 16'i32 + (tid and 15'i32)
-  let qsOff1 = 64'i32 + sub * 16'i32 + (tid and 15'i32)
-  let hmOff = sub * 16'i32 + (tid and 15'i32)
+  q3kLaneSetup()
   var acc: cfloat = 0.0
-  q3kILPAccumAll(acc, w, rowBase, nBlocksPerRow, sub, qsOff0, qsOff1, hmOff, tid, xArr)
+  q3kILPAccumAll(acc, wArr, rowBase, nBlocksPerRow, sub, qsOff0, qsOff1, hmOff, tid, xArr)
   warpReduceSum(acc)
   if tid == 0'i32:
     outArr[row] = acc
@@ -729,11 +715,8 @@ proc linearQ3KDualWarpKernel(dst1: ptr cfloat, dst2: ptr cfloat, x: ptr cfloat,
 proc linearQ3KDualSiluSimpleWarpKernel(dst: ptr cfloat, x: ptr cfloat,
                                         wGate: ptr uint8, wUp: ptr uint8,
                                         inDim: cint, outDim: cint) {.hippoGlobal.} =
-  let warpId = cint(threadIdx.x) div cint(mkc.WarpSize)
-  let laneId = cint(threadIdx.x) mod cint(mkc.WarpSize)
-  let warpsPerBlock = cint(blockDim.x) div cint(mkc.WarpSize)
+  gemvWarpSetup()
   let row = cint(blockIdx.x) * warpsPerBlock + warpId
-  let tid = laneId
   if row >= outDim: return
   let gArr = cast[ptr UncheckedArray[uint8]](wGate)
   let uArr = cast[ptr UncheckedArray[uint8]](wUp)
@@ -741,10 +724,7 @@ proc linearQ3KDualSiluSimpleWarpKernel(dst: ptr cfloat, x: ptr cfloat,
   let outArr = cast[ptr UncheckedArray[cfloat]](dst)
   let nBlocksPerRow = inDim div 256'i32
   let rowBase = row * (nBlocksPerRow * 110'i32)
-  let sub = (tid shr 4'i32) and 1'i32
-  let qsOff0 = 32'i32 + sub * 16'i32 + (tid and 15'i32)
-  let qsOff1 = 64'i32 + sub * 16'i32 + (tid and 15'i32)
-  let hmOff = sub * 16'i32 + (tid and 15'i32)
+  q3kLaneSetup()
   var accG: cfloat = 0.0
   q3kILPAccumAll(accG, gArr, rowBase, nBlocksPerRow, sub, qsOff0, qsOff1, hmOff, tid, xArr)
   var accU: cfloat = 0.0
@@ -910,18 +890,14 @@ proc linearF32WarpKernel(dst: ptr cfloat, x: ptr cfloat, w: ptr cfloat,
 
 proc linearQ8_0WarpKernel(dst: ptr cfloat, x: ptr cfloat, w: ptr uint8,
                           inDim: cint, outDim: cint) {.hippoGlobal.} =
-  ## Warp-per-row Q8_0 GEMV.
-  let warpId = cint(threadIdx.x) div cint(mkc.WarpSize)
-  let laneId = cint(threadIdx.x) mod cint(mkc.WarpSize)
-  let warpsPerBlock = cint(blockDim.x) div cint(mkc.WarpSize)
+  gemvWarpSetup()
   let row = cint(blockIdx.x) * warpsPerBlock + warpId
   if row >= outDim: return
   let wArr = cast[ptr UncheckedArray[uint8]](w)
   let xArr = cast[ptr UncheckedArray[cfloat]](x)
   let outArr = cast[ptr UncheckedArray[cfloat]](dst)
   let nBlocksPerRow = inDim div 32'i32
-  let rowSizeBytes = nBlocksPerRow * cint(BlockQ8_0Size)
-  let rowBase = row * rowSizeBytes
+  let rowBase = row * (nBlocksPerRow * cint(BlockQ8_0Size))
   var acc: cfloat = 0.0
   var blkIdx: cint = 0
   while blkIdx < nBlocksPerRow:
@@ -937,37 +913,17 @@ proc linearQ8_0WarpKernel(dst: ptr cfloat, x: ptr cfloat, w: ptr uint8,
 
 proc linearQ2KLdsKernel(dst: ptr cfloat, x: ptr cfloat, w: ptr uint8,
                         inDim: cint, outDim: cint) {.hippoGlobal.} =
-  var sAct {.hippoShared.}: array[2048, cfloat]
-  let tid = cint(threadIdx.x)
-  let warpId = tid div cint(mkc.WarpSize)
-  let laneId = tid mod cint(mkc.WarpSize)
-  let warpsPerBlock = cint(blockDim.x) div cint(mkc.WarpSize)
-  let xArr = cast[ptr UncheckedArray[cfloat]](x)
-  var i = tid
-  while i < inDim:
-    sAct[i] = xArr[i]
-    i = i + cint(blockDim.x)
-  hippoSyncthreads()
+  ldsLoadActivation(x, inDim)
+  gemvWarpSetup()
   let row = cint(blockIdx.x) * warpsPerBlock + warpId
   if row >= outDim: return
   let wArr = cast[ptr UncheckedArray[uint8]](w)
   let outArr = cast[ptr UncheckedArray[cfloat]](dst)
   let nBlocksPerRow = inDim div cint(QK_K)
-  let rowSizeBytes = nBlocksPerRow * cint(BlockQ2KSize)
-  let rowBase = row * rowSizeBytes
-  let sub = (laneId shr 4'i32) and 1'i32
-  let qsOff0 = 16'i32 + sub * 16'i32 + (laneId and 15'i32)
-  let qsOff1 = 48'i32 + sub * 16'i32 + (laneId and 15'i32)
+  let rowBase = row * (nBlocksPerRow * cint(BlockQ2KSize))
+  q2kLaneSetup()
   var acc: cfloat = 0.0
-  var blkIdx: cint = 0
-  while blkIdx < nBlocksPerRow:
-    let bs = rowBase + blkIdx * cint(BlockQ2KSize)
-    let eb = blkIdx * cint(QK_K)
-    var d, dm {.noinit.}: cfloat
-    var qb0, qb1 {.noinit.}: uint8
-    q2kLoadBlock(wArr, bs, qsOff0, qsOff1, d, dm, qb0, qb1)
-    q2kAccumBlock(acc, wArr, bs, d, dm, qb0, qb1, sub, sAct, eb, laneId)
-    blkIdx = blkIdx + 1'i32
+  q2kAccumAll(acc, wArr, rowBase, nBlocksPerRow, sub, qsOff0, qsOff1, laneId, sAct)
   warpReduceSum(acc)
   if laneId == 0'i32:
     outArr[row] = acc
@@ -975,46 +931,20 @@ proc linearQ2KLdsKernel(dst: ptr cfloat, x: ptr cfloat, w: ptr uint8,
 proc linearQ2KDualLdsKernel(dst1: ptr cfloat, dst2: ptr cfloat,
                             x: ptr cfloat, w1: ptr uint8, w2: ptr uint8,
                             inDim: cint, outDim: cint) {.hippoGlobal.} =
-  var sAct {.hippoShared.}: array[2048, cfloat]
-  let tid = cint(threadIdx.x)
-  let warpId = tid div cint(mkc.WarpSize)
-  let laneId = tid mod cint(mkc.WarpSize)
-  let warpsPerBlock = cint(blockDim.x) div cint(mkc.WarpSize)
-  let xArr = cast[ptr UncheckedArray[cfloat]](x)
-  var i = tid
-  while i < inDim:
-    sAct[i] = xArr[i]
-    i = i + cint(blockDim.x)
-  hippoSyncthreads()
+  ldsLoadActivation(x, inDim)
+  gemvWarpSetup()
   let row = cint(blockIdx.x) * warpsPerBlock + warpId
   if row >= outDim: return
   let outArr1 = cast[ptr UncheckedArray[cfloat]](dst1)
   let outArr2 = cast[ptr UncheckedArray[cfloat]](dst2)
-  let nBlocksPerRow = inDim div cint(QK_K)
-  let rowSizeBytes = nBlocksPerRow * cint(BlockQ2KSize)
-  let rowBase = row * rowSizeBytes
-  let sub = (laneId shr 4'i32) and 1'i32
-  let qsOff0 = 16'i32 + sub * 16'i32 + (laneId and 15'i32)
-  let qsOff1 = 48'i32 + sub * 16'i32 + (laneId and 15'i32)
-  var acc1, acc2: cfloat = 0.0
-  var blkIdx: cint = 0
   let wArr1 = cast[ptr UncheckedArray[uint8]](w1)
   let wArr2 = cast[ptr UncheckedArray[uint8]](w2)
-  while blkIdx < nBlocksPerRow:
-    let eb = blkIdx * cint(QK_K)
-    block:
-      let bs = rowBase + blkIdx * cint(BlockQ2KSize)
-      var d, dm {.noinit.}: cfloat
-      var qb0, qb1 {.noinit.}: uint8
-      q2kLoadBlock(wArr1, bs, qsOff0, qsOff1, d, dm, qb0, qb1)
-      q2kAccumBlock(acc1, wArr1, bs, d, dm, qb0, qb1, sub, sAct, eb, laneId)
-    block:
-      let bs = rowBase + blkIdx * cint(BlockQ2KSize)
-      var d, dm {.noinit.}: cfloat
-      var qb0, qb1 {.noinit.}: uint8
-      q2kLoadBlock(wArr2, bs, qsOff0, qsOff1, d, dm, qb0, qb1)
-      q2kAccumBlock(acc2, wArr2, bs, d, dm, qb0, qb1, sub, sAct, eb, laneId)
-    blkIdx = blkIdx + 1'i32
+  let nBlocksPerRow = inDim div cint(QK_K)
+  let rowBase = row * (nBlocksPerRow * cint(BlockQ2KSize))
+  q2kLaneSetup()
+  var acc1, acc2: cfloat = 0.0
+  q2kAccumAll(acc1, wArr1, rowBase, nBlocksPerRow, sub, qsOff0, qsOff1, laneId, sAct)
+  q2kAccumAll(acc2, wArr2, rowBase, nBlocksPerRow, sub, qsOff0, qsOff1, laneId, sAct)
   warpReduceSum(acc1)
   warpReduceSum(acc2)
   if laneId == 0'i32:
@@ -1023,63 +953,31 @@ proc linearQ2KDualLdsKernel(dst1: ptr cfloat, dst2: ptr cfloat,
 
 proc linearQ3KLdsKernel(dst: ptr cfloat, x: ptr cfloat, w: ptr uint8,
                         inDim: cint, outDim: cint) {.hippoGlobal.} =
-  var sAct {.hippoShared.}: array[2048, cfloat]
-  let tid = cint(threadIdx.x)
-  let warpId = tid div cint(mkc.WarpSize)
-  let laneId = tid mod cint(mkc.WarpSize)
-  let warpsPerBlock = cint(blockDim.x) div cint(mkc.WarpSize)
-  let xArr = cast[ptr UncheckedArray[cfloat]](x)
-  var i = tid
-  while i < inDim:
-    sAct[i] = xArr[i]
-    i = i + cint(blockDim.x)
-  hippoSyncthreads()
+  ldsLoadActivation(x, inDim)
+  gemvWarpSetup()
   let row = cint(blockIdx.x) * warpsPerBlock + warpId
   if row >= outDim: return
   let wArr = cast[ptr UncheckedArray[uint8]](w)
   let outArr = cast[ptr UncheckedArray[cfloat]](dst)
   let nBlocksPerRow = inDim div 256'i32
-  let rowSizeBytes = nBlocksPerRow * 110'i32
-  let rowBase = row * rowSizeBytes
-  let sub = (laneId shr 4'i32) and 1'i32
-  let qsOff0 = 32'i32 + sub * 16'i32 + (laneId and 15'i32)
-  let qsOff1 = 64'i32 + sub * 16'i32 + (laneId and 15'i32)
-  let hmOff = sub * 16'i32 + (laneId and 15'i32)
+  let rowBase = row * (nBlocksPerRow * 110'i32)
+  q3kLaneSetup()
   var acc: cfloat = 0.0
-  var blkIdx: cint = 0
-  while blkIdx < nBlocksPerRow:
-    let bs = rowBase + blkIdx * 110'i32
-    let eb = blkIdx * 256'i32
-    q3kAccumBlockVec(acc, wArr, bs, sub, qsOff0, qsOff1, hmOff,
-                      sAct[eb + laneId], sAct[eb + laneId + 32'i32],
-                      sAct[eb + laneId + 64'i32], sAct[eb + laneId + 96'i32],
-                      sAct[eb + laneId + 128'i32], sAct[eb + laneId + 160'i32],
-                      sAct[eb + laneId + 192'i32], sAct[eb + laneId + 224'i32])
-    blkIdx = blkIdx + 1'i32
+  q3kAccumAll(acc, wArr, rowBase, nBlocksPerRow, sub, qsOff0, qsOff1, hmOff, laneId, sAct)
   warpReduceSum(acc)
   if laneId == 0'i32:
     outArr[row] = acc
 
 proc linearQ8_0LdsKernel(dst: ptr cfloat, x: ptr cfloat, w: ptr uint8,
                           inDim: cint, outDim: cint) {.hippoGlobal.} =
-  var sAct {.hippoShared.}: array[2048, cfloat]
-  let tid = cint(threadIdx.x)
-  let warpId = tid div cint(mkc.WarpSize)
-  let laneId = tid mod cint(mkc.WarpSize)
-  let warpsPerBlock = cint(blockDim.x) div cint(mkc.WarpSize)
-  let xArr = cast[ptr UncheckedArray[cfloat]](x)
-  var i = tid
-  while i < inDim:
-    sAct[i] = xArr[i]
-    i = i + cint(blockDim.x)
-  hippoSyncthreads()
+  ldsLoadActivation(x, inDim)
+  gemvWarpSetup()
   let row = cint(blockIdx.x) * warpsPerBlock + warpId
   if row >= outDim: return
   let wArr = cast[ptr UncheckedArray[uint8]](w)
   let outArr = cast[ptr UncheckedArray[cfloat]](dst)
   let nBlocksPerRow = inDim div 32'i32
-  let rowSizeBytes = nBlocksPerRow * cint(BlockQ8_0Size)
-  let rowBase = row * rowSizeBytes
+  let rowBase = row * (nBlocksPerRow * cint(BlockQ8_0Size))
   var acc: cfloat = 0.0
   var blkIdx: cint = 0
   while blkIdx < nBlocksPerRow:
@@ -1304,30 +1202,19 @@ proc addPhase(dst: ptr cfloat, src: ptr cfloat, dim: cint) {.hippoDevice, used.}
 
 proc linearQ2KPhase(dst: ptr cfloat, x: ptr cfloat, w: ptr uint8,
                     inDim: cint, outDim: cint) {.hippoDevice, used.} =
-  let warpId = cint(threadIdx.x) div cint(mkc.WarpSize)
-  let laneId = cint(threadIdx.x) mod cint(mkc.WarpSize)
+  gemvWarpSetup()
   let globalWarpId = cint(blockIdx.x) * cint(WarpsPerBlock) + warpId
   let wArr = cast[ptr UncheckedArray[uint8]](w)
   let xArr = cast[ptr UncheckedArray[cfloat]](x)
   let outArr = cast[ptr UncheckedArray[cfloat]](dst)
   let nBlocksPerRow = inDim div cint(QK_K)
   let rowSizeBytes = nBlocksPerRow * cint(BlockQ2KSize)
-  let sub = (laneId shr 4'i32) and 1'i32
-  let qsOff0 = 16'i32 + sub * 16'i32 + (laneId and 15'i32)
-  let qsOff1 = 48'i32 + sub * 16'i32 + (laneId and 15'i32)
+  q2kLaneSetup()
   var row = globalWarpId
   while row < outDim:
     let rowBase = row * rowSizeBytes
     var acc: cfloat = 0.0
-    var blkIdx: cint = 0
-    while blkIdx < nBlocksPerRow:
-      let bs = rowBase + blkIdx * cint(BlockQ2KSize)
-      let eb = blkIdx * cint(QK_K)
-      var d, dm {.noinit.}: cfloat
-      var qb0, qb1 {.noinit.}: uint8
-      q2kLoadBlock(wArr, bs, qsOff0, qsOff1, d, dm, qb0, qb1)
-      q2kAccumBlock(acc, wArr, bs, d, dm, qb0, qb1, sub, xArr, eb, laneId)
-      blkIdx = blkIdx + 1'i32
+    q2kAccumAll(acc, wArr, rowBase, nBlocksPerRow, sub, qsOff0, qsOff1, laneId, xArr)
     warpReduceSum(acc)
     if laneId == 0'i32:
       outArr[row] = acc
@@ -1335,32 +1222,19 @@ proc linearQ2KPhase(dst: ptr cfloat, x: ptr cfloat, w: ptr uint8,
 
 proc linearQ3KPhase(dst: ptr cfloat, x: ptr cfloat, w: ptr uint8,
                     inDim: cint, outDim: cint) {.hippoDevice, used.} =
-  let warpId = cint(threadIdx.x) div cint(mkc.WarpSize)
-  let laneId = cint(threadIdx.x) mod cint(mkc.WarpSize)
+  gemvWarpSetup()
   let globalWarpId = cint(blockIdx.x) * cint(WarpsPerBlock) + warpId
   let wArr = cast[ptr UncheckedArray[uint8]](w)
   let xArr = cast[ptr UncheckedArray[cfloat]](x)
   let outArr = cast[ptr UncheckedArray[cfloat]](dst)
   let nBlocksPerRow = inDim div 256'i32
   let rowSizeBytes = nBlocksPerRow * 110'i32
-  let sub = (laneId shr 4'i32) and 1'i32
-  let qsOff0 = 32'i32 + sub * 16'i32 + (laneId and 15'i32)
-  let qsOff1 = 64'i32 + sub * 16'i32 + (laneId and 15'i32)
-  let hmOff = sub * 16'i32 + (laneId and 15'i32)
+  q3kLaneSetup()
   var row = globalWarpId
   while row < outDim:
     let rowBase = row * rowSizeBytes
     var acc: cfloat = 0.0
-    var blkIdx: cint = 0
-    while blkIdx < nBlocksPerRow:
-      let bs = rowBase + blkIdx * 110'i32
-      let eb = blkIdx * 256'i32
-      q3kAccumBlockVec(acc, wArr, bs, sub, qsOff0, qsOff1, hmOff,
-                        xArr[eb + laneId], xArr[eb + laneId + 32'i32],
-                        xArr[eb + laneId + 64'i32], xArr[eb + laneId + 96'i32],
-                        xArr[eb + laneId + 128'i32], xArr[eb + laneId + 160'i32],
-                        xArr[eb + laneId + 192'i32], xArr[eb + laneId + 224'i32])
-      blkIdx = blkIdx + 1'i32
+    q3kAccumAll(acc, wArr, rowBase, nBlocksPerRow, sub, qsOff0, qsOff1, hmOff, laneId, xArr)
     warpReduceSum(acc)
     if laneId == 0'i32:
       outArr[row] = acc
@@ -1368,8 +1242,7 @@ proc linearQ3KPhase(dst: ptr cfloat, x: ptr cfloat, w: ptr uint8,
 
 proc linearF32Phase(dst: ptr cfloat, x: ptr cfloat, w: ptr cfloat,
                     inDim: cint, outDim: cint) {.hippoDevice, used.} =
-  let warpId = cint(threadIdx.x) div cint(mkc.WarpSize)
-  let laneId = cint(threadIdx.x) mod cint(mkc.WarpSize)
+  gemvWarpSetup()
   let globalWarpId = cint(blockIdx.x) * cint(WarpsPerBlock) + warpId
   let wArr = cast[ptr UncheckedArray[cfloat]](w)
   let xArr = cast[ptr UncheckedArray[cfloat]](x)
@@ -1388,8 +1261,7 @@ proc linearF32Phase(dst: ptr cfloat, x: ptr cfloat, w: ptr cfloat,
 
 proc linearQ8_0Phase(dst: ptr cfloat, x: ptr cfloat, w: ptr uint8,
                      inDim: cint, outDim: cint) {.hippoDevice, used.} =
-  let warpId = cint(threadIdx.x) div cint(mkc.WarpSize)
-  let laneId = cint(threadIdx.x) mod cint(mkc.WarpSize)
+  gemvWarpSetup()
   let globalWarpId = cint(blockIdx.x) * cint(WarpsPerBlock) + warpId
   let wArr = cast[ptr UncheckedArray[uint8]](w)
   let xArr = cast[ptr UncheckedArray[cfloat]](x)
@@ -1470,10 +1342,7 @@ proc attentionPhase(dst: ptr cfloat, q: ptr cfloat,
                     kCache: ptr cfloat, vCache: ptr cfloat,
                     nHead: cint, nHeadKv: cint, headDim: cint,
                     curLen: cint, cacheCols: cint) {.hippoDevice, used.} =
-  ## Warp-per-head attention: 32 lanes × 2 dims each = 64 dims (headDim).
-  ## 128 total warps, 32 heads → each warp handles 1 head (warps 32-127 idle).
-  let warpId = cint(threadIdx.x) div cint(mkc.WarpSize)
-  let laneId = cint(threadIdx.x) mod cint(mkc.WarpSize)
+  gemvWarpSetup()
   let globalWarpId = cint(blockIdx.x) * cint(WarpsPerBlock) + warpId
   let head = globalWarpId
   if head >= nHead: return
