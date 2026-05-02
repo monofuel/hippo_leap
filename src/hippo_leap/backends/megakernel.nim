@@ -991,6 +991,40 @@ proc linearQ8_0LdsKernel(dst: ptr cfloat, x: ptr cfloat, w: ptr uint8,
   if laneId == 0'i32:
     outArr[row] = acc
 
+proc linearQ2KAccumWarpKernel(dst: ptr cfloat, x: ptr cfloat, w: ptr uint8,
+                              inDim: cint, outDim: cint) {.hippoGlobal.} =
+  gemvWarpSetup()
+  let row = cint(blockIdx.x) * warpsPerBlock + warpId
+  if row >= outDim: return
+  let wArr = cast[ptr UncheckedArray[uint8]](w)
+  let xArr = cast[ptr UncheckedArray[cfloat]](x)
+  let outArr = cast[ptr UncheckedArray[cfloat]](dst)
+  let nBlocksPerRow = inDim div cint(QK_K)
+  let rowBase = row * (nBlocksPerRow * cint(BlockQ2KSize))
+  q2kLaneSetup()
+  var acc: cfloat = 0.0
+  q2kAccumAll(acc, wArr, rowBase, nBlocksPerRow, sub, qsOff0, qsOff1, laneId, xArr)
+  warpReduceSum(acc)
+  if laneId == 0'i32:
+    outArr[row] = outArr[row] + acc
+
+proc linearQ3KAccumWarpKernel(dst: ptr cfloat, x: ptr cfloat, w: ptr uint8,
+                              inDim: cint, outDim: cint) {.hippoGlobal.} =
+  gemvWarpSetup()
+  let row = cint(blockIdx.x) * warpsPerBlock + warpId
+  if row >= outDim: return
+  let wArr = cast[ptr UncheckedArray[uint8]](w)
+  let xArr = cast[ptr UncheckedArray[cfloat]](x)
+  let outArr = cast[ptr UncheckedArray[cfloat]](dst)
+  let nBlocksPerRow = inDim div 256'i32
+  let rowBase = row * (nBlocksPerRow * 110'i32)
+  q3kLaneSetup()
+  var acc: cfloat = 0.0
+  q3kILPAccumAll(acc, wArr, rowBase, nBlocksPerRow, sub, qsOff0, qsOff1, hmOff, tid, xArr)
+  warpReduceSum(acc)
+  if tid == 0'i32:
+    outArr[row] = outArr[row] + acc
+
 proc siluMulKernel(gate: ptr cfloat, up: ptr cfloat,
                    dim: cint) {.hippoGlobal.} =
   let tid = cint(blockIdx.x) * cint(blockDim.x) + cint(threadIdx.x)
@@ -1707,6 +1741,36 @@ proc gpuLinearQ3K(dst, x, w: pointer, inDim, outDim: int) =
     stream = mkStream,
     args = hippoArgs(dstP, xP, wP, iDim, oDim))
 
+proc gpuLinearQ2KAccum(dst, x, w: pointer, inDim, outDim: int) =
+  var dstP = cast[ptr cfloat](dst)
+  var xP = cast[ptr cfloat](x)
+  var wP = cast[ptr uint8](w)
+  var iDim = cint(inDim)
+  var oDim = cint(outDim)
+  let nBlocks = (outDim.uint32 + WarpsPerLaunchBlock - 1) div WarpsPerLaunchBlock
+  hippoLaunchKernel(linearQ2KAccumWarpKernel,
+    gridDim = newDim3(nBlocks), blockDim = newDim3(WarpsPerLaunchBlock * mkc.WarpSize.uint32),
+    stream = mkStream,
+    args = hippoArgs(dstP, xP, wP, iDim, oDim))
+
+proc gpuLinearQ3KAccum(dst, x, w: pointer, inDim, outDim: int) =
+  var dstP = cast[ptr cfloat](dst)
+  var xP = cast[ptr cfloat](x)
+  var wP = cast[ptr uint8](w)
+  var iDim = cint(inDim)
+  var oDim = cint(outDim)
+  let nBlocks = (outDim.uint32 + WarpsPerLaunchBlock - 1) div WarpsPerLaunchBlock
+  hippoLaunchKernel(linearQ3KAccumWarpKernel,
+    gridDim = newDim3(nBlocks), blockDim = newDim3(WarpsPerLaunchBlock * mkc.WarpSize.uint32),
+    stream = mkStream,
+    args = hippoArgs(dstP, xP, wP, iDim, oDim))
+
+proc gpuLinearAccum(dst, x: pointer, w: MkWeight, inDim, outDim: int) =
+  case w.qtype
+  of GgmlTypeQ2K.int32: gpuLinearQ2KAccum(dst, x, w.p, inDim, outDim)
+  of GgmlTypeQ3K.int32: gpuLinearQ3KAccum(dst, x, w.p, inDim, outDim)
+  else: raise newException(ValueError, "unsupported qtype for gpuLinearAccum: " & $w.qtype)
+
 proc gpuQuantizeQ8_1(dst, src: pointer, nElems: int) =
   var dstP = cast[ptr uint8](dst)
   var srcP = cast[ptr cfloat](src)
@@ -2141,18 +2205,18 @@ proc forwardDecodeGpu(token: int32, curLen: int) =
       prof(tRope): gpuRopeQKDecode(mkBuf.scratch0, mkBuf.scratch1, mkWeights.ropeTheta, curLen)
       prof(tKV): gpuStoreKVPair(kvK, mkBuf.scratch1, kvV, mkBuf.scratch2, curLen, cacheCols)
       prof(tAttn): gpuAttentionDecode(mkBuf.scratch1, mkBuf.scratch0, kvK, kvV, curLen + 1, cacheCols)
-      prof(tWo): gpuLinear(mkBuf.scratch0, mkBuf.scratch1, lw.wo, QDim, ModelCfg.nEmb)
-      prof(tNorm): gpuResidualRmsNorm(mkBuf.act1, mkBuf.act0, mkBuf.scratch0, lw.ffnNorm)
+      prof(tWo): gpuLinearAccum(mkBuf.act0, mkBuf.scratch1, lw.wo, QDim, ModelCfg.nEmb)
+      prof(tNorm): gpuRmsNorm(mkBuf.act1, mkBuf.act0, lw.ffnNorm)
       prof(tWgate): gpuLinear(mkBuf.scratch0, mkBuf.act1, lw.wGate, ModelCfg.nEmb, ModelCfg.ffnDim)
       prof(tWup): gpuLinear(mkBuf.scratch1, mkBuf.act1, lw.wUp, ModelCfg.nEmb, ModelCfg.ffnDim)
       prof(tSilu): gpuSiluMul(mkBuf.scratch0, mkBuf.scratch1, ModelCfg.ffnDim)
-      prof(tWdown): gpuLinear(mkBuf.scratch1, mkBuf.scratch0, lw.wDown, ModelCfg.ffnDim, ModelCfg.nEmb)
+      prof(tWdown): gpuLinearAccum(mkBuf.act0, mkBuf.scratch0, lw.wDown, ModelCfg.ffnDim, ModelCfg.nEmb)
       prof(tResid):
         if layer < ModelCfg.nLayers - 1:
-          gpuResidualRmsNorm(mkBuf.act1, mkBuf.act0, mkBuf.scratch1,
-                             mkWeights.layers[layer + 1].attnNorm)
+          gpuRmsNorm(mkBuf.act1, mkBuf.act0,
+                     mkWeights.layers[layer + 1].attnNorm)
         else:
-          gpuAdd(mkBuf.act0, mkBuf.scratch1, ModelCfg.nEmb)
+          discard
     else:
       when defined(useDp4a):
         gpuQuantizeQ8_1(mkBuf.actQ8, mkBuf.act1, ModelCfg.nEmb)
@@ -2185,9 +2249,9 @@ proc forwardDecodeGpu(token: int32, curLen: int) =
       gpuRopeAndKVStore(mkBuf.scratch0, mkBuf.scratch1, mkWeights.ropeTheta,
                         kvK, mkBuf.scratch2, kvV, curLen, cacheCols)
       gpuAttentionDecode(mkBuf.scratch1, mkBuf.scratch0, kvK, kvV, curLen + 1, cacheCols)
-      gpuLinear(mkBuf.scratch0, mkBuf.scratch1, lw.wo, QDim, ModelCfg.nEmb)
+      gpuLinearAccum(mkBuf.act0, mkBuf.scratch1, lw.wo, QDim, ModelCfg.nEmb)
 
-      gpuResidualRmsNorm(mkBuf.act1, mkBuf.act0, mkBuf.scratch0, lw.ffnNorm)
+      gpuRmsNorm(mkBuf.act1, mkBuf.act0, lw.ffnNorm)
       when defined(useDp4a):
         gpuQuantizeQ8_1(mkBuf.actQ8, mkBuf.act1, ModelCfg.nEmb)
         if lw.wGate.qtype == GgmlTypeQ3K.int32:
@@ -2212,13 +2276,13 @@ proc forwardDecodeGpu(token: int32, curLen: int) =
         else:
           gpuLinear(mkBuf.scratch1, mkBuf.scratch0, lw.wDown, ModelCfg.ffnDim, ModelCfg.nEmb)
       else:
-        gpuLinear(mkBuf.scratch1, mkBuf.scratch0, lw.wDown, ModelCfg.ffnDim, ModelCfg.nEmb)
+        gpuLinearAccum(mkBuf.act0, mkBuf.scratch0, lw.wDown, ModelCfg.ffnDim, ModelCfg.nEmb)
 
       if layer < ModelCfg.nLayers - 1:
-        gpuResidualRmsNorm(mkBuf.act1, mkBuf.act0, mkBuf.scratch1,
-                           mkWeights.layers[layer + 1].attnNorm)
+        gpuRmsNorm(mkBuf.act1, mkBuf.act0,
+                   mkWeights.layers[layer + 1].attnNorm)
       else:
-        gpuAdd(mkBuf.act0, mkBuf.scratch1, ModelCfg.nEmb)
+        discard
 
   when defined(profileMegakernel):
     var profStart = hippoEventCreate()
@@ -2274,9 +2338,9 @@ proc forwardDecodeGraphBody() =
     gpuRopeQKDecodeG(mkBuf.scratch0, mkBuf.scratch1, mkWeights.ropeTheta)
     gpuStoreKVPairG(kvK, mkBuf.scratch1, kvV, mkBuf.scratch2, cacheCols)
     gpuAttentionDecodeG(mkBuf.scratch1, mkBuf.scratch0, kvK, kvV, cacheCols)
-    gpuLinear(mkBuf.scratch0, mkBuf.scratch1, lw.wo, QDim, ModelCfg.nEmb)
+    gpuLinearAccum(mkBuf.act0, mkBuf.scratch1, lw.wo, QDim, ModelCfg.nEmb)
 
-    gpuResidualRmsNorm(mkBuf.act1, mkBuf.act0, mkBuf.scratch0, lw.ffnNorm)
+    gpuRmsNorm(mkBuf.act1, mkBuf.act0, lw.ffnNorm)
     if lw.wGate.qtype == GgmlTypeQ3K.int32 and lw.wUp.qtype == GgmlTypeQ3K.int32:
       gpuLinearQ3KDual(mkBuf.scratch0, mkBuf.scratch1, mkBuf.act1,
                        lw.wGate, lw.wUp, ModelCfg.nEmb, ModelCfg.ffnDim)
@@ -2284,13 +2348,13 @@ proc forwardDecodeGraphBody() =
       gpuLinear(mkBuf.scratch0, mkBuf.act1, lw.wGate, ModelCfg.nEmb, ModelCfg.ffnDim)
       gpuLinear(mkBuf.scratch1, mkBuf.act1, lw.wUp, ModelCfg.nEmb, ModelCfg.ffnDim)
     gpuSiluMul(mkBuf.scratch0, mkBuf.scratch1, ModelCfg.ffnDim)
-    gpuLinear(mkBuf.scratch1, mkBuf.scratch0, lw.wDown, ModelCfg.ffnDim, ModelCfg.nEmb)
+    gpuLinearAccum(mkBuf.act0, mkBuf.scratch0, lw.wDown, ModelCfg.ffnDim, ModelCfg.nEmb)
 
     if layer < ModelCfg.nLayers - 1:
-      gpuResidualRmsNorm(mkBuf.act1, mkBuf.act0, mkBuf.scratch1,
-                         mkWeights.layers[layer + 1].attnNorm)
+      gpuRmsNorm(mkBuf.act1, mkBuf.act0,
+                 mkWeights.layers[layer + 1].attnNorm)
     else:
-      gpuAdd(mkBuf.act0, mkBuf.scratch1, ModelCfg.nEmb)
+      discard
 
   gpuRmsNorm(mkBuf.act1, mkBuf.act0, mkWeights.outputNorm)
   gpuLinear(mkBuf.logits, mkBuf.act1, mkWeights.outputWeight,
