@@ -585,42 +585,14 @@ proc linearQ2KQ3KTripleWarpKernel(dst1: ptr cfloat, dst2: ptr cfloat, dst3: ptr 
     let row = rawRow - totalQ2K
     let wArr = cast[ptr UncheckedArray[uint8]](w3)
     let outArr = cast[ptr UncheckedArray[cfloat]](dst3)
-    let rowSizeBytes = nBlocksPerRow * 110'i32
-    let rowBase = row * rowSizeBytes
+    let rowBase = row * (nBlocksPerRow * 110'i32)
     let tid = laneId
     let sub = (tid shr 4'i32) and 1'i32
     let qsOff0 = 32'i32 + sub * 16'i32 + (tid and 15'i32)
     let qsOff1 = 64'i32 + sub * 16'i32 + (tid and 15'i32)
     let hmOff = sub * 16'i32 + (tid and 15'i32)
     var acc: cfloat = 0.0
-    var acc2: cfloat = 0.0
-    var blkIdx: cint = 0
-    while blkIdx + 1'i32 < nBlocksPerRow:
-      let bs0 = rowBase + blkIdx * 110'i32
-      let bs1 = rowBase + (blkIdx + 1'i32) * 110'i32
-      let eb0 = blkIdx * 256'i32
-      let eb1 = (blkIdx + 1'i32) * 256'i32
-      q3kAccumBlockVec(acc, wArr, bs0, sub, qsOff0, qsOff1, hmOff,
-                        xArr[eb0 + tid], xArr[eb0 + tid + 32'i32],
-                        xArr[eb0 + tid + 64'i32], xArr[eb0 + tid + 96'i32],
-                        xArr[eb0 + tid + 128'i32], xArr[eb0 + tid + 160'i32],
-                        xArr[eb0 + tid + 192'i32], xArr[eb0 + tid + 224'i32])
-      q3kAccumBlockVec(acc2, wArr, bs1, sub, qsOff0, qsOff1, hmOff,
-                        xArr[eb1 + tid], xArr[eb1 + tid + 32'i32],
-                        xArr[eb1 + tid + 64'i32], xArr[eb1 + tid + 96'i32],
-                        xArr[eb1 + tid + 128'i32], xArr[eb1 + tid + 160'i32],
-                        xArr[eb1 + tid + 192'i32], xArr[eb1 + tid + 224'i32])
-      blkIdx = blkIdx + 2'i32
-    while blkIdx < nBlocksPerRow:
-      let bs = rowBase + blkIdx * 110'i32
-      let eb = blkIdx * 256'i32
-      q3kAccumBlockVec(acc, wArr, bs, sub, qsOff0, qsOff1, hmOff,
-                        xArr[eb + tid], xArr[eb + tid + 32'i32],
-                        xArr[eb + tid + 64'i32], xArr[eb + tid + 96'i32],
-                        xArr[eb + tid + 128'i32], xArr[eb + tid + 160'i32],
-                        xArr[eb + tid + 192'i32], xArr[eb + tid + 224'i32])
-      blkIdx = blkIdx + 1'i32
-    acc = acc + acc2
+    q3kILPAccumAll(acc, wArr, rowBase, nBlocksPerRow, sub, qsOff0, qsOff1, hmOff, tid, xArr)
     warpReduceSum(acc)
     if tid == 0'i32:
       outArr[row] = acc
