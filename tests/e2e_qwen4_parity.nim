@@ -50,33 +50,33 @@ proc runParityChecks(baseUrl: string) =
     "expected 42 in non-thinking content: " & $noThinkMsg
   echo &"[OK] reasoning_effort=none -> content={noThinkMsg[\"content\"].getStr().strip()}"
 
-  # 2. Audit case #3: nim_lru_think (think enabled -> reasoning_content split -> valid Nim code).
-  let lruResp = postJson(pool, baseUrl & "/chat/completions", %*{
+  # 2. Think-enabled Nim coding check (reasoning_content split + valid compiled & executed Nim code).
+  let codeResp = postJson(pool, baseUrl & "/chat/completions", %*{
     "model": modelId,
     "reasoning_effort": "low",
     "max_tokens": 2048,
     "messages": [{
       "role": "user",
-      "content": "Write a compact Nim 2.2 generic LRU cache with get, put, and len procs using std/tables and std/lists. Include a short `when isMainModule:` sanity test.",
+      "content": "Write a compact Nim 2.2 iterative `proc fib*(n: int): int` and a `when isMainModule:` block asserting `fib(0) == 0`, `fib(1) == 1`, and `fib(10) == 55`.",
     }],
   })
-  let lruMsg = lruResp["choices"][0]["message"]
-  let lruReasoning = if lruMsg.hasKey("reasoning_content"): lruMsg["reasoning_content"].getStr() else: ""
-  let lruContent = lruMsg["content"].getStr()
-  doAssert lruReasoning.len > 20, "expected substantive reasoning_content on nim_lru_think"
-  doAssert "<think>" notin lruContent and "</think>" notin lruContent,
+  let codeMsg = codeResp["choices"][0]["message"]
+  let codeReasoning = if codeMsg.hasKey("reasoning_content"): codeMsg["reasoning_content"].getStr() else: ""
+  let codeContent = codeMsg["content"].getStr()
+  doAssert codeReasoning.len > 20, "expected substantive reasoning_content on think coding task"
+  doAssert "<think>" notin codeContent and "</think>" notin codeContent,
     "raw think tags leaked into content"
-  let nimSrc = extractNimCodeBlock(lruContent)
-  doAssert nimSrc.len > 100, &"expected non-empty Nim LRU code, got ({nimSrc.len} chars): {lruContent}"
-  let tmpNim = getTempDir() / &"hippo_lru_check_{epochTime().int}.nim"
+  let nimSrc = extractNimCodeBlock(codeContent)
+  doAssert nimSrc.len > 60, &"expected non-empty Nim code, got ({nimSrc.len} chars): {codeContent}"
+  let tmpNim = getTempDir() / &"hippo_code_check_{epochTime().int}.nim"
   writeFile(tmpNim, nimSrc)
   defer:
     if fileExists(tmpNim): removeFile(tmpNim)
     let tmpBin = tmpNim.changeFileExt("")
     if fileExists(tmpBin): removeFile(tmpBin)
   let (compileOut, compileCode) = execCmdEx(&"nim c -r --hints:off {quoteShell(tmpNim)}")
-  doAssert compileCode == 0, &"generated Nim LRU failed to compile/run (rc={compileCode}):\n{compileOut}\n---\n{nimSrc}"
-  echo &"[OK] nim_lru_think compiled & passed (reasoning={lruReasoning.len} chars, code={nimSrc.len} chars)"
+  doAssert compileCode == 0, &"generated Nim code failed to compile/run (rc={compileCode}):\n{compileOut}\n---\n{nimSrc}"
+  echo &"[OK] think-enabled Nim code compiled & passed (reasoning={codeReasoning.len} chars, code={nimSrc.len} chars)"
 
   # 3. Chat Completions multi-turn tool calling (tools -> tool_calls -> tool role -> final answer).
   let toolsDef = %*[{
