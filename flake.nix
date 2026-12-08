@@ -1,0 +1,78 @@
+{
+  description = "hippo_leap development environments";
+
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  };
+
+  outputs = { self, nixpkgs }:
+    let
+      system = "x86_64-linux";
+      pkgs = import nixpkgs {
+        inherit system;
+        config.allowUnfree = true;
+      };
+      commonLibraries = with pkgs; [
+        curl
+        openssl
+      ];
+      commonInputs = commonLibraries ++ (with pkgs; [
+        nim
+        pkg-config
+        tbb
+      ]);
+      # CLR supplies hipcc and its setup hook exports HIP_PATH, HIP_CLANG_PATH
+      # and HIP_DEVICE_LIB_PATH for the matching compiler and device libraries.
+      amdInputs = [ pkgs.rocmPackages.clr ];
+      amdLibraries = with pkgs.rocmPackages; [ clr rocm-runtime ];
+      cudaInputs = with pkgs; [
+        cudatoolkit cudaPackages.cuda_nvcc cudaPackages.cuda_cudart
+        linuxPackages.nvidia_x11
+      ];
+      cudaLibraries = with pkgs; [
+        cudatoolkit cudaPackages.cuda_cudart linuxPackages.nvidia_x11
+      ];
+      cudaSetup = ''
+        export CUDA_PATH=${pkgs.cudatoolkit}
+      '';
+      mkDevShell = { inputs ? [], libraries ? [], setup ? "", message }:
+        pkgs.mkShell {
+          buildInputs = commonInputs ++ inputs;
+          shellHook = ''
+            export LD_LIBRARY_PATH=${pkgs.lib.makeLibraryPath (commonLibraries ++ libraries)}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+            ${setup}
+            echo "${message}"
+          '';
+        };
+    in
+    {
+      devShells.${system} = {
+        default = self.devShells.${system}.basic;
+
+        all = mkDevShell {
+          inputs = amdInputs ++ cudaInputs;
+          libraries = amdLibraries ++ cudaLibraries;
+          setup = cudaSetup;
+          message = "AMD HIP ${pkgs.rocmPackages.clr.version} + CUDA development environment ready";
+        };
+
+        nvidia = mkDevShell {
+          inputs = cudaInputs;
+          libraries = cudaLibraries;
+          setup = cudaSetup;
+          message = "NVIDIA/CUDA development environment ready";
+        };
+
+        amd = mkDevShell {
+          inputs = amdInputs;
+          libraries = amdLibraries;
+          message = "AMD HIP ${pkgs.rocmPackages.clr.version} development environment ready";
+        };
+
+        # This shell adds no GPU SDK; use amd or nvidia for a managed toolchain.
+        basic = mkDevShell {
+          message = "Basic Nim development environment ready";
+        };
+      };
+    };
+}

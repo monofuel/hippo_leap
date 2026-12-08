@@ -1,23 +1,28 @@
-.PHONY: test integration-test e2e-test build build-megakernel build-naive tools bench bench-gpu
+.PHONY: sync test integration-test e2e-test build build-megakernel build-naive build-graph tools bench bench-gpu
 
-nim.cfg: nimby.lock
-	nimby sync -g nimby.lock
+NIMBY_SYNC_FLAGS ?=
+TARGET_MACHINE ?= azem
+TARGET_MODEL ?= tinyllama_q2k
 
 # Shared flags for all GPU builds
-NIM_COMMON_FLAGS = --cc:hipcc -d:release -d:useMalloc -d:zippyNoSimd -d:HippoRuntime:HIP
+NIM_COMMON_FLAGS = --cc:hipcc -d:release -d:useMalloc -d:HippoRuntime:HIP
+
+# Sync locked dependencies into the parent Nimby 0.2.x workspace (`cd .. && nimby create`).
+sync:
+	nimby sync $(NIMBY_SYNC_FLAGS) nimby.lock
 
 # --- Build targets ---
 
 # Megakernel backend (fast, compile-time specialized per machine+model)
 # This is the primary backend for benchmarking and inference.
-build-megakernel: nim.cfg
+build-megakernel:
 	nim cpp $(NIM_COMMON_FLAGS) \
 		-d:backendMegakernel -d:useIndividualLaunches \
-		-d:targetMachine=azem -d:targetModel=tinyllama_q2k \
+		-d:targetMachine=$(TARGET_MACHINE) -d:targetModel=$(TARGET_MODEL) \
 		-o:hippo_leap src/hippo_leap.nim
 
 # Naive backend (general purpose, no compile-time specialization)
-build-naive: nim.cfg
+build-naive:
 	nim cpp $(NIM_COMMON_FLAGS) \
 		-d:backendNaive \
 		-o:hippo_leap_naive src/hippo_leap.nim
@@ -25,30 +30,30 @@ build-naive: nim.cfg
 # Default build is megakernel
 build: build-megakernel
 
-tools: nim.cfg
+tools:
 	nim c -o:health_check src/tools/health_check.nim
 
 # --- Benchmark targets ---
 
-build-graph: nim.cfg
+build-graph:
 	nim cpp $(NIM_COMMON_FLAGS) \
 		-d:backendMegakernel -d:useIndividualLaunches -d:useGraphCapture \
-		-d:targetMachine=azem -d:targetModel=tinyllama_q2k \
+		-d:targetMachine=$(TARGET_MACHINE) -d:targetModel=$(TARGET_MODEL) \
 		-o:hippo_leap src/hippo_leap.nim
 
 bench: build-megakernel
 	./hippo_leap bench -m /mnt/steel-chest/LLM/lmstudio/models/TinyLlama-1.1B-Chat-v1.0.Q2_K.gguf
 
-bench-gpu: nim.cfg
+bench-gpu:
 	nim cpp $(NIM_COMMON_FLAGS) \
 		-d:backendMegakernel -d:useIndividualLaunches \
-		-d:targetMachine=azem -d:targetModel=tinyllama_q2k \
+		-d:targetMachine=$(TARGET_MACHINE) -d:targetModel=$(TARGET_MODEL) \
 		-r tests/bench_gpu.nim
 
 NIM_TEST_FLAGS ?= --hints:off --warnings:off
 
 # CPU-only unit tests (no GPU needed)
-test: nim.cfg
+test:
 	@files=$$(ls tests/test_*.nim 2>/dev/null); \
 	if [ -z "$$files" ]; then \
 		echo "No unit tests found in tests/test_*.nim"; \
@@ -66,7 +71,7 @@ test: nim.cfg
 	exit $$fail
 
 # GPU integration tests (requires nim cpp + hipcc)
-integration-test: nim.cfg
+integration-test:
 	@export TMPDIR=/dev/shm; \
 	files=$$(ls tests/integration_*.nim 2>/dev/null); \
 	if [ -z "$$files" ]; then \
@@ -76,7 +81,7 @@ integration-test: nim.cfg
 	fail=0; \
 	pids=""; \
 	for f in $$files; do \
-		( nim cpp $(NIM_GPU_FLAGS) $(NIM_TEST_FLAGS) --run "$$f" 2>&1 | sed "s|^|[$$f] |" ) & \
+		( nim cpp $(NIM_COMMON_FLAGS) $(NIM_TEST_FLAGS) --run "$$f" 2>&1 | sed "s|^|[$$f] |" ) & \
 		pids="$$pids $$!"; \
 	done; \
 	for pid in $$pids; do \
@@ -84,7 +89,7 @@ integration-test: nim.cfg
 	done; \
 	exit $$fail
 
-e2e-test: nim.cfg
+e2e-test:
 	@found=0; \
 	for f in tests/e2e_*.nim; do \
 		[ -e "$$f" ] || continue; \

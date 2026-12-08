@@ -17,6 +17,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: treeform/setup-nim-action@v6
+      - run: cd .. && nimby create
       - run: nimby sync -g nimby.lock
       - run: make test
-      - run: make build
+      - run: make tools
+      - run: >
+          nim check --backend:cpp -d:HippoRuntime:HIP
+          -d:backendMegakernel -d:useIndividualLaunches
+          -d:targetMachine=azem -d:targetModel=tinyllama_q2k
+          src/hippo_leap.nim

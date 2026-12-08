@@ -28,13 +28,23 @@ All dependencies are pinned in `nimby.lock` with exact versions and commit hashe
 
 ## Nimby
 
-This project uses nimby for dependency management instead of nimble.
+This project uses Nimby 0.2.3+ for dependency management instead of nimble.
 
 - `nimby.lock` pins every dependency to a specific git commit
-- Run `nimby sync -g nimby.lock` to clone/update all dependencies and generate `nim.cfg`
-- The generated `nim.cfg` contains `--path:` entries pointing to `~/.nimby/pkgs/<name>/src`
-- After syncing, `nim c` and `nim r` will find all dependencies automatically
+- Create a Nimby workspace in the parent directory once: `cd .. && nimby create`
+- Run `make sync` (`nimby sync nimby.lock`) for sibling checkouts, or `nimby sync -g nimby.lock` for global `~/.nimby/pkgs` storage
+- Generated dependency `--path:` entries live in the parent workspace `../nim.cfg`; project-owned paths and defines live in `config.nims`
+- After syncing, `nim c` and `nim r` find all dependencies automatically
 - To add or update a dependency, edit `nimby.lock` and re-run sync
+
+## Nix development shells
+
+`flake.nix` provides dev shells matching `../hippo`'s validated ROCm 7.2.3 toolchain:
+
+- `nix develop .#amd` — AMD HIP (`hipcc`, ROCm 7.2.3), Nim, curl, openssl
+- `nix develop .#nvidia` — CUDA (`nvcc`), Nim, curl, openssl
+- `nix develop .#all` — AMD HIP + CUDA
+- `nix develop` (or `.#basic`) — CPU-only Nim, curl, openssl
 
 ## Build
 
