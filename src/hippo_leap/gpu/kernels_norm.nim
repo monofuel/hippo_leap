@@ -1,0 +1,507 @@
+## Pure-Hippo normalization, activation, embedding, and utility kernels.
+## Compiles cleanly on both HIP GPU and SIMPLE CPU runtimes.
+
+when not defined(cpp):
+  {.error: "gpu/kernels_norm requires Nim's C++ backend. Build with `nim cpp`.".}
+
+import
+  hippo,
+  ../[model, quant],
+  ./types
+
+template blockReduceSumShared*(sdata: untyped, tid: int, nThreads: int) =
+  ## Reduce `sdata[0 ..< nThreads]` into `sdata[0]` using power-of-two shared reduction.
+  ## Works inside any hippoGlobal kernel on both HIP and SIMPLE.
+  var stride = nThreads shr 1
+  while stride > 0:
+    if tid < stride:
+      sdata[tid] = sdata[tid] + sdata[tid + stride]
+    hippoSyncthreads()
+    stride = stride shr 1
+
+template blockReduceMaxShared*(sdata: untyped, tid: int, nThreads: int) =
+  ## Reduce `sdata[0 ..< nThreads]` max into `sdata[0]`.
+  var stride = nThreads shr 1
+  while stride > 0:
+    if tid < stride:
+      sdata[tid] = hippoFmaxf(sdata[tid], sdata[tid + stride])
+    hippoSyncthreads()
+    stride = stride shr 1
+
+proc bf16BitsToFloat*(b: uint16): cfloat {.hippoDeviceInline.} =
+  ## Convert IEEE bfloat16 bits to float32 on device.
+  cast[cfloat](uint32(b) shl 16)
+
+proc getScaleMinK4Device*(j: cint, scales: ptr UncheckedArray[uint8],
+                          sc, mn: var uint8) {.hippoDeviceInline.} =
+  ## Unpack 6-bit scale and min for sub-block j of a Q4_K / Q5_K super-block.
+  if j < 4'i32:
+    sc = scales[j] and 63'u8
+    mn = scales[j + 4'i32] and 63'u8
+  else:
+    sc = (scales[j + 4'i32] and 0x0F'u8) or ((scales[j - 4'i32] shr 6'u8) shl 4'u8)
+    mn = (scales[j + 4'i32] shr 4'u8) or ((scales[j] shr 6'u8) shl 4'u8)
+
+# ---------------------------------------------------------------------------
+# Quantized / F32 / F16 / BF16 embedding lookup (no 2 GB F32 expansion!)
+# ---------------------------------------------------------------------------
+
+proc embeddingF32Kernel(dst: ptr cfloat, weight: ptr cfloat,
+                        tokenIds: ptr int32, nEmb, seqLen, nVocab: cint) {.hippoGlobal.} =
+  let idx = cint(blockIdx.x * blockDim.x + threadIdx.x)
+  let total = nEmb * seqLen
+  if idx >= total:
+    return
+  let t = idx div nEmb
+  let d = idx mod nEmb
+  let tok = cast[ptr UncheckedArray[int32]](tokenIds)[t]
+  let w = cast[ptr UncheckedArray[cfloat]](weight)
+  let o = cast[ptr UncheckedArray[cfloat]](dst)
+  if tok >= 0'i32 and tok < nVocab:
+    o[t * nEmb + d] = w[tok * nEmb + d]
+  else:
+    o[t * nEmb + d] = 0.0'f32
+
+proc embeddingF16Kernel(dst: ptr cfloat, weight: ptr uint16,
+                        tokenIds: ptr int32, nEmb, seqLen, nVocab: cint) {.hippoGlobal.} =
+  let idx = cint(blockIdx.x * blockDim.x + threadIdx.x)
+  let total = nEmb * seqLen
+  if idx >= total:
+    return
+  let t = idx div nEmb
+  let d = idx mod nEmb
+  let tok = cast[ptr UncheckedArray[int32]](tokenIds)[t]
+  let w = cast[ptr UncheckedArray[uint16]](weight)
+  let o = cast[ptr UncheckedArray[cfloat]](dst)
+  if tok >= 0'i32 and tok < nVocab:
+    o[t * nEmb + d] = hippoHalfToFloat(w[tok * nEmb + d])
+  else:
+    o[t * nEmb + d] = 0.0'f32
+
+proc embeddingBf16Kernel(dst: ptr cfloat, weight: ptr uint16,
+                         tokenIds: ptr int32, nEmb, seqLen, nVocab: cint) {.hippoGlobal.} =
+  let idx = cint(blockIdx.x * blockDim.x + threadIdx.x)
+  let total = nEmb * seqLen
+  if idx >= total:
+    return
+  let t = idx div nEmb
+  let d = idx mod nEmb
+  let tok = cast[ptr UncheckedArray[int32]](tokenIds)[t]
+  let w = cast[ptr UncheckedArray[uint16]](weight)
+  let o = cast[ptr UncheckedArray[cfloat]](dst)
+  if tok >= 0'i32 and tok < nVocab:
+    o[t * nEmb + d] = bf16BitsToFloat(w[tok * nEmb + d])
+  else:
+    o[t * nEmb + d] = 0.0'f32
+
+proc embeddingQ8_0Kernel(dst: ptr cfloat, weight: ptr uint8,
+                         tokenIds: ptr int32, nEmb, seqLen, nVocab: cint) {.hippoGlobal.} =
+  let idx = cint(blockIdx.x * blockDim.x + threadIdx.x)
+  let total = nEmb * seqLen
+  if idx >= total:
+    return
+  let t = idx div nEmb
+  let d = idx mod nEmb
+  let tok = cast[ptr UncheckedArray[int32]](tokenIds)[t]
+  let o = cast[ptr UncheckedArray[cfloat]](dst)
+  if tok < 0'i32 or tok >= nVocab:
+    o[t * nEmb + d] = 0.0'f32
+    return
+  let w = cast[ptr UncheckedArray[uint8]](weight)
+  let nBlocks = nEmb div 32'i32
+  let rowBytes = nBlocks * 34'i32
+  let blk = d shr 5'i32
+  let elem = d and 31'i32
+  let bs = int64(tok) * int64(rowBytes) + int64(blk) * 34'i64
+  let dScale = hippoHalfToFloat(uint16(w[bs]) or (uint16(w[bs + 1]) shl 8))
+  let q = cast[int8](w[bs + 2 + int64(elem)])
+  o[t * nEmb + d] = dScale * cfloat(q)
+
+proc embeddingQ4KKernel(dst: ptr cfloat, weight: ptr uint8,
+                        tokenIds: ptr int32, nEmb, seqLen, nVocab: cint) {.hippoGlobal.} =
+  let idx = cint(blockIdx.x * blockDim.x + threadIdx.x)
+  let total = nEmb * seqLen
+  if idx >= total:
+    return
+  let t = idx div nEmb
+  let d = idx mod nEmb
+  let tok = cast[ptr UncheckedArray[int32]](tokenIds)[t]
+  let o = cast[ptr UncheckedArray[cfloat]](dst)
+  if tok < 0'i32 or tok >= nVocab:
+    o[t * nEmb + d] = 0.0'f32
+    return
+  let w = cast[ptr UncheckedArray[uint8]](weight)
+  let nBlocks = nEmb div 256'i32
+  let rowBytes = nBlocks * 144'i32
+  let blk = d shr 8'i32
+  let inBlk = d and 255'i32
+  let bs = int64(tok) * int64(rowBytes) + int64(blk) * 144'i64
+  let dAll = hippoHalfToFloat(uint16(w[bs]) or (uint16(w[bs + 1]) shl 8))
+  let dMin = hippoHalfToFloat(uint16(w[bs + 2]) or (uint16(w[bs + 3]) shl 8))
+  let scales = cast[ptr UncheckedArray[uint8]](addr w[bs + 4])
+  let qs = cast[ptr UncheckedArray[uint8]](addr w[bs + 16])
+  let grp = inBlk shr 6'i32
+  let rem = inBlk and 63'i32
+  let isHigh = rem >= 32'i32
+  let subIdx = grp * 2'i32 + (if isHigh: 1'i32 else: 0'i32)
+  var sc, mn: uint8
+  getScaleMinK4Device(subIdx, scales, sc, mn)
+  let qByte = qs[grp * 32'i32 + (rem and 31'i32)]
+  let qVal = if isHigh: (qByte shr 4'u8) else: (qByte and 0x0F'u8)
+  o[t * nEmb + d] = dAll * cfloat(sc) * cfloat(qVal) - dMin * cfloat(mn)
+
+proc embeddingQ6KKernel(dst: ptr cfloat, weight: ptr uint8,
+                        tokenIds: ptr int32, nEmb, seqLen, nVocab: cint) {.hippoGlobal.} =
+  let idx = cint(blockIdx.x * blockDim.x + threadIdx.x)
+  let total = nEmb * seqLen
+  if idx >= total:
+    return
+  let t = idx div nEmb
+  let d = idx mod nEmb
+  let tok = cast[ptr UncheckedArray[int32]](tokenIds)[t]
+  let o = cast[ptr UncheckedArray[cfloat]](dst)
+  if tok < 0'i32 or tok >= nVocab:
+    o[t * nEmb + d] = 0.0'f32
+    return
+  let w = cast[ptr UncheckedArray[uint8]](weight)
+  let nBlocks = nEmb div 256'i32
+  let rowBytes = nBlocks * 210'i32
+  let blk = d shr 8'i32
+  let inBlk = d and 255'i32
+  let bs = int64(tok) * int64(rowBytes) + int64(blk) * 210'i64
+  let ql = cast[ptr UncheckedArray[uint8]](addr w[bs])
+  let qh = cast[ptr UncheckedArray[uint8]](addr w[bs + 128])
+  let sc = cast[ptr UncheckedArray[int8]](addr w[bs + 192])
+  let dScale = hippoHalfToFloat(uint16(w[bs + 208]) or (uint16(w[bs + 209]) shl 8))
+  let half = inBlk shr 7'i32
+  let rem = inBlk and 127'i32
+  let quad = rem shr 5'i32
+  let l = rem and 31'i32
+  let qlOff = half * 64'i32 + (if (quad and 1'i32) == 0'i32: l else: l + 32'i32)
+  let qhOff = half * 32'i32 + l
+  let qlShift = uint8((quad shr 1'i32) * 4'i32)
+  let qhShift = uint8(quad * 2'i32)
+  let low4 = (ql[qlOff] shr qlShift) and 0x0F'u8
+  let high2 = ((qh[qhOff] shr qhShift) and 0x03'u8) shl 4'u8
+  let q = cint(low4 or high2) - 32'i32
+  let scIdx = half * 8'i32 + (rem shr 4'i32)
+  o[t * nEmb + d] = dScale * cfloat(sc[scIdx]) * cfloat(q)
+
+proc gpuEmbedding*(dst: pointer, tokEmb: GpuQuantMatrix, tokenIds: pointer,
+                   seqLen: int, stream: HippoStream) =
+  ## Look up token embeddings directly from quantized or floating-point weights on GPU.
+  ## Output layout is token-major: [seqLen, nEmb].
+  let total = tokEmb.nCols * seqLen
+  let grid = newDim3(((total + GpuBlockSize - 1) div GpuBlockSize).uint32)
+  let blk = newDim3(GpuBlockSize.uint32)
+  var dPtr = dst
+  var wPtr = tokEmb.buf.devPtr
+  var tPtr = tokenIds
+  var ne = tokEmb.nCols.cint
+  var sl = seqLen.cint
+  var nv = tokEmb.nRows.cint
+  case tokEmb.qType
+  of GgmlTypeF32:
+    hippoLaunchKernel(embeddingF32Kernel, gridDim = grid, blockDim = blk,
+                      stream = stream, args = hippoArgs(dPtr, wPtr, tPtr, ne, sl, nv))
+  of GgmlTypeF16:
+    hippoLaunchKernel(embeddingF16Kernel, gridDim = grid, blockDim = blk,
+                      stream = stream, args = hippoArgs(dPtr, wPtr, tPtr, ne, sl, nv))
+  of GgmlTypeBF16:
+    hippoLaunchKernel(embeddingBf16Kernel, gridDim = grid, blockDim = blk,
+                      stream = stream, args = hippoArgs(dPtr, wPtr, tPtr, ne, sl, nv))
+  of GgmlTypeQ8_0:
+    hippoLaunchKernel(embeddingQ8_0Kernel, gridDim = grid, blockDim = blk,
+                      stream = stream, args = hippoArgs(dPtr, wPtr, tPtr, ne, sl, nv))
+  of GgmlTypeQ4K:
+    hippoLaunchKernel(embeddingQ4KKernel, gridDim = grid, blockDim = blk,
+                      stream = stream, args = hippoArgs(dPtr, wPtr, tPtr, ne, sl, nv))
+  of GgmlTypeQ6K:
+    hippoLaunchKernel(embeddingQ6KKernel, gridDim = grid, blockDim = blk,
+                      stream = stream, args = hippoArgs(dPtr, wPtr, tPtr, ne, sl, nv))
+  else:
+    raise newException(ValueError, "unsupported token_embd quant type: " & $tokEmb.qType)
+
+# ---------------------------------------------------------------------------
+# Normalization & elementwise kernels (token-major layout: [seqLen, dim])
+# ---------------------------------------------------------------------------
+
+proc rmsNormKernel(dst, src, weight: ptr cfloat, dim: cint, eps: cfloat) {.hippoGlobal.} =
+  var sdata {.hippoShared.}: array[GpuBlockSize, cfloat]
+  let tok = int(blockIdx.x)
+  let tid = int(threadIdx.x)
+  let s = cast[ptr UncheckedArray[cfloat]](src)
+  let d = cast[ptr UncheckedArray[cfloat]](dst)
+  let w = cast[ptr UncheckedArray[cfloat]](weight)
+  let base = tok * int(dim)
+  var sumSq = 0.0'f32
+  var i = tid
+  while i < int(dim):
+    let v = s[base + i]
+    sumSq = sumSq + v * v
+    i = i + GpuBlockSize
+  sdata[tid] = sumSq
+  hippoSyncthreads()
+  blockReduceSumShared(sdata, tid, GpuBlockSize)
+  let invRms = hippoRsqrtf(sdata[0] / cfloat(dim) + eps)
+  i = tid
+  while i < int(dim):
+    d[base + i] = s[base + i] * invRms * w[i]
+    i = i + GpuBlockSize
+
+proc gpuRmsNorm*(dst, src, weight: pointer, dim, seqLen: int,
+                 eps: float32, stream: HippoStream) =
+  ## Apply RMSNorm to each token row in [seqLen, dim].
+  let grid = newDim3(seqLen.uint32)
+  let blk = newDim3(GpuBlockSize.uint32)
+  var dPtr = dst; var sPtr = src; var wPtr = weight
+  var nDim = dim.cint; var e = eps.cfloat
+  hippoLaunchKernel(rmsNormKernel, gridDim = grid, blockDim = blk,
+                    stream = stream, args = hippoArgs(dPtr, sPtr, wPtr, nDim, e))
+
+proc residualRmsNormKernel(normOut, x, residual, weight: ptr cfloat,
+                           dim: cint, eps: cfloat) {.hippoGlobal.} =
+  var sdata {.hippoShared.}: array[GpuBlockSize, cfloat]
+  let tok = int(blockIdx.x)
+  let tid = int(threadIdx.x)
+  let xArr = cast[ptr UncheckedArray[cfloat]](x)
+  let rArr = cast[ptr UncheckedArray[cfloat]](residual)
+  let oArr = cast[ptr UncheckedArray[cfloat]](normOut)
+  let wArr = cast[ptr UncheckedArray[cfloat]](weight)
+  let base = tok * int(dim)
+  var sumSq = 0.0'f32
+  var i = tid
+  while i < int(dim):
+    let v = xArr[base + i] + rArr[base + i]
+    xArr[base + i] = v
+    sumSq = sumSq + v * v
+    i = i + GpuBlockSize
+  sdata[tid] = sumSq
+  hippoSyncthreads()
+  blockReduceSumShared(sdata, tid, GpuBlockSize)
+  let invRms = hippoRsqrtf(sdata[0] / cfloat(dim) + eps)
+  i = tid
+  while i < int(dim):
+    oArr[base + i] = xArr[base + i] * invRms * wArr[i]
+    i = i + GpuBlockSize
+
+proc gpuResidualRmsNorm*(normOut, x, residual, weight: pointer, dim, seqLen: int,
+                         eps: float32, stream: HippoStream) =
+  ## Fused x += residual followed by normOut = rmsNorm(x, weight).
+  let grid = newDim3(seqLen.uint32)
+  let blk = newDim3(GpuBlockSize.uint32)
+  var oPtr = normOut; var xPtr = x; var rPtr = residual; var wPtr = weight
+  var nDim = dim.cint; var e = eps.cfloat
+  hippoLaunchKernel(residualRmsNormKernel, gridDim = grid, blockDim = blk,
+                    stream = stream, args = hippoArgs(oPtr, xPtr, rPtr, wPtr, nDim, e))
+
+proc rmsNormHeadsKernel(data, weight: ptr cfloat,
+                        nHeads, headDim: cint, eps: cfloat) {.hippoGlobal.} =
+  var sdata {.hippoShared.}: array[GpuBlockSize, cfloat]
+  let tok = int(blockIdx.y)
+  let h = int(blockIdx.x)
+  let tid = int(threadIdx.x)
+  let d = cast[ptr UncheckedArray[cfloat]](data)
+  let w = cast[ptr UncheckedArray[cfloat]](weight)
+  let base = (tok * int(nHeads) + h) * int(headDim)
+  var sumSq = 0.0'f32
+  var i = tid
+  while i < int(headDim):
+    let v = d[base + i]
+    sumSq = sumSq + v * v
+    i = i + GpuBlockSize
+  sdata[tid] = sumSq
+  hippoSyncthreads()
+  blockReduceSumShared(sdata, tid, GpuBlockSize)
+  let invRms = hippoRsqrtf(sdata[0] / cfloat(headDim) + eps)
+  i = tid
+  while i < int(headDim):
+    d[base + i] = d[base + i] * invRms * w[i]
+    i = i + GpuBlockSize
+
+proc gpuRmsNormHeads*(data, weight: pointer, nHeads, headDim, seqLen: int,
+                      eps: float32, stream: HippoStream) =
+  ## In-place per-head RMSNorm (QK-norm) over [seqLen, nHeads, headDim].
+  let grid = newDim3(nHeads.uint32, seqLen.uint32)
+  let blk = newDim3(GpuBlockSize.uint32)
+  var dPtr = data; var wPtr = weight
+  var nh = nHeads.cint; var hd = headDim.cint; var e = eps.cfloat
+  hippoLaunchKernel(rmsNormHeadsKernel, gridDim = grid, blockDim = blk,
+                    stream = stream, args = hippoArgs(dPtr, wPtr, nh, hd, e))
+
+proc l2NormHeadsKernel(data: ptr cfloat, nHeads, headDim: cint, eps: cfloat) {.hippoGlobal.} =
+  var sdata {.hippoShared.}: array[GpuBlockSize, cfloat]
+  let tok = int(blockIdx.y)
+  let h = int(blockIdx.x)
+  let tid = int(threadIdx.x)
+  let d = cast[ptr UncheckedArray[cfloat]](data)
+  let base = (tok * int(nHeads) + h) * int(headDim)
+  var sumSq = 0.0'f32
+  var i = tid
+  while i < int(headDim):
+    let v = d[base + i]
+    sumSq = sumSq + v * v
+    i = i + GpuBlockSize
+  sdata[tid] = sumSq
+  hippoSyncthreads()
+  blockReduceSumShared(sdata, tid, GpuBlockSize)
+  let invNorm = hippoRsqrtf(sdata[0] + eps)
+  i = tid
+  while i < int(headDim):
+    d[base + i] = d[base + i] * invNorm
+    i = i + GpuBlockSize
+
+proc gpuL2NormHeads*(data: pointer, nHeads, headDim, seqLen: int,
+                     eps: float32, stream: HippoStream) =
+  ## In-place per-head L2 normalization for DeltaNet Q and K.
+  let grid = newDim3(nHeads.uint32, seqLen.uint32)
+  let blk = newDim3(GpuBlockSize.uint32)
+  var dPtr = data; var nh = nHeads.cint; var hd = headDim.cint; var e = eps.cfloat
+  hippoLaunchKernel(l2NormHeadsKernel, gridDim = grid, blockDim = blk,
+                    stream = stream, args = hippoArgs(dPtr, nh, hd, e))
+
+proc gatedRmsNormKernel(outData, xData, zData, weight: ptr cfloat,
+                        nHeads, headDim: cint, eps: cfloat) {.hippoGlobal.} =
+  var sdata {.hippoShared.}: array[GpuBlockSize, cfloat]
+  let tok = int(blockIdx.y)
+  let h = int(blockIdx.x)
+  let tid = int(threadIdx.x)
+  let o = cast[ptr UncheckedArray[cfloat]](outData)
+  let x = cast[ptr UncheckedArray[cfloat]](xData)
+  let z = cast[ptr UncheckedArray[cfloat]](zData)
+  let w = cast[ptr UncheckedArray[cfloat]](weight)
+  let base = (tok * int(nHeads) + h) * int(headDim)
+  var sumSq = 0.0'f32
+  var i = tid
+  while i < int(headDim):
+    let v = x[base + i]
+    sumSq = sumSq + v * v
+    i = i + GpuBlockSize
+  sdata[tid] = sumSq
+  hippoSyncthreads()
+  blockReduceSumShared(sdata, tid, GpuBlockSize)
+  let invRms = hippoRsqrtf(sdata[0] / cfloat(headDim) + eps)
+  i = tid
+  while i < int(headDim):
+    let zv = z[base + i]
+    let siluZ = zv / (1.0'f32 + hippoExpf(-zv))
+    o[base + i] = x[base + i] * invRms * w[i] * siluZ
+    i = i + GpuBlockSize
+
+proc gpuGatedRmsNorm*(outData, xData, zData, weight: pointer,
+                      nHeads, headDim, seqLen: int,
+                      eps: float32, stream: HippoStream) =
+  ## Per-head gated RMSNorm: out = rmsNorm(x, weight) * silu(z).
+  let grid = newDim3(nHeads.uint32, seqLen.uint32)
+  let blk = newDim3(GpuBlockSize.uint32)
+  var oPtr = outData; var xPtr = xData; var zPtr = zData; var wPtr = weight
+  var nh = nHeads.cint; var hd = headDim.cint; var e = eps.cfloat
+  hippoLaunchKernel(gatedRmsNormKernel, gridDim = grid, blockDim = blk,
+                    stream = stream, args = hippoArgs(oPtr, xPtr, zPtr, wPtr, nh, hd, e))
+
+proc addKernel(dst, a, b: ptr cfloat, n: cint) {.hippoGlobal.} =
+  let idx = cint(blockIdx.x * blockDim.x + threadIdx.x)
+  if idx < n:
+    cast[ptr UncheckedArray[cfloat]](dst)[idx] =
+      cast[ptr UncheckedArray[cfloat]](a)[idx] + cast[ptr UncheckedArray[cfloat]](b)[idx]
+
+proc gpuAdd*(dst, a, b: pointer, nElems: int, stream: HippoStream) =
+  ## Compute dst[i] = a[i] + b[i].
+  let grid = newDim3(((nElems + GpuBlockSize - 1) div GpuBlockSize).uint32)
+  let blk = newDim3(GpuBlockSize.uint32)
+  var dPtr = dst; var aPtr = a; var bPtr = b; var n = nElems.cint
+  hippoLaunchKernel(addKernel, gridDim = grid, blockDim = blk,
+                    stream = stream, args = hippoArgs(dPtr, aPtr, bPtr, n))
+
+proc siluMulKernel(dst, gate, up: ptr cfloat, n: cint) {.hippoGlobal.} =
+  let idx = cint(blockIdx.x * blockDim.x + threadIdx.x)
+  if idx < n:
+    let g = cast[ptr UncheckedArray[cfloat]](gate)[idx]
+    let u = cast[ptr UncheckedArray[cfloat]](up)[idx]
+    cast[ptr UncheckedArray[cfloat]](dst)[idx] = (g / (1.0'f32 + hippoExpf(-g))) * u
+
+proc gpuSiluMul*(dst, gate, up: pointer, nElems: int, stream: HippoStream) =
+  ## Compute dst[i] = silu(gate[i]) * up[i].
+  let grid = newDim3(((nElems + GpuBlockSize - 1) div GpuBlockSize).uint32)
+  let blk = newDim3(GpuBlockSize.uint32)
+  var dPtr = dst; var gPtr = gate; var uPtr = up; var n = nElems.cint
+  hippoLaunchKernel(siluMulKernel, gridDim = grid, blockDim = blk,
+                    stream = stream, args = hippoArgs(dPtr, gPtr, uPtr, n))
+
+proc attnGateKernel(dst, gate: ptr cfloat, n: cint) {.hippoGlobal.} =
+  let idx = cint(blockIdx.x * blockDim.x + threadIdx.x)
+  if idx < n:
+    let g = cast[ptr UncheckedArray[cfloat]](gate)[idx]
+    let d = cast[ptr UncheckedArray[cfloat]](dst)
+    d[idx] = d[idx] / (1.0'f32 + hippoExpf(-g))
+
+proc gpuAttnGate*(dst, gate: pointer, nElems: int, stream: HippoStream) =
+  ## Multiply dst[i] in-place by sigmoid(gate[i]).
+  let grid = newDim3(((nElems + GpuBlockSize - 1) div GpuBlockSize).uint32)
+  let blk = newDim3(GpuBlockSize.uint32)
+  var dPtr = dst; var gPtr = gate; var n = nElems.cint
+  hippoLaunchKernel(attnGateKernel, gridDim = grid, blockDim = blk,
+                    stream = stream, args = hippoArgs(dPtr, gPtr, n))
+
+proc deinterleaveQGateKernel(qOut, gateOut, fused: ptr cfloat,
+                             nHead, headDim, seqLen: cint) {.hippoGlobal.} =
+  let idx = cint(blockIdx.x * blockDim.x + threadIdx.x)
+  let qDim = nHead * headDim
+  let total = qDim * seqLen
+  if idx >= total:
+    return
+  let tok = idx div qDim
+  let elem = idx mod qDim
+  let h = elem div headDim
+  let d = elem mod headDim
+  let fBase = tok * qDim * 2'i32 + h * headDim * 2'i32
+  let f = cast[ptr UncheckedArray[cfloat]](fused)
+  cast[ptr UncheckedArray[cfloat]](qOut)[idx] = f[fBase + d]
+  cast[ptr UncheckedArray[cfloat]](gateOut)[idx] = f[fBase + headDim + d]
+
+proc gpuDeinterleaveQGate*(qOut, gateOut, fused: pointer,
+                           nHead, headDim, seqLen: int, stream: HippoStream) =
+  ## Split interleaved [Q_h, G_h] per head into contiguous Q and gate buffers.
+  let total = nHead * headDim * seqLen
+  let grid = newDim3(((total + GpuBlockSize - 1) div GpuBlockSize).uint32)
+  let blk = newDim3(GpuBlockSize.uint32)
+  var qPtr = qOut; var gPtr = gateOut; var fPtr = fused
+  var nh = nHead.cint; var hd = headDim.cint; var sl = seqLen.cint
+  hippoLaunchKernel(deinterleaveQGateKernel, gridDim = grid, blockDim = blk,
+                    stream = stream, args = hippoArgs(qPtr, gPtr, fPtr, nh, hd, sl))
+
+proc argmaxKernel(resultOut: ptr cint, logits: ptr cfloat, n: cint) {.hippoGlobal.} =
+  var sVal {.hippoShared.}: array[GpuBlockSize, cfloat]
+  var sIdx {.hippoShared.}: array[GpuBlockSize, cint]
+  let tid = int(threadIdx.x)
+  let arr = cast[ptr UncheckedArray[cfloat]](logits)
+  var bestVal = -1e30'f32
+  var bestIdx = 0'i32
+  var i = cint(tid)
+  while i < n:
+    let v = arr[i]
+    if v > bestVal:
+      bestVal = v
+      bestIdx = i
+    i = i + GpuBlockSize.cint
+  sVal[tid] = bestVal
+  sIdx[tid] = bestIdx
+  hippoSyncthreads()
+  var stride = GpuBlockSize shr 1
+  while stride > 0:
+    if tid < stride:
+      if sVal[tid + stride] > sVal[tid]:
+        sVal[tid] = sVal[tid + stride]
+        sIdx[tid] = sIdx[tid + stride]
+    hippoSyncthreads()
+    stride = stride shr 1
+  if tid == 0:
+    resultOut[] = sIdx[0]
+
+proc gpuArgmax*(resultBuf, logits: pointer, nElems: int, stream: HippoStream) =
+  ## Compute argmax over logits[0 ..< nElems] into resultBuf[0] on GPU.
+  let grid = newDim3(1'u32)
+  let blk = newDim3(GpuBlockSize.uint32)
+  var rPtr = resultBuf; var lPtr = logits; var n = nElems.cint
+  hippoLaunchKernel(argmaxKernel, gridDim = grid, blockDim = blk,
+                    stream = stream, args = hippoArgs(rPtr, lPtr, n))

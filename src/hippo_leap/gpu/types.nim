@@ -1,0 +1,181 @@
+## Owned GPU buffer, weight, cache, and engine types for the Hippo backend.
+
+when not defined(cpp):
+  {.error: "gpu/types requires Nim's C++ backend. Build with `nim cpp`.".}
+
+import
+  hippo
+
+const
+  GpuBlockSize* = 256
+  GpuWarpSize* = 32
+  GpuWarpsPerBlock* = GpuBlockSize div GpuWarpSize
+
+type
+  HippoAllocRef* = type(hippoMalloc(1))
+
+  GpuBuf* = object
+    alloc*: HippoAllocRef
+    devPtr*: pointer
+    sizeBytes*: int
+
+  GpuQuantMatrix* = object
+    buf*: GpuBuf
+    nCols*: int
+    nRows*: int
+    qType*: int32
+    sliceBytes*: int
+    nSlices*: int
+
+  ArchLayerKind* = enum
+    alkLlama
+    alkQwen35DenseSsm
+    alkQwen35DenseAttn
+    alkQwen35MoeSsm
+    alkQwen35MoeAttn
+    alkQwen4Ssm
+    alkQwen4Attn
+
+  GpuLayer* = object
+    kind*: ArchLayerKind
+    # Norms
+    attnNorm*: GpuBuf
+    postAttnNorm*: GpuBuf
+    ffnNorm*: GpuBuf
+    attnQNorm*: GpuBuf
+    attnKNorm*: GpuBuf
+    # Attention projections
+    wq*: GpuQuantMatrix
+    wk*: GpuQuantMatrix
+    wv*: GpuQuantMatrix
+    wo*: GpuQuantMatrix
+    # Dense FFN projections
+    wGate*: GpuQuantMatrix
+    wUp*: GpuQuantMatrix
+    wDown*: GpuQuantMatrix
+    # Gated DeltaNet / SSM projections
+    wqkv*: GpuQuantMatrix
+    wqkvGate*: GpuQuantMatrix
+    ssmGate*: GpuQuantMatrix
+    ssmAlpha*: GpuQuantMatrix
+    ssmBeta*: GpuQuantMatrix
+    ssmBetaAlpha*: GpuQuantMatrix
+    ssmConv1dW*: GpuBuf
+    ssmDtBias*: GpuBuf
+    ssmA*: GpuBuf
+    ssmNorm*: GpuBuf
+    ssmOut*: GpuQuantMatrix
+    # MoE router + experts (3D stacks) + shared expert
+    moeRouterW*: GpuQuantMatrix
+    moeGateExps*: GpuQuantMatrix
+    moeUpExps*: GpuQuantMatrix
+    moeDownExps*: GpuQuantMatrix
+    moeShGate*: GpuQuantMatrix
+    moeShUp*: GpuQuantMatrix
+    moeShDown*: GpuQuantMatrix
+    moeShGateScalar*: GpuBuf
+    # Qwen4 Hyper-Connections
+    hcAttnNorm*: GpuBuf
+    hcAttnDownInject*: GpuQuantMatrix
+    hcAttnUp*: GpuQuantMatrix
+    hcFfnNorm*: GpuBuf
+    hcFfnDownInject*: GpuQuantMatrix
+    hcFfnUp*: GpuQuantMatrix
+    # Qwen4 QSA sparse attention indexer
+    indexerQProj*: GpuQuantMatrix
+    indexerKProj*: GpuQuantMatrix
+    indexerQNorm*: GpuBuf
+    indexerKNorm*: GpuBuf
+    # Qwen4 Per-Layer Embedding (PLE)
+    hasPle*: bool
+    pleConv1dW*: GpuBuf
+    pleNorm*: GpuBuf
+    pleGateW*: GpuQuantMatrix
+    pleProjW*: GpuQuantMatrix
+    pleShortConvW*: GpuBuf
+
+  GpuModelWeights* = object
+    tokEmb*: GpuQuantMatrix
+    outputNorm*: GpuBuf
+    outputWeight*: GpuQuantMatrix
+    tiedOutput*: bool
+    # Qwen4 output Hyper-Connections
+    outputHcNorm*: GpuBuf
+    outputHcDown*: GpuQuantMatrix
+    outputHcUp*: GpuQuantMatrix
+    layers*: seq[GpuLayer]
+    loaded*: bool
+
+  GpuKvCache* = object
+    k*: seq[GpuBuf]
+    v*: seq[GpuBuf]
+    # Indexer K cache for Qwen4 QSA attention layers
+    idxK*: seq[GpuBuf]
+    attnLayerMap*: seq[int]
+    curLen*: int
+    maxLen*: int
+    nHeadKv*: int
+    headDim*: int
+
+  GpuSsmState* = object
+    convState*: seq[GpuBuf]
+    recState*: seq[GpuBuf]
+    ssmLayerMap*: seq[int]
+    pleConvState*: seq[GpuBuf]
+    pleLayerMap*: seq[int]
+
+  GpuWorkspace* = object
+    stream*: HippoStream
+    act0*: GpuBuf
+    act1*: GpuBuf
+    hcState*: GpuBuf
+    hcScratch*: GpuBuf
+    scratch0*: GpuBuf
+    scratch1*: GpuBuf
+    scratch2*: GpuBuf
+    scratch3*: GpuBuf
+    moeIndices*: GpuBuf
+    moeWeights*: GpuBuf
+    moeInter*: GpuBuf
+    moeDownBuf*: GpuBuf
+    attnScores*: GpuBuf
+    tokenIdBuf*: GpuBuf
+    argmaxResult*: GpuBuf
+    benchStartEvt*: HippoEvent
+    benchEndEvt*: HippoEvent
+    eventsReady*: bool
+    initialized*: bool
+
+proc allocGpuBuf*(sizeBytes: int): GpuBuf =
+  ## Allocate a GPU buffer via Hippo.
+  let allocSize = max(sizeBytes, 4)
+  let a = hippoMalloc(allocSize)
+  GpuBuf(alloc: a, devPtr: a.p, sizeBytes: allocSize)
+
+proc uploadGpuBuf*(src: pointer, sizeBytes: int, stream: HippoStream = nil): GpuBuf =
+  ## Allocate a GPU buffer and copy host bytes into it.
+  result = allocGpuBuf(sizeBytes)
+  if stream != nil:
+    hippoMemcpyAsync(result.devPtr, src, sizeBytes, HippoMemcpyHostToDevice, stream)
+  else:
+    hippoMemcpy(result.devPtr, src, sizeBytes, HippoMemcpyHostToDevice)
+
+proc zeroGpuBuf*(buf: GpuBuf, stream: HippoStream = nil) =
+  ## Zero-fill an allocated GPU buffer.
+  if buf.devPtr == nil or buf.sizeBytes <= 0:
+    return
+  if stream != nil:
+    hippoMemsetAsync(buf.devPtr, 0, buf.sizeBytes, stream)
+  else:
+    hippoMemset(buf.devPtr, 0, buf.sizeBytes)
+
+proc ensureGpuBuf*(buf: var GpuBuf, neededBytes: int) =
+  ## Grow a reusable GPU scratch buffer if smaller than neededBytes.
+  if buf.sizeBytes < neededBytes:
+    buf = allocGpuBuf(neededBytes)
+
+proc freeGpuBuf*(buf: var GpuBuf) =
+  ## Release reference to a GPU buffer (ARC/ORC destructor calls hippoFree).
+  buf.alloc = nil
+  buf.devPtr = nil
+  buf.sizeBytes = 0
