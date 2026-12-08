@@ -16,8 +16,6 @@ verdicts below. Failed experiments remain here as negative evidence.
 3. **Q6_K & Q8_0 HC / small-row optimizations for `racha-v9-Q6_K` and `UD-Q4_K_XL`:**
    - Vectorize odd-`nBlocks` (`nBlocks = 1`) `q6kRowDot` for `Q6_K` HC up-projections (`racha-qwen4-35b-a3b-v9-Q6_K.gguf`, currently `53.18 tok/s` GPU on Azem).
    - Add small-row `Q8_0` kernel (`hc_down_inject`, `ssm_beta_alpha`) + fused HC `Q8_0` path for `UD-Q4_K_XL` (currently `39.48 tok/s` GPU on Azem).
-4. **Upstream `../hippo` `feat/hippo-leap-qwen4` branch (pending Monofuel permission):**
-   - Merge `hippoHostRegister` / `hippoHostUnregister`, `hippoLoadU64`, and `hippoLoadF32x4` (`077a70f`) into `hippo` `master` and bump `nimby.lock` once approved so zero-copy unified-memory loading works out of the box on Azem without `--path`.
 
 ## Experiment log
 
