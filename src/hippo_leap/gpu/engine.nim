@@ -294,7 +294,7 @@ proc initCaches(engine: var HippoEngine, hp: HParams, maxContextLen: int) =
     ssmLayerMap: newSeq[int](hp.nLayer),
     pleLayerMap: newSeq[int](hp.nLayer),
   )
-  let kvBytes = maxContextLen * hp.nHeadKv * hp.headDim * sizeof(float32)
+  let kvBytes = maxContextLen * hp.nHeadKv * hp.headDim * sizeof(uint16)
   let idxKBytes = if hp.indexerHeadSize > 0: maxContextLen * hp.indexerHeadSize * sizeof(float32) else: 0
   let convDim = if hp.ssmInnerSize > 0:
     hp.ssmInnerSize + 2 * hp.ssmGroupCount * hp.ssmStateSize

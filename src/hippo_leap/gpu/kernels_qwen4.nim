@@ -9,7 +9,7 @@ when not defined(cpp):
 import
   std/math,
   hippo,
-  ./[types, kernels_norm]
+  ./[types, kernels_norm, kernels_attn]
 
 # ---------------------------------------------------------------------------
 # Hyper-Connections (HC): wide residual state [seqLen, hc, nEmb]
@@ -1086,12 +1086,15 @@ proc qsaTopKPoolsKernel(selPoolsOut: ptr int32, scoresIn: ptr cfloat,
       scores[sBase + bestIdx] = -1e30'f32
     k = k + 1'i32
 
-proc attentionQsaSparseKernel(dst, qData, kCache, vCache: ptr cfloat,
+proc attentionQsaSparseKernel(dst, qData: ptr cfloat, kCache, vCache: ptr uint16,
                               selPools: ptr int32,
                               nHead, nHeadKv, headDim, startPos, kpool, nTopPools: cint,
                               scale: cfloat) {.hippoGlobal.} =
-  ## Sparse QSA GQA attention over top selected pool blocks plus the incomplete causal tail.
-  var sReduce {.hippoShared.}: array[GpuBlockSize, cfloat]
+  ## Sparse QSA GQA attention over FP16 KV cache for top selected pool blocks plus causal tail.
+  when HippoWarpSize >= 32:
+    var sBuf {.hippoShared.}: array[GpuWarpsPerBlock * 2, cfloat]
+  else:
+    var sBuf {.hippoShared.}: array[GpuBlockSize, cfloat]
   let h = cint(blockIdx.x)
   let t = cint(blockIdx.y)
   let tid = int(threadIdx.x)
@@ -1103,10 +1106,19 @@ proc attentionQsaSparseKernel(dst, qData, kCache, vCache: ptr cfloat,
   let maxKeyPos = startPos + t
   let tailStart = ((maxKeyPos + 1'i32) div kpool) * kpool
   let qArr = cast[ptr UncheckedArray[cfloat]](qData)
-  let kArr = cast[ptr UncheckedArray[cfloat]](kCache)
-  let vArr = cast[ptr UncheckedArray[cfloat]](vCache)
+  let kArr = cast[ptr UncheckedArray[uint16]](kCache)
+  let vArr = cast[ptr UncheckedArray[uint16]](vCache)
   let sel = cast[ptr UncheckedArray[int32]](selPools)
   let outArr = cast[ptr UncheckedArray[cfloat]](dst)
+
+  let d0 = cint(tid)
+  let d1 = d0 + GpuBlockSize.cint
+  let d2 = d1 + GpuBlockSize.cint
+  let d3 = d2 + GpuBlockSize.cint
+  let q0 = if d0 < headDim: qArr[qBase + d0] else: 0.0'f32
+  let q1 = if d1 < headDim: qArr[qBase + d1] else: 0.0'f32
+  let q2 = if d2 < headDim: qArr[qBase + d2] else: 0.0'f32
+  let q3 = if d3 < headDim: qArr[qBase + d3] else: 0.0'f32
 
   var acc0 = 0.0'f32
   var acc1 = 0.0'f32
@@ -1114,32 +1126,7 @@ proc attentionQsaSparseKernel(dst, qData, kCache, vCache: ptr cfloat,
   var acc3 = 0.0'f32
   var maxScore = -1e30'f32
   var sumExp = 0.0'f32
-
-  template attendPos(kpExpr: cint) =
-    let kBase = kpExpr * kvDim + kvHead * headDim
-    var dot = 0.0'f32
-    var d = cint(tid)
-    while d < headDim:
-      dot = hippoFmaf(qArr[qBase + d], kArr[kBase + d], dot)
-      d = d + GpuBlockSize.cint
-    sReduce[tid] = dot
-    hippoSyncthreads()
-    blockReduceSumShared(sReduce, tid, GpuBlockSize)
-    let score = sReduce[0] * scale
-    let newMax = hippoFmaxf(maxScore, score)
-    let oldScale = hippoExpf(maxScore - newMax)
-    let curWeight = hippoExpf(score - newMax)
-    sumExp = sumExp * oldScale + curWeight
-    maxScore = newMax
-    let d0 = cint(tid)
-    let d1 = d0 + GpuBlockSize.cint
-    let d2 = d1 + GpuBlockSize.cint
-    let d3 = d2 + GpuBlockSize.cint
-    if d0 < headDim: acc0 = hippoFmaf(curWeight, vArr[kBase + d0], acc0 * oldScale)
-    if d1 < headDim: acc1 = hippoFmaf(curWeight, vArr[kBase + d1], acc1 * oldScale)
-    if d2 < headDim: acc2 = hippoFmaf(curWeight, vArr[kBase + d2], acc2 * oldScale)
-    if d3 < headDim: acc3 = hippoFmaf(curWeight, vArr[kBase + d3], acc3 * oldScale)
-    hippoSyncthreads()
+  var stepIdx = 0'i32
 
   var spIdx = 0'i32
   while spIdx < nTopPools:
@@ -1149,20 +1136,22 @@ proc attentionQsaSparseKernel(dst, qData, kCache, vCache: ptr cfloat,
       while j < kpool:
         let kp = poolId * kpool + j
         if kp <= maxKeyPos:
-          attendPos(kp)
+          attnStepFp16(kp, stepIdx, kvDim, kvHead, headDim, tid, d0, d1, d2, d3,
+                       q0, q1, q2, q3, kArr, vArr, sBuf, scale,
+                       maxScore, sumExp, acc0, acc1, acc2, acc3)
+          stepIdx = stepIdx + 1'i32
         j = j + 1'i32
     spIdx = spIdx + 1'i32
 
   var kp = tailStart
   while kp <= maxKeyPos:
-    attendPos(kp)
+    attnStepFp16(kp, stepIdx, kvDim, kvHead, headDim, tid, d0, d1, d2, d3,
+                 q0, q1, q2, q3, kArr, vArr, sBuf, scale,
+                 maxScore, sumExp, acc0, acc1, acc2, acc3)
+    stepIdx = stepIdx + 1'i32
     kp = kp + 1'i32
 
   let invSum = 1.0'f32 / sumExp
-  let d0 = cint(tid)
-  let d1 = d0 + GpuBlockSize.cint
-  let d2 = d1 + GpuBlockSize.cint
-  let d3 = d2 + GpuBlockSize.cint
   if d0 < headDim: outArr[qBase + d0] = acc0 * invSum
   if d1 < headDim: outArr[qBase + d1] = acc1 * invSum
   if d2 < headDim: outArr[qBase + d2] = acc2 * invSum

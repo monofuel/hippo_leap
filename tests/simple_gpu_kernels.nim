@@ -567,6 +567,66 @@ proc testLoraKernels(stream: HippoStream) =
     for i in 0 ..< got.len:
       doAssert approxEq(got[i], float32(expected[i]), 1e-4'f32)
 
+proc testFp16KvAttention(stream: HippoStream) =
+  ## Verify FP16 KV cache store and register-resident warp-shuffle GQA attention vs FP64 reference.
+  const
+    NHead = 4
+    NHeadKv = 2
+    HeadDim = 256
+    SeqLen = 5
+    KvDim = NHeadKv * HeadDim
+    QDim = NHead * HeadDim
+
+  var qHost = newSeq[float32](SeqLen * QDim)
+  var kHost = newSeq[float32](SeqLen * KvDim)
+  var vHost = newSeq[float32](SeqLen * KvDim)
+  for i in 0 ..< qHost.len:
+    qHost[i] = float32(((i * 19 + 7) mod 29) - 14) * 0.05'f32
+  for i in 0 ..< kHost.len:
+    kHost[i] = float32(((i * 13 + 3) mod 23) - 11) * 0.05'f32
+    vHost[i] = float32(((i * 17 + 11) mod 31) - 15) * 0.04'f32
+
+  let qBuf = uploadGpuBuf(addr qHost[0], qHost.len * sizeof(float32), stream)
+  let kSrc = uploadGpuBuf(addr kHost[0], kHost.len * sizeof(float32), stream)
+  let vSrc = uploadGpuBuf(addr vHost[0], vHost.len * sizeof(float32), stream)
+  let kCache = allocGpuBuf(SeqLen * KvDim * sizeof(uint16))
+  let vCache = allocGpuBuf(SeqLen * KvDim * sizeof(uint16))
+  let outBuf = allocGpuBuf(SeqLen * QDim * sizeof(float32))
+
+  gpuStoreKv(kCache.devPtr, vCache.devPtr, kSrc.devPtr, vSrc.devPtr, KvDim, 0, SeqLen, stream)
+  gpuAttention(outBuf.devPtr, qBuf.devPtr, kCache.devPtr, vCache.devPtr,
+               NHead, NHeadKv, HeadDim, 0, SeqLen, stream)
+  hippoStreamSynchronize(stream)
+
+  var got = newSeq[float32](SeqLen * QDim)
+  hippoMemcpy(addr got[0], outBuf.devPtr, got.len * sizeof(float32), HippoMemcpyDeviceToHost)
+
+  let scale = 1.0'f64 / math.sqrt(float64(HeadDim))
+  let kvGroup = NHead div NHeadKv
+  for t in 0 ..< SeqLen:
+    for h in 0 ..< NHead:
+      let kvH = h div kvGroup
+      var scores = newSeq[float64](t + 1)
+      var maxS = -1e30'f64
+      for kp in 0 .. t:
+        var dot = 0.0'f64
+        for d in 0 ..< HeadDim:
+          dot += float64(qHost[t * QDim + h * HeadDim + d]) *
+                 float64(kHost[kp * KvDim + kvH * HeadDim + d])
+        scores[kp] = dot * scale
+        if scores[kp] > maxS: maxS = scores[kp]
+      var sumE = 0.0'f64
+      for kp in 0 .. t:
+        scores[kp] = math.exp(scores[kp] - maxS)
+        sumE += scores[kp]
+      for d in 0 ..< HeadDim:
+        var acc = 0.0'f64
+        for kp in 0 .. t:
+          acc += (scores[kp] / sumE) * float64(vHost[kp * KvDim + kvH * HeadDim + d])
+        let idx = t * QDim + h * HeadDim + d
+        doAssert approxEq(got[idx], float32(acc), 2e-3'f32),
+          "FP16 KV attention mismatch at idx " & $idx & ": got=" & $got[idx] & " exp=" & $acc
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -578,6 +638,7 @@ proc main() =
   testQwen4HcAndPle(stream)
   testMtpKernelsAndSnapshots(stream)
   testLoraKernels(stream)
+  testFp16KvAttention(stream)
 
 when isMainModule:
   main()
