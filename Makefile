@@ -1,4 +1,4 @@
-.PHONY: sync test integration-test e2e-test build build-megakernel build-naive build-graph tools bench bench-gpu
+.PHONY: sync test test-kernels integration-test e2e-test build build-hippo build-megakernel build-naive build-graph tools bench bench-gpu
 
 NIMBY_SYNC_FLAGS ?=
 TARGET_MACHINE ?= azem
@@ -13,22 +13,26 @@ sync:
 
 # --- Build targets ---
 
-# Megakernel backend (fast, compile-time specialized per machine+model)
-# This is the primary backend for benchmarking and inference.
+# Modular pure-Hippo backend (default: supports Qwen3.5, Qwen3.6 MoE, Qwen4, Llama)
+build-hippo:
+	nim cpp $(NIM_COMMON_FLAGS) \
+		-o:hippo_leap src/hippo_leap.nim
+
+# Legacy TinyLlama Q2_K specialized backend
 build-megakernel:
 	nim cpp $(NIM_COMMON_FLAGS) \
 		-d:backendMegakernel -d:useIndividualLaunches \
 		-d:targetMachine=$(TARGET_MACHINE) -d:targetModel=$(TARGET_MODEL) \
-		-o:hippo_leap src/hippo_leap.nim
+		-o:hippo_leap_megakernel src/hippo_leap.nim
 
-# Naive backend (general purpose, no compile-time specialization)
+# Legacy naive backend
 build-naive:
 	nim cpp $(NIM_COMMON_FLAGS) \
 		-d:backendNaive \
 		-o:hippo_leap_naive src/hippo_leap.nim
 
-# Default build is megakernel
-build: build-megakernel
+# Default build is the modular pure-Hippo backend
+build: build-hippo
 
 tools:
 	nim c -o:health_check src/tools/health_check.nim
@@ -69,6 +73,10 @@ test:
 		wait $$pid || fail=1; \
 	done; \
 	exit $$fail
+
+# CPU-only Hippo SIMPLE kernel parity tests (no GPU needed)
+test-kernels:
+	nim cpp -d:HippoRuntime:SIMPLE $(NIM_TEST_FLAGS) -r tests/simple_gpu_kernels.nim
 
 # GPU integration tests (requires nim cpp + hipcc)
 integration-test:

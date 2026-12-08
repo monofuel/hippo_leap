@@ -2,16 +2,21 @@
 
 import
   std/[locks, times],
-  ./[model, tokenizer, sampling, backend_types]
+  ./[model, tokenizer, sampling]
 
-when defined(backendNaive):
+const UseHippoEngine* = not defined(backendNaive) and not defined(backendMegakernel)
+
+when UseHippoEngine:
+  import ./gpu/engine
+  export engine
+elif defined(backendNaive):
+  import ./backend_types
   import ./backends/naive
-  export naive
-elif defined(backendMegakernel):
-  import ./backends/megakernel
-  export megakernel
+  export backend_types, naive
 else:
-  {.error: "No backend selected. Use -d:backendNaive".}
+  import ./backend_types
+  import ./backends/megakernel
+  export backend_types, megakernel
 
 type
   GenerateResult* = object
@@ -25,39 +30,49 @@ type
   InferenceContext* = object
     model*: Model
     vocab*: Vocab
-    cache*: KvCache
+    when UseHippoEngine:
+      engine*: HippoEngine
+    else:
+      cache*: KvCache
     maxContextLen*: int
     lock*: Lock
     loaded*: bool
 
 proc loadInferenceContext*(modelPath: string, maxContextLen: int): InferenceContext =
-  ## Load a GGUF model, parse vocab, init KV cache, and upload weights to GPU.
+  ## Load a GGUF model, parse vocab, init KV/SSM caches, and upload weights to GPU.
   result.model = loadModel(modelPath)
   result.vocab = loadVocab(result.model.gguf)
-  result.cache = initKvCache(result.model.hparams, maxContextLen)
   result.maxContextLen = maxContextLen
   initLock(result.lock)
-  loadModelBackend(result.model, result.model.hparams)
+  when UseHippoEngine:
+    result.engine = initEngine(result.model, maxContextLen)
+  else:
+    result.cache = initKvCache(result.model.hparams, maxContextLen)
+    loadModelBackend(result.model, result.model.hparams)
   result.loaded = true
 
 proc unloadInferenceContext*(ctx: var InferenceContext) =
   ## Release GPU resources and close the model file.
   if ctx.loaded:
-    unloadModelBackend()
+    when UseHippoEngine:
+      destroyEngine(ctx.engine)
+    else:
+      unloadModelBackend()
     ctx.model.close()
     deinitLock(ctx.lock)
     ctx.loaded = false
 
-proc generate*(ctx: var InferenceContext, text: string, maxTokens: int): GenerateResult =
-  ## Run prefill + decode loop and return the generated text.
+proc generate*(ctx: var InferenceContext, text: string, maxTokens: int,
+               rawPrompt = false): GenerateResult =
+  ## Run prefill + decode loop and return the generated text and timing stats.
   acquire(ctx.lock)
   defer: release(ctx.lock)
 
   let t0 = epochTime()
-
-  ctx.cache.curLen = 0
-
-  let promptTokens = encodePromptTokens(ctx.vocab, text)
+  let promptTokens = if rawPrompt:
+    tokenizeWithSpecial(ctx.vocab, text, addSpecial = false)
+  else:
+    encodePromptTokens(ctx.vocab, text)
   if promptTokens.len == 0:
     return GenerateResult(text: "", promptTokens: 0, completionTokens: 0,
                           totalTokens: 0, elapsedMs: 0.0)
@@ -69,9 +84,13 @@ proc generate*(ctx: var InferenceContext, text: string, maxTokens: int): Generat
                           completionTokens: 0, totalTokens: promptTokens.len,
                           elapsedMs: 0.0)
 
-  var logits = forwardPrefill(ctx.model, promptTokens, ctx.cache)
-  var nextToken = argmaxLast(logits, hp.nVocab)
+  when UseHippoEngine:
+    var logits = forwardPrefillLastLogits(ctx.engine, hp, promptTokens)
+  else:
+    ctx.cache.curLen = 0
+    var logits = forwardPrefill(ctx.model, promptTokens, ctx.cache)
 
+  var nextToken = argmaxLast(logits, hp.nVocab)
   var generated: seq[int32]
   generated.add(nextToken)
 
@@ -80,7 +99,10 @@ proc generate*(ctx: var InferenceContext, text: string, maxTokens: int): Generat
     if nextToken in ctx.vocab.stopTokenIds:
       break
     var stepMs: float32
-    nextToken = forwardDecodeTokenTimed(ctx.model, nextToken, ctx.cache, stepMs)
+    when UseHippoEngine:
+      nextToken = forwardDecodeTokenTimed(ctx.engine, hp, nextToken, stepMs)
+    else:
+      nextToken = forwardDecodeTokenTimed(ctx.model, nextToken, ctx.cache, stepMs)
     totalGpuMs += stepMs
     generated.add(nextToken)
 

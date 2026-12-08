@@ -20,7 +20,11 @@ jobs:
       - run: cd .. && nimby create
       - run: nimby sync -g nimby.lock
       - run: make test
+      - run: make test-kernels
       - run: make tools
+      - run: >
+          nim check --backend:cpp -d:HippoRuntime:HIP
+          src/hippo_leap.nim
       - run: >
           nim check --backend:cpp -d:HippoRuntime:HIP
           -d:backendMegakernel -d:useIndividualLaunches

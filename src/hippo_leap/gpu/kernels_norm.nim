@@ -6,7 +6,7 @@ when not defined(cpp):
 
 import
   hippo,
-  ../[model, quant],
+  ../model,
   ./types
 
 template blockReduceSumShared*(sdata: untyped, tid: int, nThreads: int) =

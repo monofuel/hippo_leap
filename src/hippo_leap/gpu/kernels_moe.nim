@@ -39,6 +39,7 @@ proc moeTopKKernel(logitsData: ptr cfloat,
   hippoSyncthreads()
   blockReduceMaxShared(sdata, tid, GpuBlockSize)
   let maxVal = sdata[0]
+  hippoSyncthreads()
 
   # Parallel exp + sum
   var localSum = 0.0'f32

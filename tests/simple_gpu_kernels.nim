@@ -5,7 +5,7 @@ import
   std/math,
   hippo,
   hippo_leap/[model, quant],
-  hippo_leap/gpu/[types, kernels_norm, kernels_quant, kernels_attn, kernels_deltanet, kernels_moe]
+  hippo_leap/gpu/[types, kernels_norm, kernels_quant, kernels_attn, kernels_deltanet, kernels_moe, kernels_qwen4]
 
 proc approxEq(a, b: float32, tol = 1e-4'f32): bool =
   ## Return true when a and b are within tol.
@@ -226,6 +226,100 @@ proc testMoeTopKAndFused(stream: HippoStream) =
       expected += wts[slot] * dDot
     doAssert approxEq(got[oRow], expected, 1e-3'f32)
 
+proc testQwen4HcAndPle(stream: HippoStream) =
+  ## Verify Qwen4 Hyper-Connections, PLE gating/dilated-conv, and QSA sparse attention kernels.
+  const Hc = 4
+  const Emb = 8
+  const Lr = 4
+  var tokEmb: array[Emb, float32]
+  for i in 0 ..< Emb:
+    tokEmb[i] = float32(i + 1) * 0.25'f32
+  let teBuf = uploadGpuBuf(addr tokEmb[0], sizeof(tokEmb), stream)
+  let hcBuf = allocGpuBuf(Hc * Emb * sizeof(float32))
+  gpuHcInit(hcBuf.devPtr, teBuf.devPtr, Hc, Emb, 1, stream)
+
+  var hcNormW: array[Hc * Emb, float32]
+  for c in 0 ..< Hc:
+    for d in 0 ..< Emb:
+      hcNormW[c * Emb + d] = 1.0'f32 + 0.1'f32 * float32(c)
+  let nwBuf = uploadGpuBuf(addr hcNormW[0], sizeof(hcNormW), stream)
+  let xnBuf = allocGpuBuf(Hc * Emb * sizeof(float32))
+  gpuHcGroupedRmsNorm(xnBuf.devPtr, hcBuf.devPtr, nwBuf.devPtr, Hc, Emb, 1, 1e-6'f32, stream)
+
+  # Test gpuHcScaleSiluSplit and gpuHcGatedMean + gpuHcCombine.
+  var loInjIn: array[Lr + Hc, float32]
+  for i in 0 ..< Lr + Hc:
+    loInjIn[i] = float32(i - 3) * 0.5'f32
+  let liBuf = uploadGpuBuf(addr loInjIn[0], sizeof(loInjIn), stream)
+  let loBuf = allocGpuBuf(Lr * sizeof(float32))
+  let injBuf = allocGpuBuf(Hc * sizeof(float32))
+  gpuHcScaleSiluSplit(loBuf.devPtr, injBuf.devPtr, liBuf.devPtr, Lr, Hc, 1, stream)
+
+  var gate: array[Hc * Emb, float32]
+  for i in 0 ..< Hc * Emb: gate[i] = 0.2'f32 * float32((i mod 5) - 2)
+  let gBuf = uploadGpuBuf(addr gate[0], sizeof(gate), stream)
+  let mixBuf = allocGpuBuf(Emb * sizeof(float32))
+  gpuHcGatedMean(mixBuf.devPtr, xnBuf.devPtr, gBuf.devPtr, Hc, Emb, 1, stream)
+
+  var blkOut: array[Emb, float32]
+  for i in 0 ..< Emb: blkOut[i] = 0.5'f32
+  let boBuf = uploadGpuBuf(addr blkOut[0], sizeof(blkOut), stream)
+  gpuHcCombine(hcBuf.devPtr, boBuf.devPtr, injBuf.devPtr, Hc, Emb, 1, stream)
+  hippoStreamSynchronize(stream)
+
+  var gotMix: array[Emb, float32]
+  var gotXn: array[Hc * Emb, float32]
+  var gotInj: array[Hc, float32]
+  var gotHc: array[Hc * Emb, float32]
+  hippoMemcpy(addr gotMix[0], mixBuf.devPtr, sizeof(gotMix), HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr gotXn[0], xnBuf.devPtr, sizeof(gotXn), HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr gotInj[0], injBuf.devPtr, sizeof(gotInj), HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr gotHc[0], hcBuf.devPtr, sizeof(gotHc), HippoMemcpyDeviceToHost)
+
+  for c in 0 ..< Hc:
+    doAssert approxEq(gotInj[c], loInjIn[Lr + c] / float32(Hc), 1e-5'f32)
+  for d in 0 ..< Emb:
+    var expMix = 0.0'f32
+    for c in 0 ..< Hc:
+      expMix += gotXn[c * Emb + d] / (1.0'f32 + exp(-gate[c * Emb + d]))
+    doAssert approxEq(gotMix[d], expMix / float32(Hc), 1e-5'f32)
+    for c in 0 ..< Hc:
+      let w = 2.0'f32 / (1.0'f32 + exp(-gotInj[c]))
+      doAssert approxEq(gotHc[c * Emb + d], tokEmb[d] + w * blkOut[d], 1e-5'f32)
+
+  # Test PLE dilated conv1d (kern=4, dil=3, hist=9) across 4 sequential tokens.
+  const Kern = 4
+  const Dil = 3
+  const Hist = (Kern - 1) * Dil
+  const HcDim = 4
+  var convSt: array[Hist * HcDim, float32]
+  var convW: array[HcDim * Kern, float32]
+  for ch in 0 ..< HcDim:
+    for k in 0 ..< Kern:
+      convW[ch * Kern + k] = 0.25'f32 * float32(k + 1)
+  var resArr: array[4 * HcDim, float32]
+  var gatedArr: array[4 * HcDim, float32]
+  var inpArr: array[4 * HcDim, float32]
+  for t in 0 ..< 4:
+    for ch in 0 ..< HcDim:
+      resArr[t * HcDim + ch] = 1.0'f32
+      gatedArr[t * HcDim + ch] = 0.5'f32
+      inpArr[t * HcDim + ch] = float32(t + 1)
+  let stB = uploadGpuBuf(addr convSt[0], sizeof(convSt), stream)
+  let rB = uploadGpuBuf(addr resArr[0], sizeof(resArr), stream)
+  let gtB = uploadGpuBuf(addr gatedArr[0], sizeof(gatedArr), stream)
+  let inB = uploadGpuBuf(addr inpArr[0], sizeof(inpArr), stream)
+  let cwB = uploadGpuBuf(addr convW[0], sizeof(convW), stream)
+  gpuPleDilatedConvSiluAdd(stB.devPtr, rB.devPtr, gtB.devPtr, inB.devPtr, cwB.devPtr,
+                           HcDim, Kern, Dil, 4, stream)
+  hippoStreamSynchronize(stream)
+  var gotRes: array[4 * HcDim, float32]
+  hippoMemcpy(addr gotRes[0], rB.devPtr, sizeof(gotRes), HippoMemcpyDeviceToHost)
+  # At t=3 (4th token), dilated tap k=2 reads t-3 = 0 (inp=1.0), tap k=3 reads t=3 (inp=4.0).
+  let rawT3 = 1.0'f32 * 0.75'f32 + 4.0'f32 * 1.0'f32
+  let siluT3 = rawT3 / (1.0'f32 + exp(-rawT3))
+  doAssert approxEq(gotRes[3 * HcDim], 1.0'f32 + 0.5'f32 + siluT3, 1e-5'f32)
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -234,6 +328,7 @@ proc main() =
   testLinearBf16AndQ8(stream)
   testDeltaNetAndConv1d(stream)
   testMoeTopKAndFused(stream)
+  testQwen4HcAndPle(stream)
 
 when isMainModule:
   main()

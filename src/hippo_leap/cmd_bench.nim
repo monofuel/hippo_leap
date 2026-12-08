@@ -13,7 +13,8 @@ Options:
   --tokens, -n <int>    Max tokens to generate (default: 128)
   --context <int>       Max context length (default: 2048)
   --runs, -r <int>      Number of benchmark runs (default: 5)
-  --warmup <int>        Warmup runs before timing (default: 3)"""
+  --warmup <int>        Warmup runs before timing (default: 3)
+  --raw                 Send prompt verbatim without chat template"""
 
 proc cmdBench*(args: seq[string]) =
   var modelPath = getEnv("HIPPO_LEAP_MODEL", "")
@@ -22,6 +23,7 @@ proc cmdBench*(args: seq[string]) =
   var maxContext = 2048
   var runs = 5
   var warmup = 3
+  var rawPrompt = false
 
   var i = 0
   while i < args.len:
@@ -62,6 +64,8 @@ proc cmdBench*(args: seq[string]) =
         echo "Error: --warmup requires a number"
         quit(1)
       warmup = parseInt(args[i])
+    of "--raw":
+      rawPrompt = true
     of "--help", "-h":
       echo BenchUsage
       quit(0)
@@ -92,16 +96,18 @@ proc cmdBench*(args: seq[string]) =
 
   for w in 0 ..< warmup:
     echo &"Warmup {w + 1}/{warmup}..."
-    discard generate(ctx, prompt, maxTokens)
+    discard generate(ctx, prompt, maxTokens, rawPrompt = rawPrompt)
 
   echo ""
   echo " Run  Tokens  Time(ms)   tok/s   GPU(ms)  gpu tok/s"
 
   var toksSec: seq[float64]
   var gpuToksSec: seq[float64]
+  var lastText = ""
 
   for r in 0 ..< runs:
-    let res = generate(ctx, prompt, maxTokens)
+    let res = generate(ctx, prompt, maxTokens, rawPrompt = rawPrompt)
+    lastText = res.text
     let tps = if res.elapsedMs > 0:
       float64(res.completionTokens) / (res.elapsedMs / 1000.0)
     else:
@@ -134,3 +140,5 @@ proc cmdBench*(args: seq[string]) =
   echo ""
   echo statsLine("Wall", toksSec)
   echo statsLine("GPU ", gpuToksSec)
+  echo ""
+  echo "Output: ", lastText

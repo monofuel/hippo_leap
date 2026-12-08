@@ -77,22 +77,28 @@ type
     # Qwen4 Hyper-Connections
     hcAttnNorm*: GpuBuf
     hcAttnDownInject*: GpuQuantMatrix
+    hcAttnDown*: GpuQuantMatrix
+    hcAttnInject*: GpuQuantMatrix
     hcAttnUp*: GpuQuantMatrix
     hcFfnNorm*: GpuBuf
     hcFfnDownInject*: GpuQuantMatrix
+    hcFfnDown*: GpuQuantMatrix
+    hcFfnInject*: GpuQuantMatrix
     hcFfnUp*: GpuQuantMatrix
     # Qwen4 QSA sparse attention indexer
+    compressRatio*: int
     indexerQProj*: GpuQuantMatrix
     indexerKProj*: GpuQuantMatrix
     indexerQNorm*: GpuBuf
     indexerKNorm*: GpuBuf
     # Qwen4 Per-Layer Embedding (PLE)
     hasPle*: bool
+    pleKey*: GpuQuantMatrix
+    pleValue*: GpuQuantMatrix
+    pleNormKey*: GpuBuf
+    pleNormQuery*: GpuBuf
+    pleNormConv*: GpuBuf
     pleConv1dW*: GpuBuf
-    pleNorm*: GpuBuf
-    pleGateW*: GpuQuantMatrix
-    pleProjW*: GpuQuantMatrix
-    pleShortConvW*: GpuBuf
 
   GpuModelWeights* = object
     tokEmb*: GpuQuantMatrix
@@ -103,6 +109,13 @@ type
     outputHcNorm*: GpuBuf
     outputHcDown*: GpuQuantMatrix
     outputHcUp*: GpuQuantMatrix
+    # Qwen4 host-mmap'd per_layer_token_embd (14 GB stays on host, 8 KB/tok uploaded!)
+    hasPleTable*: bool
+    pleTablePtr*: ptr UncheckedArray[byte]
+    pleTableType*: int32
+    pleTableRowBytes*: int
+    pleTableHeadDim*: int
+    pleTableScale*: float32
     layers*: seq[GpuLayer]
     loaded*: bool
 
@@ -130,6 +143,11 @@ type
     act1*: GpuBuf
     hcState*: GpuBuf
     hcScratch*: GpuBuf
+    hcInject*: GpuBuf
+    pleEmb*: GpuBuf
+    qsaPoolK*: GpuBuf
+    qsaScores*: GpuBuf
+    qsaSelPools*: GpuBuf
     scratch0*: GpuBuf
     scratch1*: GpuBuf
     scratch2*: GpuBuf
