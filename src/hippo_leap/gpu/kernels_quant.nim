@@ -14,6 +14,17 @@ import
 const
   RowsPerBlock* = GpuWarpsPerBlock # 8 output rows per 256-thread block (1 warp/row on wave32)
 
+template loadX4*(xArr: ptr UncheckedArray[cfloat], idx: cint,
+                 x0, x1, x2, x3: var cfloat) =
+  ## Load 4 consecutive float32 values using 128-bit vector load when available in hippo.
+  when declared(hippoLoadF32x4):
+    hippoLoadF32x4(addr xArr[idx], x0, x1, x2, x3)
+  else:
+    x0 = xArr[idx]
+    x1 = xArr[idx + 1'i32]
+    x2 = xArr[idx + 2'i32]
+    x3 = xArr[idx + 3'i32]
+
 # ---------------------------------------------------------------------------
 # Warp-cooperative row dot-product templates (work on both HIP wave32 & SIMPLE)
 # ---------------------------------------------------------------------------
@@ -68,10 +79,9 @@ template q4kRowDot*(w: ptr UncheckedArray[uint8], xRow: ptr UncheckedArray[cfloa
       let b1 = (q4 shr 8'u32) and 0xFF'u32
       let b2 = (q4 shr 16'u32) and 0xFF'u32
       let b3 = q4 shr 24'u32
-      let x0 = xRow[xb]; let x1 = xRow[xb + 1'i32]
-      let x2 = xRow[xb + 2'i32]; let x3 = xRow[xb + 3'i32]
-      let x4 = xRow[xb + 32'i32]; let x5 = xRow[xb + 33'i32]
-      let x6 = xRow[xb + 34'i32]; let x7 = xRow[xb + 35'i32]
+      var x0, x1, x2, x3, x4, x5, x6, x7: cfloat
+      loadX4(xRow, xb, x0, x1, x2, x3)
+      loadX4(xRow, xb + 32'i32, x4, x5, x6, x7)
       let sLo = hippoFmaf(cfloat(b0 and 0x0F'u32), x0,
                 hippoFmaf(cfloat(b1 and 0x0F'u32), x1,
                 hippoFmaf(cfloat(b2 and 0x0F'u32), x2, cfloat(b3 and 0x0F'u32) * x3)))
@@ -129,10 +139,9 @@ template q4kDualRowDot*(wA, wB: ptr UncheckedArray[uint8], xRow: ptr UncheckedAr
     while blkIdx < nBlocks:
       let blkOff = int64(blkIdx) * 144'i64
       let xb = blkIdx * 256'i32 + xOff
-      let x0 = xRow[xb]; let x1 = xRow[xb + 1'i32]
-      let x2 = xRow[xb + 2'i32]; let x3 = xRow[xb + 3'i32]
-      let x4 = xRow[xb + 32'i32]; let x5 = xRow[xb + 33'i32]
-      let x6 = xRow[xb + 34'i32]; let x7 = xRow[xb + 35'i32]
+      var x0, x1, x2, x3, x4, x5, x6, x7: cfloat
+      loadX4(xRow, xb, x0, x1, x2, x3)
+      loadX4(xRow, xb + 32'i32, x4, x5, x6, x7)
       let xLo = (x0 + x1) + (x2 + x3)
       let xHi = (x4 + x5) + (x6 + x7)
 
@@ -258,19 +267,27 @@ template q6kRowDot*(w: ptr UncheckedArray[uint8], xRow: ptr UncheckedArray[cfloa
       var sum1 = 0.0'f32
       var sum2 = 0.0'f32
       var sum3 = 0.0'f32
-      for k in 0'i32 .. 3'i32:
-        let sh = uint32(k * 8'i32)
-        let a0 = (ql0w shr sh) and 0xFF'u32
-        let a1 = (ql1w shr sh) and 0xFF'u32
-        let ah = (qhw shr sh) and 0xFF'u32
+      var x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15: cfloat
+      loadX4(xRow, xb, x0, x1, x2, x3)
+      loadX4(xRow, xb + 32'i32, x4, x5, x6, x7)
+      loadX4(xRow, xb + 64'i32, x8, x9, x10, x11)
+      loadX4(xRow, xb + 96'i32, x12, x13, x14, x15)
+      template q6ByteAcc(shExpr: uint32, xa, xb2, xc, xd: cfloat) =
+        let a0 = (ql0w shr shExpr) and 0xFF'u32
+        let a1 = (ql1w shr shExpr) and 0xFF'u32
+        let ah = (qhw shr shExpr) and 0xFF'u32
         let q1 = cint((a0 and 0x0F'u32) or ((ah and 3'u32) shl 4'u32)) - 32'i32
         let q2 = cint((a1 and 0x0F'u32) or (((ah shr 2'u32) and 3'u32) shl 4'u32)) - 32'i32
         let q3 = cint((a0 shr 4'u32) or (((ah shr 4'u32) and 3'u32) shl 4'u32)) - 32'i32
         let q4 = cint((a1 shr 4'u32) or (((ah shr 6'u32) and 3'u32) shl 4'u32)) - 32'i32
-        sum0 = hippoFmaf(cfloat(q1), xRow[xb + k], sum0)
-        sum1 = hippoFmaf(cfloat(q2), xRow[xb + 32'i32 + k], sum1)
-        sum2 = hippoFmaf(cfloat(q3), xRow[xb + 64'i32 + k], sum2)
-        sum3 = hippoFmaf(cfloat(q4), xRow[xb + 96'i32 + k], sum3)
+        sum0 = hippoFmaf(cfloat(q1), xa, sum0)
+        sum1 = hippoFmaf(cfloat(q2), xb2, sum1)
+        sum2 = hippoFmaf(cfloat(q3), xc, sum2)
+        sum3 = hippoFmaf(cfloat(q4), xd, sum3)
+      q6ByteAcc(0'u32, x0, x4, x8, x12)
+      q6ByteAcc(8'u32, x1, x5, x9, x13)
+      q6ByteAcc(16'u32, x2, x6, x10, x14)
+      q6ByteAcc(24'u32, x3, x7, x11, x15)
       let blkDot = hippoFmaf(sc0, sum0, hippoFmaf(sc1, sum1, hippoFmaf(sc2, sum2, sc3 * sum3)))
       acc = hippoFmaf(dScale, blkDot, acc)
       blkIdx = blkIdx + 2'i32
@@ -708,10 +725,8 @@ proc linearBf16Kernel(dstData, xData: ptr cfloat, wData: ptr uint8,
     let nVec = nCols and (not 3'i32)
     var c = lane * 4'i32
     while c < nVec:
-      let x0 = x[xBase + c]
-      let x1 = x[xBase + c + 1'i32]
-      let x2 = x[xBase + c + 2'i32]
-      let x3 = x[xBase + c + 3'i32]
+      var x0, x1, x2, x3: cfloat
+      loadX4(x, xBase + c, x0, x1, x2, x3)
       let byteOff = int64(c) * 2'i64
       let u0a = hippoLoadU32(addr w[wBase0 + byteOff])
       let u0b = hippoLoadU32(addr w[wBase0 + byteOff + 4'i64])

@@ -168,9 +168,10 @@ proc initWorkspace(ws: var GpuWorkspace, hp: HParams, maxSeqLen, maxContextLen: 
   ensureGpuBuf(ws.argmaxResult, sizeof(cint))
 
   if hp.nExperts > 0:
+    let moeSlots = hp.nExpertsUsed + 1
     ensureGpuBuf(ws.moeIndices, maxSeqLen * hp.nExpertsUsed * sizeof(int32))
-    ensureGpuBuf(ws.moeWeights, maxSeqLen * hp.nExpertsUsed * sizeof(float32))
-    ensureGpuBuf(ws.moeInter, maxSeqLen * hp.nExpertsUsed * hp.expertFfnDim * sizeof(float32))
+    ensureGpuBuf(ws.moeWeights, maxSeqLen * moeSlots * sizeof(float32))
+    ensureGpuBuf(ws.moeInter, maxSeqLen * moeSlots * hp.expertFfnDim * sizeof(float32))
     ensureGpuBuf(ws.moeDownBuf, maxSeqLen * hp.nEmb * sizeof(float32))
 
   if hp.hcMult > 0:
@@ -508,7 +509,7 @@ proc pleLookupAndUpload(engine: var HippoEngine, hp: HParams,
 
 proc runHcMix(engine: var HippoEngine, hcStatePtr: pointer,
               wNorm: GpuBuf, wDownInject, wDown, wInject, wUp: GpuQuantMatrix,
-              hp: HParams, seqLen: int, wantInject: bool) =
+              hp: HParams, seqLen: int, wantInject: bool, xnPrecomputed = false) =
   ## Run Hyper-Connections pre-mixer from hcStatePtr into act1 (and optional hcInject).
   let stream = engine.ws.stream
   let hc = hp.hcMult
@@ -519,7 +520,8 @@ proc runHcMix(engine: var HippoEngine, hcStatePtr: pointer,
   let s2 = engine.ws.scratch2.devPtr
   let injPtr = if wantInject: engine.ws.hcInject.devPtr else: nil
 
-  gpuHcGroupedRmsNorm(xn, hcStatePtr, wNorm.devPtr, hc, hp.nEmb, seqLen, hp.rmsEps, stream)
+  if not xnPrecomputed:
+    gpuHcGroupedRmsNorm(xn, hcStatePtr, wNorm.devPtr, hc, hp.nEmb, seqLen, hp.rmsEps, stream)
   if wDownInject.buf.devPtr != nil:
     if wDownInject.qType == GgmlTypeBF16:
       gpuHcDownInjectSiluBf16(s2, injPtr, xn, wDownInject.buf.devPtr,
@@ -704,43 +706,57 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
   let vPtr = cast[pointer](cast[uint](s0) + uint(2 * qBytes))
   if seqLen > 1:
     gpuSplitConvQkv(qPtr, kPtr, vPtr, s2, qDim, vDim, seqLen, stream)
-  gpuL2NormHeads(qPtr, nKHeads, headDim, seqLen, hp.rmsEps, stream)
-  gpuL2NormHeads(kPtr, nKHeads, headDim, seqLen, hp.rmsEps, stream)
+    gpuL2NormHeads(qPtr, nKHeads, headDim, seqLen, hp.rmsEps, stream)
+    gpuL2NormHeads(kPtr, nKHeads, headDim, seqLen, hp.rmsEps, stream)
+  else:
+    # For seqLen == 1, Q and K are contiguous in s0 -> normalize all 2*nKHeads in one launch.
+    gpuL2NormHeads(qPtr, 2 * nKHeads, headDim, 1, hp.rmsEps, stream)
 
   # Compute alpha, betaRaw -> gate, beta packed in s3.
   let headVecBytes = seqLen * nVHeads * sizeof(float32)
-  var alphaPtr = s1
-  var betaRawPtr = cast[pointer](cast[uint](s1) + uint(headVecBytes))
   let gatePtr = s3
   let betaPtr = cast[pointer](cast[uint](s3) + uint(headVecBytes))
-  if lw.ssmBetaAlpha.buf.devPtr != nil:
-    # Qwen4 packs [beta, alpha] in ssm_beta_alpha.weight.
-    if seqLen == 1:
-      gpuLinear(s1, xNorm, lw.ssmBetaAlpha, 1, stream)
-      betaRawPtr = s1
-      alphaPtr = cast[pointer](cast[uint](s1) + uint(headVecBytes))
-    else:
-      gpuLinear(s2, xNorm, lw.ssmBetaAlpha, seqLen, stream)
-      gpuSplitCols(betaRawPtr, alphaPtr, s2, nVHeads, nVHeads, seqLen, stream)
+  if lw.ssmBetaAlpha.buf.devPtr != nil and lw.ssmBetaAlpha.qType == GgmlTypeBF16:
+    gpuDeltaNetBetaAlphaGateBf16(gatePtr, betaPtr, xNorm, lw.ssmBetaAlpha.buf.devPtr,
+                                 lw.ssmDtBias.devPtr, lw.ssmA.devPtr,
+                                 hp.nEmb, nVHeads, seqLen, stream)
   else:
-    gpuLinear(alphaPtr, xNorm, lw.ssmAlpha, seqLen, stream)
-    gpuLinear(betaRawPtr, xNorm, lw.ssmBeta, seqLen, stream)
-  gpuDeltaNetGate(gatePtr, betaPtr, alphaPtr, lw.ssmDtBias.devPtr,
-                  lw.ssmA.devPtr, betaRawPtr, nVHeads, seqLen, stream)
+    var alphaPtr = s1
+    var betaRawPtr = cast[pointer](cast[uint](s1) + uint(headVecBytes))
+    if lw.ssmBetaAlpha.buf.devPtr != nil:
+      # Qwen4 packs [beta, alpha] in ssm_beta_alpha.weight.
+      if seqLen == 1:
+        gpuLinear(s1, xNorm, lw.ssmBetaAlpha, 1, stream)
+        betaRawPtr = s1
+        alphaPtr = cast[pointer](cast[uint](s1) + uint(headVecBytes))
+      else:
+        gpuLinear(s2, xNorm, lw.ssmBetaAlpha, seqLen, stream)
+        gpuSplitCols(betaRawPtr, alphaPtr, s2, nVHeads, nVHeads, seqLen, stream)
+    else:
+      gpuLinear(alphaPtr, xNorm, lw.ssmAlpha, seqLen, stream)
+      gpuLinear(betaRawPtr, xNorm, lw.ssmBeta, seqLen, stream)
+    gpuDeltaNetGate(gatePtr, betaPtr, alphaPtr, lw.ssmDtBias.devPtr,
+                    lw.ssmA.devPtr, betaRawPtr, nVHeads, seqLen, stream)
 
-  # Recurrent state update -> s2 [seqLen, vDim].
-  gpuDeltaNetStep(engine.ssm.recState[ssmSlot].devPtr, qPtr, kPtr, vPtr,
-                  gatePtr, betaPtr, s2, nKHeads, nVHeads, headDim, headDim, seqLen, stream)
-
-  # Gated RMSNorm with Z (sigmoid for Qwen4, SiLU for Qwen3.5/3.6) -> ssmOut into s0.
+  # Compute Z gate before recurrence when unfused so DeltaNet + Gated RMSNorm fuse in one kernel.
   if not hasFusedZ:
     zPtr = s1
     gpuLinear(s1, xNorm, lw.ssmGate, seqLen, stream)
-  if isQwen4:
-    gpuGatedRmsNormSigmoid(s3, s2, zPtr, lw.ssmNorm.devPtr, nVHeads, headDim, seqLen, hp.rmsEps, stream)
+
+  if headDim <= GpuBlockSize and headDim <= 256:
+    gpuDeltaNetStepGated(engine.ssm.recState[ssmSlot].devPtr, qPtr, kPtr, vPtr,
+                         gatePtr, betaPtr, zPtr, lw.ssmNorm.devPtr, s2,
+                         nKHeads, nVHeads, headDim, headDim, seqLen,
+                         hp.rmsEps, isQwen4, stream)
+    gpuLinear(s0, s2, lw.ssmOut, seqLen, stream)
   else:
-    gpuGatedRmsNorm(s3, s2, zPtr, lw.ssmNorm.devPtr, nVHeads, headDim, seqLen, hp.rmsEps, stream)
-  gpuLinear(s0, s3, lw.ssmOut, seqLen, stream)
+    gpuDeltaNetStep(engine.ssm.recState[ssmSlot].devPtr, qPtr, kPtr, vPtr,
+                    gatePtr, betaPtr, s2, nKHeads, nVHeads, headDim, headDim, seqLen, stream)
+    if isQwen4:
+      gpuGatedRmsNormSigmoid(s3, s2, zPtr, lw.ssmNorm.devPtr, nVHeads, headDim, seqLen, hp.rmsEps, stream)
+    else:
+      gpuGatedRmsNorm(s3, s2, zPtr, lw.ssmNorm.devPtr, nVHeads, headDim, seqLen, hp.rmsEps, stream)
+    gpuLinear(s0, s3, lw.ssmOut, seqLen, stream)
 
 proc runDenseFfn(engine: var HippoEngine, lw: GpuLayer, seqLen: int) =
   ## Execute dense SwiGLU FFN from act1 into scratch0.
@@ -755,6 +771,26 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, hp: HParams, seqLen: int) 
   let xNorm = engine.ws.act1.devPtr
 
   gpuLinear(engine.ws.scratch1.devPtr, xNorm, lw.moeRouterW, seqLen, stream)
+
+  let canFuseShared = lw.moeShUp.buf.devPtr != nil and
+    lw.moeShGate.nRows == lw.moeGateExps.nRows and
+    lw.moeShGate.qType == lw.moeGateExps.qType and
+    lw.moeShUp.qType == lw.moeUpExps.qType and
+    lw.moeShDown.qType == lw.moeDownExps.qType
+
+  if canFuseShared:
+    # Fuse shared expert as slot topK across TopK+ShGate, Gate+Up+SiLU, and Down+Reduce.
+    gpuMoeTopKWithShGate(engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
+                         engine.ws.scratch1.devPtr, xNorm, lw.moeShGateScalar.devPtr,
+                         hp.nExperts, hp.nExpertsUsed, hp.nEmb, seqLen, stream)
+    gpuMoeGateUpSiluWithSh(engine.ws.moeInter.devPtr, xNorm, engine.ws.moeIndices.devPtr,
+                           lw.moeGateExps, lw.moeUpExps, lw.moeShGate, lw.moeShUp,
+                           hp.nExpertsUsed, seqLen, stream)
+    gpuMoeDownSumWithSh(engine.ws.scratch0.devPtr, engine.ws.moeInter.devPtr,
+                        engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
+                        lw.moeDownExps, lw.moeShDown, hp.nExpertsUsed, seqLen, stream)
+    return
+
   gpuMoeTopK(engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
              engine.ws.scratch1.devPtr, hp.nExperts, hp.nExpertsUsed, seqLen, stream)
 
@@ -782,15 +818,19 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
     timeOp(hcMs, stream):
       gpuHcInit(engine.ws.hcState.devPtr, engine.ws.act0.devPtr, hp.hcMult, hp.nEmb, seqLen, stream)
 
+    var attnXnPrecomputed = false
+    var finalXnPrecomputed = false
     for l in 0 ..< hp.nLayer:
       let lw = engine.weights.layers[l]
       if lw.hasPle:
         timeOp(pleMs, stream):
           runPleLayer(engine, lw, l, hp, seqLen)
+        attnXnPrecomputed = false
 
       timeOp(hcMs, stream):
         runHcMix(engine, engine.ws.hcState.devPtr, lw.hcAttnNorm, lw.hcAttnDownInject,
-                 lw.hcAttnDown, lw.hcAttnInject, lw.hcAttnUp, hp, seqLen, wantInject = true)
+                 lw.hcAttnDown, lw.hcAttnInject, lw.hcAttnUp, hp, seqLen,
+                 wantInject = true, xnPrecomputed = attnXnPrecomputed)
       if lw.kind == alkQwen4Ssm:
         timeOp(deltaNetMs, stream):
           runDeltaNet(engine, lw, l, hp, seqLen, isQwen4 = true)
@@ -799,12 +839,14 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
           runGatedAttention(engine, lw, l, hp, startPos, seqLen, hasQGate = true,
                             isQwen4 = true, useDevPos = useDevPos)
       timeOp(hcMs, stream):
-        gpuHcCombine(engine.ws.hcState.devPtr, engine.ws.scratch0.devPtr,
-                     engine.ws.hcInject.devPtr, hp.hcMult, hp.nEmb, seqLen, stream)
+        gpuHcCombineGroupedRmsNorm(engine.ws.hcScratch.devPtr, engine.ws.hcState.devPtr,
+                                   engine.ws.scratch0.devPtr, engine.ws.hcInject.devPtr,
+                                   lw.hcFfnNorm.devPtr, hp.hcMult, hp.nEmb, seqLen, hp.rmsEps, stream)
 
       timeOp(hcMs, stream):
         runHcMix(engine, engine.ws.hcState.devPtr, lw.hcFfnNorm, lw.hcFfnDownInject,
-                 lw.hcFfnDown, lw.hcFfnInject, lw.hcFfnUp, hp, seqLen, wantInject = true)
+                 lw.hcFfnDown, lw.hcFfnInject, lw.hcFfnUp, hp, seqLen,
+                 wantInject = true, xnPrecomputed = true)
       if lw.moeRouterW.buf.devPtr != nil:
         timeOp(moeRoutedMs, stream):
           runMoeFfn(engine, lw, hp, seqLen)
@@ -812,8 +854,22 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
         timeOp(moeRoutedMs, stream):
           runDenseFfn(engine, lw, seqLen)
       timeOp(hcMs, stream):
-        gpuHcCombine(engine.ws.hcState.devPtr, engine.ws.scratch0.devPtr,
-                     engine.ws.hcInject.devPtr, hp.hcMult, hp.nEmb, seqLen, stream)
+        if l < hp.nLayer - 1 and not engine.weights.layers[l + 1].hasPle:
+          gpuHcCombineGroupedRmsNorm(engine.ws.hcScratch.devPtr, engine.ws.hcState.devPtr,
+                                     engine.ws.scratch0.devPtr, engine.ws.hcInject.devPtr,
+                                     engine.weights.layers[l + 1].hcAttnNorm.devPtr,
+                                     hp.hcMult, hp.nEmb, seqLen, hp.rmsEps, stream)
+          attnXnPrecomputed = true
+        elif l == hp.nLayer - 1 and seqLen == 1:
+          gpuHcCombineGroupedRmsNorm(engine.ws.hcScratch.devPtr, engine.ws.hcState.devPtr,
+                                     engine.ws.scratch0.devPtr, engine.ws.hcInject.devPtr,
+                                     engine.weights.outputHcNorm.devPtr,
+                                     hp.hcMult, hp.nEmb, 1, hp.rmsEps, stream)
+          finalXnPrecomputed = true
+        else:
+          gpuHcCombine(engine.ws.hcState.devPtr, engine.ws.scratch0.devPtr,
+                       engine.ws.hcInject.devPtr, hp.hcMult, hp.nEmb, seqLen, stream)
+          attnXnPrecomputed = false
 
     # Final HC collapse on last token only -> LM head logits in act0.
     let hcDim = hp.hcMult * hp.nEmb
@@ -823,7 +879,7 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
     timeOp(hcMs, stream):
       runHcMix(engine, lastHcPtr, engine.weights.outputHcNorm, emptyMat,
                engine.weights.outputHcDown, emptyMat, engine.weights.outputHcUp,
-               hp, 1, wantInject = false)
+               hp, 1, wantInject = false, xnPrecomputed = finalXnPrecomputed)
     timeOp(lmHeadMs, stream):
       gpuLinear(engine.ws.act0.devPtr, engine.ws.act1.devPtr, engine.weights.outputWeight, 1, stream)
 

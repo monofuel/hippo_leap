@@ -129,8 +129,9 @@ proc gpuSplitConvQkv*(qOut, kOut, vOut, convOut: pointer,
 
 # ---------------------------------------------------------------------------
 # Gated DeltaNet recurrent update (handles seqLen >= 1 and nKHeads -> nVHeads modulo)
-# State layout: [nVHeads, headVDim, headKDim] (row-major per vIdx for contiguous k-dot).
-# One block per V head; threads parallelize over vIdx in 0 ..< headVDim.
+# State layout: [nVHeads, headKDim, headVDim] (k-major so adjacent vIdx threads
+# coalesce 100% unit-stride across headVDim = 128 floats = 4x 128-byte cache lines!).
+# Caches q[0..<headKDim] and k[0..<headKDim] in shared memory and writes S ONCE.
 # ---------------------------------------------------------------------------
 
 proc deltaNetRecurrentKernel(
@@ -138,6 +139,8 @@ proc deltaNetRecurrentKernel(
   nKHeads, nVHeads, headKDim, headVDim, seqLen: cint,
   qScale: cfloat
 ) {.hippoGlobal.} =
+  var sQ {.hippoShared.}: array[256, cfloat]
+  var sK {.hippoShared.}: array[256, cfloat]
   let h = cint(blockIdx.x)
   let tid = cint(threadIdx.x)
   if h >= nVHeads:
@@ -150,40 +153,48 @@ proc deltaNetRecurrentKernel(
   let gate = cast[ptr UncheckedArray[cfloat]](gateData)
   let beta = cast[ptr UncheckedArray[cfloat]](betaData)
   let o = cast[ptr UncheckedArray[cfloat]](outData)
-  let stateBase = int64(h) * int64(headVDim) * int64(headKDim)
+  let stateBase = int64(h) * int64(headKDim) * int64(headVDim)
   let qTokStride = nKHeads * headKDim
   let vTokStride = nVHeads * headVDim
 
-  var vIdx = tid
-  while vIdx < headVDim:
-    let rowBase = stateBase + int64(vIdx) * int64(headKDim)
-    var t = 0'i32
-    while t < seqLen:
-      let qBase = t * qTokStride + kh * headKDim
-      let vVal = v[t * vTokStride + h * headVDim + vIdx]
-      let decay = hippoExpf(gate[t * nVHeads + h])
-      let b = beta[t * nVHeads + h]
+  var t = 0'i32
+  while t < seqLen:
+    let qBase = t * qTokStride + kh * headKDim
+    var loadIdx = tid
+    while loadIdx < headKDim:
+      sQ[loadIdx] = q[qBase + loadIdx]
+      sK[loadIdx] = k[qBase + loadIdx]
+      loadIdx = loadIdx + cint(blockDim.x)
+    hippoSyncthreads()
 
+    let decay = hippoExpf(gate[t * nVHeads + h])
+    let b = beta[t * nVHeads + h]
+
+    var vIdx = tid
+    while vIdx < headVDim:
+      let vVal = v[t * vTokStride + h * headVDim + vIdx]
       var kvMem = 0.0'f32
       var kIdx = 0'i32
       while kIdx < headKDim:
-        let decayed = decay * S[rowBase + int64(kIdx)]
-        S[rowBase + int64(kIdx)] = decayed
-        kvMem = hippoFmaf(decayed, k[qBase + kIdx], kvMem)
+        let sVal = S[stateBase + int64(kIdx) * int64(headVDim) + int64(vIdx)]
+        kvMem = hippoFmaf(sVal, sK[kIdx], kvMem)
         kIdx = kIdx + 1'i32
+      kvMem = kvMem * decay
 
       let delta = b * (vVal - kvMem)
       var outVal = 0.0'f32
       kIdx = 0'i32
       while kIdx < headKDim:
-        let newS = hippoFmaf(k[qBase + kIdx], delta, S[rowBase + int64(kIdx)])
-        S[rowBase + int64(kIdx)] = newS
-        outVal = hippoFmaf(q[qBase + kIdx], newS, outVal)
+        let off = stateBase + int64(kIdx) * int64(headVDim) + int64(vIdx)
+        let newS = hippoFmaf(sK[kIdx], delta, decay * S[off])
+        S[off] = newS
+        outVal = hippoFmaf(sQ[kIdx], newS, outVal)
         kIdx = kIdx + 1'i32
 
       o[t * vTokStride + h * headVDim + vIdx] = qScale * outVal
-      t = t + 1'i32
-    vIdx = vIdx + cint(blockDim.x)
+      vIdx = vIdx + cint(blockDim.x)
+    hippoSyncthreads()
+    t = t + 1'i32
 
 proc gpuDeltaNetStep*(state, q, k, v, gate, beta, output: pointer,
                       nKHeads, nVHeads, headKDim, headVDim, seqLen: int,
@@ -201,3 +212,111 @@ proc gpuDeltaNetStep*(state, q, k, v, gate, beta, output: pointer,
                     stream = stream,
                     args = hippoArgs(sPtr, qPtr, kPtr, vPtr, gPtr, bPtr, oPtr,
                                      nkh, nvh, hkd, hvd, sl, qs))
+
+proc deltaNetRecurrentGatedKernel(
+  stateData, qData, kData, vData, gateData, betaData, zData, normW, outData: ptr cfloat,
+  nKHeads, nVHeads, headKDim, headVDim, seqLen: cint,
+  qScale, eps: cfloat, useSigmoidFlag: cint
+) {.hippoGlobal.} =
+  ## Fused Gated DeltaNet recurrence + per-head gated RMSNorm (eliminates 30 barriers/tok).
+  var sQ {.hippoShared.}: array[256, cfloat]
+  var sK {.hippoShared.}: array[256, cfloat]
+  var sRed {.hippoShared.}: array[256, cfloat]
+  let h = cint(blockIdx.x)
+  let tid = cint(threadIdx.x)
+  if h >= nVHeads:
+    return
+  let kh = h mod nKHeads
+  let S = cast[ptr UncheckedArray[cfloat]](stateData)
+  let q = cast[ptr UncheckedArray[cfloat]](qData)
+  let k = cast[ptr UncheckedArray[cfloat]](kData)
+  let v = cast[ptr UncheckedArray[cfloat]](vData)
+  let gate = cast[ptr UncheckedArray[cfloat]](gateData)
+  let beta = cast[ptr UncheckedArray[cfloat]](betaData)
+  let z = cast[ptr UncheckedArray[cfloat]](zData)
+  let nw = cast[ptr UncheckedArray[cfloat]](normW)
+  let o = cast[ptr UncheckedArray[cfloat]](outData)
+  let stateBase = int64(h) * int64(headKDim) * int64(headVDim)
+  let qTokStride = nKHeads * headKDim
+  let vTokStride = nVHeads * headVDim
+  let blkThreads = int(blockDim.x)
+
+  var t = 0'i32
+  while t < seqLen:
+    let qBase = t * qTokStride + kh * headKDim
+    var loadIdx = tid
+    while loadIdx < headKDim:
+      sQ[loadIdx] = q[qBase + loadIdx]
+      sK[loadIdx] = k[qBase + loadIdx]
+      loadIdx = loadIdx + cint(blkThreads)
+    hippoSyncthreads()
+
+    let decay = hippoExpf(gate[t * nVHeads + h])
+    let b = beta[t * nVHeads + h]
+
+    # headVDim <= 256 (128 on Qwen3.5/3.6/4) -> 1 element per thread!
+    var val = 0.0'f32
+    if tid < headVDim:
+      let vVal = v[t * vTokStride + h * headVDim + tid]
+      var kvMem = 0.0'f32
+      var kIdx = 0'i32
+      while kIdx < headKDim:
+        let sVal = S[stateBase + int64(kIdx) * int64(headVDim) + int64(tid)]
+        kvMem = hippoFmaf(sVal, sK[kIdx], kvMem)
+        kIdx = kIdx + 1'i32
+      kvMem = kvMem * decay
+
+      let delta = b * (vVal - kvMem)
+      var outVal = 0.0'f32
+      kIdx = 0'i32
+      while kIdx < headKDim:
+        let off = stateBase + int64(kIdx) * int64(headVDim) + int64(tid)
+        let newS = hippoFmaf(sK[kIdx], delta, decay * S[off])
+        S[off] = newS
+        outVal = hippoFmaf(sQ[kIdx], newS, outVal)
+        kIdx = kIdx + 1'i32
+      val = qScale * outVal
+      sRed[int(tid)] = val * val
+    else:
+      sRed[int(tid)] = 0.0'f32
+    hippoSyncthreads()
+
+    var stride = blkThreads shr 1
+    while stride > 0:
+      if int(tid) < stride:
+        sRed[int(tid)] = sRed[int(tid)] + sRed[int(tid) + stride]
+      hippoSyncthreads()
+      stride = stride shr 1
+
+    if tid < headVDim:
+      let invRms = hippoRsqrtf(sRed[0] / cfloat(headVDim) + eps)
+      let zv = z[t * vTokStride + h * headVDim + tid]
+      let gVal = if useSigmoidFlag != 0'i32:
+        1.0'f32 / (1.0'f32 + hippoExpf(-zv))
+      else:
+        zv / (1.0'f32 + hippoExpf(-zv))
+      o[t * vTokStride + h * headVDim + tid] = val * invRms * nw[tid] * gVal
+    hippoSyncthreads()
+    t = t + 1'i32
+
+proc gpuDeltaNetStepGated*(state, q, k, v, gate, beta, z, normW, output: pointer,
+                           nKHeads, nVHeads, headKDim, headVDim, seqLen: int,
+                           eps: float32, useSigmoid: bool, stream: HippoStream) =
+  ## Run fused DeltaNet recurrence + per-head gated RMSNorm in a single kernel launch.
+  let qScale = cfloat(1.0 / math.sqrt(float(headKDim)))
+  let grid = newDim3(nVHeads.uint32)
+  # Round blockDim up to power of two >= headVDim for exact shared reduction.
+  var bSize = 32
+  while bSize < headVDim and bSize < GpuBlockSize:
+    bSize = bSize shl 1
+  let blk = newDim3(bSize.uint32)
+  var sPtr = state; var qPtr = q; var kPtr = k; var vPtr = v
+  var gPtr = gate; var bPtr = beta; var zPtr = z; var nwPtr = normW; var oPtr = output
+  var nkh = nKHeads.cint; var nvh = nVHeads.cint
+  var hkd = headKDim.cint; var hvd = headVDim.cint
+  var sl = seqLen.cint; var qs = qScale; var e = eps.cfloat
+  var sf = if useSigmoid: 1'i32 else: 0'i32
+  hippoLaunchKernel(deltaNetRecurrentGatedKernel, gridDim = grid, blockDim = blk,
+                    stream = stream,
+                    args = hippoArgs(sPtr, qPtr, kPtr, vPtr, gPtr, bPtr, zPtr, nwPtr, oPtr,
+                                     nkh, nvh, hkd, hvd, sl, qs, e, sf))

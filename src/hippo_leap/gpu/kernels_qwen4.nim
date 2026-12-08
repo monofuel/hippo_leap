@@ -167,6 +167,128 @@ proc gpuHcCombine*(resHc, blockOut, inject: pointer, hc, nEmb, seqLen: int, stre
   hippoLaunchKernel(hcCombineKernel, gridDim = grid, blockDim = blk,
                     stream = stream, args = hippoArgs(rp, bp, ip, c, ne, sl))
 
+proc hcCombineGroupedRmsNormKernel(xnOut, resHc, blockOut, inject, normW: ptr cfloat,
+                                   hc, nEmb: cint, eps: cfloat) {.hippoGlobal.} =
+  ## Fused HC residual combine + next grouped RMSNorm (eliminates 80 barriers/tok).
+  var sdata {.hippoShared.}: array[GpuBlockSize, cfloat]
+  let tok = cint(blockIdx.y)
+  let c = cint(blockIdx.x)
+  let tid = int(threadIdx.x)
+  let rArr = cast[ptr UncheckedArray[cfloat]](resHc)
+  let bArr = cast[ptr UncheckedArray[cfloat]](blockOut)
+  let oArr = cast[ptr UncheckedArray[cfloat]](xnOut)
+  let wArr = cast[ptr UncheckedArray[cfloat]](normW)
+  let inj = cast[ptr UncheckedArray[cfloat]](inject)[tok * hc + c]
+  let wInj = 2.0'f32 / (1.0'f32 + hippoExpf(-inj))
+  let base = (tok * hc + c) * nEmb
+  let bBase = tok * nEmb
+  let wBase = c * nEmb
+
+  var sumSq = 0.0'f32
+  var i = cint(tid)
+  while i < nEmb:
+    let v = hippoFmaf(wInj, bArr[bBase + i], rArr[base + i])
+    rArr[base + i] = v
+    sumSq = hippoFmaf(v, v, sumSq)
+    i = i + GpuBlockSize.cint
+  sdata[tid] = sumSq
+  hippoSyncthreads()
+  blockReduceSumShared(sdata, tid, GpuBlockSize)
+  let invRms = hippoRsqrtf(sdata[0] / cfloat(nEmb) + eps)
+
+  i = cint(tid)
+  while i < nEmb:
+    oArr[base + i] = rArr[base + i] * invRms * wArr[wBase + i]
+    i = i + GpuBlockSize.cint
+
+proc gpuHcCombineGroupedRmsNorm*(xnOut, resHc, blockOut, inject, normW: pointer,
+                                 hc, nEmb, seqLen: int, eps: float32, stream: HippoStream) =
+  ## Fuse resHc += 2*sigmoid(inject)*blockOut followed by grouped RMSNorm into xnOut.
+  let grid = newDim3(hc.uint32, seqLen.uint32)
+  let blk = newDim3(GpuBlockSize.uint32)
+  var op = xnOut; var rp = resHc; var bp = blockOut; var ip = inject; var wp = normW
+  var c = hc.cint; var ne = nEmb.cint; var e = eps.cfloat
+  hippoLaunchKernel(hcCombineGroupedRmsNormKernel, gridDim = grid, blockDim = blk,
+                    stream = stream, args = hippoArgs(op, rp, bp, ip, wp, c, ne, e))
+
+proc deltaNetBetaAlphaGateBf16Kernel(gateOut, betaOut, xNorm: ptr cfloat,
+                                     wBetaAlpha: ptr uint8,
+                                     dtBias, aData: ptr cfloat,
+                                     nCols, nVHeads: cint) {.hippoGlobal.} =
+  ## Fused BF16 ssm_beta_alpha projection + sigmoid(beta) + softplus(alpha+dtBias)*A (1 block/head).
+  var sBeta {.hippoShared.}: array[GpuBlockSize, cfloat]
+  var sAlpha {.hippoShared.}: array[GpuBlockSize, cfloat]
+  let h = cint(blockIdx.x)
+  let tok = cint(blockIdx.y)
+  let tid = int(threadIdx.x)
+  let w = cast[ptr UncheckedArray[uint8]](wBetaAlpha)
+  let x = cast[ptr UncheckedArray[cfloat]](xNorm)
+  let xBase = tok * nCols
+  let rowBytes = int64(nCols) * 2'i64
+  let wBaseBeta = int64(h) * rowBytes
+  let wBaseAlpha = int64(nVHeads + h) * rowBytes
+
+  var bAcc = 0.0'f32
+  var aAcc = 0.0'f32
+  let nVec = nCols and (not 3'i32)
+  var c = cint(tid) * 4'i32
+  while c < nVec:
+    let bo = int64(c) * 2'i64
+    let ub0 = hippoLoadU32(addr w[wBaseBeta + bo])
+    let ub1 = hippoLoadU32(addr w[wBaseBeta + bo + 4'i64])
+    let ua0 = hippoLoadU32(addr w[wBaseAlpha + bo])
+    let ua1 = hippoLoadU32(addr w[wBaseAlpha + bo + 4'i64])
+    var x0, x1, x2, x3: cfloat
+    when declared(hippoLoadF32x4):
+      hippoLoadF32x4(addr x[xBase + c], x0, x1, x2, x3)
+    else:
+      x0 = x[xBase + c]; x1 = x[xBase + c + 1'i32]
+      x2 = x[xBase + c + 2'i32]; x3 = x[xBase + c + 3'i32]
+    bAcc = hippoFmaf(cast[cfloat](ub0 shl 16'u32), x0, bAcc)
+    bAcc = hippoFmaf(cast[cfloat](ub0 and 0xFFFF0000'u32), x1, bAcc)
+    bAcc = hippoFmaf(cast[cfloat](ub1 shl 16'u32), x2, bAcc)
+    bAcc = hippoFmaf(cast[cfloat](ub1 and 0xFFFF0000'u32), x3, bAcc)
+    aAcc = hippoFmaf(cast[cfloat](ua0 shl 16'u32), x0, aAcc)
+    aAcc = hippoFmaf(cast[cfloat](ua0 and 0xFFFF0000'u32), x1, aAcc)
+    aAcc = hippoFmaf(cast[cfloat](ua1 shl 16'u32), x2, aAcc)
+    aAcc = hippoFmaf(cast[cfloat](ua1 and 0xFFFF0000'u32), x3, aAcc)
+    c = c + GpuBlockSize.cint * 4'i32
+  var rem = nVec + cint(tid)
+  while rem < nCols:
+    let bo = int64(rem) * 2'i64
+    let xv = x[xBase + rem]
+    let bb = uint16(w[wBaseBeta + bo]) or (uint16(w[wBaseBeta + bo + 1'i64]) shl 8)
+    let ba = uint16(w[wBaseAlpha + bo]) or (uint16(w[wBaseAlpha + bo + 1'i64]) shl 8)
+    bAcc = hippoFmaf(bf16BitsToFloat(bb), xv, bAcc)
+    aAcc = hippoFmaf(bf16BitsToFloat(ba), xv, aAcc)
+    rem = rem + GpuBlockSize.cint
+  sBeta[tid] = bAcc
+  sAlpha[tid] = aAcc
+  hippoSyncthreads()
+  var stride = GpuBlockSize shr 1
+  while stride > 0:
+    if tid < stride:
+      sBeta[tid] = sBeta[tid] + sBeta[tid + stride]
+      sAlpha[tid] = sAlpha[tid] + sAlpha[tid + stride]
+    hippoSyncthreads()
+    stride = stride shr 1
+  if tid == 0:
+    let outIdx = tok * nVHeads + h
+    let xGate = sAlpha[0] + cast[ptr UncheckedArray[cfloat]](dtBias)[h]
+    let sp = if xGate > 20.0'f32: xGate else: hippoLog(1.0'f32 + hippoExpf(xGate))
+    cast[ptr UncheckedArray[cfloat]](gateOut)[outIdx] = cast[ptr UncheckedArray[cfloat]](aData)[h] * sp
+    cast[ptr UncheckedArray[cfloat]](betaOut)[outIdx] = 1.0'f32 / (1.0'f32 + hippoExpf(-sBeta[0]))
+
+proc gpuDeltaNetBetaAlphaGateBf16*(gateOut, betaOut, xNorm, wBetaAlpha, dtBias, aData: pointer,
+                                   nCols, nVHeads, seqLen: int, stream: HippoStream) =
+  ## Fused BF16 ssm_beta_alpha projection and DeltaNet gate/beta activation (1 block per V head).
+  let grid = newDim3(nVHeads.uint32, seqLen.uint32)
+  let blk = newDim3(GpuBlockSize.uint32)
+  var go = gateOut; var bo = betaOut; var xp = xNorm; var wp = wBetaAlpha
+  var dt = dtBias; var ad = aData; var nc = nCols.cint; var nv = nVHeads.cint
+  hippoLaunchKernel(deltaNetBetaAlphaGateBf16Kernel, gridDim = grid, blockDim = blk,
+                    stream = stream, args = hippoArgs(go, bo, xp, wp, dt, ad, nc, nv))
+
 # ---------------------------------------------------------------------------
 # Fused BF16 Hyper-Connections kernels (full CU occupancy + zero gate buffer)
 # ---------------------------------------------------------------------------
@@ -187,14 +309,23 @@ proc hcDownInjectSiluBf16Kernel(loOut, injectOut, xn: ptr cfloat, wData: ptr uin
   var acc = 0.0'f32
   let nVec = hcDim and (not 3'i32)
   var c = cint(tid) * 4'i32
+  when declared(hippoLoadF32x4):
+    var x0, x1, x2, x3: cfloat
   while c < nVec:
     let bo = wBase + int64(c) * 2'i64
     let u0 = hippoLoadU32(addr w[bo])
     let u1 = hippoLoadU32(addr w[bo + 4'i64])
-    acc = hippoFmaf(cast[cfloat](u0 shl 16'u32), x[xBase + c], acc)
-    acc = hippoFmaf(cast[cfloat](u0 and 0xFFFF0000'u32), x[xBase + c + 1'i32], acc)
-    acc = hippoFmaf(cast[cfloat](u1 shl 16'u32), x[xBase + c + 2'i32], acc)
-    acc = hippoFmaf(cast[cfloat](u1 and 0xFFFF0000'u32), x[xBase + c + 3'i32], acc)
+    when declared(hippoLoadF32x4):
+      hippoLoadF32x4(addr x[xBase + c], x0, x1, x2, x3)
+      acc = hippoFmaf(cast[cfloat](u0 shl 16'u32), x0, acc)
+      acc = hippoFmaf(cast[cfloat](u0 and 0xFFFF0000'u32), x1, acc)
+      acc = hippoFmaf(cast[cfloat](u1 shl 16'u32), x2, acc)
+      acc = hippoFmaf(cast[cfloat](u1 and 0xFFFF0000'u32), x3, acc)
+    else:
+      acc = hippoFmaf(cast[cfloat](u0 shl 16'u32), x[xBase + c], acc)
+      acc = hippoFmaf(cast[cfloat](u0 and 0xFFFF0000'u32), x[xBase + c + 1'i32], acc)
+      acc = hippoFmaf(cast[cfloat](u1 shl 16'u32), x[xBase + c + 2'i32], acc)
+      acc = hippoFmaf(cast[cfloat](u1 and 0xFFFF0000'u32), x[xBase + c + 3'i32], acc)
     c = c + GpuBlockSize.cint * 4'i32
   var rem = nVec + cint(tid)
   while rem < hcDim:
