@@ -246,6 +246,9 @@ proc initWorkspace(ws: var GpuWorkspace, hp: HParams, maxSeqLen, maxContextLen: 
     ensureGpuBuf(ws.moeWeights, maxSeqLen * moeSlots * sizeof(float32))
     ensureGpuBuf(ws.moeInter, maxSeqLen * moeSlots * hp.expertFfnDim * sizeof(float32))
     ensureGpuBuf(ws.moeDownBuf, maxSeqLen * hp.nEmb * sizeof(float32))
+    ensureGpuBuf(ws.moeExpertCounts, hp.nExperts * sizeof(int32))
+    ensureGpuBuf(ws.moeExpertOffsets, hp.nExperts * sizeof(int32))
+    ensureGpuBuf(ws.moeSortedPairs, maxSeqLen * hp.nExpertsUsed * sizeof(int32))
 
   if hp.hcMult > 0:
     ensureGpuBuf(ws.hcState, maxSeqLen * hcDim * sizeof(float32))
@@ -853,6 +856,26 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, hp: HParams, seqLen: int) 
   let xNorm = engine.ws.act1.devPtr
 
   gpuLinear(engine.ws.scratch1.devPtr, xNorm, lw.moeRouterW, seqLen, stream)
+
+  # During multi-token prefill, group tokens by expert so each active expert's weights load once.
+  if seqLen >= 8:
+    gpuMoeTopK(engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
+               engine.ws.scratch1.devPtr, hp.nExperts, hp.nExpertsUsed, seqLen, stream)
+    if gpuMoePrefillGrouped(engine.ws.scratch0.devPtr, engine.ws.moeInter.devPtr, xNorm,
+                            engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
+                            engine.ws.moeExpertCounts.devPtr, engine.ws.moeExpertOffsets.devPtr,
+                            engine.ws.moeSortedPairs.devPtr,
+                            lw.moeGateExps, lw.moeUpExps, lw.moeDownExps,
+                            hp.nExperts, hp.nExpertsUsed, seqLen, stream):
+      if lw.moeShUp.buf.devPtr != nil:
+        gpuLinear(engine.ws.scratch1.devPtr, xNorm, lw.moeShGate, seqLen, stream)
+        gpuLinear(engine.ws.scratch2.devPtr, xNorm, lw.moeShUp, seqLen, stream)
+        gpuSiluMul(engine.ws.scratch1.devPtr, engine.ws.scratch1.devPtr,
+                   engine.ws.scratch2.devPtr, lw.moeShGate.nRows * seqLen, stream)
+        gpuLinear(engine.ws.moeDownBuf.devPtr, engine.ws.scratch1.devPtr, lw.moeShDown, seqLen, stream)
+        gpuSharedExpertGateAdd(engine.ws.scratch0.devPtr, engine.ws.moeDownBuf.devPtr,
+                               xNorm, lw.moeShGateScalar.devPtr, hp.nEmb, seqLen, stream)
+      return
 
   let canFuseShared = lw.moeShUp.buf.devPtr != nil and
     lw.moeShGate.nRows == lw.moeGateExps.nRows and

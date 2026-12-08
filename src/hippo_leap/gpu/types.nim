@@ -156,6 +156,9 @@ type
     moeWeights*: GpuBuf
     moeInter*: GpuBuf
     moeDownBuf*: GpuBuf
+    moeExpertCounts*: GpuBuf
+    moeExpertOffsets*: GpuBuf
+    moeSortedPairs*: GpuBuf
     attnScores*: GpuBuf
     tokenIdBuf*: GpuBuf
     posBuf*: GpuBuf
