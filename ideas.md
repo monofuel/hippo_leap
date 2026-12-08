@@ -6,17 +6,16 @@ verdicts below. Failed experiments remain here as negative evidence.
 
 ## Candidate queue
 
-1. **Vectorized GEMV (`BF16` + `Q4_K` + `Q6_K`) & 2-row/warp ILP:**
-   - Profile Qwen4-35B-A3B per-op decode time on Azem (`gfx1151`).
-   - Hyper-Connections `BF16` GEMVs are ~0.68 GB/tok (~25% of total Qwen4 bandwidth) and currently use scalar 16-bit loads (`1 uint16/lane`). Vectorize to 4x BF16 (`2x uint32`) with multi-row-per-warp `x` reuse.
-   - Factor `d1/m1` and `dScale` out of `q4kRowDot`/`q6kRowDot` inner loops and process 2 rows/warp in `linearQ4K`, `linearQ6K`, and fused MoE kernels to double memory-level parallelism and cut `output.weight` (417 MB `Q6_K`) latency.
-2. **HIP Graph capture for Qwen4 decode (dogfooding `hippo`):**
-   - Replace `startPos: cint` kernel arg with a 4-byte device `posBuf` updated via `hippoMemcpyAsync`, then capture the 40-layer Qwen4 decode step via `hippoStreamBeginCapture` / `hippoGraphLaunch` to eliminate ~550 launches/token overhead on Azem.
-3. **Zero-copy host-mapped weights on Azem (`../hippo` branch):**
-   - Add `hippoHostRegister` / `hippoHostUnregister` (and `hippoLoadU64`) on a `../hippo` feature branch so Azem's unified 128 GB LPDDR5X maps GGUF weights directly (1x RAM instead of 2x RAM, instant load). Ask Monofuel before merging/pushing to `hippo` `master`.
-4. **Batched prefill & split-GGUF / fine-tune validation:**
-   - Validate split-GGUF `Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` and `monofuel/racha-qwen4-35b-a3b-v9` once export finishes.
-   - Add tiled multi-token GEMM / RDNA3.5 WMMA prefill (`hippoWmmaF32_16x16x16_f16`) to close the gap to `llama.cpp` `pp128 = 727 tok/s` on Azem.
+1. **RDNA3.5 WMMA (`hippoWmmaF32_16x16x16_f16`) tiled GEMM + Chunked WY DeltaNet prefill:**
+   - Current Qwen4-35B-A3B `pp128` on Azem is `198.9 tok/s` (`502.0 tok/s` on 7900 XTX) vs `llama.cpp` `727.26 tok/s`.
+   - Dequantize weight tiles to FP16 in LDS and run RDNA3/3.5 matrix cores via `hippoWmmaF32_16x16x16_f16` for `seqLen >= 16` dense + grouped-MoE prefill.
+   - Replace sequential `t = 0 ..< seqLen` state RMW in `deltaNetRecurrentGatedKernel` with chunked WY-representation prefill (cuts 30-layer DeltaNet `pp128` state traffic from 23 GB to ~2 GB).
+2. **`hippoSdot4` (`Q8_1` activation quantization + `v_dot4_i32_i8`) optional fast path:**
+   - Test int8 dot-product accumulation on `Q4_K` / `Q6_K` GEMVs to measure if VALU reduction pushes Qwen4 decode past 50+ tok/s on Azem while tracking numerical parity vs FP32 dequant.
+3. **HC BF16 & Q6_K final squeeze:**
+   - Profile remaining `HC (81x) = 6.12 ms` on Azem (`Q4_K_M` BF16) and vectorize odd-`nBlocks` (`nBlocks = 1`) `q6kRowDot` for `Q6_K` HC up-projections in `racha-qwen4-35b-a3b-v9-Q6_K.gguf`.
+4. **Upstream `../hippo` `feat/hippo-leap-qwen4` branch (pending Monofuel permission):**
+   - Merge `hippoHostRegister` / `hippoHostUnregister`, `hippoLoadU64`, and `hippoLoadF32x4` (`077a70f`) into `hippo` `master` and bump `nimby.lock` once approved so zero-copy unified-memory loading works out of the box on Azem without `--path`.
 
 ## Experiment log
 
@@ -37,14 +36,54 @@ For each completed experiment record:
   - `Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf` (33.52 GiB, `fa=1`, `-ot per_layer_token_embd=CPU`): `pp128 = 727.26 ± 52.80 tok/s`, `tg64 = 44.08 ± 0.13 tok/s`
 - **Verdict:** `promote` (anchor targets recorded).
 
-### 2026-12-08 — Phase 2 & 3: Pure-Hippo `HippoEngine` (Qwen3.5, Qwen3.6 MoE, Qwen4 `qwen4exp`)
+### 2026-12-08 — Phase 2 & 3 (`503ebda`): Pure-Hippo `HippoEngine` (Qwen3.5, Qwen3.6 MoE, Qwen4 `qwen4exp`)
 - **Hypothesis:** Replacing the broken/OOM legacy backends with a modular 100% pure-Hippo engine (`src/hippo_leap/gpu/*`) featuring quantized GPU embeddings, fused 3-launch GPU MoE (zero host syncs), Hyper-Connections, host-mmap'd `per_layer_token_embd` (saves 14.1 GB VRAM), and QSA sparse attention will run the entire ladder including Qwen4-35B-A3B with exact parity.
-- **Baseline / Machine:** `high-steel` (RX 7900 XTX `gfx1100`, 24 GB VRAM, ROCm 7.2.3); stock `hippo 0.17.0` (`689b623`).
+- **Baseline / Machine:** `high-steel` (RX 7900 XTX `gfx1100`, 24 GB VRAM, ROCm 7.2.3) + `azem` (Strix Halo `gfx1151`, 128 GB); stock `hippo 0.17.0` (`689b623`).
 - **Measured evidence:**
   - `make test` + `make test-kernels` (`HippoRuntime:SIMPLE` CPU) + GPU kernel tests (`HippoRuntime:HIP`): PASS.
-  - `Qwen3.5-4B-Q4_K_M.gguf`: 24/24 bit-exact greedy parity vs `llama.cpp`; 52.30 tok/s GPU.
+  - `Qwen3.5-4B-Q4_K_M.gguf`: 24/24 bit-exact greedy parity vs `llama.cpp`; `52.30 tok/s` GPU (high-steel), `15.78 ± 3.29 tok/s` GPU (Azem).
   - `Qwen3.6-27B-Q4_K_M.gguf`: 24/24 bit-exact greedy parity vs `llama.cpp`.
-  - `Qwen3.6-35B-A3B-Q4_K_M.gguf`: fits in 24 GB VRAM (legacy `naive.nim` OOM'd); 52.39 tok/s GPU; layer-0 FP32 matmul verified exact to 5 decimals against FP64 CPU reference (diff vs `llama.cpp` is `llama.cpp`'s 8-bit `Q8_K`/`Q8_1` activation quantization); fixed shared-memory barrier bug in `moeTopKKernel`.
-  - `Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf`: fits in 21.5 GB VRAM on 7900 XTX (14.1 GB `per_layer_token_embd` kept host-mmap'd, 8 KB/tok uploaded); **24/24 bit-exact greedy parity vs `llama.cpp`**; `39.94 ± 0.14 tok/s` GPU (`39.07 ± 0.14 tok/s` wall) unoptimized.
-- **Verdict:** `promote` (Phase 2 & 3 complete; moving to Azem baselines & Phase 4 optimization).
-- **Next candidate:** Azem baseline measurement + per-op Qwen4 profiling + vectorized `BF16`/`Q4_K`/`Q6_K` GEMV kernels.
+  - `Qwen3.6-35B-A3B-Q4_K_M.gguf`: fits in 24 GB VRAM (legacy `naive.nim` OOM'd); `52.39 tok/s` GPU; layer-0 FP32 matmul verified exact to 5 decimals against FP64 CPU reference (diff vs `llama.cpp` traced to `llama.cpp`'s 8-bit `Q8_K`/`Q8_1` activation quantization); fixed shared-memory barrier bug in `moeTopKKernel`.
+  - `Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf`: fits in 21.5 GB VRAM on 7900 XTX (14.1 GB `per_layer_token_embd` kept host-mmap'd, 8 KB/tok uploaded); **24/24 bit-exact greedy parity vs `llama.cpp`**; `39.94 ± 0.14 tok/s` GPU (`39.07 tok/s` wall) unoptimized on high-steel.
+- **Verdict:** `promote` (Phase 2 & 3 complete).
+
+### 2026-12-08 — Phase 4 Opt #1–#3 (`fe7ee24`): Vectorized Q4_K/Q6_K/BF16 GEMV, fused HC/MoE, HIP Graph decode
+- **Hypothesis:** Vectorizing `q4kRowDot`/`q6kRowDot`/`linearBf16Kernel` to 32-bit coalesced loads with 2-row/warp `x` reuse, fusing BF16 Hyper-Connections (`gpuHcDownInjectSiluBf16`, `gpuHcUpGatedMeanBf16`), and capturing Qwen4 decode into a HIP Graph via device-side `posBuf` will dramatically improve decode throughput.
+- **Measured evidence:**
+  - `high-steel` `Qwen4-35B-A3B-Q4_K_M`: `39.94 -> 68.94 tok/s` GPU (peak `71.4 tok/s`, **+73%**, 64/64 exact parity); LM head `output.weight` (417 MB `Q6_K`) hit `0.48 ms = 868 GB/s` (89% of 7900 XTX peak).
+  - `azem` `Qwen3.5-4B-Q4_K_M`: `15.78 -> 28.61 ± 0.30 tok/s` GPU (**+81%**, 64/64 exact parity).
+- **Verdict:** `promote`.
+
+### 2026-12-08 — Phase 4 Opt #4–#5 (`b08c174`): Coalesced DeltaNet state + 290-barrier kernel fusion
+- **Hypothesis:** Transposing DeltaNet state to `[nVHeads, headKDim, headVDim]` for 100% coalesced unit-stride reads/writes, fusing `hcCombine + hcGroupedRmsNorm` (-80 barriers), fusing `ssmBetaAlpha + gate/beta` (-30), combining single-token `Q+K L2Norm` (-30), fusing `DeltaNet + GatedRMSNorm` (-30), and fusing the shared expert as slot `topK` across MoE TopK/GateUp/Down (-120 barriers) will remove 290 serial GPU barriers/token.
+- **Measured evidence:**
+  - `high-steel` `Qwen4-35B-A3B-Q4_K_M`: `68.94 -> 90.83 ± 0.01 tok/s` GPU (`88.78 tok/s` wall, **+32%**, 64/64 exact parity).
+  - `high-steel` `Qwen3.5-4B-Q4_K_M`: `88.10 ± 0.05 tok/s` GPU (32/32 exact parity).
+  - `make test` + `make test-kernels` (`SIMPLE`) + HIP GPU kernel tests: PASS.
+- **Verdict:** `promote`.
+
+### 2026-12-08 — Phase 4 Opt #6 (`5b08762` + `../hippo` `feat/hippo-leap-qwen4` `077a70f`): Zero-copy unified-memory weights + vectorized Q5_K/Q8_0 + `hippoLoadF32x4`
+- **Hypothesis:** On Azem's 128 GB unified LPDDR5X APU (`integrated=1, canMapHostMemory=1`), registering GPU-used GGUF mmap ranges via `hippoHostRegister(Mapped | ReadOnly)` (skipping the 14.1 GB host-only PLE table) eliminates the 20–30 GB copy, halves RAM usage, and cuts load time from 11+ min to ~2s warm; vectorizing `Q5_K`/`Q8_0` and using 128-bit `hippoLoadF32x4` improves bandwidth across Qwen3.5 and Qwen4 variants.
+- **Hippo branch dependency:** `../hippo` local branch `feat/hippo-leap-qwen4` (`077a70f`, not merged/pushed to `master`); all uses in `hippo_leap` guarded by `when declared(...)`.
+- **Measured evidence:**
+  - `high-steel` `Qwen3.5-4B-Q4_K_M`: `88.10 -> 100.40 ± 0.08 tok/s` GPU (**+14%**, 64/64 exact parity).
+  - `high-steel` `Qwen4-35B-A3B-Q4_K_M`: `90.83 -> 91.59 ± 0.02 tok/s` GPU (64/64 exact parity).
+  - `azem` `Qwen4-35B-A3B-Q4_K_M`: warm load **`2.1s`** (down from 11+ min unpinned `hipMemcpy`), zero extra weight RAM duplication; `36.8 tok/s` peak GPU (`40.4 tok/s` pure kernel sum in `-d:profileHippo`, `LM Head = 1.78 ms = 234 GB/s` = 91% of LPDDR5X peak).
+- **Verdict:** `promote`.
+
+### 2026-12-08 — Phase 4 Opt #7 (`c24712f`): Warp-shuffle-first reductions, parallel MoE top-K, SGPR Q4_K scales, 2-row Q6_K MoE down
+- **Hypothesis:** Replacing 8-step LDS block reductions with warp-shuffle-first reductions, parallelizing the 2048-iter serial thread-0 MoE top-K scan across 256 threads, unpacking Q4_K scales from 3 uniform SGPR `uint32` loads, vectorizing F32 router / HC combine with `hippoLoadF32x4` / `hippoLoadU64`, and computing 2 rows/warp in `moeDownSumWithShQ6K` will push Azem decode past `llama.cpp`.
+- **Measured evidence:**
+  - **`azem` `Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf`**: **`46.46 ± 0.23 tok/s` wall / `47.34 ± 0.24 tok/s` GPU** (peak `47.7 tok/s`, **+7.4% faster than `llama.cpp`'s `44.08 tok/s`**), 64/64 bit-exact greedy parity. Pure kernel sum `20.11 ms/tok` (`HC 6.12 ms`, `MoE+Sh 5.18 ms`, `DeltaNet 5.14 ms`, `LM Head 1.78 ms`, `FullAttn 1.71 ms`, `PLE 0.19 ms`).
+  - **`azem` `Qwen3.5-4B-Q4_K_M.gguf`**: **`52.05 ± 0.25 tok/s` GPU** (`50.75 tok/s` wall, 3.3× over initial `15.78 tok/s`, 64/64 exact parity).
+  - **`high-steel` `Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf`**: **`122.54 ± 0.16 tok/s` GPU** (`119.45 tok/s` wall, **+34%**, **3.07×** over Phase 3 `39.94 tok/s`, 64/64 exact parity).
+  - **`high-steel` `Qwen3.5-4B-Q4_K_M.gguf`**: **`131.10 ± 0.25 tok/s` GPU** (64/64 exact parity).
+- **Verdict:** `promote` (beats `llama.cpp` on primary Azem Qwen4 decode target!).
+
+### 2026-12-08 — Phase 4 Opt #8 (`ee7bf40`, `0192308`, `d956dca`, `a5c6922`): Tiled prefill, Q6_K fine-tune kernels, GPU grouped MoE prefill, split-GGUF `IQ4_NL`
+- **Hypothesis:** Reusing loaded weight blocks across 8 tokens during prefill (`Q4_K`/`Q6_K`/`Q8_0`/`F32`/HC-`BF16`), grouping MoE prefill tokens by expert ID on GPU, adding small-row/dual-row `Q6_K` kernels for `Q6_K`-quantized HC/SSM/MoE fine-tunes (`racha-qwen4-35b-a3b-v9-Q6_K.gguf`), and supporting `IQ4_NL` `token_embd.weight` will accelerate prefill and cover every Qwen4 variant including split-GGUF and fine-tunes.
+- **Measured evidence:**
+  - `azem` `Qwen4-35B-A3B-Q4_K_M` `pp128`: `163.1 -> 198.9 tok/s` (+22%; `502.0 tok/s` on `high-steel` 7900 XTX; 32/32 bit-exact parity on 25-token prompt). Remaining gap to `llama.cpp` `pp128 = 727 tok/s` traced to FP32 VALU GEMM vs RDNA3.5 WMMA matrix cores + sequential DeltaNet prefill.
+  - `azem` `monofuel/racha-qwen4-35b-a3b-v9-Q6_K.gguf` (39 GB total, 29.5 GB GPU zero-copy): jumped from `11.96 tok/s` -> **`53.18 ± 0.36 tok/s` GPU (`51.15 ± 0.40 tok/s` wall, 4.45× speedup!)** with small-row `Q6_K` GEMV + dual-row `Q6_K` MoE gate+up — even faster than `Q4_K_M` (`47.34 tok/s`) because `Q6_K` HC weights shrink HC bandwidth from 684 MB/tok (BF16) to ~280 MB/tok.
+  - `azem` 2-shard split-GGUF `unsloth/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` (36 GB total, 24.7 GB GPU zero-copy across both shards, mixed `Q4_K`/`Q5_K`/`Q8_0`/`IQ4_NL`): **`39.48 ± 0.06 tok/s` GPU (`37.81 ± 0.07 tok/s` wall)** after adding `embeddingIQ4NLKernel` (`a5c6922`).
+- **Verdict:** `promote` (all three Qwen4 variants validated on Azem; next prefill leap requires WMMA + chunked WY DeltaNet).
