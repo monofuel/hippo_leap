@@ -7,7 +7,7 @@ when not defined(cpp):
   {.error: "gpu/engine requires Nim's C++ backend. Build with `nim cpp`.".}
 
 import
-  std/tables,
+  std/[algorithm, tables],
   hippo,
   ../[gguf_loader, model, quant, tensor],
   ./[types, kernels_norm, kernels_quant, kernels_attn, kernels_deltanet, kernels_moe, kernels_qwen4]
@@ -46,7 +46,18 @@ else:
   template timeOp(field: untyped, streamExpr: HippoStream, body: untyped) =
     body
 
+const
+  ZeroCopyPageBytes = 4096
+  ZeroCopyMergeGapBytes = 262144
+
 type
+  ZeroCopyRegion* = object
+    shardIdx*: int
+    regStart*: int
+    regEnd*: int
+    hostPtr*: pointer
+    devBase*: pointer
+
   HippoEngine* = object
     weights*: GpuModelWeights
     ws*: GpuWorkspace
@@ -55,9 +66,66 @@ type
     prevTokens*: seq[int32]
     hostPleBuf*: seq[float32]
     maxContextLen*: int
+    zeroCopyRegions*: seq[ZeroCopyRegion]
     when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
       decodeGraphExec*: hipGraphExec_t
       decodeGraphReady*: bool
+
+proc initZeroCopyRegions(engine: var HippoEngine, m: Model) =
+  ## Register GPU-used GGUF mmap ranges on unified-memory APUs for zero-copy weight access.
+  when HippoRuntime == "HIP" and declared(hippoHostRegister) and not defined(noZeroCopyWeights):
+    var prop: HippoDeviceProp
+    let dev = hippoGetDevice()
+    hippoGetDeviceProperties(prop, dev)
+    if (prop.integrated == 0 or prop.canMapHostMemory == 0) and not defined(forceZeroCopyWeights):
+      return
+    for s in 0 ..< m.gguf.shards.len:
+      let shard = m.gguf.shards[s]
+      var spans: seq[(int, int)]
+      for info in m.gguf.tensors:
+        if info.shardIdx != s or info.nDims < 2'u32 or info.name == "per_layer_token_embd.weight":
+          continue
+        let nCols = int(info.ne[0])
+        let nRows = int(info.ne[1])
+        let nSlices = if info.nDims >= 3'u32: int(info.ne[2]) else: 1
+        let byteLen = nSlices * nRows * rowSizeForType(info.elemType, nCols)
+        let fileOff = int(shard.dataOffset + info.offset)
+        let pStart = (fileOff div ZeroCopyPageBytes) * ZeroCopyPageBytes
+        let pEnd = min(shard.size, ((fileOff + byteLen + ZeroCopyPageBytes - 1) div ZeroCopyPageBytes) * ZeroCopyPageBytes)
+        if pEnd > pStart:
+          spans.add((pStart, pEnd))
+      if spans.len == 0:
+        continue
+      spans.sort(proc (a, b: (int, int)): int = cmp(a[0], b[0]))
+      var merged: seq[(int, int)]
+      merged.add(spans[0])
+      for i in 1 ..< spans.len:
+        let (ns, ne) = spans[i]
+        if ns <= merged[^1][1] + ZeroCopyMergeGapBytes:
+          if ne > merged[^1][1]:
+            merged[^1][1] = ne
+        else:
+          merged.add((ns, ne))
+      for (rs, re) in merged:
+        let hostPtr = cast[pointer](addr shard.data[rs])
+        hippoHostRegister(hostPtr, re - rs, HippoHostRegisterMapped or HippoHostRegisterReadOnly)
+        let devBase = hippoHostGetDevicePointer(hostPtr)
+        engine.zeroCopyRegions.add(ZeroCopyRegion(
+          shardIdx: s, regStart: rs, regEnd: re, hostPtr: hostPtr, devBase: devBase))
+  else:
+    discard engine
+    discard m
+
+proc lookupZeroCopyPtr(engine: HippoEngine, m: Model, info: GgufTensorInfo, totalBytes: int): pointer =
+  ## Return mapped GPU device pointer if tensor falls inside a registered zero-copy region.
+  if engine.zeroCopyRegions.len == 0:
+    return nil
+  let shard = m.gguf.shards[info.shardIdx]
+  let fileOff = int(shard.dataOffset + info.offset)
+  for reg in engine.zeroCopyRegions:
+    if reg.shardIdx == info.shardIdx and fileOff >= reg.regStart and fileOff + totalBytes <= reg.regEnd:
+      return cast[pointer](cast[uint](reg.devBase) + uint(fileOff - reg.regStart))
+  nil
 
 proc uploadF32Tensor(m: var Model, name: string, stream: HippoStream): GpuBuf =
   ## Upload a small 1D/2D parameter tensor (norms, biases, conv weights) as F32.
@@ -69,8 +137,9 @@ proc uploadOptionalF32(m: var Model, name: string, stream: HippoStream): GpuBuf 
   if m.infos.hasKey(name):
     result = uploadF32Tensor(m, name, stream)
 
-proc uploadQuantMatrix(m: var Model, name: string, stream: HippoStream): GpuQuantMatrix =
-  ## Upload raw quantized (or F16/BF16/F32) 2D or 3D weight bytes directly to GPU.
+proc uploadQuantMatrix(engine: HippoEngine, m: var Model, name: string,
+                       stream: HippoStream): GpuQuantMatrix =
+  ## Map (on unified-memory APUs) or upload raw quantized 2D/3D weight bytes for GPU kernels.
   if not m.infos.hasKey(name):
     raise newException(KeyError, "missing weight tensor: " & name)
   let info = m.infos[name]
@@ -80,9 +149,13 @@ proc uploadQuantMatrix(m: var Model, name: string, stream: HippoStream): GpuQuan
   let rowBytes = rowSizeForType(info.elemType, nCols)
   let sliceBytes = nRows * rowBytes
   let totalBytes = sliceBytes * nSlices
-  let srcPtr = tensorDataPtr(m.gguf, info)
+  let mappedPtr = lookupZeroCopyPtr(engine, m, info, totalBytes)
+  let buf = if mappedPtr != nil:
+    GpuBuf(devPtr: mappedPtr, sizeBytes: totalBytes)
+  else:
+    uploadGpuBuf(tensorDataPtr(m.gguf, info), totalBytes, stream)
   result = GpuQuantMatrix(
-    buf: uploadGpuBuf(srcPtr, totalBytes, stream),
+    buf: buf,
     nCols: nCols,
     nRows: nRows,
     qType: info.elemType,
@@ -247,19 +320,22 @@ proc resetCaches*(engine: var HippoEngine) =
     zeroGpuBuf(engine.ssm.pleConvState[i], engine.ws.stream)
 
 proc initEngine*(m: var Model, maxContextLen: int): HippoEngine =
-  ## Upload all model weights (quantized) and initialize workspace and caches.
+  ## Map (on unified-memory APUs) or upload model weights and initialize workspace and caches.
   let hp = m.hparams
   if hp.arch notin ["", "llama", "qwen3", "qwen35", "qwen35moe", "qwen4exp"]:
     raise newException(ValueError, "unsupported architecture in HippoEngine: " & hp.arch)
 
   initWorkspace(result.ws, hp, maxSeqLen = 64, maxContextLen = maxContextLen)
+  initZeroCopyRegions(result, m)
   let stream = result.ws.stream
+  template upMat(name: string): GpuQuantMatrix =
+    uploadQuantMatrix(result, m, name, stream)
 
-  result.weights.tokEmb = uploadQuantMatrix(m, "token_embd.weight", stream)
+  result.weights.tokEmb = upMat("token_embd.weight")
   if hp.arch == "qwen4exp":
     result.weights.outputHcNorm = uploadF32Tensor(m, "output_hc_norm.weight", stream)
-    result.weights.outputHcDown = uploadQuantMatrix(m, "output_hc_down.weight", stream)
-    result.weights.outputHcUp = uploadQuantMatrix(m, "output_hc_up.weight", stream)
+    result.weights.outputHcDown = upMat("output_hc_down.weight")
+    result.weights.outputHcUp = upMat("output_hc_up.weight")
     if m.infos.hasKey("per_layer_token_embd.weight"):
       let pleInfo = m.infos["per_layer_token_embd.weight"]
       result.weights.hasPleTable = true
@@ -276,7 +352,7 @@ proc initEngine*(m: var Model, maxContextLen: int): HippoEngine =
     result.weights.outputNorm = uploadF32Tensor(m, "output_norm.weight", stream)
 
   if m.infos.hasKey("output.weight"):
-    result.weights.outputWeight = uploadQuantMatrix(m, "output.weight", stream)
+    result.weights.outputWeight = upMat("output.weight")
     result.weights.tiedOutput = false
   else:
     result.weights.outputWeight = result.weights.tokEmb
@@ -289,25 +365,25 @@ proc initEngine*(m: var Model, maxContextLen: int): HippoEngine =
 
     if hp.arch == "qwen4exp":
       lw.hcAttnNorm = uploadF32Tensor(m, p & "hc_attn_norm.weight", stream)
-      lw.hcAttnUp = uploadQuantMatrix(m, p & "hc_attn_up.weight", stream)
+      lw.hcAttnUp = upMat(p & "hc_attn_up.weight")
       if m.infos.hasKey(p & "hc_attn_down_inject.weight"):
-        lw.hcAttnDownInject = uploadQuantMatrix(m, p & "hc_attn_down_inject.weight", stream)
+        lw.hcAttnDownInject = upMat(p & "hc_attn_down_inject.weight")
       else:
-        lw.hcAttnDown = uploadQuantMatrix(m, p & "hc_attn_down.weight", stream)
-        lw.hcAttnInject = uploadQuantMatrix(m, p & "hc_attn_inject.weight", stream)
+        lw.hcAttnDown = upMat(p & "hc_attn_down.weight")
+        lw.hcAttnInject = upMat(p & "hc_attn_inject.weight")
 
       lw.hcFfnNorm = uploadF32Tensor(m, p & "hc_ffn_norm.weight", stream)
-      lw.hcFfnUp = uploadQuantMatrix(m, p & "hc_ffn_up.weight", stream)
+      lw.hcFfnUp = upMat(p & "hc_ffn_up.weight")
       if m.infos.hasKey(p & "hc_ffn_down_inject.weight"):
-        lw.hcFfnDownInject = uploadQuantMatrix(m, p & "hc_ffn_down_inject.weight", stream)
+        lw.hcFfnDownInject = upMat(p & "hc_ffn_down_inject.weight")
       else:
-        lw.hcFfnDown = uploadQuantMatrix(m, p & "hc_ffn_down.weight", stream)
-        lw.hcFfnInject = uploadQuantMatrix(m, p & "hc_ffn_inject.weight", stream)
+        lw.hcFfnDown = upMat(p & "hc_ffn_down.weight")
+        lw.hcFfnInject = upMat(p & "hc_ffn_inject.weight")
 
       if isPleLayer(hp, l):
         lw.hasPle = true
-        lw.pleKey = uploadQuantMatrix(m, p & "ple_key.weight", stream)
-        lw.pleValue = uploadQuantMatrix(m, p & "ple_value.weight", stream)
+        lw.pleKey = upMat(p & "ple_key.weight")
+        lw.pleValue = upMat(p & "ple_value.weight")
         lw.pleNormKey = uploadF32Tensor(m, p & "ple_norm_key.weight", stream)
         lw.pleNormQuery = uploadF32Tensor(m, p & "ple_norm_query.weight", stream)
         lw.pleNormConv = uploadF32Tensor(m, p & "ple_norm_conv.weight", stream)
@@ -316,117 +392,117 @@ proc initEngine*(m: var Model, maxContextLen: int): HippoEngine =
       if isRecurrentLayer(hp, l):
         lw.kind = alkQwen4Ssm
         if m.infos.hasKey(p & "attn_qkv_gate.weight"):
-          lw.wqkvGate = uploadQuantMatrix(m, p & "attn_qkv_gate.weight", stream)
+          lw.wqkvGate = upMat(p & "attn_qkv_gate.weight")
         else:
-          lw.wqkv = uploadQuantMatrix(m, p & "attn_qkv.weight", stream)
-          lw.ssmGate = uploadQuantMatrix(m, p & "attn_gate.weight", stream)
+          lw.wqkv = upMat(p & "attn_qkv.weight")
+          lw.ssmGate = upMat(p & "attn_gate.weight")
         if m.infos.hasKey(p & "ssm_beta_alpha.weight"):
-          lw.ssmBetaAlpha = uploadQuantMatrix(m, p & "ssm_beta_alpha.weight", stream)
+          lw.ssmBetaAlpha = upMat(p & "ssm_beta_alpha.weight")
         else:
-          lw.ssmAlpha = uploadQuantMatrix(m, p & "ssm_alpha.weight", stream)
-          lw.ssmBeta = uploadQuantMatrix(m, p & "ssm_beta.weight", stream)
+          lw.ssmAlpha = upMat(p & "ssm_alpha.weight")
+          lw.ssmBeta = upMat(p & "ssm_beta.weight")
         lw.ssmConv1dW = uploadF32Tensor(m, p & "ssm_conv1d.weight", stream)
         lw.ssmDtBias = uploadF32Tensor(m, p & "ssm_dt.bias", stream)
         lw.ssmA = uploadF32Tensor(m, p & "ssm_a", stream)
         lw.ssmNorm = uploadF32Tensor(m, p & "ssm_norm.weight", stream)
-        lw.ssmOut = uploadQuantMatrix(m, p & "ssm_out.weight", stream)
+        lw.ssmOut = upMat(p & "ssm_out.weight")
       else:
         lw.kind = alkQwen4Attn
-        lw.wq = uploadQuantMatrix(m, p & "attn_q.weight", stream)
-        lw.wk = uploadQuantMatrix(m, p & "attn_k.weight", stream)
-        lw.wv = uploadQuantMatrix(m, p & "attn_v.weight", stream)
-        lw.wo = uploadQuantMatrix(m, p & "attn_output.weight", stream)
+        lw.wq = upMat(p & "attn_q.weight")
+        lw.wk = upMat(p & "attn_k.weight")
+        lw.wv = upMat(p & "attn_v.weight")
+        lw.wo = upMat(p & "attn_output.weight")
         lw.attnQNorm = uploadOptionalF32(m, p & "attn_q_norm.weight", stream)
         lw.attnKNorm = uploadOptionalF32(m, p & "attn_k_norm.weight", stream)
         if m.infos.hasKey(p & "indexer.q_proj.weight"):
-          lw.indexerQProj = uploadQuantMatrix(m, p & "indexer.q_proj.weight", stream)
-          lw.indexerKProj = uploadQuantMatrix(m, p & "indexer.k_proj.weight", stream)
+          lw.indexerQProj = upMat(p & "indexer.q_proj.weight")
+          lw.indexerKProj = upMat(p & "indexer.k_proj.weight")
           lw.indexerQNorm = uploadF32Tensor(m, p & "indexer.q_norm.weight", stream)
           lw.indexerKNorm = uploadF32Tensor(m, p & "indexer.k_norm.weight", stream)
           lw.compressRatio = if l < hp.compressRatios.len: int(hp.compressRatios[l]) else: 0
 
       if hp.nExperts > 0 and m.infos.hasKey(p & "ffn_gate_inp.weight"):
-        lw.moeRouterW = uploadQuantMatrix(m, p & "ffn_gate_inp.weight", stream)
-        lw.moeGateExps = uploadQuantMatrix(m, p & "ffn_gate_exps.weight", stream)
-        lw.moeUpExps = uploadQuantMatrix(m, p & "ffn_up_exps.weight", stream)
-        lw.moeDownExps = uploadQuantMatrix(m, p & "ffn_down_exps.weight", stream)
+        lw.moeRouterW = upMat(p & "ffn_gate_inp.weight")
+        lw.moeGateExps = upMat(p & "ffn_gate_exps.weight")
+        lw.moeUpExps = upMat(p & "ffn_up_exps.weight")
+        lw.moeDownExps = upMat(p & "ffn_down_exps.weight")
         if m.infos.hasKey(p & "ffn_up_shexp.weight"):
-          lw.moeShGate = uploadQuantMatrix(m, p & "ffn_gate_shexp.weight", stream)
-          lw.moeShUp = uploadQuantMatrix(m, p & "ffn_up_shexp.weight", stream)
-          lw.moeShDown = uploadQuantMatrix(m, p & "ffn_down_shexp.weight", stream)
+          lw.moeShGate = upMat(p & "ffn_gate_shexp.weight")
+          lw.moeShUp = upMat(p & "ffn_up_shexp.weight")
+          lw.moeShDown = upMat(p & "ffn_down_shexp.weight")
           lw.moeShGateScalar = uploadF32Tensor(m, p & "ffn_gate_inp_shexp.weight", stream)
       else:
-        lw.wGate = uploadQuantMatrix(m, p & "ffn_gate.weight", stream)
-        lw.wUp = uploadQuantMatrix(m, p & "ffn_up.weight", stream)
-        lw.wDown = uploadQuantMatrix(m, p & "ffn_down.weight", stream)
+        lw.wGate = upMat(p & "ffn_gate.weight")
+        lw.wUp = upMat(p & "ffn_up.weight")
+        lw.wDown = upMat(p & "ffn_down.weight")
     elif hp.arch == "qwen35":
       lw.attnNorm = uploadF32Tensor(m, p & "attn_norm.weight", stream)
       lw.postAttnNorm = uploadF32Tensor(m, p & "post_attention_norm.weight", stream)
-      lw.wGate = uploadQuantMatrix(m, p & "ffn_gate.weight", stream)
-      lw.wUp = uploadQuantMatrix(m, p & "ffn_up.weight", stream)
-      lw.wDown = uploadQuantMatrix(m, p & "ffn_down.weight", stream)
+      lw.wGate = upMat(p & "ffn_gate.weight")
+      lw.wUp = upMat(p & "ffn_up.weight")
+      lw.wDown = upMat(p & "ffn_down.weight")
       if isRecurrentLayer(hp, l):
         lw.kind = alkQwen35DenseSsm
-        lw.wqkv = uploadQuantMatrix(m, p & "attn_qkv.weight", stream)
-        lw.ssmGate = uploadQuantMatrix(m, p & "attn_gate.weight", stream)
-        lw.ssmAlpha = uploadQuantMatrix(m, p & "ssm_alpha.weight", stream)
-        lw.ssmBeta = uploadQuantMatrix(m, p & "ssm_beta.weight", stream)
+        lw.wqkv = upMat(p & "attn_qkv.weight")
+        lw.ssmGate = upMat(p & "attn_gate.weight")
+        lw.ssmAlpha = upMat(p & "ssm_alpha.weight")
+        lw.ssmBeta = upMat(p & "ssm_beta.weight")
         lw.ssmConv1dW = uploadF32Tensor(m, p & "ssm_conv1d.weight", stream)
         lw.ssmDtBias = uploadF32Tensor(m, p & "ssm_dt.bias", stream)
         lw.ssmA = uploadF32Tensor(m, p & "ssm_a", stream)
         lw.ssmNorm = uploadF32Tensor(m, p & "ssm_norm.weight", stream)
-        lw.ssmOut = uploadQuantMatrix(m, p & "ssm_out.weight", stream)
+        lw.ssmOut = upMat(p & "ssm_out.weight")
       else:
         lw.kind = alkQwen35DenseAttn
-        lw.wq = uploadQuantMatrix(m, p & "attn_q.weight", stream)
-        lw.wk = uploadQuantMatrix(m, p & "attn_k.weight", stream)
-        lw.wv = uploadQuantMatrix(m, p & "attn_v.weight", stream)
-        lw.wo = uploadQuantMatrix(m, p & "attn_output.weight", stream)
+        lw.wq = upMat(p & "attn_q.weight")
+        lw.wk = upMat(p & "attn_k.weight")
+        lw.wv = upMat(p & "attn_v.weight")
+        lw.wo = upMat(p & "attn_output.weight")
         lw.attnQNorm = uploadOptionalF32(m, p & "attn_q_norm.weight", stream)
         lw.attnKNorm = uploadOptionalF32(m, p & "attn_k_norm.weight", stream)
     elif hp.arch == "qwen35moe":
       lw.attnNorm = uploadF32Tensor(m, p & "attn_norm.weight", stream)
       lw.postAttnNorm = uploadF32Tensor(m, p & "post_attention_norm.weight", stream)
-      lw.moeRouterW = uploadQuantMatrix(m, p & "ffn_gate_inp.weight", stream)
-      lw.moeGateExps = uploadQuantMatrix(m, p & "ffn_gate_exps.weight", stream)
-      lw.moeUpExps = uploadQuantMatrix(m, p & "ffn_up_exps.weight", stream)
-      lw.moeDownExps = uploadQuantMatrix(m, p & "ffn_down_exps.weight", stream)
-      lw.moeShGate = uploadQuantMatrix(m, p & "ffn_gate_shexp.weight", stream)
-      lw.moeShUp = uploadQuantMatrix(m, p & "ffn_up_shexp.weight", stream)
-      lw.moeShDown = uploadQuantMatrix(m, p & "ffn_down_shexp.weight", stream)
+      lw.moeRouterW = upMat(p & "ffn_gate_inp.weight")
+      lw.moeGateExps = upMat(p & "ffn_gate_exps.weight")
+      lw.moeUpExps = upMat(p & "ffn_up_exps.weight")
+      lw.moeDownExps = upMat(p & "ffn_down_exps.weight")
+      lw.moeShGate = upMat(p & "ffn_gate_shexp.weight")
+      lw.moeShUp = upMat(p & "ffn_up_shexp.weight")
+      lw.moeShDown = upMat(p & "ffn_down_shexp.weight")
       lw.moeShGateScalar = uploadF32Tensor(m, p & "ffn_gate_inp_shexp.weight", stream)
       if isRecurrentLayer(hp, l):
         lw.kind = alkQwen35MoeSsm
-        lw.wqkv = uploadQuantMatrix(m, p & "attn_qkv.weight", stream)
-        lw.ssmGate = uploadQuantMatrix(m, p & "attn_gate.weight", stream)
-        lw.ssmAlpha = uploadQuantMatrix(m, p & "ssm_alpha.weight", stream)
-        lw.ssmBeta = uploadQuantMatrix(m, p & "ssm_beta.weight", stream)
+        lw.wqkv = upMat(p & "attn_qkv.weight")
+        lw.ssmGate = upMat(p & "attn_gate.weight")
+        lw.ssmAlpha = upMat(p & "ssm_alpha.weight")
+        lw.ssmBeta = upMat(p & "ssm_beta.weight")
         lw.ssmConv1dW = uploadF32Tensor(m, p & "ssm_conv1d.weight", stream)
         lw.ssmDtBias = uploadF32Tensor(m, p & "ssm_dt.bias", stream)
         lw.ssmA = uploadF32Tensor(m, p & "ssm_a", stream)
         lw.ssmNorm = uploadF32Tensor(m, p & "ssm_norm.weight", stream)
-        lw.ssmOut = uploadQuantMatrix(m, p & "ssm_out.weight", stream)
+        lw.ssmOut = upMat(p & "ssm_out.weight")
       else:
         lw.kind = alkQwen35MoeAttn
-        lw.wq = uploadQuantMatrix(m, p & "attn_q.weight", stream)
-        lw.wk = uploadQuantMatrix(m, p & "attn_k.weight", stream)
-        lw.wv = uploadQuantMatrix(m, p & "attn_v.weight", stream)
-        lw.wo = uploadQuantMatrix(m, p & "attn_output.weight", stream)
+        lw.wq = upMat(p & "attn_q.weight")
+        lw.wk = upMat(p & "attn_k.weight")
+        lw.wv = upMat(p & "attn_v.weight")
+        lw.wo = upMat(p & "attn_output.weight")
         lw.attnQNorm = uploadOptionalF32(m, p & "attn_q_norm.weight", stream)
         lw.attnKNorm = uploadOptionalF32(m, p & "attn_k_norm.weight", stream)
     else:
       lw.kind = alkLlama
       lw.attnNorm = uploadF32Tensor(m, p & "attn_norm.weight", stream)
       lw.ffnNorm = uploadF32Tensor(m, p & "ffn_norm.weight", stream)
-      lw.wq = uploadQuantMatrix(m, p & "attn_q.weight", stream)
-      lw.wk = uploadQuantMatrix(m, p & "attn_k.weight", stream)
-      lw.wv = uploadQuantMatrix(m, p & "attn_v.weight", stream)
-      lw.wo = uploadQuantMatrix(m, p & "attn_output.weight", stream)
+      lw.wq = upMat(p & "attn_q.weight")
+      lw.wk = upMat(p & "attn_k.weight")
+      lw.wv = upMat(p & "attn_v.weight")
+      lw.wo = upMat(p & "attn_output.weight")
       lw.attnQNorm = uploadOptionalF32(m, p & "attn_q_norm.weight", stream)
       lw.attnKNorm = uploadOptionalF32(m, p & "attn_k_norm.weight", stream)
-      lw.wGate = uploadQuantMatrix(m, p & "ffn_gate.weight", stream)
-      lw.wUp = uploadQuantMatrix(m, p & "ffn_up.weight", stream)
-      lw.wDown = uploadQuantMatrix(m, p & "ffn_down.weight", stream)
+      lw.wGate = upMat(p & "ffn_gate.weight")
+      lw.wUp = upMat(p & "ffn_up.weight")
+      lw.wDown = upMat(p & "ffn_down.weight")
 
     result.weights.layers[l] = lw
 
@@ -443,8 +519,10 @@ proc invalidateDecodeGraph(engine: var HippoEngine) =
       engine.decodeGraphReady = false
 
 proc destroyEngine*(engine: var HippoEngine) =
-  ## Release Hippo stream, events, graph, and GPU allocations owned by engine.
+  ## Release Hippo stream, events, graph, zero-copy registrations, and GPU allocations owned by engine.
   invalidateDecodeGraph(engine)
+  if engine.ws.initialized:
+    hippoStreamSynchronize(engine.ws.stream)
   if engine.ws.eventsReady:
     hippoEventDestroy(engine.ws.benchStartEvt)
     hippoEventDestroy(engine.ws.benchEndEvt)
@@ -455,6 +533,10 @@ proc destroyEngine*(engine: var HippoEngine) =
   engine.weights = GpuModelWeights()
   engine.kv = GpuKvCache()
   engine.ssm = GpuSsmState()
+  when HippoRuntime == "HIP" and declared(hippoHostUnregister) and not defined(noZeroCopyWeights):
+    for reg in engine.zeroCopyRegions:
+      hippoHostUnregister(reg.hostPtr)
+  engine.zeroCopyRegions.setLen(0)
 
 proc pleLookupAndUpload(engine: var HippoEngine, hp: HParams,
                         tokens: openArray[int32], startPos: int) =
@@ -900,58 +982,91 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
     return
 
   # Standard residual architectures: Llama, Qwen3, Qwen3.5 dense, Qwen3.6 MoE.
-  gpuRmsNorm(engine.ws.act1.devPtr, engine.ws.act0.devPtr,
-             engine.weights.layers[0].attnNorm.devPtr, hp.nEmb, seqLen, hp.rmsEps, stream)
+  timeOp(otherMs, stream):
+    gpuRmsNorm(engine.ws.act1.devPtr, engine.ws.act0.devPtr,
+               engine.weights.layers[0].attnNorm.devPtr, hp.nEmb, seqLen, hp.rmsEps, stream)
 
   for l in 0 ..< hp.nLayer:
     let lw = engine.weights.layers[l]
     case lw.kind
     of alkLlama:
-      runGatedAttention(engine, lw, l, hp, startPos, seqLen, hasQGate = false, useDevPos = useDevPos)
-      gpuResidualRmsNorm(engine.ws.act1.devPtr, engine.ws.act0.devPtr,
-                         engine.ws.scratch0.devPtr, lw.ffnNorm.devPtr,
-                         hp.nEmb, seqLen, hp.rmsEps, stream)
-      runDenseFfn(engine, lw, seqLen)
+      timeOp(fullAttnMs, stream):
+        runGatedAttention(engine, lw, l, hp, startPos, seqLen, hasQGate = false, useDevPos = useDevPos)
+      timeOp(otherMs, stream):
+        gpuResidualRmsNorm(engine.ws.act1.devPtr, engine.ws.act0.devPtr,
+                           engine.ws.scratch0.devPtr, lw.ffnNorm.devPtr,
+                           hp.nEmb, seqLen, hp.rmsEps, stream)
+      timeOp(moeRoutedMs, stream):
+        runDenseFfn(engine, lw, seqLen)
     of alkQwen35DenseAttn:
-      runGatedAttention(engine, lw, l, hp, startPos, seqLen, hasQGate = true, useDevPos = useDevPos)
-      gpuResidualRmsNorm(engine.ws.act1.devPtr, engine.ws.act0.devPtr,
-                         engine.ws.scratch0.devPtr, lw.postAttnNorm.devPtr,
-                         hp.nEmb, seqLen, hp.rmsEps, stream)
-      runDenseFfn(engine, lw, seqLen)
+      timeOp(fullAttnMs, stream):
+        runGatedAttention(engine, lw, l, hp, startPos, seqLen, hasQGate = true, useDevPos = useDevPos)
+      timeOp(otherMs, stream):
+        gpuResidualRmsNorm(engine.ws.act1.devPtr, engine.ws.act0.devPtr,
+                           engine.ws.scratch0.devPtr, lw.postAttnNorm.devPtr,
+                           hp.nEmb, seqLen, hp.rmsEps, stream)
+      timeOp(moeRoutedMs, stream):
+        runDenseFfn(engine, lw, seqLen)
     of alkQwen35DenseSsm:
-      runDeltaNet(engine, lw, l, hp, seqLen)
-      gpuResidualRmsNorm(engine.ws.act1.devPtr, engine.ws.act0.devPtr,
-                         engine.ws.scratch0.devPtr, lw.postAttnNorm.devPtr,
-                         hp.nEmb, seqLen, hp.rmsEps, stream)
-      runDenseFfn(engine, lw, seqLen)
+      timeOp(deltaNetMs, stream):
+        runDeltaNet(engine, lw, l, hp, seqLen)
+      timeOp(otherMs, stream):
+        gpuResidualRmsNorm(engine.ws.act1.devPtr, engine.ws.act0.devPtr,
+                           engine.ws.scratch0.devPtr, lw.postAttnNorm.devPtr,
+                           hp.nEmb, seqLen, hp.rmsEps, stream)
+      timeOp(moeRoutedMs, stream):
+        runDenseFfn(engine, lw, seqLen)
     of alkQwen35MoeAttn:
-      runGatedAttention(engine, lw, l, hp, startPos, seqLen, hasQGate = true, useDevPos = useDevPos)
-      gpuResidualRmsNorm(engine.ws.act1.devPtr, engine.ws.act0.devPtr,
-                         engine.ws.scratch0.devPtr, lw.postAttnNorm.devPtr,
-                         hp.nEmb, seqLen, hp.rmsEps, stream)
-      runMoeFfn(engine, lw, hp, seqLen)
+      timeOp(fullAttnMs, stream):
+        runGatedAttention(engine, lw, l, hp, startPos, seqLen, hasQGate = true, useDevPos = useDevPos)
+      timeOp(otherMs, stream):
+        gpuResidualRmsNorm(engine.ws.act1.devPtr, engine.ws.act0.devPtr,
+                           engine.ws.scratch0.devPtr, lw.postAttnNorm.devPtr,
+                           hp.nEmb, seqLen, hp.rmsEps, stream)
+      timeOp(moeRoutedMs, stream):
+        runMoeFfn(engine, lw, hp, seqLen)
     of alkQwen35MoeSsm:
-      runDeltaNet(engine, lw, l, hp, seqLen)
-      gpuResidualRmsNorm(engine.ws.act1.devPtr, engine.ws.act0.devPtr,
-                         engine.ws.scratch0.devPtr, lw.postAttnNorm.devPtr,
-                         hp.nEmb, seqLen, hp.rmsEps, stream)
-      runMoeFfn(engine, lw, hp, seqLen)
+      timeOp(deltaNetMs, stream):
+        runDeltaNet(engine, lw, l, hp, seqLen)
+      timeOp(otherMs, stream):
+        gpuResidualRmsNorm(engine.ws.act1.devPtr, engine.ws.act0.devPtr,
+                           engine.ws.scratch0.devPtr, lw.postAttnNorm.devPtr,
+                           hp.nEmb, seqLen, hp.rmsEps, stream)
+      timeOp(moeRoutedMs, stream):
+        runMoeFfn(engine, lw, hp, seqLen)
     of alkQwen4Ssm, alkQwen4Attn:
       discard
 
-    if l < hp.nLayer - 1:
-      gpuResidualRmsNorm(engine.ws.act1.devPtr, engine.ws.act0.devPtr,
-                         engine.ws.scratch0.devPtr, engine.weights.layers[l + 1].attnNorm.devPtr,
-                         hp.nEmb, seqLen, hp.rmsEps, stream)
-    else:
-      gpuAdd(engine.ws.act0.devPtr, engine.ws.act0.devPtr,
-             engine.ws.scratch0.devPtr, hp.nEmb * seqLen, stream)
+    timeOp(otherMs, stream):
+      if l < hp.nLayer - 1:
+        gpuResidualRmsNorm(engine.ws.act1.devPtr, engine.ws.act0.devPtr,
+                           engine.ws.scratch0.devPtr, engine.weights.layers[l + 1].attnNorm.devPtr,
+                           hp.nEmb, seqLen, hp.rmsEps, stream)
+      else:
+        gpuAdd(engine.ws.act0.devPtr, engine.ws.act0.devPtr,
+               engine.ws.scratch0.devPtr, hp.nEmb * seqLen, stream)
 
   let lastTokOff = (seqLen - 1) * hp.nEmb * sizeof(float32)
   let lastHidden = cast[pointer](cast[uint](engine.ws.act0.devPtr) + uint(lastTokOff))
-  gpuRmsNorm(engine.ws.act1.devPtr, lastHidden, engine.weights.outputNorm.devPtr,
-             hp.nEmb, 1, hp.rmsEps, stream)
-  gpuLinear(engine.ws.act0.devPtr, engine.ws.act1.devPtr, engine.weights.outputWeight, 1, stream)
+  timeOp(otherMs, stream):
+    gpuRmsNorm(engine.ws.act1.devPtr, lastHidden, engine.weights.outputNorm.devPtr,
+               hp.nEmb, 1, hp.rmsEps, stream)
+  timeOp(lmHeadMs, stream):
+    gpuLinear(engine.ws.act0.devPtr, engine.ws.act1.devPtr, engine.weights.outputWeight, 1, stream)
+
+  when defined(profileHippo):
+    if seqLen == 1:
+      inc gProfileStats.decodeSteps
+      if gProfileStats.decodeSteps == 10:
+        let n = float64(gProfileStats.decodeSteps)
+        let tot = (gProfileStats.deltaNetMs + gProfileStats.fullAttnMs +
+                   gProfileStats.moeRoutedMs + gProfileStats.lmHeadMs + gProfileStats.otherMs) / n
+        echo &"[PROFILE avg/tok over {gProfileStats.decodeSteps} decode steps, sum={tot:.2f} ms]"
+        echo &"  DeltaNet      : {gProfileStats.deltaNetMs/n:6.2f} ms ({100.0*gProfileStats.deltaNetMs/n/tot:4.1f}%)"
+        echo &"  FullAttn      : {gProfileStats.fullAttnMs/n:6.2f} ms ({100.0*gProfileStats.fullAttnMs/n/tot:4.1f}%)"
+        echo &"  FFN/MoE       : {gProfileStats.moeRoutedMs/n:6.2f} ms ({100.0*gProfileStats.moeRoutedMs/n/tot:4.1f}%)"
+        echo &"  LM Head (1x)  : {gProfileStats.lmHeadMs/n:6.2f} ms ({100.0*gProfileStats.lmHeadMs/n/tot:4.1f}%)"
+        echo &"  Norms/Other   : {gProfileStats.otherMs/n:6.2f} ms ({100.0*gProfileStats.otherMs/n/tot:4.1f}%)"
 
 proc forwardTokensGpu*(engine: var HippoEngine, hp: HParams,
                        tokens: openArray[int32], startPos: int) =
