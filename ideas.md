@@ -15,9 +15,8 @@ verdicts below. Failed experiments remain here as negative evidence.
    - Replace sequential `t = 0 ..< seqLen` state RMW in `deltaNetRecurrentGatedKernel` with chunked WY-representation prefill.
 3. **Fused HC `Q8_0` / `Q6_K` path for `UD-Q4_K_XL` & `racha-v9`:**
    - Fuse `hc_down_inject + silu` and `hc_up + gated_mean` for `Q8_0` and `Q6_K` HC tensors (matching the existing BF16 fused HC kernels) to cut remaining HC launch/bandwidth overhead on `UD-Q4_K_XL` and `racha-v9`.
-4. **Runtime LoRA adapters (no full-GGUF rebaking for Racha fine-tunes):**
-   - Load LoRA adapter weights (`lora_a` / `lora_b` + `alpha/r` scaling, e.g. GGUF LoRA or safetensors) directly on top of a shared base quantized GGUF at runtime (`y = W_base·x + scale · B·(A·x)`), avoiding baking and storing a separate 25–40 GB GGUF per fine-tune checkpoint.
-   - Enables fast checkpoint evaluation, instant adapter switching (or per-request LoRA selection in the HTTP server), and major NAS/RAM savings when iterating on `racha-qwen4` fine-tunes.
+4. **True incremental chunked SSE flushing & tool-call parsing on `/v1/responses`:**
+   - Current `mummy` HTTP responses buffer the SSE body before writing; add true per-token socket flushing (or HTTP streaming server hook) and Qwen4 `<tool_call>` -> `function_call` item parsing for `openai_leap`'s `StreamingToolSession`.
 
 ## Experiment log
 
@@ -112,3 +111,17 @@ For each completed experiment record:
     - `MTP=3`: **`38.31 ± 0.19 tok/s` GPU (`36.94` wall)** (`74/159 = 46.5%` accepted, `2.40 tok/step`)
   - `make test` + `make test-kernels` (`SIMPLE` CPU) + HIP GPU kernel tests (`testMtpKernelsAndSnapshots`): PASS.
 - **Verdict:** `promote` (default `--mtp 0` preserved; `--mtp 3` / `HIPPO_LEAP_MTP=3` delivers up to +45% lossless decode speedup).
+
+### 2026-12-08 — Runtime PEFT LoRA adapters + OpenAI Responses API (`openai_leap`)
+- **Hypothesis:** Adding a pure-Nim SafeTensors PEFT LoRA loader (`F32`/`F16`/`BF16`, `alpha/r` and `rslora`), coalesced transposed-`B` GPU LoRA kernels (`y += scale * B * (A * x)`) compatible with MTP + HIP Graphs, hot-swap CLI/server LoRA management, and OpenAI Responses API endpoints (`/v1/responses`, `GET`/`DELETE`, `previous_response_id`, SSE `stream: true`) using `openai_leap` types will eliminate 37-minute / 34 GB GGUF rebakes when evaluating Racha checkpoints and enable direct `openai_leap` Responses clients.
+- **Measured evidence (`azem` `gfx1151`, base `Qwen4-35B-A3B-UD-Q4_K_XL` 2-shard, `0.8s` zero-copy load):**
+  - **Hot-swap latency (310 LoRA pairs across 40 layers, zero base-model reload):**
+    - `v9-qwen4-35b-a3b-r2/final-adapter` (`r=32`, 169 MB): **`0.15s` warm** (`159.5 ms` via `POST /v1/loras/load`), `2.3s` cold NFS.
+    - `v9-qwen4-35b-a3b-r3/final-adapter` (`r=64`, 338 MB): **`0.40s` warm**.
+  - **LoRA + MTP=3 lossless parity & throughput:**
+    - 100% bit-exact greedy parity between `--mtp 0` (`31.47 tok/s` GPU) and `--mtp 3` (`36.32 tok/s` GPU, `+15.4%`) with 310 LoRA pairs active on `UD-Q4_K_XL`.
+    - Single-load 4-way sweep (`base` -> `checkpoint-50` -> `r2/final-adapter` -> `r3/final-adapter`) ran at `42.0 -> 38.1 -> 35.6 -> 39.2 tok/s` GPU (~9–15% LoRA overhead vs base); Nim BST prompt confirmed `r2/final-adapter` steers stock `UD-Q4_K_XL` into exact baked `racha-v9` Nim idioms (`BST[T] = object`, `BST[T](root: nil)`).
+  - **Live `openai_leap` Responses API + LoRA E2E (`tests/e2e_responses_lora.nim`):**
+    - `api.listModels()` (base + 5 discovered LoRAs), `api.createResponse()` (`instructions` + `ResponseInput`), `api.getResponse()`, `previous_response_id` multi-turn recall (`AZEM42`), `api.streamResponse()` (`response.output_text.delta` + `response.completed`), `api.deleteResponse()` (confirmed 404 after delete), `POST /v1/loras/load` (`159.5 ms`), per-request `model="test-lora"` vs `model="base"`, and `POST /v1/loras/unload`: **ALL PASS**.
+  - `make test` (`test_safetensors`, `test_responses_api`, `test_config`, etc.) + `make test-kernels` (`SIMPLE` + `HIP` `testLoraKernels`): **ALL PASS**.
+- **Verdict:** `promote`.

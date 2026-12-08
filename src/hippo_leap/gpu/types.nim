@@ -110,6 +110,32 @@ type
     hcHeadDown*: GpuQuantMatrix
     hcHeadUp*: GpuQuantMatrix
 
+  GpuLoraPair* = object
+    a*: GpuBuf     ## [rank, inDim] row-major F32
+    bT*: GpuBuf    ## [rank, outDim] transposed B for coalesced GPU loads
+    inDim*: int
+    outDim*: int
+    rank*: int
+    scale*: float32
+
+  GpuLayerLora* = object
+    wq*, wk*, wv*, wo*: GpuLoraPair
+    wGate*, wUp*, wDown*: GpuLoraPair
+    wqkv*, ssmGate*, ssmAlpha*, ssmBeta*, ssmOut*: GpuLoraPair
+    moeShGate*, moeShUp*, moeShDown*: GpuLoraPair
+    hasSharedLora*: bool
+    hasSsmBaLora*: bool
+
+  GpuLoraAdapter* = object
+    active*: bool
+    name*: string
+    path*: string
+    userScale*: float32
+    alpha*: float32
+    maxRank*: int
+    pairCount*: int
+    layers*: seq[GpuLayerLora]
+
   GpuModelWeights* = object
     tokEmb*: GpuQuantMatrix
     outputNorm*: GpuBuf
@@ -179,6 +205,7 @@ type
     moeExpertOffsets*: GpuBuf
     moeActiveExperts*: GpuBuf
     moeSortedPairs*: GpuBuf
+    loraTmp*: GpuBuf
     attnScores*: GpuBuf
     tokenIdBuf*: GpuBuf
     posBuf*: GpuBuf

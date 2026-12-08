@@ -40,6 +40,10 @@ type
     chatTemplate*: string
     stopTokenIds*: seq[int32]
 
+  ChatTurn* = object
+    role*: string
+    content*: string
+
   Symbol = object
     prev, next: int
     start, len: int
@@ -405,16 +409,50 @@ proc detokenize*(v: Vocab, tokens: seq[int32]): string =
   else:
     result = result.replace("\xE2\x96\x81", " ")
 
-proc formatChatPrompt*(v: Vocab, userText: string): string =
-  ## Format user text using the model's chat template.
+proc formatChatMessages*(v: Vocab, turns: seq[ChatTurn]): string =
+  ## Format multi-turn chat messages (system/developer/user/assistant) using the model's chat template.
+  if turns.len == 0:
+    return ""
   if v.chatTemplate.len == 0:
-    return userText
+    var parts: seq[string]
+    for t in turns:
+      parts.add(t.content)
+    return parts.join("\n")
+
   if v.chatTemplate.contains("<|start_header_id|>"):
-    return "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n" &
-           userText & "<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+    result = "<|begin_of_text|>"
+    for t in turns:
+      let role = if t.role == "developer": "system" else: t.role
+      result.add("<|start_header_id|>" & role & "<|end_header_id|>\n\n" & t.content & "<|eot_id|>")
+    result.add("<|start_header_id|>assistant<|end_header_id|>\n\n")
+    return
+
   if v.chatTemplate.contains("<|im_start|>"):
-    return "<|im_start|>user\n" & userText & "<|im_end|>\n<|im_start|>assistant\n"
+    for t in turns:
+      let role = if t.role == "developer": "system" else: t.role
+      result.add("<|im_start|>" & role & "\n" & t.content & "<|im_end|>\n")
+    result.add("<|im_start|>assistant\n")
+    return
+
   if v.chatTemplate.contains("<|user|>") and v.chatTemplate.contains("<|assistant|>"):
     let eosPiece = tokenToPiece(v, v.eosId)
-    return "<|user|>\n" & userText & eosPiece & "<|assistant|>"
-  userText
+    for t in turns:
+      let role = if t.role == "developer": "system" else: t.role
+      case role
+      of "system":
+        result.add("<|system|>\n" & t.content & eosPiece)
+      of "assistant":
+        result.add("<|assistant|>\n" & t.content & eosPiece)
+      else:
+        result.add("<|user|>\n" & t.content & eosPiece)
+    result.add("<|assistant|>")
+    return
+
+  var parts: seq[string]
+  for t in turns:
+    parts.add(t.content)
+  result = parts.join("\n")
+
+proc formatChatPrompt*(v: Vocab, userText: string): string =
+  ## Format single-turn user text using the model's chat template.
+  formatChatMessages(v, @[ChatTurn(role: "user", content: userText)])

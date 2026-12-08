@@ -1,22 +1,55 @@
+## HTTP server entry point exposing OpenAI Chat Completions, Responses API, and LoRA routes.
+
 import
-  std/[strformat],
+  std/[os, strformat, strutils, times],
   mummy, mummy/routers,
-  ./[common, config, handlers, inference]
+  ./[common, config, handlers, inference, safetensors]
 
 var ctx: InferenceContext
 
+proc formatDisplayUrl(address: string, port: int): string =
+  ## Return a clickable loopback URL for wildcard binds or the configured host URL.
+  if address == "0.0.0.0" or address == "::" or address.len == 0:
+    return &"http://127.0.0.1:{port}/"
+  if ':' in address and not address.startsWith("["):
+    return &"http://[{address}]:{port}/"
+  &"http://{address}:{port}/"
+
 proc runServer*(cfg: ServerConfig) =
-  ## Start the mummy HTTP server with OpenAI-compatible routes.
-  echo &"hippo_leap {Version} starting on {cfg.address}:{cfg.port}"
+  ## Start the mummy HTTP server with OpenAI-compatible Chat, Responses, and LoRA routes.
+  initServerState()
+  inferDefaultMaxTokens = cfg.maxTokens
+  inferMtpDrafts = cfg.mtpDrafts
+
+  echo &"Starting hippo_leap {Version} (bind {cfg.address}:{cfg.port})"
+  stdout.flushFile()
 
   if cfg.modelPath.len > 0:
     echo &"Loading model: {cfg.modelPath}"
+    stdout.flushFile()
+    let t0 = epochTime()
     ctx = loadInferenceContext(cfg.modelPath, cfg.maxContextLen, loadMtp = (cfg.mtpDrafts > 0))
     inferCtx = addr ctx
-    inferMtpDrafts = cfg.mtpDrafts
-    echo &"Model loaded: {ctx.model.hparams.arch}, {ctx.model.hparams.nLayer} layers, {ctx.model.hparams.nVocab} vocab"
+    inferBaseModelId = extractFilename(cfg.modelPath)
+    echo &"Model loaded in {epochTime() - t0:.1f}s: {inferBaseModelId} ({ctx.model.hparams.arch}, {ctx.model.hparams.nLayer} layers, {ctx.model.hparams.nVocab} vocab)"
     if cfg.mtpDrafts > 0:
       echo &"MTP speculative decoding enabled: {cfg.mtpDrafts} draft tokens/step"
+
+    if cfg.loraDir.len > 0:
+      let discovered = discoverLoraAdapters(cfg.loraDir)
+      for entry in discovered:
+        registerLora(entry.name, entry.path)
+      echo &"Discovered {discovered.len} LoRA adapter(s) in {cfg.loraDir}"
+
+    if cfg.loraPath.len > 0:
+      let (loraPath, loraScale) = parseLoraSpec(cfg.loraPath)
+      if loraPath.len > 0:
+        let tLora = epochTime()
+        let loraName = extractFilename(loraPath.strip(trailing = true, chars = {'/'}))
+        setLora(ctx, loraPath, loraScale, adapterName = loraName)
+        registerLora(loraName, loraPath, loraScale)
+        let st = activeLoraStatus(ctx)
+        echo &"LoRA active: {st.name} ({st.pairs} pairs, r={st.maxRank}, scale={st.scale:.2f}) loaded in {epochTime() - tLora:.2f}s"
   else:
     echo "WARNING: No model path set. Inference will be unavailable."
     echo "Set HIPPO_LEAP_MODEL=/path/to/model.gguf to enable inference."
@@ -25,8 +58,16 @@ proc runServer*(cfg: ServerConfig) =
   router.get("/health", healthHandler)
   router.get("/v1/models", listModelsHandler)
   router.post("/v1/chat/completions", chatCompletionsHandler)
+  router.post("/v1/responses", createResponseHandler)
+  router.get("/v1/responses/@id", getResponseHandler)
+  router.addRoute("DELETE", "/v1/responses/@id", deleteResponseHandler)
+  router.get("/v1/loras", listLorasHandler)
+  router.post("/v1/loras/load", loadLoraHandler)
+  router.post("/v1/loras/unload", unloadLoraHandler)
   router.notFoundHandler = notFoundHandler
 
   let server = newServer(router)
-  echo &"Serving on http://{cfg.address}:{cfg.port}"
+  let url = formatDisplayUrl(cfg.address, cfg.port)
+  echo &"Starting server at {url} (listening on {cfg.address}:{cfg.port})"
+  stdout.flushFile()
   server.serve(Port(cfg.port), address = cfg.address)

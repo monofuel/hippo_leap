@@ -1,6 +1,7 @@
 ## Shared inference helpers for sampling and prompt encoding.
 
 import
+  std/strutils,
   ./[tokenizer, tensor]
 
 proc argmaxLast*(logits: Tensor, nVocab: int): int32 =
@@ -30,6 +31,16 @@ proc argmaxLast*(logits: Tensor, nVocab: int): int32 =
         bestIdx = i
     return int32(bestIdx)
   raise newException(ValueError, "logits shape mismatch for vocab")
+
+proc encodeChatTokens*(vocab: Vocab, turns: seq[ChatTurn]): seq[int32] =
+  ## Format multi-turn chat messages and tokenize them with special token handling.
+  let fullPrompt = formatChatMessages(vocab, turns)
+  let hasTemplate = vocab.chatTemplate.len > 0 and (
+    vocab.chatTemplate.contains("<|start_header_id|>") or
+    vocab.chatTemplate.contains("<|im_start|>") or
+    (vocab.chatTemplate.contains("<|user|>") and vocab.chatTemplate.contains("<|assistant|>"))
+  )
+  result = tokenizeWithSpecial(vocab, fullPrompt, addSpecial = not hasTemplate)
 
 proc encodePromptTokens*(vocab: Vocab, userText: string): seq[int32] =
   ## Format chat input and tokenize it with special token handling.

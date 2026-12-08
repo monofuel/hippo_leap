@@ -1,8 +1,8 @@
 ## Interactive chat REPL CLI command.
 
 import
-  std/[os, strutils, strformat],
-  ./inference
+  std/[os, strutils, strformat, times],
+  ./[inference, safetensors]
 
 const
   ChatUsage = """Usage: hippo_leap chat [options]
@@ -11,10 +11,17 @@ Options:
   --model, -m <path>    GGUF model file (or HIPPO_LEAP_MODEL env)
   --tokens, -n <int>    Max tokens per response (default: 256)
   --context <int>       Max context length (default: 2048)
-  --mtp <int>           MTP speculative draft tokens per step (default: 0, off)"""
+  --mtp <int>           MTP speculative draft tokens per step (default: 0, off)
+  --lora <path[:scale]> Runtime LoRA adapter (or HIPPO_LEAP_LORA env)
+
+Interactive commands:
+  /lora                 Show active LoRA adapter
+  /lora <path[:scale]>  Hot-swap LoRA adapter without reloading base model
+  /lora off             Unload LoRA adapter and revert to base model
+  quit / exit           Stop session"""
 
 proc cmdChat*(args: seq[string]) =
-  ## Run an interactive terminal chat session.
+  ## Run an interactive terminal chat session with live LoRA hot-swapping.
   var modelPath = getEnv("HIPPO_LEAP_MODEL", "")
   var maxTokens = 256
   var maxContext = 2048
@@ -22,6 +29,7 @@ proc cmdChat*(args: seq[string]) =
   let mtpEnv = getEnv("HIPPO_LEAP_MTP", "")
   if mtpEnv.len > 0:
     mtpDrafts = parseInt(mtpEnv)
+  var loraSpec = getEnv("HIPPO_LEAP_LORA", "")
 
   var i = 0
   while i < args.len:
@@ -50,6 +58,12 @@ proc cmdChat*(args: seq[string]) =
         echo "Error: --mtp requires a number"
         quit(1)
       mtpDrafts = parseInt(args[i])
+    of "--lora":
+      inc i
+      if i >= args.len:
+        echo "Error: --lora requires a path[:scale]"
+        quit(1)
+      loraSpec = args[i]
     of "--help", "-h":
       echo ChatUsage
       quit(0)
@@ -70,13 +84,21 @@ proc cmdChat*(args: seq[string]) =
   var ctx = loadInferenceContext(modelPath, maxContext, loadMtp = (mtpDrafts > 0))
   defer: unloadInferenceContext(ctx)
 
+  if loraSpec.len > 0:
+    let (loraPath, loraScale) = parseLoraSpec(loraSpec)
+    if loraPath.len > 0:
+      let t0 = epochTime()
+      setLora(ctx, loraPath, loraScale)
+      let st = activeLoraStatus(ctx)
+      echo &"LoRA loaded: {st.name} ({st.pairs} pairs, r={st.maxRank}, scale={st.scale:.2f}) in {epochTime() - t0:.2f}s"
+
   let modelName = modelPath.extractFilename()
   echo &"Model: {modelName}"
   if mtpDrafts > 0:
     echo &"Context: {maxContext}, Max tokens: {maxTokens}, MTP drafts: {mtpDrafts}"
   else:
     echo &"Context: {maxContext}, Max tokens: {maxTokens}"
-  echo "Type 'quit' or 'exit' to stop."
+  echo "Type '/lora <path>' to hot-swap adapters, '/lora off' to unload, or 'quit' to stop."
   echo ""
 
   while true:
@@ -94,6 +116,30 @@ proc cmdChat*(args: seq[string]) =
       continue
     if line == "quit" or line == "exit":
       break
+    if line == "/lora":
+      let st = activeLoraStatus(ctx)
+      if st.active:
+        echo &"Active LoRA: {st.name} ({st.path}, pairs={st.pairs}, r={st.maxRank}, scale={st.scale:.2f})"
+      else:
+        echo "Active LoRA: none (base model)"
+      echo ""
+      continue
+    if line.startsWith("/lora "):
+      let arg = line[6 .. ^1].strip()
+      let (loraPath, loraScale) = parseLoraSpec(arg)
+      if loraPath.len == 0:
+        clearLora(ctx)
+        echo "LoRA unloaded (using base model)."
+      else:
+        try:
+          let t0 = epochTime()
+          setLora(ctx, loraPath, loraScale)
+          let st = activeLoraStatus(ctx)
+          echo &"Swapped LoRA -> {st.name} ({st.pairs} pairs, r={st.maxRank}, scale={st.scale:.2f}) in {epochTime() - t0:.2f}s"
+        except CatchableError as e:
+          echo &"LoRA load failed: {e.msg}"
+      echo ""
+      continue
 
     let res = generate(ctx, line, maxTokens, mtpDrafts = mtpDrafts)
     echo res.text

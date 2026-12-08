@@ -2,7 +2,7 @@
 
 import
   std/[os, strutils, strformat, math, times],
-  ./inference
+  ./[inference, safetensors]
 
 const
   BenchUsage = """Usage: hippo_leap bench [options]
@@ -15,9 +15,11 @@ Options:
   --runs, -r <int>      Number of benchmark runs (default: 5)
   --warmup <int>        Warmup runs before timing (default: 3)
   --mtp <int>           MTP speculative draft tokens per step (default: 0, off)
+  --lora <path[:scale]> Runtime LoRA adapter (repeatable; use "base" for no LoRA)
   --raw                 Send prompt verbatim without chat template"""
 
 proc cmdBench*(args: seq[string]) =
+  ## Run structured inference benchmarks, optionally sweeping multiple runtime LoRA adapters.
   var modelPath = getEnv("HIPPO_LEAP_MODEL", "")
   var prompt = "Write a short story about a cat."
   var maxTokens = 128
@@ -26,6 +28,7 @@ proc cmdBench*(args: seq[string]) =
   var warmup = 3
   var mtpDrafts = 0
   var rawPrompt = false
+  var loraSpecs: seq[string]
 
   var i = 0
   while i < args.len:
@@ -72,6 +75,12 @@ proc cmdBench*(args: seq[string]) =
         echo "Error: --mtp requires a number"
         quit(1)
       mtpDrafts = parseInt(args[i])
+    of "--lora":
+      inc i
+      if i >= args.len:
+        echo "Error: --lora requires a path[:scale] or 'base'"
+        quit(1)
+      loraSpecs.add(args[i])
     of "--raw":
       rawPrompt = true
     of "--help", "-h":
@@ -105,44 +114,7 @@ proc cmdBench*(args: seq[string]) =
   if mtpDrafts > 0:
     echo &"MTP drafts: {mtpDrafts}"
   echo &"Runs: {runs} ({warmup} warmup)"
-  echo ""
   stdout.flushFile()
-
-  for w in 0 ..< warmup:
-    echo &"Warmup {w + 1}/{warmup}..."
-    stdout.flushFile()
-    discard generate(ctx, prompt, maxTokens, rawPrompt = rawPrompt, mtpDrafts = mtpDrafts)
-
-  echo ""
-  echo " Run  Tokens  Time(ms)   tok/s   GPU(ms)  gpu tok/s"
-  stdout.flushFile()
-
-  var toksSec: seq[float64]
-  var gpuToksSec: seq[float64]
-  var lastText = ""
-  var lastMtpSteps = 0
-  var lastMtpDrafts = 0
-  var lastMtpAccepted = 0
-
-  for r in 0 ..< runs:
-    let res = generate(ctx, prompt, maxTokens, rawPrompt = rawPrompt, mtpDrafts = mtpDrafts)
-    lastText = res.text
-    lastMtpSteps = res.mtpSteps
-    lastMtpDrafts = res.mtpDrafts
-    lastMtpAccepted = res.mtpAccepted
-    let tps = if res.elapsedMs > 0:
-      float64(res.completionTokens) / (res.elapsedMs / 1000.0)
-    else:
-      0.0
-    let decodeTokens = res.completionTokens - 1
-    let gpuTps = if res.gpuMs > 0 and decodeTokens > 0:
-      float64(decodeTokens) / (res.gpuMs / 1000.0)
-    else:
-      0.0
-    toksSec.add(tps)
-    gpuToksSec.add(gpuTps)
-    echo &"{r + 1:>4}  {res.completionTokens:>6}  {res.elapsedMs:>9.1f}  {tps:>6.1f}  {res.gpuMs:>8.1f}  {gpuTps:>9.1f}"
-    stdout.flushFile()
 
   proc statsLine(label: string, data: seq[float64]): string =
     if data.len == 0: return ""
@@ -160,12 +132,67 @@ proc cmdBench*(args: seq[string]) =
     let stddev = sqrt(variance / float64(data.len))
     &"{label}: {mean:.2f} ± {stddev:.2f} tok/s  (min {minVal:.1f}, max {maxVal:.1f})"
 
-  echo ""
-  echo statsLine("Wall", toksSec)
-  echo statsLine("GPU ", gpuToksSec)
-  if lastMtpSteps > 0 and lastMtpDrafts > 0:
-    let accRate = 100.0 * float64(lastMtpAccepted) / float64(lastMtpDrafts)
-    let tokPerStep = float64(lastMtpAccepted + lastMtpSteps) / float64(lastMtpSteps)
-    echo &"MTP : {lastMtpAccepted}/{lastMtpDrafts} drafts accepted ({accRate:.1f}%), {tokPerStep:.2f} tok/step over {lastMtpSteps} steps"
-  echo ""
-  echo "Output: ", lastText
+  let sweep = if loraSpecs.len > 0: loraSpecs else: @[""]
+  for specIdx, spec in sweep:
+    if spec.len > 0:
+      let (loraPath, loraScale) = parseLoraSpec(spec)
+      if loraPath.len == 0:
+        clearLora(ctx)
+        echo ""
+        echo "=== LoRA: none (base model) ==="
+      else:
+        let tLora0 = epochTime()
+        setLora(ctx, loraPath, loraScale)
+        let loraSec = epochTime() - tLora0
+        let st = activeLoraStatus(ctx)
+        echo ""
+        echo &"=== LoRA: {st.name} (pairs={st.pairs}, r={st.maxRank}, scale={st.scale:.2f}, loaded in {loraSec:.2f}s) ==="
+    elif sweep.len > 1 or specIdx == 0:
+      echo ""
+    stdout.flushFile()
+
+    for w in 0 ..< warmup:
+      echo &"Warmup {w + 1}/{warmup}..."
+      stdout.flushFile()
+      discard generate(ctx, prompt, maxTokens, rawPrompt = rawPrompt, mtpDrafts = mtpDrafts)
+
+    echo ""
+    echo " Run  Tokens  Time(ms)   tok/s   GPU(ms)  gpu tok/s"
+    stdout.flushFile()
+
+    var toksSec: seq[float64]
+    var gpuToksSec: seq[float64]
+    var lastText = ""
+    var lastMtpSteps = 0
+    var lastMtpDrafts = 0
+    var lastMtpAccepted = 0
+
+    for r in 0 ..< runs:
+      let res = generate(ctx, prompt, maxTokens, rawPrompt = rawPrompt, mtpDrafts = mtpDrafts)
+      lastText = res.text
+      lastMtpSteps = res.mtpSteps
+      lastMtpDrafts = res.mtpDrafts
+      lastMtpAccepted = res.mtpAccepted
+      let tps = if res.elapsedMs > 0:
+        float64(res.completionTokens) / (res.elapsedMs / 1000.0)
+      else:
+        0.0
+      let decodeTokens = res.completionTokens - 1
+      let gpuTps = if res.gpuMs > 0 and decodeTokens > 0:
+        float64(decodeTokens) / (res.gpuMs / 1000.0)
+      else:
+        0.0
+      toksSec.add(tps)
+      gpuToksSec.add(gpuTps)
+      echo &"{r + 1:>4}  {res.completionTokens:>6}  {res.elapsedMs:>9.1f}  {tps:>6.1f}  {res.gpuMs:>8.1f}  {gpuTps:>9.1f}"
+      stdout.flushFile()
+
+    echo ""
+    echo statsLine("Wall", toksSec)
+    echo statsLine("GPU ", gpuToksSec)
+    if lastMtpSteps > 0 and lastMtpDrafts > 0:
+      let accRate = 100.0 * float64(lastMtpAccepted) / float64(lastMtpDrafts)
+      let tokPerStep = float64(lastMtpAccepted + lastMtpSteps) / float64(lastMtpSteps)
+      echo &"MTP : {lastMtpAccepted}/{lastMtpDrafts} drafts accepted ({accRate:.1f}%), {tokPerStep:.2f} tok/step over {lastMtpSteps} steps"
+    echo ""
+    echo "Output: ", lastText

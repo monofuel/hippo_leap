@@ -7,13 +7,10 @@ when not defined(cpp):
   {.error: "gpu/engine requires Nim's C++ backend. Build with `nim cpp`.".}
 
 import
-  std/[algorithm, tables],
+  std/[algorithm, os, strformat, strutils, tables],
   hippo,
-  ../[gguf_loader, model, quant, tensor],
-  ./[types, kernels_norm, kernels_quant, kernels_attn, kernels_deltanet, kernels_moe, kernels_qwen4]
-
-when defined(profileHippo) or defined(profileMtp):
-  import std/strformat
+  ../[gguf_loader, model, quant, safetensors, tensor],
+  ./[types, kernels_norm, kernels_quant, kernels_attn, kernels_deltanet, kernels_moe, kernels_qwen4, kernels_lora]
 
 when defined(profileHippo):
 
@@ -63,6 +60,7 @@ type
 
   HippoEngine* = object
     weights*: GpuModelWeights
+    lora*: GpuLoraAdapter
     ws*: GpuWorkspace
     kv*: GpuKvCache
     ssm*: GpuSsmState
@@ -684,6 +682,7 @@ proc destroyEngine*(engine: var HippoEngine) =
   if engine.ws.initialized:
     hippoStreamDestroy(engine.ws.stream)
     engine.ws.initialized = false
+  engine.lora = GpuLoraAdapter()
   engine.weights = GpuModelWeights()
   engine.kv = GpuKvCache()
   engine.ssm = GpuSsmState()
@@ -691,6 +690,216 @@ proc destroyEngine*(engine: var HippoEngine) =
     for reg in engine.zeroCopyRegions:
       hippoHostUnregister(reg.hostPtr)
   engine.zeroCopyRegions.setLen(0)
+
+proc clearLoraAdapter*(engine: var HippoEngine) =
+  ## Unload any active runtime LoRA adapter and invalidate cached HIP graphs.
+  if not engine.lora.active:
+    return
+  if engine.ws.initialized:
+    hippoStreamSynchronize(engine.ws.stream)
+  invalidateDecodeGraph(engine)
+  engine.lora = GpuLoraAdapter()
+
+proc parsePeftLoraKey(key: string): tuple[ok: bool, layerIdx: int, modulePath: string, isA: bool] =
+  ## Extract (layerIdx, modulePath, isA) from a PEFT LoRA SafeTensors tensor name.
+  let isA = key.endsWith(".lora_A.weight")
+  let isB = key.endsWith(".lora_B.weight")
+  if not isA and not isB:
+    return (false, -1, "", false)
+  let marker = ".layers."
+  let idxPos = key.find(marker)
+  if idxPos < 0:
+    return (false, -1, "", false)
+  let afterLayers = idxPos + marker.len
+  let dotAfterNum = key.find('.', afterLayers)
+  if dotAfterNum < 0:
+    return (false, -1, "", false)
+  let layerStr = key[afterLayers ..< dotAfterNum]
+  var layerIdx: int
+  try:
+    layerIdx = parseInt(layerStr)
+  except ValueError:
+    return (false, -1, "", false)
+  let suffixLen = len(".lora_A.weight")
+  let modEnd = key.len - suffixLen
+  if modEnd <= dotAfterNum + 1:
+    return (false, -1, "", false)
+  let modPath = key[dotAfterNum + 1 ..< modEnd]
+  result = (true, layerIdx, modPath, isA)
+
+proc transposeF32(src: seq[float32], rows, cols: int): seq[float32] =
+  ## Transpose a [rows, cols] row-major float32 matrix into [cols, rows].
+  result = newSeq[float32](rows * cols)
+  for r in 0 ..< rows:
+    let rOff = r * cols
+    for c in 0 ..< cols:
+      result[c * rows + r] = src[rOff + c]
+
+proc loadLoraAdapter*(engine: var HippoEngine, hp: HParams, path: string,
+                      userScale: float32 = 1.0'f32, adapterName = "") =
+  ## Load a PEFT SafeTensors LoRA adapter onto GPU without reloading base model weights.
+  if engine.ws.initialized:
+    hippoStreamSynchronize(engine.ws.stream)
+  invalidateDecodeGraph(engine)
+
+  let (weightsPath, configPath) = resolveLoraPaths(path)
+  let cfg = loadLoraConfig(configPath)
+  var sf = openSafeTensors(weightsPath)
+  defer: sf.close()
+
+  type PairKey = tuple[layerIdx: int, modPath: string]
+  var aInfos = initTable[PairKey, SafeTensorInfo]()
+  var bInfos = initTable[PairKey, SafeTensorInfo]()
+
+  for name, info in sf.tensors.pairs:
+    let parsed = parsePeftLoraKey(name)
+    if not parsed.ok:
+      continue
+    let pk: PairKey = (parsed.layerIdx, parsed.modulePath)
+    if parsed.isA:
+      aInfos[pk] = info
+    else:
+      bInfos[pk] = info
+
+  var adapter = GpuLoraAdapter(
+    active: false,
+    name: if adapterName.len > 0: adapterName else: extractFilename(path.strip(trailing = true, chars = {'/'})),
+    path: path,
+    userScale: userScale,
+    alpha: cfg.loraAlpha,
+    maxRank: 0,
+    pairCount: 0,
+    layers: newSeq[GpuLayerLora](hp.nLayer),
+  )
+
+  var unmatched: seq[string]
+  for pk, aInfo in aInfos.pairs:
+    if not bInfos.hasKey(pk):
+      raise newException(ValueError, &"LoRA missing lora_B for layer {pk.layerIdx} {pk.modPath}")
+    let bInfo = bInfos[pk]
+    if aInfo.shape.len != 2 or bInfo.shape.len != 2:
+      raise newException(ValueError, &"LoRA tensor must be 2D: {aInfo.name}")
+    let rank = aInfo.shape[0]
+    let inDim = aInfo.shape[1]
+    let outDim = bInfo.shape[0]
+    if bInfo.shape[1] != rank:
+      raise newException(ValueError, &"LoRA rank mismatch for {aInfo.name}: A={aInfo.shape}, B={bInfo.shape}")
+    if pk.layerIdx < 0 or pk.layerIdx >= hp.nLayer:
+      continue
+
+    let lw = engine.weights.layers[pk.layerIdx]
+    var expectedIn = 0
+    var expectedOut = 0
+    case pk.modPath
+    of "self_attn.q_proj":
+      expectedIn = lw.wq.nCols; expectedOut = lw.wq.nRows
+    of "self_attn.k_proj":
+      expectedIn = lw.wk.nCols; expectedOut = lw.wk.nRows
+    of "self_attn.v_proj":
+      expectedIn = lw.wv.nCols; expectedOut = lw.wv.nRows
+    of "self_attn.o_proj":
+      expectedIn = lw.wo.nCols; expectedOut = lw.wo.nRows
+    of "linear_attn.in_proj_qkv":
+      if lw.wqkvGate.buf.devPtr != nil:
+        expectedIn = lw.wqkvGate.nCols
+        expectedOut = 2 * hp.ssmGroupCount * hp.ssmStateSize + hp.ssmInnerSize
+      else:
+        expectedIn = lw.wqkv.nCols; expectedOut = lw.wqkv.nRows
+    of "linear_attn.in_proj_z":
+      if lw.wqkvGate.buf.devPtr != nil:
+        expectedIn = lw.wqkvGate.nCols
+        expectedOut = hp.ssmInnerSize
+      else:
+        expectedIn = lw.ssmGate.nCols; expectedOut = lw.ssmGate.nRows
+    of "linear_attn.in_proj_a":
+      if lw.ssmBetaAlpha.buf.devPtr != nil:
+        expectedIn = lw.ssmBetaAlpha.nCols; expectedOut = hp.ssmDtRank
+      else:
+        expectedIn = lw.ssmAlpha.nCols; expectedOut = lw.ssmAlpha.nRows
+    of "linear_attn.in_proj_b":
+      if lw.ssmBetaAlpha.buf.devPtr != nil:
+        expectedIn = lw.ssmBetaAlpha.nCols; expectedOut = hp.ssmDtRank
+      else:
+        expectedIn = lw.ssmBeta.nCols; expectedOut = lw.ssmBeta.nRows
+    of "linear_attn.out_proj":
+      expectedIn = lw.ssmOut.nCols; expectedOut = lw.ssmOut.nRows
+    of "mlp.shared_expert.gate_proj":
+      expectedIn = lw.moeShGate.nCols; expectedOut = lw.moeShGate.nRows
+    of "mlp.shared_expert.up_proj":
+      expectedIn = lw.moeShUp.nCols; expectedOut = lw.moeShUp.nRows
+    of "mlp.shared_expert.down_proj":
+      expectedIn = lw.moeShDown.nCols; expectedOut = lw.moeShDown.nRows
+    of "mlp.gate_proj":
+      expectedIn = lw.wGate.nCols; expectedOut = lw.wGate.nRows
+    of "mlp.up_proj":
+      expectedIn = lw.wUp.nCols; expectedOut = lw.wUp.nRows
+    of "mlp.down_proj":
+      expectedIn = lw.wDown.nCols; expectedOut = lw.wDown.nRows
+    else:
+      unmatched.add(pk.modPath)
+      continue
+
+    if expectedIn != inDim or expectedOut != outDim:
+      raise newException(ValueError,
+        &"LoRA shape mismatch at layer {pk.layerIdx} {pk.modPath}: adapter=[{outDim}, {inDim}], model=[{expectedOut}, {expectedIn}]")
+
+    let aHost = sf.readTensorF32(aInfo)
+    let bHost = sf.readTensorF32(bInfo)
+    let bTHost = transposeF32(bHost, outDim, rank)
+    let pair = GpuLoraPair(
+      a: uploadGpuBuf(unsafeAddr aHost[0], aHost.len * sizeof(float32)),
+      bT: uploadGpuBuf(unsafeAddr bTHost[0], bTHost.len * sizeof(float32)),
+      inDim: inDim,
+      outDim: outDim,
+      rank: rank,
+      scale: loraEffectiveScale(cfg, rank, userScale),
+    )
+
+    if rank > adapter.maxRank:
+      adapter.maxRank = rank
+    inc adapter.pairCount
+
+    case pk.modPath
+    of "self_attn.q_proj": adapter.layers[pk.layerIdx].wq = pair
+    of "self_attn.k_proj": adapter.layers[pk.layerIdx].wk = pair
+    of "self_attn.v_proj": adapter.layers[pk.layerIdx].wv = pair
+    of "self_attn.o_proj": adapter.layers[pk.layerIdx].wo = pair
+    of "linear_attn.in_proj_qkv": adapter.layers[pk.layerIdx].wqkv = pair
+    of "linear_attn.in_proj_z": adapter.layers[pk.layerIdx].ssmGate = pair
+    of "linear_attn.in_proj_a":
+      adapter.layers[pk.layerIdx].ssmAlpha = pair
+      adapter.layers[pk.layerIdx].hasSsmBaLora = true
+    of "linear_attn.in_proj_b":
+      adapter.layers[pk.layerIdx].ssmBeta = pair
+      adapter.layers[pk.layerIdx].hasSsmBaLora = true
+    of "linear_attn.out_proj": adapter.layers[pk.layerIdx].ssmOut = pair
+    of "mlp.shared_expert.gate_proj":
+      adapter.layers[pk.layerIdx].moeShGate = pair
+      adapter.layers[pk.layerIdx].hasSharedLora = true
+    of "mlp.shared_expert.up_proj":
+      adapter.layers[pk.layerIdx].moeShUp = pair
+      adapter.layers[pk.layerIdx].hasSharedLora = true
+    of "mlp.shared_expert.down_proj":
+      adapter.layers[pk.layerIdx].moeShDown = pair
+      adapter.layers[pk.layerIdx].hasSharedLora = true
+    of "mlp.gate_proj": adapter.layers[pk.layerIdx].wGate = pair
+    of "mlp.up_proj": adapter.layers[pk.layerIdx].wUp = pair
+    of "mlp.down_proj": adapter.layers[pk.layerIdx].wDown = pair
+    else: discard
+
+  if adapter.pairCount == 0:
+    raise newException(ValueError, &"No compatible LoRA pairs found in {weightsPath} (unmatched: {unmatched.len})")
+
+  adapter.active = true
+  let neededTmpBytes = max(engine.maxContextLen, 256) * max(adapter.maxRank, 64) * sizeof(float32)
+  ensureGpuBuf(engine.ws.loraTmp, neededTmpBytes)
+  engine.lora = adapter
+
+proc maybeLoraAdd(engine: HippoEngine, y, x: pointer, pair: GpuLoraPair, seqLen: int) {.inline.} =
+  ## Apply a LoRA delta in-place if the pair is populated.
+  if pair.rank > 0 and pair.a.devPtr != nil:
+    gpuLoraAdd(y, engine.ws.loraTmp.devPtr, x, pair.a.devPtr, pair.bT.devPtr,
+               pair.inDim, pair.outDim, pair.rank, seqLen, pair.scale, engine.ws.stream)
 
 proc pleLookupAndUpload(engine: var HippoEngine, hp: HParams,
                         tokens: openArray[int32], startPos: int) =
@@ -825,15 +1034,22 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
   let ropeDim = if hp.ropeDim > 0: hp.ropeDim else: hp.headDim
   let neox = hp.arch in ["qwen3", "qwen35", "qwen35moe", "qwen4exp"]
   let kvSlot = engine.kv.attnLayerMap[layerIdx]
+  let hasLora = engine.lora.active and layerIdx >= 0 and layerIdx < engine.lora.layers.len
 
   if hasQGate:
     # wq produces interleaved [Q_h, Gate_h] into s3 -> split into Q (s0) and Gate (s2).
     gpuLinear(s3, xNorm, lw.wq, seqLen, stream)
+    if hasLora:
+      maybeLoraAdd(engine, s3, xNorm, engine.lora.layers[layerIdx].wq, seqLen)
     gpuDeinterleaveQGate(s0, s2, s3, hp.nHead, hp.headDim, seqLen, stream)
   else:
     gpuLinear(s0, xNorm, lw.wq, seqLen, stream)
+    if hasLora:
+      maybeLoraAdd(engine, s0, xNorm, engine.lora.layers[layerIdx].wq, seqLen)
 
   gpuLinear(s1, xNorm, lw.wk, seqLen, stream)
+  if hasLora:
+    maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].wk, seqLen)
   if lw.attnQNorm.devPtr != nil:
     gpuRmsNormHeads(s0, lw.attnQNorm.devPtr, hp.nHead, hp.headDim, seqLen, hp.rmsEps, stream)
   if lw.attnKNorm.devPtr != nil:
@@ -848,6 +1064,8 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
 
   # Compute V into s3 (s2 holds attn gate when hasQGate).
   gpuLinear(s3, xNorm, lw.wv, seqLen, stream)
+  if hasLora:
+    maybeLoraAdd(engine, s3, xNorm, engine.lora.layers[layerIdx].wv, seqLen)
   if useDevPos:
     gpuStoreKvDevPos(engine.kv.k[kvSlot].devPtr, engine.kv.v[kvSlot].devPtr,
                      s1, s3, posPtr, kvDim, seqLen, stream)
@@ -898,6 +1116,8 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
 
   # Output projection into s0.
   gpuLinear(s0, s1, lw.wo, seqLen, stream)
+  if hasLora:
+    maybeLoraAdd(engine, s0, s1, engine.lora.layers[layerIdx].wo, seqLen)
 
 proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                  hp: HParams, seqLen: int, isQwen4 = false, saveSnap = false) =
@@ -909,6 +1129,7 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
   let s2 = engine.ws.scratch2.devPtr
   let s3 = engine.ws.scratch3.devPtr
   let ssmSlot = engine.ssm.ssmLayerMap[layerIdx]
+  let hasLora = engine.lora.active and layerIdx >= 0 and layerIdx < engine.lora.layers.len
   let convSnapPtr = if saveSnap and ssmSlot < engine.ssm.convSnap.len:
     engine.ssm.convSnap[ssmSlot].devPtr
   else: nil
@@ -932,16 +1153,24 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
       let qkvzPtr = engine.ws.hcScratch.devPtr
       gpuLinear(qkvzPtr, xNorm, lw.wqkvGate, 1, stream)
       zPtr = cast[pointer](cast[uint](qkvzPtr) + uint(convDim * sizeof(float32)))
+      if hasLora:
+        maybeLoraAdd(engine, qkvzPtr, xNorm, engine.lora.layers[layerIdx].wqkv, 1)
+        maybeLoraAdd(engine, zPtr, xNorm, engine.lora.layers[layerIdx].ssmGate, 1)
       gpuConv1dSilu(engine.ssm.convState[ssmSlot].devPtr, s0, qkvzPtr, lw.ssmConv1dW.devPtr,
                     convDim, hp.ssmConvKernel, 1, stream, snapOut = convSnapPtr)
     else:
       gpuLinear(s3, xNorm, lw.wqkvGate, seqLen, stream)
       zPtr = engine.ws.hcScratch.devPtr
       gpuSplitCols(s1, zPtr, s3, convDim, vDim, seqLen, stream)
+      if hasLora:
+        maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].wqkv, seqLen)
+        maybeLoraAdd(engine, zPtr, xNorm, engine.lora.layers[layerIdx].ssmGate, seqLen)
       gpuConv1dSilu(engine.ssm.convState[ssmSlot].devPtr, s2, s1, lw.ssmConv1dW.devPtr,
                     convDim, hp.ssmConvKernel, seqLen, stream, snapOut = convSnapPtr)
   else:
     gpuLinear(s1, xNorm, lw.wqkv, seqLen, stream)
+    if hasLora:
+      maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].wqkv, seqLen)
     gpuConv1dSilu(engine.ssm.convState[ssmSlot].devPtr,
                   (if seqLen == 1: s0 else: s2), s1, lw.ssmConv1dW.devPtr,
                   convDim, hp.ssmConvKernel, seqLen, stream, snapOut = convSnapPtr)
@@ -962,7 +1191,8 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
   let headVecBytes = seqLen * nVHeads * sizeof(float32)
   let gatePtr = s3
   let betaPtr = cast[pointer](cast[uint](s3) + uint(headVecBytes))
-  if lw.ssmBetaAlpha.buf.devPtr != nil and lw.ssmBetaAlpha.qType == GgmlTypeBF16:
+  let hasSsmBaLora = hasLora and engine.lora.layers[layerIdx].hasSsmBaLora
+  if lw.ssmBetaAlpha.buf.devPtr != nil and lw.ssmBetaAlpha.qType == GgmlTypeBF16 and not hasSsmBaLora:
     gpuDeltaNetBetaAlphaGateBf16(gatePtr, betaPtr, xNorm, lw.ssmBetaAlpha.buf.devPtr,
                                  lw.ssmDtBias.devPtr, lw.ssmA.devPtr,
                                  hp.nEmb, nVHeads, seqLen, stream)
@@ -981,6 +1211,9 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
     else:
       gpuLinear(alphaPtr, xNorm, lw.ssmAlpha, seqLen, stream)
       gpuLinear(betaRawPtr, xNorm, lw.ssmBeta, seqLen, stream)
+    if hasSsmBaLora:
+      maybeLoraAdd(engine, alphaPtr, xNorm, engine.lora.layers[layerIdx].ssmAlpha, seqLen)
+      maybeLoraAdd(engine, betaRawPtr, xNorm, engine.lora.layers[layerIdx].ssmBeta, seqLen)
     gpuDeltaNetGate(gatePtr, betaPtr, alphaPtr, lw.ssmDtBias.devPtr,
                     lw.ssmA.devPtr, betaRawPtr, nVHeads, seqLen, stream)
 
@@ -988,6 +1221,8 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
   if not hasFusedZ:
     zPtr = s1
     gpuLinear(s1, xNorm, lw.ssmGate, seqLen, stream)
+    if hasLora:
+      maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].ssmGate, seqLen)
 
   if headDim <= GpuBlockSize and headDim <= 256:
     gpuDeltaNetStepGated(engine.ssm.recState[ssmSlot].devPtr, qPtr, kPtr, vPtr,
@@ -995,6 +1230,8 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                          nKHeads, nVHeads, headDim, headDim, seqLen,
                          hp.rmsEps, isQwen4, stream, snapOut = recSnapPtr)
     gpuLinear(s0, s2, lw.ssmOut, seqLen, stream)
+    if hasLora:
+      maybeLoraAdd(engine, s0, s2, engine.lora.layers[layerIdx].ssmOut, seqLen)
   else:
     gpuDeltaNetStep(engine.ssm.recState[ssmSlot].devPtr, qPtr, kPtr, vPtr,
                     gatePtr, betaPtr, s2, nKHeads, nVHeads, headDim, headDim, seqLen, stream,
@@ -1004,18 +1241,36 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
     else:
       gpuGatedRmsNorm(s3, s2, zPtr, lw.ssmNorm.devPtr, nVHeads, headDim, seqLen, hp.rmsEps, stream)
     gpuLinear(s0, s3, lw.ssmOut, seqLen, stream)
+    if hasLora:
+      maybeLoraAdd(engine, s0, s3, engine.lora.layers[layerIdx].ssmOut, seqLen)
 
-proc runDenseFfn(engine: var HippoEngine, lw: GpuLayer, seqLen: int) =
+proc runDenseFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, seqLen: int) =
   ## Execute dense SwiGLU FFN from act1 into scratch0.
   let stream = engine.ws.stream
-  gpuFusedGateUpSilu(engine.ws.scratch1.devPtr, engine.ws.act1.devPtr,
-                     engine.ws.scratch2.devPtr, lw.wGate, lw.wUp, seqLen, stream)
+  let hasLora = engine.lora.active and layerIdx >= 0 and layerIdx < engine.lora.layers.len
+  if hasLora and (engine.lora.layers[layerIdx].wGate.rank > 0 or engine.lora.layers[layerIdx].wUp.rank > 0):
+    gpuLinear(engine.ws.scratch1.devPtr, engine.ws.act1.devPtr, lw.wGate, seqLen, stream)
+    maybeLoraAdd(engine, engine.ws.scratch1.devPtr, engine.ws.act1.devPtr,
+                 engine.lora.layers[layerIdx].wGate, seqLen)
+    gpuLinear(engine.ws.scratch2.devPtr, engine.ws.act1.devPtr, lw.wUp, seqLen, stream)
+    maybeLoraAdd(engine, engine.ws.scratch2.devPtr, engine.ws.act1.devPtr,
+                 engine.lora.layers[layerIdx].wUp, seqLen)
+    gpuSiluMul(engine.ws.scratch1.devPtr, engine.ws.scratch1.devPtr,
+               engine.ws.scratch2.devPtr, lw.wGate.nRows * seqLen, stream)
+  else:
+    gpuFusedGateUpSilu(engine.ws.scratch1.devPtr, engine.ws.act1.devPtr,
+                       engine.ws.scratch2.devPtr, lw.wGate, lw.wUp, seqLen, stream)
   gpuLinear(engine.ws.scratch0.devPtr, engine.ws.scratch1.devPtr, lw.wDown, seqLen, stream)
+  if hasLora:
+    maybeLoraAdd(engine, engine.ws.scratch0.devPtr, engine.ws.scratch1.devPtr,
+                 engine.lora.layers[layerIdx].wDown, seqLen)
 
-proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, hp: HParams, seqLen: int) =
+proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams, seqLen: int) =
   ## Execute fused GPU MoE + optional shared expert FFN from act1 into scratch0.
   let stream = engine.ws.stream
   let xNorm = engine.ws.act1.devPtr
+  let hasShLora = engine.lora.active and layerIdx >= 0 and
+    layerIdx < engine.lora.layers.len and engine.lora.layers[layerIdx].hasSharedLora
 
   gpuLinear(engine.ws.scratch1.devPtr, xNorm, lw.moeRouterW, seqLen, stream)
 
@@ -1031,15 +1286,23 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, hp: HParams, seqLen: int) 
                             hp.nExperts, hp.nExpertsUsed, seqLen, stream):
       if lw.moeShUp.buf.devPtr != nil:
         gpuLinear(engine.ws.scratch1.devPtr, xNorm, lw.moeShGate, seqLen, stream)
+        if hasShLora:
+          maybeLoraAdd(engine, engine.ws.scratch1.devPtr, xNorm, engine.lora.layers[layerIdx].moeShGate, seqLen)
         gpuLinear(engine.ws.scratch2.devPtr, xNorm, lw.moeShUp, seqLen, stream)
+        if hasShLora:
+          maybeLoraAdd(engine, engine.ws.scratch2.devPtr, xNorm, engine.lora.layers[layerIdx].moeShUp, seqLen)
         gpuSiluMul(engine.ws.scratch1.devPtr, engine.ws.scratch1.devPtr,
                    engine.ws.scratch2.devPtr, lw.moeShGate.nRows * seqLen, stream)
         gpuLinear(engine.ws.moeDownBuf.devPtr, engine.ws.scratch1.devPtr, lw.moeShDown, seqLen, stream)
+        if hasShLora:
+          maybeLoraAdd(engine, engine.ws.moeDownBuf.devPtr, engine.ws.scratch1.devPtr,
+                       engine.lora.layers[layerIdx].moeShDown, seqLen)
         gpuSharedExpertGateAdd(engine.ws.scratch0.devPtr, engine.ws.moeDownBuf.devPtr,
                                xNorm, lw.moeShGateScalar.devPtr, hp.nEmb, seqLen, stream)
       return
 
   let canFuseShared = lw.moeShUp.buf.devPtr != nil and
+    not hasShLora and
     lw.moeShGate.nRows == lw.moeGateExps.nRows and
     lw.moeShGate.qType == lw.moeGateExps.qType and
     lw.moeShUp.qType == lw.moeUpExps.qType and
@@ -1068,9 +1331,20 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, hp: HParams, seqLen: int) 
                 lw.moeDownExps, hp.nExpertsUsed, seqLen, stream)
 
   if lw.moeShUp.buf.devPtr != nil:
-    gpuFusedGateUpSilu(engine.ws.scratch1.devPtr, xNorm, engine.ws.scratch2.devPtr,
-                       lw.moeShGate, lw.moeShUp, seqLen, stream)
-    gpuLinear(engine.ws.moeDownBuf.devPtr, engine.ws.scratch1.devPtr, lw.moeShDown, seqLen, stream)
+    if hasShLora:
+      gpuLinear(engine.ws.scratch1.devPtr, xNorm, lw.moeShGate, seqLen, stream)
+      maybeLoraAdd(engine, engine.ws.scratch1.devPtr, xNorm, engine.lora.layers[layerIdx].moeShGate, seqLen)
+      gpuLinear(engine.ws.scratch2.devPtr, xNorm, lw.moeShUp, seqLen, stream)
+      maybeLoraAdd(engine, engine.ws.scratch2.devPtr, xNorm, engine.lora.layers[layerIdx].moeShUp, seqLen)
+      gpuSiluMul(engine.ws.scratch1.devPtr, engine.ws.scratch1.devPtr,
+                 engine.ws.scratch2.devPtr, lw.moeShGate.nRows * seqLen, stream)
+      gpuLinear(engine.ws.moeDownBuf.devPtr, engine.ws.scratch1.devPtr, lw.moeShDown, seqLen, stream)
+      maybeLoraAdd(engine, engine.ws.moeDownBuf.devPtr, engine.ws.scratch1.devPtr,
+                   engine.lora.layers[layerIdx].moeShDown, seqLen)
+    else:
+      gpuFusedGateUpSilu(engine.ws.scratch1.devPtr, xNorm, engine.ws.scratch2.devPtr,
+                         lw.moeShGate, lw.moeShUp, seqLen, stream)
+      gpuLinear(engine.ws.moeDownBuf.devPtr, engine.ws.scratch1.devPtr, lw.moeShDown, seqLen, stream)
     gpuSharedExpertGateAdd(engine.ws.scratch0.devPtr, engine.ws.moeDownBuf.devPtr,
                            xNorm, lw.moeShGateScalar.devPtr, hp.nEmb, seqLen, stream)
 
@@ -1117,10 +1391,10 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
                  wantInject = true, xnPrecomputed = true)
       if lw.moeRouterW.buf.devPtr != nil:
         timeOp(moeRoutedMs, stream):
-          runMoeFfn(engine, lw, hp, seqLen)
+          runMoeFfn(engine, lw, l, hp, seqLen)
       else:
         timeOp(moeRoutedMs, stream):
-          runDenseFfn(engine, lw, seqLen)
+          runDenseFfn(engine, lw, l, seqLen)
       timeOp(hcMs, stream):
         if l < hp.nLayer - 1 and not engine.weights.layers[l + 1].hasPle:
           gpuHcCombineGroupedRmsNorm(engine.ws.hcScratch.devPtr, engine.ws.hcState.devPtr,
@@ -1187,7 +1461,7 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
                            engine.ws.scratch0.devPtr, lw.ffnNorm.devPtr,
                            hp.nEmb, seqLen, hp.rmsEps, stream)
       timeOp(moeRoutedMs, stream):
-        runDenseFfn(engine, lw, seqLen)
+        runDenseFfn(engine, lw, l, seqLen)
     of alkQwen35DenseAttn:
       timeOp(fullAttnMs, stream):
         runGatedAttention(engine, lw, l, hp, startPos, seqLen, hasQGate = true, useDevPos = useDevPos)
@@ -1196,7 +1470,7 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
                            engine.ws.scratch0.devPtr, lw.postAttnNorm.devPtr,
                            hp.nEmb, seqLen, hp.rmsEps, stream)
       timeOp(moeRoutedMs, stream):
-        runDenseFfn(engine, lw, seqLen)
+        runDenseFfn(engine, lw, l, seqLen)
     of alkQwen35DenseSsm:
       timeOp(deltaNetMs, stream):
         runDeltaNet(engine, lw, l, hp, seqLen)
@@ -1205,7 +1479,7 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
                            engine.ws.scratch0.devPtr, lw.postAttnNorm.devPtr,
                            hp.nEmb, seqLen, hp.rmsEps, stream)
       timeOp(moeRoutedMs, stream):
-        runDenseFfn(engine, lw, seqLen)
+        runDenseFfn(engine, lw, l, seqLen)
     of alkQwen35MoeAttn:
       timeOp(fullAttnMs, stream):
         runGatedAttention(engine, lw, l, hp, startPos, seqLen, hasQGate = true, useDevPos = useDevPos)
@@ -1214,7 +1488,7 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
                            engine.ws.scratch0.devPtr, lw.postAttnNorm.devPtr,
                            hp.nEmb, seqLen, hp.rmsEps, stream)
       timeOp(moeRoutedMs, stream):
-        runMoeFfn(engine, lw, hp, seqLen)
+        runMoeFfn(engine, lw, l, hp, seqLen)
     of alkQwen35MoeSsm:
       timeOp(deltaNetMs, stream):
         runDeltaNet(engine, lw, l, hp, seqLen)
@@ -1223,7 +1497,7 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
                            engine.ws.scratch0.devPtr, lw.postAttnNorm.devPtr,
                            hp.nEmb, seqLen, hp.rmsEps, stream)
       timeOp(moeRoutedMs, stream):
-        runMoeFfn(engine, lw, hp, seqLen)
+        runMoeFfn(engine, lw, l, hp, seqLen)
     of alkQwen4Ssm, alkQwen4Attn:
       discard
 
@@ -1380,9 +1654,9 @@ proc runMtpForwardBody(engine: var HippoEngine, hp: HParams, hInPtr: pointer,
            lw.hcFfnDown, lw.hcFfnInject, lw.hcFfnUp, hp, seqLen,
            wantInject = true, xnPrecomputed = true)
   if lw.moeRouterW.buf.devPtr != nil:
-    runMoeFfn(engine, lw, hp, seqLen)
+    runMoeFfn(engine, lw, hp.nLayer, hp, seqLen)
   else:
-    runDenseFfn(engine, lw, seqLen)
+    runDenseFfn(engine, lw, hp.nLayer, seqLen)
 
   if wantLogits and seqLen == 1:
     gpuHcCombineGroupedRmsNorm(engine.ws.hcScratch.devPtr, engine.ws.hcState.devPtr,

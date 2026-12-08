@@ -5,7 +5,7 @@ import
   std/math,
   hippo,
   hippo_leap/[model, quant],
-  hippo_leap/gpu/[types, kernels_norm, kernels_quant, kernels_attn, kernels_deltanet, kernels_moe, kernels_qwen4]
+  hippo_leap/gpu/[types, kernels_norm, kernels_quant, kernels_attn, kernels_deltanet, kernels_moe, kernels_qwen4, kernels_lora]
 
 proc approxEq(a, b: float32, tol = 1e-4'f32): bool =
   ## Return true when a and b are within tol.
@@ -514,6 +514,59 @@ proc testMtpKernelsAndSnapshots(stream: HippoStream) =
   for i in 0 ..< recElems:
     doAssert approxEq(gotRecSnap[i], gotRecRef[i], 1e-6'f32)
 
+proc testLoraKernels(stream: HippoStream) =
+  ## Verify gpuLoraAdd matches FP64 CPU reference for both seqLen=1 and seqLen=4 and non-multiple-of-4 ranks.
+  for (seqLen, inDim, outDim, rank, scale) in [
+    (1, 64, 48, 32, 2.0'f32),
+    (4, 68, 53, 17, 0.75'f32),
+  ]:
+    var xHost = newSeq[float32](seqLen * inDim)
+    var yHost = newSeq[float32](seqLen * outDim)
+    var aHost = newSeq[float32](rank * inDim)
+    var bHost = newSeq[float32](outDim * rank)
+    var bTHost = newSeq[float32](rank * outDim)
+
+    for i in 0 ..< xHost.len:
+      xHost[i] = float32((i * 17 mod 29) - 14) * 0.05'f32
+    for i in 0 ..< yHost.len:
+      yHost[i] = float32((i * 11 mod 19) - 9) * 0.1'f32
+    for i in 0 ..< aHost.len:
+      aHost[i] = float32((i * 7 mod 23) - 11) * 0.03'f32
+    for o in 0 ..< outDim:
+      for k in 0 ..< rank:
+        let v = float32(((o * 13 + k * 5) mod 31) - 15) * 0.04'f32
+        bHost[o * rank + k] = v
+        bTHost[k * outDim + o] = v
+
+    var expected = newSeq[float64](seqLen * outDim)
+    for t in 0 ..< seqLen:
+      var tmp = newSeq[float64](rank)
+      for k in 0 ..< rank:
+        var acc = 0.0'f64
+        for i in 0 ..< inDim:
+          acc += float64(aHost[k * inDim + i]) * float64(xHost[t * inDim + i])
+        tmp[k] = acc
+      for o in 0 ..< outDim:
+        var acc = 0.0'f64
+        for k in 0 ..< rank:
+          acc += float64(bHost[o * rank + k]) * tmp[k]
+        expected[t * outDim + o] = float64(yHost[t * outDim + o]) + float64(scale) * acc
+
+    let xBuf = uploadGpuBuf(addr xHost[0], xHost.len * sizeof(float32), stream)
+    let yBuf = uploadGpuBuf(addr yHost[0], yHost.len * sizeof(float32), stream)
+    let aBuf = uploadGpuBuf(addr aHost[0], aHost.len * sizeof(float32), stream)
+    let bTBuf = uploadGpuBuf(addr bTHost[0], bTHost.len * sizeof(float32), stream)
+    let tmpBuf = allocGpuBuf(seqLen * rank * sizeof(float32))
+
+    gpuLoraAdd(yBuf.devPtr, tmpBuf.devPtr, xBuf.devPtr, aBuf.devPtr, bTBuf.devPtr,
+               inDim, outDim, rank, seqLen, scale, stream)
+    hippoStreamSynchronize(stream)
+
+    var got = newSeq[float32](seqLen * outDim)
+    hippoMemcpy(addr got[0], yBuf.devPtr, got.len * sizeof(float32), HippoMemcpyDeviceToHost)
+    for i in 0 ..< got.len:
+      doAssert approxEq(got[i], float32(expected[i]), 1e-4'f32)
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -524,6 +577,7 @@ proc main() =
   testMoeTopKAndFused(stream)
   testQwen4HcAndPle(stream)
   testMtpKernelsAndSnapshots(stream)
+  testLoraKernels(stream)
 
 when isMainModule:
   main()

@@ -10,6 +10,8 @@ type
     maxTokens*: int
     maxContextLen*: int
     mtpDrafts*: int
+    loraPath*: string
+    loraDir*: string
 
 proc defaultConfig*(): ServerConfig =
   ## Return the default server configuration.
@@ -20,6 +22,8 @@ proc defaultConfig*(): ServerConfig =
     maxTokens: 256,
     maxContextLen: 2048,
     mtpDrafts: 0,
+    loraPath: "",
+    loraDir: "",
   )
 
 proc loadConfig*(): ServerConfig =
@@ -43,3 +47,9 @@ proc loadConfig*(): ServerConfig =
   let mtpEnv = getEnv("HIPPO_LEAP_MTP", "")
   if mtpEnv.len > 0:
     result.mtpDrafts = parseInt(mtpEnv)
+  let loraEnv = getEnv("HIPPO_LEAP_LORA", "")
+  if loraEnv.len > 0:
+    result.loraPath = loraEnv
+  let loraDirEnv = getEnv("HIPPO_LEAP_LORA_DIR", "")
+  if loraDirEnv.len > 0:
+    result.loraDir = loraDirEnv
