@@ -221,8 +221,14 @@ proc unloadLoraHandler*(request: Request) {.gcsafe.} =
     clearLora(inferCtx[])
   request.respond(200, headers, """{"status": "unloaded"}""")
 
+proc sseHeaders(): HttpHeaders =
+  ## Construct standard Server-Sent Events HTTP response headers.
+  result["Content-Type"] = "text/event-stream; charset=utf-8"
+  result["Cache-Control"] = "no-cache"
+  result["X-Accel-Buffering"] = "no"
+
 proc chatCompletionsHandler*(request: Request) {.gcsafe.} =
-  ## Handle POST /v1/chat/completions with multi-turn messages and per-request LoRA switching.
+  ## Handle POST /v1/chat/completions with multi-turn messages, live SSE streaming, and per-request LoRA switching.
   var headers: HttpHeaders
   headers["Content-Type"] = "application/json"
 
@@ -233,16 +239,15 @@ proc chatCompletionsHandler*(request: Request) {.gcsafe.} =
     jsonError(request, 400, "invalid JSON: " & e.msg, "invalid_request_error")
     return
 
-  if parsed.stream:
-    jsonError(request, 400, "streaming not yet supported on /v1/chat/completions; use /v1/responses", "invalid_request_error")
-    return
-
   if parsed.turns.len == 0:
     jsonError(request, 400, "no message text found", "invalid_request_error")
     return
 
+  let chatId = "chatcmpl-" & $epochTime().int
+  let createdTs = epochTime().int
   var genResult: GenerateResult
   var effectiveModel = parsed.model
+
   {.cast(gcsafe).}:
     if inferCtx == nil or not inferCtx[].loaded:
       jsonError(request, 503, "model not loaded", "server_error")
@@ -254,13 +259,33 @@ proc chatCompletionsHandler*(request: Request) {.gcsafe.} =
 
     try:
       applyModelLoraSelection(parsed.model)
+    except CatchableError as e:
+      jsonError(request, 400, e.msg, "invalid_request_error")
+      return
+
+    if parsed.stream:
+      request.startStream(200, sseHeaders())
+      let onTok: TokenCallback = proc(delta: string) =
+        if delta.len > 0:
+          request.sendChunk(formatChatChunkDelta(chatId, effectiveModel, createdTs, delta))
+      try:
+        genResult = generateTurns(inferCtx[], parsed.turns, maxTok,
+                                  mtpDrafts = inferMtpDrafts, onToken = onTok)
+        let finishReason = if genResult.finishReason.len > 0: genResult.finishReason else: "stop"
+        request.sendChunk(formatChatChunkDelta(chatId, effectiveModel, createdTs, "", finishReason))
+        request.sendChunk(formatChatStreamDone())
+      finally:
+        request.finishStream()
+      return
+
+    try:
       genResult = generateTurns(inferCtx[], parsed.turns, maxTok, mtpDrafts = inferMtpDrafts)
     except CatchableError as e:
       jsonError(request, 500, e.msg, "server_error")
       return
 
   let resp = CreateChatCompletionResp(
-    id: "chatcmpl-" & $epochTime().int,
+    id: chatId,
     choices: @[CreateChatMessage(
       finish_reason: if genResult.finishReason.len > 0: genResult.finishReason else: "stop",
       index: 0,
@@ -269,7 +294,7 @@ proc chatCompletionsHandler*(request: Request) {.gcsafe.} =
         role: "assistant",
       )),
     )],
-    created: epochTime().int,
+    created: createdTs,
     model: effectiveModel,
     system_fingerprint: "hippo_leap",
     `object`: "chat.completion",
@@ -281,7 +306,7 @@ proc chatCompletionsHandler*(request: Request) {.gcsafe.} =
   request.respond(200, headers, resp.toJson())
 
 proc createResponseHandler*(request: Request) {.gcsafe.} =
-  ## Handle POST /v1/responses using openai_leap types with optional SSE streaming and state chaining.
+  ## Handle POST /v1/responses using openai_leap types with live chunked SSE streaming and state chaining.
   var parsed: ParsedResponseReq
   try:
     parsed = parseResponseRequest(request.body)
@@ -308,22 +333,60 @@ proc createResponseHandler*(request: Request) {.gcsafe.} =
       jsonError(request, 400, "input must contain at least one text item", "invalid_request_error")
       return
 
+    try:
+      applyModelLoraSelection(parsed.model)
+    except CatchableError as e:
+      jsonError(request, 400, e.msg, "invalid_request_error")
+      return
+
     let maxTok = if parsed.maxOutputTokens.isSome: parsed.maxOutputTokens.get else: inferDefaultMaxTokens
     let effectiveModel = if parsed.model.len > 0: parsed.model else: inferBaseModelId
     let (respId, msgId) = nextResponseIds(responseStore)
+    let createdAt = epochTime().int
 
-    var deltas: seq[string]
-    let onTok: TokenCallback = if parsed.stream:
-      proc(delta: string) =
-        deltas.add(delta)
-    else:
-      nil
+    if parsed.stream:
+      request.startStream(200, sseHeaders())
+      request.sendChunk(formatResponseStreamStart(
+        respId, msgId, effectiveModel, createdAt,
+        parsed.instructions, parsed.previousResponseId,
+        parsed.maxOutputTokens, parsed.metadata, some(true),
+      ))
+      let onTok: TokenCallback = proc(delta: string) =
+        let ev = formatResponseTextDelta(msgId, delta)
+        if ev.len > 0:
+          request.sendChunk(ev)
+      try:
+        let genResult = generateTurns(inferCtx[], allTurns, maxTok,
+                                      mtpDrafts = inferMtpDrafts, onToken = onTok)
+        let statusStr = if genResult.completionTokens == 0 and genResult.finishReason == "length":
+          "incomplete"
+        else:
+          "completed"
+        let resp = buildOpenAiResponse(
+          respId = respId,
+          msgId = msgId,
+          modelName = effectiveModel,
+          outText = genResult.text,
+          inputTokens = genResult.promptTokens,
+          outputTokens = genResult.completionTokens,
+          status = statusStr,
+          instructions = parsed.instructions,
+          previousResponseId = parsed.previousResponseId,
+          maxOutputTokens = parsed.maxOutputTokens,
+          metadata = parsed.metadata,
+          storeFlag = some(true),
+        )
+        var fullHistory = allTurns
+        fullHistory.add(ChatTurn(role: "assistant", content: genResult.text))
+        putResponse(responseStore, resp, fullHistory)
+        request.sendChunk(formatResponseStreamEnd(resp, msgId))
+      finally:
+        request.finishStream()
+      return
 
     var genResult: GenerateResult
     try:
-      applyModelLoraSelection(parsed.model)
-      genResult = generateTurns(inferCtx[], allTurns, maxTok,
-                                mtpDrafts = inferMtpDrafts, onToken = onTok)
+      genResult = generateTurns(inferCtx[], allTurns, maxTok, mtpDrafts = inferMtpDrafts)
     except CatchableError as e:
       jsonError(request, 500, e.msg, "server_error")
       return
@@ -351,16 +414,9 @@ proc createResponseHandler*(request: Request) {.gcsafe.} =
     fullHistory.add(ChatTurn(role: "assistant", content: genResult.text))
     putResponse(responseStore, resp, fullHistory)
 
-    if parsed.stream:
-      var headers: HttpHeaders
-      headers["Content-Type"] = "text/event-stream"
-      headers["Cache-Control"] = "no-cache"
-      let sseBody = formatResponseSse(resp, msgId, deltas)
-      request.respond(200, headers, sseBody)
-    else:
-      var headers: HttpHeaders
-      headers["Content-Type"] = "application/json"
-      request.respond(200, headers, toOpenAiJson(resp))
+    var headers: HttpHeaders
+    headers["Content-Type"] = "application/json"
+    request.respond(200, headers, toOpenAiJson(resp))
 
 proc getResponseHandler*(request: Request) {.gcsafe.} =
   ## Handle GET /v1/responses/@id.

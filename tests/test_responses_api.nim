@@ -128,6 +128,16 @@ proc testResponseStoreAndSse() =
   doAssert getStoredResponse(store, rid).isNone
   doAssert not deleteStoredResponse(store, rid)
 
+  let chatChunkLine = formatChatChunkDelta("chatcmpl-1", "qwen4", 123, "hi")
+  doAssert chatChunkLine.startsWith("data: ")
+  let chatDecoded = fromJson(chatChunkLine[6 .. ^1].strip(), ChatCompletionChunk)
+  doAssert chatDecoded.id == "chatcmpl-1"
+  doAssert chatDecoded.`object` == "chat.completion.chunk"
+  doAssert chatDecoded.choices.len == 1
+  doAssert chatDecoded.choices[0].delta.isSome
+  doAssert chatDecoded.choices[0].delta.get.content == "hi"
+  doAssert formatChatStreamDone() == "data: [DONE]\n\n"
+
 when isMainModule:
   testMultiTurnTemplates()
   testRequestParsingAndRoundTrip()

@@ -276,28 +276,31 @@ proc buildOpenAiResponse*(respId, msgId, modelName, outText: string,
     )),
   )
 
-proc sseEvent(eventName, dataJson: string): string =
+proc sseEvent*(eventName, dataJson: string): string =
   ## Format a single Server-Sent Event block.
   &"event: {eventName}\ndata: {dataJson}\n\n"
 
-proc formatResponseSse*(resp: OpenAiResponse, msgId: string, deltas: seq[string]): string =
-  ## Format a completed response and its token deltas as an OpenAI Responses API SSE stream.
+proc formatResponseStreamStart*(respId, msgId, modelName: string, createdAt: int,
+                                instructions: Option[string] = none(string),
+                                previousResponseId: Option[string] = none(string),
+                                maxOutputTokens: Option[int] = none(int),
+                                metadata: Option[Table[string, string]] = none(Table[string, string]),
+                                storeFlag: Option[bool] = some(true)): string =
+  ## Format the opening OpenAI Responses API SSE events emitted before token generation begins.
   let inProg = OpenAiResponse(
-    id: resp.id,
+    id: respId,
     `object`: "response",
-    created_at: resp.created_at,
-    model: resp.model,
+    created_at: createdAt,
+    model: modelName,
     status: "in_progress",
-    instructions: resp.instructions,
-    max_output_tokens: resp.max_output_tokens,
-    metadata: resp.metadata,
+    instructions: instructions,
+    max_output_tokens: maxOutputTokens,
+    metadata: metadata,
     output: @[],
-    previous_response_id: resp.previous_response_id,
-    store: resp.store,
+    previous_response_id: previousResponseId,
+    store: storeFlag,
   )
   let inProgJson = parseJson(toOpenAiJson(inProg))
-  let completedJson = parseJson(toOpenAiJson(resp))
-
   result.add(sseEvent("response.created", $(%*{"type": "response.created", "response": inProgJson})))
   result.add(sseEvent("response.in_progress", $(%*{"type": "response.in_progress", "response": inProgJson})))
   result.add(sseEvent("response.output_item.added", $(%*{
@@ -322,26 +325,22 @@ proc formatResponseSse*(resp: OpenAiResponse, msgId: string, deltas: seq[string]
     },
   })))
 
-  let fullText = if resp.output_text.isSome: resp.output_text.get else: ""
-  if deltas.len > 0:
-    for d in deltas:
-      if d.len > 0:
-        result.add(sseEvent("response.output_text.delta", $(%*{
-          "type": "response.output_text.delta",
-          "item_id": msgId,
-          "output_index": 0,
-          "content_index": 0,
-          "delta": d,
-        })))
-  elif fullText.len > 0:
-    result.add(sseEvent("response.output_text.delta", $(%*{
-      "type": "response.output_text.delta",
-      "item_id": msgId,
-      "output_index": 0,
-      "content_index": 0,
-      "delta": fullText,
-    })))
+proc formatResponseTextDelta*(msgId, delta: string): string =
+  ## Format a single response.output_text.delta SSE event for live token streaming.
+  if delta.len == 0:
+    return ""
+  sseEvent("response.output_text.delta", $(%*{
+    "type": "response.output_text.delta",
+    "item_id": msgId,
+    "output_index": 0,
+    "content_index": 0,
+    "delta": delta,
+  }))
 
+proc formatResponseStreamEnd*(resp: OpenAiResponse, msgId: string): string =
+  ## Format the closing OpenAI Responses API SSE events including response.completed.
+  let fullText = if resp.output_text.isSome: resp.output_text.get else: ""
+  let completedJson = parseJson(toOpenAiJson(resp))
   result.add(sseEvent("response.output_text.done", $(%*{
     "type": "response.output_text.done",
     "item_id": msgId,
@@ -371,3 +370,42 @@ proc formatResponseSse*(resp: OpenAiResponse, msgId: string, deltas: seq[string]
     },
   })))
   result.add(sseEvent("response.completed", $(%*{"type": "response.completed", "response": completedJson})))
+
+proc formatResponseSse*(resp: OpenAiResponse, msgId: string, deltas: seq[string]): string =
+  ## Format a completed response and its token deltas as an OpenAI Responses API SSE stream.
+  result.add(formatResponseStreamStart(
+    resp.id, msgId, resp.model, resp.created_at,
+    resp.instructions, resp.previous_response_id,
+    resp.max_output_tokens, resp.metadata, resp.store,
+  ))
+  let fullText = if resp.output_text.isSome: resp.output_text.get else: ""
+  if deltas.len > 0:
+    for d in deltas:
+      result.add(formatResponseTextDelta(msgId, d))
+  elif fullText.len > 0:
+    result.add(formatResponseTextDelta(msgId, fullText))
+  result.add(formatResponseStreamEnd(resp, msgId))
+
+proc formatChatChunkDelta*(chatId, modelName: string, created: int,
+                           content: string, finishReason = ""): string =
+  ## Format a single OpenAI Chat Completions SSE chunk compatible with openai_leap.
+  let chunk = ChatCompletionChunk(
+    id: chatId,
+    `object`: "chat.completion.chunk",
+    created: created,
+    model: modelName,
+    system_fingerprint: "hippo_leap",
+    choices: @[CreateChatMessage(
+      finish_reason: finishReason,
+      index: 0,
+      delta: some(RespMessage(
+        content: content,
+        role: "assistant",
+      )),
+    )],
+  )
+  "data: " & toJson(chunk) & "\n\n"
+
+proc formatChatStreamDone*(): string =
+  ## Format the terminating Chat Completions SSE marker.
+  "data: [DONE]\n\n"

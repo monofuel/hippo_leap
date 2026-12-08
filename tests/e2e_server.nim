@@ -63,19 +63,22 @@ proc testChatCompletion(pool: Curly) =
   doAssert j["usage"]["total_tokens"].getInt() > 0
   echo "[OK] /v1/chat/completions returns generated text: " & content
 
-proc testStreamingRejected(pool: Curly) =
+proc testStreamingChatCompletion(pool: Curly) =
   let reqBody = $ %*{
     "model": "tinylama",
     "messages": [
       {"role": "user", "content": [{"type": "text", "text": "Hi"}]}
     ],
+    "max_tokens": 8,
     "stream": true
   }
   var headers: HttpHeaders
   headers["Content-Type"] = "application/json"
   let resp = pool.post(BaseUrl & "/v1/chat/completions", headers, reqBody, timeout = 120)
-  doAssert resp.code == 400, "streaming should return 400, got " & $resp.code
-  echo "[OK] streaming requests rejected with 400"
+  doAssert resp.code == 200, "streaming should return 200, got " & $resp.code
+  doAssert "chat.completion.chunk" in resp.body
+  doAssert "data: [DONE]" in resp.body
+  echo "[OK] streaming chat completions return SSE chunks"
 
 proc testNotFound(pool: Curly) =
   let resp = pool.get(BaseUrl & "/nonexistent")
@@ -134,7 +137,7 @@ proc main() =
     echo "Exit code: " & $server.peekExitCode()
     quit(1)
 
-  testStreamingRejected(pool)
+  testStreamingChatCompletion(pool)
   testNotFound(pool)
 
   echo "All e2e tests passed."

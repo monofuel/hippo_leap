@@ -15,8 +15,8 @@ verdicts below. Failed experiments remain here as negative evidence.
    - Replace sequential `t = 0 ..< seqLen` state RMW in `deltaNetRecurrentGatedKernel` with chunked WY-representation prefill.
 3. **Fused HC `Q8_0` / `Q6_K` path for `UD-Q4_K_XL` & `racha-v9`:**
    - Fuse `hc_down_inject + silu` and `hc_up + gated_mean` for `Q8_0` and `Q6_K` HC tensors (matching the existing BF16 fused HC kernels) to cut remaining HC launch/bandwidth overhead on `UD-Q4_K_XL` and `racha-v9`.
-4. **True incremental chunked SSE flushing & tool-call parsing on `/v1/responses`:**
-   - Current `mummy` HTTP responses buffer the SSE body before writing; add true per-token socket flushing (or HTTP streaming server hook) and Qwen4 `<tool_call>` -> `function_call` item parsing for `openai_leap`'s `StreamingToolSession`.
+4. **Tool-call (`<tool_call>`) parsing on `/v1/responses` & `/v1/chat/completions`:**
+   - Parse Qwen4 `<tool_call>` blocks into OpenAI `function_call` output items / `tool_calls` deltas for `openai_leap`'s `createResponseWithTools` and `StreamingToolSession`.
 
 ## Experiment log
 
@@ -124,4 +124,13 @@ For each completed experiment record:
   - **Live `openai_leap` Responses API + LoRA E2E (`tests/e2e_responses_lora.nim`):**
     - `api.listModels()` (base + 5 discovered LoRAs), `api.createResponse()` (`instructions` + `ResponseInput`), `api.getResponse()`, `previous_response_id` multi-turn recall (`AZEM42`), `api.streamResponse()` (`response.output_text.delta` + `response.completed`), `api.deleteResponse()` (confirmed 404 after delete), `POST /v1/loras/load` (`159.5 ms`), per-request `model="test-lora"` vs `model="base"`, and `POST /v1/loras/unload`: **ALL PASS**.
   - `make test` (`test_safetensors`, `test_responses_api`, `test_config`, etc.) + `make test-kernels` (`SIMPLE` + `HIP` `testLoraKernels`): **ALL PASS**.
+- **Verdict:** `promote`.
+
+### 2026-12-08 — Live chunked HTTP SSE streaming via `monofuel/mummy` (`d1a9374`)
+- **Hypothesis:** Bringing `monofuel/mummy` up to `guzba/mummy` `0.4.8` (`tcpNoDelay = true`) and adding `startStream` / `sendChunk` / `finishStream` over Mummy's existing epoll `responseQueue` / `outgoingBuffers` deque will enable true per-token live SSE streaming on both `/v1/responses` and `/v1/chat/completions` without leaving Mummy's blocking-worker architecture or breaking HTTP/1.1 keep-alive.
+- **Measured evidence:**
+  - `monofuel/mummy` (`d1a9374`): `test`, `test_http`, `test_http2`, `test_routers`, `test_streaming` (live arrival delta >= 300ms, keep-alive connection reuse, auto-finish, HTTP/1.0 fallback), and `fuzz_recv`: **ALL PASS**.
+  - Live `openai_leap` E2E on Azem (`Qwen4-35B-A3B-UD-Q4_K_XL`, `HIPPO_LEAP_MTP=3`, `workerThreads=8`):
+    - `POST /v1/responses` (`stream: true`): **36 deltas**, **TTFT `618 ms`**, live delivery span **`6566 ms`**.
+    - `POST /v1/chat/completions` (`stream: true`): **21 chunks**, **TTFT `384 ms`**, live delivery span **`2781 ms`**.
 - **Verdict:** `promote`.

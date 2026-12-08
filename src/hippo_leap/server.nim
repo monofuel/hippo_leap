@@ -66,7 +66,7 @@ proc runServer*(cfg: ServerConfig) =
   router.post("/v1/loras/unload", unloadLoraHandler)
   router.notFoundHandler = notFoundHandler
 
-  let server = newServer(router)
+  let server = newServer(router, workerThreads = 8, tcpNoDelay = true)
   let url = formatDisplayUrl(cfg.address, cfg.port)
   echo &"Starting server at {url} (listening on {cfg.address}:{cfg.port})"
   stdout.flushFile()

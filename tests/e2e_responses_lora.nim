@@ -87,23 +87,26 @@ proc runE2e(baseUrl, loraPath: string) =
     "expected AZEM42 in response: " & resp2.output_text.get("")
   echo &"[OK] previous_response_id recall: {resp2.output_text.get.strip()}"
 
-  # 5. SSE streaming POST /v1/responses via openai_leap streamResponse.
+  # 5. Live incremental SSE streaming on POST /v1/responses via openai_leap streamResponse.
   let reqStream = CreateResponseReq()
   reqStream.model = baseModelId
-  reqStream.max_output_tokens = option(96)
+  reqStream.max_output_tokens = option(80)
   reqStream.input = option(@[ResponseInput(
     `type`: "message",
     role: option("user"),
     content: option(@[ResponseInputContent(
       `type`: "input_text",
-      text: option("Count from 1 to 5.")
+      text: option("Write a short 3-line poem about Nim programming.")
     )])
   )])
+  let tStreamStart = epochTime()
   let stream = api.streamResponse(reqStream)
   var deltaCount = 0
   var streamedText = ""
   var sawCompleted = false
   var streamedRespId = ""
+  var tFirstDelta = -1.0
+  var tLastDelta = -1.0
   while true:
     let chunkOpt = stream.nextResponseChunk()
     if chunkOpt.isNone:
@@ -112,6 +115,10 @@ proc runE2e(baseUrl, loraPath: string) =
     if chunk.hasKey("type") and chunk["type"].kind == JString:
       case chunk["type"].str
       of "response.output_text.delta":
+        let now = epochTime()
+        if tFirstDelta < 0.0:
+          tFirstDelta = now
+        tLastDelta = now
         inc deltaCount
         streamedText.add(chunk["delta"].str)
       of "response.completed":
@@ -119,10 +126,51 @@ proc runE2e(baseUrl, loraPath: string) =
         streamedRespId = chunk["response"]["id"].str
       else:
         discard
-  doAssert deltaCount > 0, "expected streaming deltas"
+  doAssert deltaCount > 3, "expected multiple streaming deltas, got " & $deltaCount
   doAssert sawCompleted, "expected response.completed event"
   doAssert streamedText.len > 0, "expected non-empty streamed text"
-  echo &"[OK] SSE streamResponse: {deltaCount} deltas, id={streamedRespId}, text={streamedText.strip()}"
+  let ttftMs = (tFirstDelta - tStreamStart) * 1000.0
+  let streamSpanMs = (tLastDelta - tFirstDelta) * 1000.0
+  doAssert streamSpanMs > 200.0,
+    &"responses stream looked buffered instead of live: ttft={ttftMs:.1f}ms, span={streamSpanMs:.1f}ms"
+  echo &"[OK] Live SSE /v1/responses: {deltaCount} deltas, ttft={ttftMs:.0f}ms, span={streamSpanMs:.0f}ms, id={streamedRespId}"
+
+  # 5b. Live incremental SSE streaming on POST /v1/chat/completions via openai_leap streamChatCompletion.
+  let chatReq = CreateChatCompletionReq(
+    model: baseModelId,
+    max_tokens: option(64),
+    messages: @[Message(
+      role: "user",
+      content: option(@[MessageContentPart(`type`: "text", text: option("Count from 1 to 10 separated by commas."))])
+    )]
+  )
+  let tChatStart = epochTime()
+  let chatStream = api.streamChatCompletion(chatReq)
+  var chatChunks = 0
+  var chatText = ""
+  var tChatFirst = -1.0
+  var tChatLast = -1.0
+  while true:
+    let chunkOpt = chatStream.next()
+    if chunkOpt.isNone:
+      break
+    let c = chunkOpt.get
+    if c.choices.len > 0 and c.choices[0].delta.isSome:
+      let piece = c.choices[0].delta.get.content
+      if piece.len > 0:
+        let now = epochTime()
+        if tChatFirst < 0.0:
+          tChatFirst = now
+        tChatLast = now
+        inc chatChunks
+        chatText.add(piece)
+  doAssert chatChunks > 2, "expected multiple chat streaming chunks, got " & $chatChunks
+  doAssert chatText.len > 0, "expected non-empty chat streamed text"
+  let chatTtftMs = (tChatFirst - tChatStart) * 1000.0
+  let chatSpanMs = (tChatLast - tChatFirst) * 1000.0
+  doAssert chatSpanMs > 150.0,
+    &"chat stream looked buffered instead of live: ttft={chatTtftMs:.1f}ms, span={chatSpanMs:.1f}ms"
+  echo &"[OK] Live SSE /v1/chat/completions: {chatChunks} chunks, ttft={chatTtftMs:.0f}ms, span={chatSpanMs:.0f}ms"
 
   # 6. DELETE /v1/responses/@id via openai_leap.
   let delResp = api.deleteResponse(resp1.id)
