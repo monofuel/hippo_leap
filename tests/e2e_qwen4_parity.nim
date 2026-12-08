@@ -53,7 +53,7 @@ proc runParityChecks(baseUrl: string) =
   # 2. Think-enabled Nim coding check (reasoning_content split + valid compiled & executed Nim code).
   let codeResp = postJson(pool, baseUrl & "/chat/completions", %*{
     "model": modelId,
-    "reasoning_effort": "low",
+    "reasoning_effort": "high",
     "max_tokens": 2048,
     "messages": [{
       "role": "user",
