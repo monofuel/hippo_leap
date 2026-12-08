@@ -277,6 +277,24 @@ proc loadVocab*(g: GgufFile): Vocab =
 
   result.specialTokens = collectSpecialTokens(result)
 
+proc resegmentSpm(v: Vocab, raw: string, symbols: seq[Symbol],
+                  revMerge: Table[string, (int, int)], idx: int, outp: var seq[int32]) =
+  ## Emit token IDs for a merged SPM symbol, recursively falling back to original sub-merges or bytes.
+  let sym = symbols[idx]
+  if sym.len == 0:
+    return
+  let piece = raw.substr(sym.start, sym.start + sym.len - 1)
+  if v.tokenToId.hasKey(piece):
+    outp.add(int32(v.tokenToId[piece]))
+    return
+  if revMerge.hasKey(piece):
+    let (l, r) = revMerge[piece]
+    resegmentSpm(v, raw, symbols, revMerge, l, outp)
+    resegmentSpm(v, raw, symbols, revMerge, r, outp)
+    return
+  for i in 0 ..< sym.len:
+    outp.add(byteToToken(v, raw[sym.start + i].byte))
+
 proc tokenizeSpm(v: Vocab, text: string): seq[int32] =
   ## Tokenize text with SentencePiece greedy score-ranked bigram merging.
   var raw = text
@@ -302,25 +320,27 @@ proc tokenizeSpm(v: Vocab, text: string): seq[int32] =
     offs += n
     inc index
 
-  proc tryAddBigram(left, right: int) =
-    if left < 0 or right < 0: return
-    let a = symbols[left]
-    let b = symbols[right]
-    if a.len == 0 or b.len == 0: return
-    let textLen = a.len + b.len
-    let piece = raw.substr(a.start, a.start + textLen - 1)
-    if not v.tokenToId.hasKey(piece): return
-    let id = v.tokenToId[piece]
-    if id < 0 or id >= v.tokens.len: return
-    let score = v.tokens[id].score
-    work.push(Bigram(
-      keyScore: -score,
-      keyLeft: left,
-      left: left,
-      right: right,
-      size: textLen,
-    ))
-    revMerge[piece] = (left, right)
+  template tryAddBigram(leftVal, rightVal: int) =
+    let lIdx = leftVal
+    let rIdx = rightVal
+    if lIdx >= 0 and rIdx >= 0:
+      let a = symbols[lIdx]
+      let b = symbols[rIdx]
+      if a.len > 0 and b.len > 0:
+        let textLen = a.len + b.len
+        let piece = raw.substr(a.start, a.start + textLen - 1)
+        if v.tokenToId.hasKey(piece):
+          let id = v.tokenToId[piece]
+          if id >= 0 and id < v.tokens.len:
+            let score = v.tokens[id].score
+            work.push(Bigram(
+              keyScore: -score,
+              keyLeft: lIdx,
+              left: lIdx,
+              right: rIdx,
+              size: textLen,
+            ))
+            revMerge[piece] = (lIdx, rIdx)
 
   for i in 1 ..< symbols.len:
     tryAddBigram(i - 1, i)
@@ -343,21 +363,6 @@ proc tokenizeSpm(v: Vocab, text: string): seq[int32] =
     tryAddBigram(leftSym.prev, bigram.left)
     tryAddBigram(bigram.left, leftSym.next)
 
-  proc resegment(idx: int, outp: var seq[int32]) =
-    let sym = symbols[idx]
-    if sym.len == 0: return
-    let piece = raw.substr(sym.start, sym.start + sym.len - 1)
-    if v.tokenToId.hasKey(piece):
-      outp.add(int32(v.tokenToId[piece]))
-      return
-    if revMerge.hasKey(piece):
-      let (l, r) = revMerge[piece]
-      resegment(l, outp)
-      resegment(r, outp)
-      return
-    for i in 0 ..< sym.len:
-      outp.add(byteToToken(v, raw[sym.start + i].byte))
-
   var outp: seq[int32] = @[]
   var i = 0
   while i >= 0 and i < symbols.len:
@@ -369,7 +374,7 @@ proc tokenizeSpm(v: Vocab, text: string): seq[int32] =
       i = j
       break
   while i != -1:
-    resegment(i, outp)
+    resegmentSpm(v, raw, symbols, revMerge, i, outp)
     i = symbols[i].next
 
   outp
@@ -530,21 +535,20 @@ proc tokenizeBpeChunk(v: Vocab, chunk: string): seq[int32] =
 
   var heap = initHeapQueue[BpeMergeItem]()
 
-  proc pushPair(left, right: int) =
-    if left < 0 or right < 0:
-      return
-    if not nodes[left].alive or not nodes[right].alive:
-      return
-    let key = nodes[left].piece & " " & nodes[right].piece
-    let rank = v.mergeRank.getOrDefault(key, -1)
-    if rank >= 0:
-      heap.push(BpeMergeItem(
-        rank: rank,
-        left: left,
-        right: right,
-        leftLen: nodes[left].piece.len,
-        rightLen: nodes[right].piece.len,
-      ))
+  template pushPair(leftVal, rightVal: int) =
+    let lIdx = leftVal
+    let rIdx = rightVal
+    if lIdx >= 0 and rIdx >= 0 and nodes[lIdx].alive and nodes[rIdx].alive:
+      let key = nodes[lIdx].piece & " " & nodes[rIdx].piece
+      let rank = v.mergeRank.getOrDefault(key, -1)
+      if rank >= 0:
+        heap.push(BpeMergeItem(
+          rank: rank,
+          left: lIdx,
+          right: rIdx,
+          leftLen: nodes[lIdx].piece.len,
+          rightLen: nodes[rIdx].piece.len,
+        ))
 
   for i in 0 ..< nodes.len - 1:
     pushPair(i, i + 1)
