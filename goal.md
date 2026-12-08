@@ -39,9 +39,8 @@ verified end-to-end against `../llama.cpp` before moving on:
    (`hc_mult`, `hc_low_rank`), sparse attention indexer, n-gram/Engram tables,
    split-GGUF loading, and optional MTP support.
    - Reference GGUFs:
-     - `/mnt/steel-chest/LLM/lmstudio/models/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF/` (single-file `Q4_K_M`)
      - `/mnt/steel-chest/LLM/lmstudio/models/unsloth/Qwen4-35B-A3B-GGUF/` (2-shard `UD-Q4_K_XL`)
-     - `/mnt/steel-chest/LLM/lmstudio/models/monofuel/racha-qwen4-35b-a3b-*` (fine-tunes)
+     - `/mnt/steel-chest/LLM/lmstudio/models/monofuel/racha-qwen4-35b-a3b-*` (fine-tunes, e.g. `racha-qwen4-35b-a3b-v9-Q6_K.gguf`)
 
 Reference implementations live read-only in `../llama.cpp`
 (`src/models/qwen35.cpp`, `src/models/qwen35moe.cpp`, `src/models/qwen4exp.cpp`).

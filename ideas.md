@@ -6,14 +6,16 @@ verdicts below. Failed experiments remain here as negative evidence.
 
 ## Candidate queue
 
-1. **RDNA3.5 WMMA (`hippoWmmaF32_16x16x16_f16`) tiled GEMM + Chunked WY DeltaNet prefill:**
-   - Current Qwen4-35B-A3B `pp128` on Azem is `198.9 tok/s` (`502.0 tok/s` on 7900 XTX) vs `llama.cpp` `727.26 tok/s`.
-   - Dequantize weight tiles to FP16 in LDS and run RDNA3/3.5 matrix cores via `hippoWmmaF32_16x16x16_f16` for `seqLen >= 16` dense + grouped-MoE prefill.
-   - Replace sequential `t = 0 ..< seqLen` state RMW in `deltaNetRecurrentGatedKernel` with chunked WY-representation prefill (cuts 30-layer DeltaNet `pp128` state traffic from 23 GB to ~2 GB).
-2. **`hippoSdot4` (`Q8_1` activation quantization + `v_dot4_i32_i8`) optional fast path:**
-   - Test int8 dot-product accumulation on `Q4_K` / `Q6_K` GEMVs to measure if VALU reduction pushes Qwen4 decode past 50+ tok/s on Azem while tracking numerical parity vs FP32 dequant.
-3. **HC BF16 & Q6_K final squeeze:**
-   - Profile remaining `HC (81x) = 6.12 ms` on Azem (`Q4_K_M` BF16) and vectorize odd-`nBlocks` (`nBlocks = 1`) `q6kRowDot` for `Q6_K` HC up-projections in `racha-qwen4-35b-a3b-v9-Q6_K.gguf`.
+*Primary Qwen4 benchmark targets going forward: `monofuel/racha-qwen4-35b-a3b-v9/racha-qwen4-35b-a3b-v9-Q6_K.gguf` and `unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` (do not benchmark `OpenUncensored`).*
+
+1. **Matched `llama.cpp` baselines & parity on `racha-qwen4-35b-a3b-v9-Q6_K` and `Qwen4-35B-A3B-UD-Q4_K_XL`:**
+   - Capture `llama-bench` (`pp128` + `tg64`) and greedy parity strings on Azem for both stock `UD-Q4_K_XL` and `racha-qwen4-35b-a3b-v9-Q6_K.gguf`.
+2. **RDNA3.5 WMMA (`hippoWmmaF32_16x16x16_f16`) tiled GEMM + Chunked WY DeltaNet prefill:**
+   - Dequantize weight tiles to FP16 in LDS and run RDNA3/3.5 matrix cores via `hippoWmmaF32_16x16x16_f16` for `seqLen >= 16` dense + grouped-MoE prefill (supporting `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`).
+   - Replace sequential `t = 0 ..< seqLen` state RMW in `deltaNetRecurrentGatedKernel` with chunked WY-representation prefill.
+3. **Q6_K & Q8_0 HC / small-row optimizations for `racha-v9-Q6_K` and `UD-Q4_K_XL`:**
+   - Vectorize odd-`nBlocks` (`nBlocks = 1`) `q6kRowDot` for `Q6_K` HC up-projections (`racha-qwen4-35b-a3b-v9-Q6_K.gguf`, currently `53.18 tok/s` GPU on Azem).
+   - Add small-row `Q8_0` kernel (`hc_down_inject`, `ssm_beta_alpha`) + fused HC `Q8_0` path for `UD-Q4_K_XL` (currently `39.48 tok/s` GPU on Azem).
 4. **Upstream `../hippo` `feat/hippo-leap-qwen4` branch (pending Monofuel permission):**
    - Merge `hippoHostRegister` / `hippoHostUnregister`, `hippoLoadU64`, and `hippoLoadF32x4` (`077a70f`) into `hippo` `master` and bump `nimby.lock` once approved so zero-copy unified-memory loading works out of the box on Azem without `--path`.
 
