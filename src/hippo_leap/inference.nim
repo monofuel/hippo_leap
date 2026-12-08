@@ -34,6 +34,7 @@ type
     promptTokens*: int
     completionTokens*: int
     totalTokens*: int
+    prefillMs*: float64
     elapsedMs*: float64
     gpuMs*: float64
     mtpSteps*: int
@@ -181,6 +182,7 @@ proc generateFromTokens(ctx: var InferenceContext, promptTokens: seq[int32],
     discard mtpDrafts
     ctx.cache.curLen = 0
     var logits = forwardPrefill(ctx.model, promptTokens, ctx.cache)
+  let prefillMs = (epochTime() - t0) * 1000.0
 
   var nextToken: int32
   if greedy:
@@ -281,6 +283,7 @@ proc generateFromTokens(ctx: var InferenceContext, promptTokens: seq[int32],
     promptTokens: promptTokens.len,
     completionTokens: generated.len,
     totalTokens: promptTokens.len + generated.len,
+    prefillMs: prefillMs,
     elapsedMs: (t1 - t0) * 1000.0,
     gpuMs: float64(totalGpuMs),
     mtpSteps: totalMtpSteps,

@@ -168,9 +168,10 @@ proc cmdBench*(args: seq[string]) =
                        mtpDrafts = mtpDrafts, chatOpts = chatOpts)
 
     echo ""
-    echo " Run  Tokens  Time(ms)   tok/s   GPU(ms)  gpu tok/s"
+    echo " Run  Prompt  PP(ms)  pp tok/s  Tokens  Time(ms)   tok/s   GPU(ms)  gpu tok/s"
     stdout.flushFile()
 
+    var ppToksSec: seq[float64]
     var toksSec: seq[float64]
     var gpuToksSec: seq[float64]
     var lastText = ""
@@ -185,6 +186,10 @@ proc cmdBench*(args: seq[string]) =
       lastMtpSteps = res.mtpSteps
       lastMtpDrafts = res.mtpDrafts
       lastMtpAccepted = res.mtpAccepted
+      let ppTps = if res.prefillMs > 0 and res.promptTokens > 0:
+        float64(res.promptTokens) / (res.prefillMs / 1000.0)
+      else:
+        0.0
       let tps = if res.elapsedMs > 0:
         float64(res.completionTokens) / (res.elapsedMs / 1000.0)
       else:
@@ -194,12 +199,14 @@ proc cmdBench*(args: seq[string]) =
         float64(decodeTokens) / (res.gpuMs / 1000.0)
       else:
         0.0
+      ppToksSec.add(ppTps)
       toksSec.add(tps)
       gpuToksSec.add(gpuTps)
-      echo &"{r + 1:>4}  {res.completionTokens:>6}  {res.elapsedMs:>9.1f}  {tps:>6.1f}  {res.gpuMs:>8.1f}  {gpuTps:>9.1f}"
+      echo &"{r + 1:>4}  {res.promptTokens:>6}  {res.prefillMs:>6.1f}  {ppTps:>8.1f}  {res.completionTokens:>6}  {res.elapsedMs:>8.1f}  {tps:>6.1f}  {res.gpuMs:>7.1f}  {gpuTps:>9.1f}"
       stdout.flushFile()
 
     echo ""
+    echo statsLine("PP  ", ppToksSec)
     echo statsLine("Wall", toksSec)
     echo statsLine("GPU ", gpuToksSec)
     if lastMtpSteps > 0 and lastMtpDrafts > 0:
