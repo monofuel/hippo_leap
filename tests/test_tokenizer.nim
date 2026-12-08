@@ -125,7 +125,9 @@ proc testDynamicSpecialTokensAndSpeed() =
   var v: Vocab
   v.modelType = "gpt2"
   v.preType = "qwen4"
-  var tokList = @["<unk>", "H", "e", "l", "o", "a", "s", "i", "t", "n", "\xC4\x8A",
+  v.bosId = -1
+  v.eosId = -1
+  var tokList = @["!", "\"", "H", "e", "l", "o", "a", "s", "i", "t", "n", "\xC4\x8A",
                   "He", "ll", "Hel", "Hell", "Hello", "as", "ss", "is", "ta", "nt",
                   "<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>"]
   v.tokens.setLen(tokList.len)
@@ -140,6 +142,9 @@ proc testDynamicSpecialTokensAndSpeed() =
   v.mergeRank = initTable[string, int]()
   for idx, pair in ["H e", "l l", "He ll", "Hell o"]:
     v.mergeRank[pair] = idx
+
+  # Ensure standalone quote token ID 1 is never stripped when bosId is unset (-1).
+  doAssert v.detokenize(@[int32(v.tokenToId["\""]), int32(v.tokenToId["Hello"]), int32(v.tokenToId["\""])]) == "\"Hello\""
 
   let ids = tokenizeWithSpecial(v, "<|im_start|>assistant\n<think></think>Hello", addSpecial = false)
   doAssert ids[0] == int32(v.tokenToId["<|im_start|>"])

@@ -220,21 +220,35 @@ proc loadVocab*(g: GgufFile): Vocab =
   if modelType == "llama" and not hasAddBos:
     addBos = true
 
-  var bosId: int32 = 1
-  var eosId: int32 = 2
+  var hasBos = false
+  var hasEos = false
+  var bosId: int32 = -1
+  var eosId: int32 = -1
   var unkId: int32 = 0
-  if not g.getKvI32(TokenBosIdKey, bosId):
+  if g.getKvI32(TokenBosIdKey, bosId):
+    hasBos = true
+  else:
     var u: uint32
     if g.getKvU32(TokenBosIdKey, u):
       bosId = int32(u)
-  if not g.getKvI32(TokenEosIdKey, eosId):
+      hasBos = true
+  if g.getKvI32(TokenEosIdKey, eosId):
+    hasEos = true
+  else:
     var u: uint32
     if g.getKvU32(TokenEosIdKey, u):
       eosId = int32(u)
+      hasEos = true
   if not g.getKvI32(TokenUnkIdKey, unkId):
     var u: uint32
     if g.getKvU32(TokenUnkIdKey, u):
       unkId = int32(u)
+
+  if modelType != "gpt2":
+    if not hasBos:
+      bosId = 1
+    if not hasEos:
+      eosId = 2
 
   result.modelType = modelType
   result.preType = preType
@@ -263,13 +277,16 @@ proc loadVocab*(g: GgufFile): Vocab =
       for i, m in mergeStrs:
         result.mergeRank[m] = i
 
-    if result.bosId == 0 and result.tokenToId.hasKey("<|begin_of_text|>"):
+    if result.bosId < 0 and result.tokenToId.hasKey("<|begin_of_text|>"):
       result.bosId = int32(result.tokenToId["<|begin_of_text|>"])
-    if result.eosId == 0 and result.tokenToId.hasKey("<|end_of_text|>"):
+    if result.eosId < 0 and result.tokenToId.hasKey("<|end_of_text|>"):
       result.eosId = int32(result.tokenToId["<|end_of_text|>"])
+    if result.eosId < 0 and result.tokenToId.hasKey("<|endoftext|>"):
+      result.eosId = int32(result.tokenToId["<|endoftext|>"])
 
-  result.stopTokenIds = @[result.eosId]
-  for s in ["<|eot_id|>", "<|end_of_text|>", "</s>", "<|im_end|>"]:
+  if result.eosId >= 0:
+    result.stopTokenIds = @[result.eosId]
+  for s in ["<|eot_id|>", "<|end_of_text|>", "<|endoftext|>", "</s>", "<|im_end|>"]:
     if result.tokenToId.hasKey(s):
       let id = int32(result.tokenToId[s])
       if id notin result.stopTokenIds:
@@ -608,9 +625,9 @@ proc tokenize*(v: Vocab, text: string, addSpecial = true): seq[int32] =
     result = tokenizeBpe(v, text)
   else:
     result = tokenizeSpm(v, text)
-  if addSpecial and v.addBos:
+  if addSpecial and v.addBos and v.bosId >= 0:
     result.insert(v.bosId, 0)
-  if addSpecial and v.addEos:
+  if addSpecial and v.addEos and v.eosId >= 0:
     result.add(v.eosId)
 
 proc tokenizeRaw(v: Vocab, text: string): seq[int32] =
@@ -660,9 +677,9 @@ proc tokenizeWithSpecial*(v: Vocab, text: string, addSpecial = true): seq[int32]
   if spanStart < text.len:
     outTokens.add(tokenizeRaw(v, text[spanStart ..< text.len]))
 
-  if addSpecial and v.addBos:
+  if addSpecial and v.addBos and v.bosId >= 0:
     outTokens.insert(v.bosId, 0)
-  if addSpecial and v.addEos:
+  if addSpecial and v.addEos and v.eosId >= 0:
     outTokens.add(v.eosId)
   outTokens
 
@@ -677,7 +694,7 @@ proc detokenize*(v: Vocab, tokens: seq[int32]): string =
   ## Convert a sequence of token IDs back to UTF-8 text, omitting stop and pipe-delimited control tokens.
   result = ""
   for t in tokens:
-    if t in v.stopTokenIds or t == v.bosId:
+    if t in v.stopTokenIds or (v.bosId >= 0 and t == v.bosId):
       continue
     let piece = tokenToPiece(v, t)
     if piece.startsWith("<|") and piece.endsWith("|>"):

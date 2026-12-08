@@ -57,7 +57,7 @@ proc runParityChecks(baseUrl: string) =
     "max_tokens": 2048,
     "messages": [{
       "role": "user",
-      "content": "Write a compact Nim 2.2 generic LRU cache with get, put, and len procs. Include a short `when isMainModule:` sanity test.",
+      "content": "Write a compact Nim 2.2 generic LRU cache with get, put, and len procs using std/tables and std/lists. Include a short `when isMainModule:` sanity test.",
     }],
   })
   let lruMsg = lruResp["choices"][0]["message"]

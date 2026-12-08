@@ -68,6 +68,6 @@ proc cmdTokenize*(args: seq[string]) =
     for id in tokens:
       let piece = tokenToPiece(vocab, id)
       var label = ""
-      if id == vocab.bosId: label = "  (BOS)"
-      elif id == vocab.eosId: label = "  (EOS)"
+      if vocab.bosId >= 0 and id == vocab.bosId: label = "  (BOS)"
+      elif vocab.eosId >= 0 and id == vocab.eosId: label = "  (EOS)"
       echo &"  [{id}]\t{piece}{label}"
