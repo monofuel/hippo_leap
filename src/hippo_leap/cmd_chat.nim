@@ -10,12 +10,18 @@ const
 Options:
   --model, -m <path>    GGUF model file (or HIPPO_LEAP_MODEL env)
   --tokens, -n <int>    Max tokens per response (default: 256)
-  --context <int>       Max context length (default: 2048)"""
+  --context <int>       Max context length (default: 2048)
+  --mtp <int>           MTP speculative draft tokens per step (default: 0, off)"""
 
 proc cmdChat*(args: seq[string]) =
+  ## Run an interactive terminal chat session.
   var modelPath = getEnv("HIPPO_LEAP_MODEL", "")
   var maxTokens = 256
   var maxContext = 2048
+  var mtpDrafts = 0
+  let mtpEnv = getEnv("HIPPO_LEAP_MTP", "")
+  if mtpEnv.len > 0:
+    mtpDrafts = parseInt(mtpEnv)
 
   var i = 0
   while i < args.len:
@@ -38,6 +44,12 @@ proc cmdChat*(args: seq[string]) =
         echo "Error: --context requires a number"
         quit(1)
       maxContext = parseInt(args[i])
+    of "--mtp":
+      inc i
+      if i >= args.len:
+        echo "Error: --mtp requires a number"
+        quit(1)
+      mtpDrafts = parseInt(args[i])
     of "--help", "-h":
       echo ChatUsage
       quit(0)
@@ -55,12 +67,15 @@ proc cmdChat*(args: seq[string]) =
     quit(1)
 
   echo "Loading model..."
-  var ctx = loadInferenceContext(modelPath, maxContext)
+  var ctx = loadInferenceContext(modelPath, maxContext, loadMtp = (mtpDrafts > 0))
   defer: unloadInferenceContext(ctx)
 
   let modelName = modelPath.extractFilename()
   echo &"Model: {modelName}"
-  echo &"Context: {maxContext}, Max tokens: {maxTokens}"
+  if mtpDrafts > 0:
+    echo &"Context: {maxContext}, Max tokens: {maxTokens}, MTP drafts: {mtpDrafts}"
+  else:
+    echo &"Context: {maxContext}, Max tokens: {maxTokens}"
   echo "Type 'quit' or 'exit' to stop."
   echo ""
 
@@ -80,7 +95,7 @@ proc cmdChat*(args: seq[string]) =
     if line == "quit" or line == "exit":
       break
 
-    let res = generate(ctx, line, maxTokens)
+    let res = generate(ctx, line, maxTokens, mtpDrafts = mtpDrafts)
     echo res.text
     let tps = if res.elapsedMs > 0:
       float64(res.completionTokens) / (res.elapsedMs / 1000.0)

@@ -9,6 +9,7 @@ type
     modelPath*: string
     maxTokens*: int
     maxContextLen*: int
+    mtpDrafts*: int
 
 proc defaultConfig*(): ServerConfig =
   ## Return the default server configuration.
@@ -18,6 +19,7 @@ proc defaultConfig*(): ServerConfig =
     modelPath: "",
     maxTokens: 256,
     maxContextLen: 2048,
+    mtpDrafts: 0,
   )
 
 proc loadConfig*(): ServerConfig =
@@ -38,3 +40,6 @@ proc loadConfig*(): ServerConfig =
   let maxCtxEnv = getEnv("HIPPO_LEAP_MAX_CONTEXT", "")
   if maxCtxEnv.len > 0:
     result.maxContextLen = parseInt(maxCtxEnv)
+  let mtpEnv = getEnv("HIPPO_LEAP_MTP", "")
+  if mtpEnv.len > 0:
+    result.mtpDrafts = parseInt(mtpEnv)

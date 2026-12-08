@@ -395,6 +395,125 @@ proc testQwen4HcAndPle(stream: HippoStream) =
   let siluT3 = rawT3 / (1.0'f32 + exp(-rawT3))
   doAssert approxEq(gotRes[3 * HcDim], 1.0'f32 + 0.5'f32 + siluT3, 1e-5'f32)
 
+proc testMtpKernelsAndSnapshots(stream: HippoStream) =
+  ## Verify gpuArgmaxBatch, gpuMtpConcatEh, and Conv1D/DeltaNet/PLE rollback snapshots.
+  # 1. gpuArgmaxBatch across 4 token rows.
+  const SeqA = 4
+  const Vocab = 300
+  var logits: array[SeqA * Vocab, float32]
+  let expectedIdx = [17'i32, 255'i32, 0'i32, 299'i32]
+  for t in 0 ..< SeqA:
+    for v in 0 ..< Vocab:
+      logits[t * Vocab + v] = -10.0'f32 + 0.001'f32 * float32(v)
+    logits[t * Vocab + int(expectedIdx[t])] = 5.0'f32
+  let logBuf = uploadGpuBuf(addr logits[0], sizeof(logits), stream)
+  let argBuf = allocGpuBuf(SeqA * sizeof(cint))
+  gpuArgmaxBatch(argBuf.devPtr, logBuf.devPtr, Vocab, SeqA, stream)
+  hippoStreamSynchronize(stream)
+  var gotIdx: array[SeqA, cint]
+  hippoMemcpy(addr gotIdx[0], argBuf.devPtr, sizeof(gotIdx), HippoMemcpyDeviceToHost)
+  for t in 0 ..< SeqA:
+    doAssert int32(gotIdx[t]) == expectedIdx[t]
+
+  # 2. gpuMtpConcatEh: [seqLen*hc, 2*nEmb] = [eNorm[t], hNorm[t, s]].
+  const Hc = 4
+  const Emb = 8
+  const SeqE = 2
+  var eNorm: array[SeqE * Emb, float32]
+  var hNorm: array[SeqE * Hc * Emb, float32]
+  for t in 0 ..< SeqE:
+    for d in 0 ..< Emb:
+      eNorm[t * Emb + d] = float32(100 * t + d)
+      for s in 0 ..< Hc:
+        hNorm[(t * Hc + s) * Emb + d] = float32(1000 * t + 10 * s + d)
+  let eBuf = uploadGpuBuf(addr eNorm[0], sizeof(eNorm), stream)
+  let hBuf = uploadGpuBuf(addr hNorm[0], sizeof(hNorm), stream)
+  let ehBuf = allocGpuBuf(SeqE * Hc * 2 * Emb * sizeof(float32))
+  gpuMtpConcatEh(ehBuf.devPtr, eBuf.devPtr, hBuf.devPtr, Hc, Emb, SeqE, stream)
+  hippoStreamSynchronize(stream)
+  var gotEh: array[SeqE * Hc * 2 * Emb, float32]
+  hippoMemcpy(addr gotEh[0], ehBuf.devPtr, sizeof(gotEh), HippoMemcpyDeviceToHost)
+  for t in 0 ..< SeqE:
+    for s in 0 ..< Hc:
+      let base = (t * Hc + s) * 2 * Emb
+      for d in 0 ..< Emb:
+        doAssert approxEq(gotEh[base + d], eNorm[t * Emb + d], 1e-6'f32)
+        doAssert approxEq(gotEh[base + Emb + d], hNorm[(t * Hc + s) * Emb + d], 1e-6'f32)
+
+  # 3. Conv1D + DeltaNet rollback snapshot parity: snapshot[1] of 4-token run == 2-token run state.
+  const ConvDim = 8
+  const ConvK = 4
+  const Hist = ConvK - 1
+  const SeqS = 4
+  var convW: array[ConvDim * ConvK, float32]
+  var convIn: array[SeqS * ConvDim, float32]
+  for i in 0 ..< convW.len: convW[i] = 0.1'f32 * float32((i mod 5) + 1)
+  for i in 0 ..< convIn.len: convIn[i] = 0.25'f32 * float32((i mod 7) - 3)
+  let cwBuf = uploadGpuBuf(addr convW[0], sizeof(convW), stream)
+  let ciBuf = uploadGpuBuf(addr convIn[0], sizeof(convIn), stream)
+  let st4 = allocGpuBuf(Hist * ConvDim * sizeof(float32))
+  let st2 = allocGpuBuf(Hist * ConvDim * sizeof(float32))
+  let stSnap = allocGpuBuf((SeqS - 1) * Hist * ConvDim * sizeof(float32))
+  let co4 = allocGpuBuf(SeqS * ConvDim * sizeof(float32))
+  let co2 = allocGpuBuf(2 * ConvDim * sizeof(float32))
+  zeroGpuBuf(st4, stream)
+  zeroGpuBuf(st2, stream)
+  gpuConv1dSilu(st4.devPtr, co4.devPtr, ciBuf.devPtr, cwBuf.devPtr,
+                ConvDim, ConvK, SeqS, stream, snapOut = stSnap.devPtr)
+  gpuConv1dSilu(st2.devPtr, co2.devPtr, ciBuf.devPtr, cwBuf.devPtr,
+                ConvDim, ConvK, 2, stream)
+  hippoStreamSynchronize(stream)
+  var gotConvSnap, gotConvRef: array[Hist * ConvDim, float32]
+  let snap1Ptr = cast[pointer](cast[uint](stSnap.devPtr) + uint(Hist * ConvDim * sizeof(float32)))
+  hippoMemcpy(addr gotConvSnap[0], snap1Ptr, sizeof(gotConvSnap), HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr gotConvRef[0], st2.devPtr, sizeof(gotConvRef), HippoMemcpyDeviceToHost)
+  for i in 0 ..< Hist * ConvDim:
+    doAssert approxEq(gotConvSnap[i], gotConvRef[i], 1e-6'f32)
+
+  const NK = 2
+  const NV = 2
+  const HD = 4
+  var qArr, kArr, vArr, zArr: array[SeqS * NV * HD, float32]
+  var gateArr, betaArr: array[SeqS * NV, float32]
+  var normW: array[HD, float32]
+  for i in 0 ..< qArr.len:
+    qArr[i] = 0.2'f32 * float32((i mod 5) - 2)
+    kArr[i] = 0.15'f32 * float32((i mod 7) - 3)
+    vArr[i] = 0.3'f32 * float32((i mod 3) - 1)
+    zArr[i] = 0.1'f32 * float32(i mod 4)
+  for i in 0 ..< gateArr.len:
+    gateArr[i] = -0.2'f32 * float32((i mod 3) + 1)
+    betaArr[i] = 0.5'f32
+  for i in 0 ..< HD: normW[i] = 1.0'f32
+  let qB = uploadGpuBuf(addr qArr[0], sizeof(qArr), stream)
+  let kB = uploadGpuBuf(addr kArr[0], sizeof(kArr), stream)
+  let vB = uploadGpuBuf(addr vArr[0], sizeof(vArr), stream)
+  let zB = uploadGpuBuf(addr zArr[0], sizeof(zArr), stream)
+  let gB = uploadGpuBuf(addr gateArr[0], sizeof(gateArr), stream)
+  let bB = uploadGpuBuf(addr betaArr[0], sizeof(betaArr), stream)
+  let nwB = uploadGpuBuf(addr normW[0], sizeof(normW), stream)
+  let recElems = NV * HD * HD
+  let rSt4 = allocGpuBuf(recElems * sizeof(float32))
+  let rSt2 = allocGpuBuf(recElems * sizeof(float32))
+  let rSnap = allocGpuBuf((SeqS - 1) * recElems * sizeof(float32))
+  let rOut4 = allocGpuBuf(SeqS * NV * HD * sizeof(float32))
+  let rOut2 = allocGpuBuf(2 * NV * HD * sizeof(float32))
+  zeroGpuBuf(rSt4, stream)
+  zeroGpuBuf(rSt2, stream)
+  gpuDeltaNetStepGated(rSt4.devPtr, qB.devPtr, kB.devPtr, vB.devPtr, gB.devPtr, bB.devPtr,
+                       zB.devPtr, nwB.devPtr, rOut4.devPtr, NK, NV, HD, HD, SeqS,
+                       1e-6'f32, true, stream, snapOut = rSnap.devPtr)
+  gpuDeltaNetStepGated(rSt2.devPtr, qB.devPtr, kB.devPtr, vB.devPtr, gB.devPtr, bB.devPtr,
+                       zB.devPtr, nwB.devPtr, rOut2.devPtr, NK, NV, HD, HD, 2,
+                       1e-6'f32, true, stream)
+  hippoStreamSynchronize(stream)
+  var gotRecSnap, gotRecRef: array[NV * HD * HD, float32]
+  let rSnap1Ptr = cast[pointer](cast[uint](rSnap.devPtr) + uint(recElems * sizeof(float32)))
+  hippoMemcpy(addr gotRecSnap[0], rSnap1Ptr, sizeof(gotRecSnap), HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr gotRecRef[0], rSt2.devPtr, sizeof(gotRecRef), HippoMemcpyDeviceToHost)
+  for i in 0 ..< recElems:
+    doAssert approxEq(gotRecSnap[i], gotRecRef[i], 1e-6'f32)
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -404,6 +523,7 @@ proc main() =
   testDeltaNetAndConv1d(stream)
   testMoeTopKAndFused(stream)
   testQwen4HcAndPle(stream)
+  testMtpKernelsAndSnapshots(stream)
 
 when isMainModule:
   main()

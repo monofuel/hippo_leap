@@ -380,12 +380,31 @@ proc hcDownInjectSiluBf16Kernel(loOut, injectOut, xn: ptr cfloat, wData: ptr uin
       cast[ptr UncheckedArray[cfloat]](injectOut)[tok * hc + (row - hcLowRank)] = val
 
 when HippoWarpSize >= 32:
-  const HcPrefillTileT = 8
+  const HcPrefillTileT = 4
+
+  template forHcTile4(nTokExpr: cint, a0, a1, a2, a3: var cfloat, body: untyped) =
+    block:
+      if nTokExpr > 0'i32:
+        let t {.inject.} = 0'i32
+        template accVar: var cfloat {.inject.} = a0
+        body
+      if nTokExpr > 1'i32:
+        let t {.inject.} = 1'i32
+        template accVar: var cfloat {.inject.} = a1
+        body
+      if nTokExpr > 2'i32:
+        let t {.inject.} = 2'i32
+        template accVar: var cfloat {.inject.} = a2
+        body
+      if nTokExpr > 3'i32:
+        let t {.inject.} = 3'i32
+        template accVar: var cfloat {.inject.} = a3
+        body
 
   proc hcDownInjectSiluBf16PrefillKernel(loOut, injectOut, xn: ptr cfloat, wData: ptr uint8,
                                          hcDim, hcLowRank, hc, nRows, seqLen: cint,
                                          invHc: cfloat, hasInject: cint) {.hippoGlobal.} =
-    ## Tiled BF16 HC down+inject prefill kernel reusing each weight row across HcPrefillTileT tokens.
+    ## Tiled BF16 HC down+inject prefill kernel reusing each weight row across 4 tokens in VGPRs.
     let tid = cint(threadIdx.x)
     let warpId = tid shr 5'i32
     let lane = tid and 31'i32
@@ -399,9 +418,7 @@ when HippoWarpSize >= 32:
     let wBase = int64(row) * int64(hcDim) * 2'i64
     let nVec = hcDim and (not 3'i32)
 
-    var acc {.noinit.}: array[HcPrefillTileT, cfloat]
-    for t in 0 ..< HcPrefillTileT:
-      acc[t] = 0.0'f32
+    var a0 = 0.0'f32; var a1 = 0.0'f32; var a2 = 0.0'f32; var a3 = 0.0'f32
 
     var c = lane * 4'i32
     while c < nVec:
@@ -417,21 +434,18 @@ when HippoWarpSize >= 32:
       let w1 = cast[cfloat](u0 and 0xFFFF0000'u32)
       let w2 = cast[cfloat](u1 shl 16'u32)
       let w3 = cast[cfloat](u1 and 0xFFFF0000'u32)
-      var t = 0'i32
-      while t < nTok:
+      forHcTile4(nTok, a0, a1, a2, a3):
         var x0, x1, x2, x3: cfloat
         let xb = (tokBase + t) * hcDim + c
         when declared(hippoLoadF32x4):
           hippoLoadF32x4(addr x[xb], x0, x1, x2, x3)
         else:
           x0 = x[xb]; x1 = x[xb + 1'i32]; x2 = x[xb + 2'i32]; x3 = x[xb + 3'i32]
-        acc[t] = hippoFmaf(w0, x0, hippoFmaf(w1, x1, hippoFmaf(w2, x2, hippoFmaf(w3, x3, acc[t]))))
-        t = t + 1'i32
+        accVar = hippoFmaf(w0, x0, hippoFmaf(w1, x1, hippoFmaf(w2, x2, hippoFmaf(w3, x3, accVar))))
       c = c + 128'i32
 
-    var t = 0'i32
-    while t < nTok:
-      let sum = warpReduceSum(acc[t])
+    forHcTile4(nTok, a0, a1, a2, a3):
+      let sum = warpReduceSum(accVar)
       if lane == 0'i32:
         let val = sum * invHc
         let tok = tokBase + t
@@ -440,12 +454,11 @@ when HippoWarpSize >= 32:
             val / (1.0'f32 + hippoExpf(-val))
         elif hasInject != 0'i32:
           cast[ptr UncheckedArray[cfloat]](injectOut)[tok * hc + (row - hcLowRank)] = val
-      t = t + 1'i32
 
   proc hcUpGatedMeanBf16PrefillKernel(mixedOut, xn, lo: ptr cfloat, wUpData: ptr uint8,
                                       hc, nEmb, hcLowRank, seqLen: cint,
                                       invHc: cfloat) {.hippoGlobal.} =
-    ## Tiled BF16 HC up-projection + sigmoid gate + stream mean reusing weights across HcPrefillTileT tokens.
+    ## Tiled BF16 HC up-projection + sigmoid gate + stream mean reusing weights across 4 tokens in VGPRs.
     let tid = cint(threadIdx.x)
     let warpId = tid shr 5'i32
     let lane = tid and 31'i32
@@ -460,16 +473,12 @@ when HippoWarpSize >= 32:
     let rowBytes = int64(hcLowRank) * 2'i64
     let nVec = hcLowRank and (not 3'i32)
 
-    var sumOut {.noinit.}: array[HcPrefillTileT, cfloat]
-    for t in 0 ..< HcPrefillTileT:
-      sumOut[t] = 0.0'f32
+    var s0 = 0.0'f32; var s1 = 0.0'f32; var s2 = 0.0'f32; var s3 = 0.0'f32
 
     var s = 0'i32
     while s < hc:
       let wBase = int64(s * nEmb + d) * rowBytes
-      var gAcc {.noinit.}: array[HcPrefillTileT, cfloat]
-      for t in 0 ..< HcPrefillTileT:
-        gAcc[t] = 0.0'f32
+      var g0 = 0.0'f32; var g1 = 0.0'f32; var g2 = 0.0'f32; var g3 = 0.0'f32
       var c = lane * 4'i32
       while c < nVec:
         let bo = wBase + int64(c) * 2'i64
@@ -484,31 +493,31 @@ when HippoWarpSize >= 32:
         let w1 = cast[cfloat](u0 and 0xFFFF0000'u32)
         let w2 = cast[cfloat](u1 shl 16'u32)
         let w3 = cast[cfloat](u1 and 0xFFFF0000'u32)
-        var t = 0'i32
-        while t < nTok:
+        forHcTile4(nTok, g0, g1, g2, g3):
           var l0, l1, l2, l3: cfloat
           let lb = (tokBase + t) * hcLowRank + c
           when declared(hippoLoadF32x4):
             hippoLoadF32x4(addr loArr[lb], l0, l1, l2, l3)
           else:
             l0 = loArr[lb]; l1 = loArr[lb + 1'i32]; l2 = loArr[lb + 2'i32]; l3 = loArr[lb + 3'i32]
-          gAcc[t] = hippoFmaf(w0, l0, hippoFmaf(w1, l1, hippoFmaf(w2, l2, hippoFmaf(w3, l3, gAcc[t]))))
-          t = t + 1'i32
+          accVar = hippoFmaf(w0, l0, hippoFmaf(w1, l1, hippoFmaf(w2, l2, hippoFmaf(w3, l3, accVar))))
         c = c + 128'i32
-      var t = 0'i32
-      while t < nTok:
-        let g = warpReduceSum(gAcc[t])
-        if lane == 0'i32:
-          let tok = tokBase + t
-          sumOut[t] = sumOut[t] + x[(tok * hc + s) * nEmb + d] / (1.0'f32 + hippoExpf(-g))
-        t = t + 1'i32
+      let gv0 = warpReduceSum(g0)
+      let gv1 = warpReduceSum(g1)
+      let gv2 = warpReduceSum(g2)
+      let gv3 = warpReduceSum(g3)
+      if lane == 0'i32:
+        if nTok > 0'i32: s0 = s0 + x[((tokBase + 0'i32) * hc + s) * nEmb + d] / (1.0'f32 + hippoExpf(-gv0))
+        if nTok > 1'i32: s1 = s1 + x[((tokBase + 1'i32) * hc + s) * nEmb + d] / (1.0'f32 + hippoExpf(-gv1))
+        if nTok > 2'i32: s2 = s2 + x[((tokBase + 2'i32) * hc + s) * nEmb + d] / (1.0'f32 + hippoExpf(-gv2))
+        if nTok > 3'i32: s3 = s3 + x[((tokBase + 3'i32) * hc + s) * nEmb + d] / (1.0'f32 + hippoExpf(-gv3))
       s = s + 1'i32
 
     if lane == 0'i32:
-      var t = 0'i32
-      while t < nTok:
-        cast[ptr UncheckedArray[cfloat]](mixedOut)[(tokBase + t) * nEmb + d] = sumOut[t] * invHc
-        t = t + 1'i32
+      if nTok > 0'i32: cast[ptr UncheckedArray[cfloat]](mixedOut)[(tokBase + 0'i32) * nEmb + d] = s0 * invHc
+      if nTok > 1'i32: cast[ptr UncheckedArray[cfloat]](mixedOut)[(tokBase + 1'i32) * nEmb + d] = s1 * invHc
+      if nTok > 2'i32: cast[ptr UncheckedArray[cfloat]](mixedOut)[(tokBase + 2'i32) * nEmb + d] = s2 * invHc
+      if nTok > 3'i32: cast[ptr UncheckedArray[cfloat]](mixedOut)[(tokBase + 3'i32) * nEmb + d] = s3 * invHc
 
 proc gpuHcDownInjectSiluBf16*(loOut, injectOut, xn, wDownInject: pointer,
                               hcDim, hcLowRank, hc, nRows, seqLen: int,
@@ -519,7 +528,7 @@ proc gpuHcDownInjectSiluBf16*(loOut, injectOut, xn, wDownInject: pointer,
   var invHc = cfloat(1.0 / float(hc))
   var hi = if injectOut != nil: 1'i32 else: 0'i32
   when HippoWarpSize >= 32:
-    if seqLen >= 4 and (hcDim and 3) == 0:
+    if seqLen >= 2 and (hcDim and 3) == 0:
       let gridP = newDim3(((nRows + GpuWarpsPerBlock - 1) div GpuWarpsPerBlock).uint32,
                           ((seqLen + HcPrefillTileT - 1) div HcPrefillTileT).uint32)
       var nr = nRows.cint; var sl = seqLen.cint
@@ -678,7 +687,7 @@ proc gpuHcUpGatedMeanBf16*(mixedOut, xn, lo, wUp: pointer,
   var c = hc.cint; var ne = nEmb.cint; var lr = hcLowRank.cint
   var invHc = cfloat(1.0 / float(hc))
   when HippoWarpSize >= 32:
-    if seqLen >= 4 and (hcLowRank and 3) == 0:
+    if seqLen >= 2 and (hcLowRank and 3) == 0:
       let gridP = newDim3(((nEmb + GpuWarpsPerBlock - 1) div GpuWarpsPerBlock).uint32,
                           ((seqLen + HcPrefillTileT - 1) div HcPrefillTileT).uint32)
       var sl = seqLen.cint
@@ -741,18 +750,20 @@ proc gpuPleGate*(gatedOut, keyNorm, queryNorm, value: pointer,
   hippoLaunchKernel(pleGateKernel, gridDim = grid, blockDim = blk,
                     stream = stream, args = hippoArgs(gp, kp, qp, vp, c, ne, invS))
 
-proc pleDilatedConvSiluAddKernel(convState, resHc, gated, convIn, convW: ptr cfloat,
+proc pleDilatedConvSiluAddKernel(convState, resHc, gated, convIn, convW, snapOut: ptr cfloat,
                                  hcDim, kern, dil, seqLen: cint) {.hippoGlobal.} =
   ## Dilated causal depthwise conv1d + SiLU, updating convState and adding gated + convOut to resHc.
   let ch = cint(blockIdx.x * blockDim.x + threadIdx.x)
   if ch >= hcDim:
     return
   let st = cast[ptr UncheckedArray[cfloat]](convState)
+  let snap = cast[ptr UncheckedArray[cfloat]](snapOut)
   let res = cast[ptr UncheckedArray[cfloat]](resHc)
   let gt = cast[ptr UncheckedArray[cfloat]](gated)
   let inp = cast[ptr UncheckedArray[cfloat]](convIn)
   let w = cast[ptr UncheckedArray[cfloat]](convW)
   let hist = (kern - 1'i32) * dil
+  let stateStride = int64(hist) * int64(hcDim)
   let wBase = ch * kern
 
   var t = 0'i32
@@ -776,17 +787,56 @@ proc pleDilatedConvSiluAddKernel(convState, resHc, gated, convIn, convW: ptr cfl
       h = h + 1'i32
     if hist > 0'i32:
       st[(hist - 1'i32) * hcDim + ch] = xNew
+    if snapOut != nil and t < seqLen - 1'i32:
+      let snapBase = int64(t) * stateStride
+      h = 0'i32
+      while h < hist:
+        snap[snapBase + int64(h) * int64(hcDim) + int64(ch)] = st[h * hcDim + ch]
+        h = h + 1'i32
     t = t + 1'i32
 
 proc gpuPleDilatedConvSiluAdd*(convState, resHc, gated, convIn, convW: pointer,
-                               hcDim, kern, dil, seqLen: int, stream: HippoStream) =
+                               hcDim, kern, dil, seqLen: int, stream: HippoStream,
+                               snapOut: pointer = nil) =
   ## Run PLE dilated depthwise conv1d + SiLU and accumulate gated + convOut into resHc.
   let grid = newDim3(((hcDim + GpuBlockSize - 1) div GpuBlockSize).uint32)
   let blk = newDim3(GpuBlockSize.uint32)
   var stp = convState; var rp = resHc; var gp = gated; var ip = convIn; var wp = convW
+  var snp = snapOut
   var hd = hcDim.cint; var k = kern.cint; var d = dil.cint; var sl = seqLen.cint
   hippoLaunchKernel(pleDilatedConvSiluAddKernel, gridDim = grid, blockDim = blk,
-                    stream = stream, args = hippoArgs(stp, rp, gp, ip, wp, hd, k, d, sl))
+                    stream = stream, args = hippoArgs(stp, rp, gp, ip, wp, snp, hd, k, d, sl))
+
+# ---------------------------------------------------------------------------
+# Qwen4 MTP input concatenation: [seqLen, hc, 2*nEmb] = [eNorm[t], hNorm[t, s]]
+# ---------------------------------------------------------------------------
+
+proc mtpConcatEhKernel(dst, eNorm, hNorm: ptr cfloat, hc, nEmb, seqLen: cint) {.hippoGlobal.} =
+  ## Build eh_in[t, s] = concat(eNorm[t], hNorm[t, s]) for MTP eh_proj matmul.
+  let twoEmb = 2'i32 * nEmb
+  let total = seqLen * hc * twoEmb
+  let idx = cint(blockIdx.x * blockDim.x + threadIdx.x)
+  if idx >= total:
+    return
+  let row = idx div twoEmb
+  let col = idx mod twoEmb
+  let tok = row div hc
+  let s = row mod hc
+  let outArr = cast[ptr UncheckedArray[cfloat]](dst)
+  if col < nEmb:
+    outArr[idx] = cast[ptr UncheckedArray[cfloat]](eNorm)[tok * nEmb + col]
+  else:
+    outArr[idx] = cast[ptr UncheckedArray[cfloat]](hNorm)[(tok * hc + s) * nEmb + (col - nEmb)]
+
+proc gpuMtpConcatEh*(dst, eNorm, hNorm: pointer, hc, nEmb, seqLen: int, stream: HippoStream) =
+  ## Concatenate repeated eNorm[seqLen, nEmb] and hNorm[seqLen, hc, nEmb] into [seqLen*hc, 2*nEmb].
+  let total = seqLen * hc * 2 * nEmb
+  let grid = newDim3(((total + GpuBlockSize - 1) div GpuBlockSize).uint32)
+  let blk = newDim3(GpuBlockSize.uint32)
+  var dp = dst; var ep = eNorm; var hp = hNorm
+  var c = hc.cint; var ne = nEmb.cint; var sl = seqLen.cint
+  hippoLaunchKernel(mtpConcatEhKernel, gridDim = grid, blockDim = blk,
+                    stream = stream, args = hippoArgs(dp, ep, hp, c, ne, sl))
 
 # ---------------------------------------------------------------------------
 # Fused projection column split & Qwen4 sigmoid gated RMSNorm

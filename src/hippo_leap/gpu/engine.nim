@@ -12,8 +12,10 @@ import
   ../[gguf_loader, model, quant, tensor],
   ./[types, kernels_norm, kernels_quant, kernels_attn, kernels_deltanet, kernels_moe, kernels_qwen4]
 
-when defined(profileHippo):
+when defined(profileHippo) or defined(profileMtp):
   import std/strformat
+
+when defined(profileHippo):
 
   type
     ProfileStats* = object
@@ -30,7 +32,8 @@ when defined(profileHippo):
   var gProfileStats*: ProfileStats
 
   template timeOp(field: untyped, streamExpr: HippoStream, body: untyped) =
-    if seqLen == 1:
+    let doProfile = when declared(allTokenLogits): (seqLen == 1 or allTokenLogits) else: (seqLen == 1)
+    if doProfile:
       let e0 = hippoEventCreate()
       let e1 = hippoEventCreate()
       hippoEventRecord(e0, streamExpr)
@@ -70,6 +73,11 @@ type
     when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
       decodeGraphExec*: hipGraphExec_t
       decodeGraphReady*: bool
+      mtpDraftGraphExec*: hipGraphExec_t
+      mtpDraftGraphReady*: bool
+      mtpVerifyGraphExec*: hipGraphExec_t
+      mtpVerifyGraphReady*: bool
+      mtpVerifyGraphLen*: int
 
 proc initZeroCopyRegions(engine: var HippoEngine, m: Model) =
   ## Register GPU-used GGUF mmap ranges on unified-memory APUs for zero-copy weight access.
@@ -224,13 +232,16 @@ proc initWorkspace(ws: var GpuWorkspace, hp: HParams, maxSeqLen, maxContextLen: 
   let hcDim = if hp.hcMult > 0: hp.hcMult * hp.nEmb else: 0
 
   var maxDim = max(max(hp.nEmb, hp.nFfn), max(qDim * 2, qkvGateDim))
-  maxDim = max(maxDim, max(hp.nVocab, hcDim))
+  maxDim = max(maxDim, hcDim * 2)
   if hp.nExperts > 0:
     maxDim = max(maxDim, hp.nExperts)
     maxDim = max(maxDim, hp.sharedExpertFfnDim)
 
+  # Only act0 holds output logits (at most 1 token during prefill/decode, or <= 8 during MTP verify).
+  let logitsRows = min(maxSeqLen, 8)
+  let act0Bytes = max(maxSeqLen * hp.nEmb, logitsRows * hp.nVocab) * sizeof(float32)
   let tokBytes = maxSeqLen * maxDim * sizeof(float32)
-  ensureGpuBuf(ws.act0, maxSeqLen * max(hp.nEmb, hp.nVocab) * sizeof(float32))
+  ensureGpuBuf(ws.act0, act0Bytes)
   ensureGpuBuf(ws.act1, maxSeqLen * max(hp.nEmb, qDim) * sizeof(float32))
   ensureGpuBuf(ws.scratch0, tokBytes)
   ensureGpuBuf(ws.scratch1, tokBytes)
@@ -238,7 +249,7 @@ proc initWorkspace(ws: var GpuWorkspace, hp: HParams, maxSeqLen, maxContextLen: 
   ensureGpuBuf(ws.scratch3, tokBytes)
   ensureGpuBuf(ws.tokenIdBuf, maxSeqLen * sizeof(int32))
   ensureGpuBuf(ws.posBuf, sizeof(cint))
-  ensureGpuBuf(ws.argmaxResult, sizeof(cint))
+  ensureGpuBuf(ws.argmaxResult, maxSeqLen * sizeof(cint))
 
   if hp.nExperts > 0:
     let moeSlots = hp.nExpertsUsed + 1
@@ -248,12 +259,17 @@ proc initWorkspace(ws: var GpuWorkspace, hp: HParams, maxSeqLen, maxContextLen: 
     ensureGpuBuf(ws.moeDownBuf, maxSeqLen * hp.nEmb * sizeof(float32))
     ensureGpuBuf(ws.moeExpertCounts, hp.nExperts * sizeof(int32))
     ensureGpuBuf(ws.moeExpertOffsets, hp.nExperts * sizeof(int32))
+    ensureGpuBuf(ws.moeActiveExperts, hp.nExperts * sizeof(int32))
     ensureGpuBuf(ws.moeSortedPairs, maxSeqLen * hp.nExpertsUsed * sizeof(int32))
 
   if hp.hcMult > 0:
     ensureGpuBuf(ws.hcState, maxSeqLen * hcDim * sizeof(float32))
     ensureGpuBuf(ws.hcScratch, maxSeqLen * max(hcDim, qkvGateDim) * sizeof(float32))
     ensureGpuBuf(ws.hcInject, maxSeqLen * hp.hcMult * sizeof(float32))
+    if hp.nextnPredictLayers > 0:
+      ensureGpuBuf(ws.mtpPendingH, hcDim * sizeof(float32))
+      ensureGpuBuf(ws.mtpDraftH, hcDim * sizeof(float32))
+      ensureGpuBuf(ws.mtpHIn, maxSeqLen * hcDim * sizeof(float32))
 
   if hp.pleNgramSize > 1 and hp.pleHeadsPerNgram > 0 and hp.pleEmbDim > 0:
     let pleFlatDim = (hp.pleNgramSize - 1) * hp.pleHeadsPerNgram * hp.pleEmbDim
@@ -268,12 +284,13 @@ proc initWorkspace(ws: var GpuWorkspace, hp: HParams, maxSeqLen, maxContextLen: 
 proc initCaches(engine: var HippoEngine, hp: HParams, maxContextLen: int) =
   ## Allocate KV cache buffers for full-attention layers and SSM/PLE states for recurrent layers.
   engine.maxContextLen = maxContextLen
+  let totalAttnMapLen = hp.nLayer + (if engine.weights.mtp.present: 1 else: 0)
   engine.kv = GpuKvCache(
     curLen: 0,
     maxLen: maxContextLen,
     nHeadKv: hp.nHeadKv,
     headDim: hp.headDim,
-    attnLayerMap: newSeq[int](hp.nLayer),
+    attnLayerMap: newSeq[int](totalAttnMapLen),
   )
   engine.ssm = GpuSsmState(
     ssmLayerMap: newSeq[int](hp.nLayer),
@@ -312,6 +329,71 @@ proc initCaches(engine: var HippoEngine, hp: HParams, maxContextLen: int) =
       engine.ssm.pleLayerMap[layer] = engine.ssm.pleConvState.len
       engine.ssm.pleConvState.add(allocGpuBuf(pleConvBytes))
 
+  if engine.weights.mtp.present:
+    engine.kv.attnLayerMap[hp.nLayer] = engine.kv.k.len
+    engine.kv.k.add(allocGpuBuf(kvBytes))
+    engine.kv.v.add(allocGpuBuf(kvBytes))
+    if idxKBytes > 0:
+      engine.kv.idxK.add(allocGpuBuf(idxKBytes))
+    else:
+      engine.kv.idxK.add(GpuBuf())
+
+proc ensureMtpSnapshots(engine: var HippoEngine, hp: HParams, maxDrafts: int) =
+  ## Lazily allocate per-step SSM/conv/PLE rollback snapshot buffers for up to maxDrafts draft tokens.
+  if maxDrafts <= 0 or engine.ssm.snapMaxSteps >= maxDrafts:
+    return
+  let convDim = if hp.ssmInnerSize > 0:
+    hp.ssmInnerSize + 2 * hp.ssmGroupCount * hp.ssmStateSize
+  else: 0
+  let convBytes = max(hp.ssmConvKernel - 1, 1) * convDim * sizeof(float32)
+  let nVHeads = if hp.ssmDtRank > 0: hp.ssmDtRank else: hp.ssmGroupCount
+  let recBytes = nVHeads * hp.ssmStateSize * hp.ssmStateSize * sizeof(float32)
+  let pleHist = max((hp.pleConvKernel - 1) * hp.pleNgramSize, 1)
+  let pleConvBytes = pleHist * max(hp.hcMult * hp.nEmb, 1) * sizeof(float32)
+
+  engine.ssm.convSnap.setLen(engine.ssm.convState.len)
+  engine.ssm.recSnap.setLen(engine.ssm.recState.len)
+  for i in 0 ..< engine.ssm.convState.len:
+    ensureGpuBuf(engine.ssm.convSnap[i], maxDrafts * convBytes)
+    ensureGpuBuf(engine.ssm.recSnap[i], maxDrafts * recBytes)
+  engine.ssm.pleConvSnap.setLen(engine.ssm.pleConvState.len)
+  for i in 0 ..< engine.ssm.pleConvState.len:
+    ensureGpuBuf(engine.ssm.pleConvSnap[i], maxDrafts * pleConvBytes)
+  engine.ssm.snapMaxSteps = maxDrafts
+  when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
+    if engine.mtpVerifyGraphReady:
+      hippoGraphExecDestroy(engine.mtpVerifyGraphExec)
+      engine.mtpVerifyGraphReady = false
+      engine.mtpVerifyGraphLen = 0
+
+proc rollbackSsmState(engine: var HippoEngine, hp: HParams, snapIdx: int) =
+  ## Restore DeltaNet, Conv1D, and PLE conv states from snapshot `snapIdx` on MTP rejection.
+  let stream = engine.ws.stream
+  let convDim = if hp.ssmInnerSize > 0:
+    hp.ssmInnerSize + 2 * hp.ssmGroupCount * hp.ssmStateSize
+  else: 0
+  let convBytes = max(hp.ssmConvKernel - 1, 1) * convDim * sizeof(float32)
+  let nVHeads = if hp.ssmDtRank > 0: hp.ssmDtRank else: hp.ssmGroupCount
+  let recBytes = nVHeads * hp.ssmStateSize * hp.ssmStateSize * sizeof(float32)
+  let pleHist = max((hp.pleConvKernel - 1) * hp.pleNgramSize, 1)
+  let pleConvBytes = pleHist * max(hp.hcMult * hp.nEmb, 1) * sizeof(float32)
+
+  for i in 0 ..< engine.ssm.convState.len:
+    let cSrc = cast[pointer](cast[uint](engine.ssm.convSnap[i].devPtr) + uint(snapIdx * convBytes))
+    hippoMemcpyAsync(engine.ssm.convState[i].devPtr, cSrc, convBytes,
+                     HippoMemcpyDeviceToDevice, stream)
+    let rSrc = cast[pointer](cast[uint](engine.ssm.recSnap[i].devPtr) + uint(snapIdx * recBytes))
+    hippoMemcpyAsync(engine.ssm.recState[i].devPtr, rSrc, recBytes,
+                     HippoMemcpyDeviceToDevice, stream)
+  for i in 0 ..< engine.ssm.pleConvState.len:
+    let pSrc = cast[pointer](cast[uint](engine.ssm.pleConvSnap[i].devPtr) + uint(snapIdx * pleConvBytes))
+    hippoMemcpyAsync(engine.ssm.pleConvState[i].devPtr, pSrc, pleConvBytes,
+                     HippoMemcpyDeviceToDevice, stream)
+
+proc hasMtp*(engine: HippoEngine): bool =
+  ## Return true when Qwen4 MTP weights were loaded for this engine.
+  engine.weights.mtp.present
+
 proc resetCaches*(engine: var HippoEngine) =
   ## Reset sequence position, token history, and recurrent SSM/conv/PLE states for a new sequence.
   engine.kv.curLen = 0
@@ -322,7 +404,7 @@ proc resetCaches*(engine: var HippoEngine) =
   for i in 0 ..< engine.ssm.pleConvState.len:
     zeroGpuBuf(engine.ssm.pleConvState[i], engine.ws.stream)
 
-proc initEngine*(m: var Model, maxContextLen: int): HippoEngine =
+proc initEngine*(m: var Model, maxContextLen: int, loadMtp = true): HippoEngine =
   ## Map (on unified-memory APUs) or upload model weights and initialize workspace and caches.
   let hp = m.hparams
   if hp.arch notin ["", "llama", "qwen3", "qwen35", "qwen35moe", "qwen4exp"]:
@@ -509,17 +591,86 @@ proc initEngine*(m: var Model, maxContextLen: int): HippoEngine =
 
     result.weights.layers[l] = lw
 
+  # Load optional Qwen4 MTP block (blk.<nLayer>.* + nextn projections) when present.
+  if loadMtp and hp.arch == "qwen4exp" and hp.nextnPredictLayers >= 1:
+    let mtpIdx = hp.nLayer
+    let p = "blk." & $mtpIdx & "."
+    if m.infos.hasKey(p & "nextn.eh_proj.weight"):
+      var mtp: GpuMtpWeights
+      mtp.present = true
+      mtp.ehProj = upMat(p & "nextn.eh_proj.weight")
+      mtp.eNorm = uploadF32Tensor(m, p & "nextn.enorm.weight", stream)
+      mtp.hNorm = uploadF32Tensor(m, p & "nextn.hnorm.weight", stream)
+      mtp.hcHeadNorm = uploadF32Tensor(m, p & "nextn.hc_head_norm.weight", stream)
+      mtp.hcHeadDown = upMat(p & "nextn.hc_head_down.weight")
+      mtp.hcHeadUp = upMat(p & "nextn.hc_head_up.weight")
+
+      var lw: GpuLayer
+      lw.kind = alkQwen4Attn
+      lw.hcAttnNorm = uploadF32Tensor(m, p & "hc_attn_norm.weight", stream)
+      lw.hcAttnUp = upMat(p & "hc_attn_up.weight")
+      if m.infos.hasKey(p & "hc_attn_down_inject.weight"):
+        lw.hcAttnDownInject = upMat(p & "hc_attn_down_inject.weight")
+      else:
+        lw.hcAttnDown = upMat(p & "hc_attn_down.weight")
+        lw.hcAttnInject = upMat(p & "hc_attn_inject.weight")
+
+      lw.hcFfnNorm = uploadF32Tensor(m, p & "hc_ffn_norm.weight", stream)
+      lw.hcFfnUp = upMat(p & "hc_ffn_up.weight")
+      if m.infos.hasKey(p & "hc_ffn_down_inject.weight"):
+        lw.hcFfnDownInject = upMat(p & "hc_ffn_down_inject.weight")
+      else:
+        lw.hcFfnDown = upMat(p & "hc_ffn_down.weight")
+        lw.hcFfnInject = upMat(p & "hc_ffn_inject.weight")
+
+      lw.wq = upMat(p & "attn_q.weight")
+      lw.wk = upMat(p & "attn_k.weight")
+      lw.wv = upMat(p & "attn_v.weight")
+      lw.wo = upMat(p & "attn_output.weight")
+      lw.attnQNorm = uploadOptionalF32(m, p & "attn_q_norm.weight", stream)
+      lw.attnKNorm = uploadOptionalF32(m, p & "attn_k_norm.weight", stream)
+      if m.infos.hasKey(p & "indexer.q_proj.weight"):
+        lw.indexerQProj = upMat(p & "indexer.q_proj.weight")
+        lw.indexerKProj = upMat(p & "indexer.k_proj.weight")
+        lw.indexerQNorm = uploadF32Tensor(m, p & "indexer.q_norm.weight", stream)
+        lw.indexerKNorm = uploadF32Tensor(m, p & "indexer.k_norm.weight", stream)
+        lw.compressRatio = if mtpIdx < hp.compressRatios.len: int(hp.compressRatios[mtpIdx]) else: 0
+
+      if hp.nExperts > 0 and m.infos.hasKey(p & "ffn_gate_inp.weight"):
+        lw.moeRouterW = upMat(p & "ffn_gate_inp.weight")
+        lw.moeGateExps = upMat(p & "ffn_gate_exps.weight")
+        lw.moeUpExps = upMat(p & "ffn_up_exps.weight")
+        lw.moeDownExps = upMat(p & "ffn_down_exps.weight")
+        if m.infos.hasKey(p & "ffn_up_shexp.weight"):
+          lw.moeShGate = upMat(p & "ffn_gate_shexp.weight")
+          lw.moeShUp = upMat(p & "ffn_up_shexp.weight")
+          lw.moeShDown = upMat(p & "ffn_down_shexp.weight")
+          lw.moeShGateScalar = uploadF32Tensor(m, p & "ffn_gate_inp_shexp.weight", stream)
+      else:
+        lw.wGate = upMat(p & "ffn_gate.weight")
+        lw.wUp = upMat(p & "ffn_up.weight")
+        lw.wDown = upMat(p & "ffn_down.weight")
+      mtp.layer = lw
+      result.weights.mtp = mtp
+
   result.weights.loaded = true
   initCaches(result, hp, maxContextLen)
   resetCaches(result)
   hippoStreamSynchronize(stream)
 
 proc invalidateDecodeGraph(engine: var HippoEngine) =
-  ## Destroy any captured HIP decode graph (called on workspace reallocation or teardown).
+  ## Destroy any captured HIP decode or MTP graphs (called on buffer reallocation or teardown).
   when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
     if engine.decodeGraphReady:
       hippoGraphExecDestroy(engine.decodeGraphExec)
       engine.decodeGraphReady = false
+    if engine.mtpDraftGraphReady:
+      hippoGraphExecDestroy(engine.mtpDraftGraphExec)
+      engine.mtpDraftGraphReady = false
+    if engine.mtpVerifyGraphReady:
+      hippoGraphExecDestroy(engine.mtpVerifyGraphExec)
+      engine.mtpVerifyGraphReady = false
+      engine.mtpVerifyGraphLen = 0
 
 proc destroyEngine*(engine: var HippoEngine) =
   ## Release Hippo stream, events, graph, zero-copy registrations, and GPU allocations owned by engine.
@@ -633,7 +784,7 @@ proc runHcMix(engine: var HippoEngine, hcStatePtr: pointer,
     gpuHcGatedMean(engine.ws.act1.devPtr, xn, s1, hc, hp.nEmb, seqLen, stream)
 
 proc runPleLayer(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
-                 hp: HParams, seqLen: int) =
+                 hp: HParams, seqLen: int, saveSnap = false) =
   ## Apply Qwen4 Per-Layer Embedding key/value gating and dilated causal conv1d to hcState.
   let stream = engine.ws.stream
   let hc = hp.hcMult
@@ -643,6 +794,9 @@ proc runPleLayer(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
   let s1 = engine.ws.scratch1.devPtr
   let s2 = engine.ws.scratch2.devPtr
   let qNorm = engine.ws.hcScratch.devPtr
+  let snapPtr = if saveSnap and pleSlot < engine.ssm.pleConvSnap.len:
+    engine.ssm.pleConvSnap[pleSlot].devPtr
+  else: nil
 
   gpuLinear(s0, engine.ws.pleEmb.devPtr, lw.pleKey, seqLen, stream)
   gpuLinear(s1, engine.ws.pleEmb.devPtr, lw.pleValue, seqLen, stream)
@@ -652,7 +806,8 @@ proc runPleLayer(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
   gpuHcGroupedRmsNorm(s2, s0, lw.pleNormConv.devPtr, hc, hp.nEmb, seqLen, hp.rmsEps, stream)
   gpuPleDilatedConvSiluAdd(engine.ssm.pleConvState[pleSlot].devPtr,
                            engine.ws.hcState.devPtr, s0, s2, lw.pleConv1dW.devPtr,
-                           hcDim, hp.pleConvKernel, hp.pleNgramSize, seqLen, stream)
+                           hcDim, hp.pleConvKernel, hp.pleNgramSize, seqLen, stream,
+                           snapOut = snapPtr)
 
 proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                        hp: HParams, startPos, seqLen: int, hasQGate: bool,
@@ -745,7 +900,7 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
   gpuLinear(s0, s1, lw.wo, seqLen, stream)
 
 proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
-                 hp: HParams, seqLen: int, isQwen4 = false) =
+                 hp: HParams, seqLen: int, isQwen4 = false, saveSnap = false) =
   ## Execute Gated DeltaNet recurrent attention into scratch0.
   let stream = engine.ws.stream
   let xNorm = engine.ws.act1.devPtr
@@ -754,6 +909,12 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
   let s2 = engine.ws.scratch2.devPtr
   let s3 = engine.ws.scratch3.devPtr
   let ssmSlot = engine.ssm.ssmLayerMap[layerIdx]
+  let convSnapPtr = if saveSnap and ssmSlot < engine.ssm.convSnap.len:
+    engine.ssm.convSnap[ssmSlot].devPtr
+  else: nil
+  let recSnapPtr = if saveSnap and ssmSlot < engine.ssm.recSnap.len:
+    engine.ssm.recSnap[ssmSlot].devPtr
+  else: nil
 
   let nKHeads = hp.ssmGroupCount
   let headDim = hp.ssmStateSize
@@ -772,18 +933,18 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
       gpuLinear(qkvzPtr, xNorm, lw.wqkvGate, 1, stream)
       zPtr = cast[pointer](cast[uint](qkvzPtr) + uint(convDim * sizeof(float32)))
       gpuConv1dSilu(engine.ssm.convState[ssmSlot].devPtr, s0, qkvzPtr, lw.ssmConv1dW.devPtr,
-                    convDim, hp.ssmConvKernel, 1, stream)
+                    convDim, hp.ssmConvKernel, 1, stream, snapOut = convSnapPtr)
     else:
       gpuLinear(s3, xNorm, lw.wqkvGate, seqLen, stream)
       zPtr = engine.ws.hcScratch.devPtr
       gpuSplitCols(s1, zPtr, s3, convDim, vDim, seqLen, stream)
       gpuConv1dSilu(engine.ssm.convState[ssmSlot].devPtr, s2, s1, lw.ssmConv1dW.devPtr,
-                    convDim, hp.ssmConvKernel, seqLen, stream)
+                    convDim, hp.ssmConvKernel, seqLen, stream, snapOut = convSnapPtr)
   else:
     gpuLinear(s1, xNorm, lw.wqkv, seqLen, stream)
     gpuConv1dSilu(engine.ssm.convState[ssmSlot].devPtr,
                   (if seqLen == 1: s0 else: s2), s1, lw.ssmConv1dW.devPtr,
-                  convDim, hp.ssmConvKernel, seqLen, stream)
+                  convDim, hp.ssmConvKernel, seqLen, stream, snapOut = convSnapPtr)
 
   let qBytes = seqLen * qDim * sizeof(float32)
   let qPtr = s0
@@ -832,11 +993,12 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
     gpuDeltaNetStepGated(engine.ssm.recState[ssmSlot].devPtr, qPtr, kPtr, vPtr,
                          gatePtr, betaPtr, zPtr, lw.ssmNorm.devPtr, s2,
                          nKHeads, nVHeads, headDim, headDim, seqLen,
-                         hp.rmsEps, isQwen4, stream)
+                         hp.rmsEps, isQwen4, stream, snapOut = recSnapPtr)
     gpuLinear(s0, s2, lw.ssmOut, seqLen, stream)
   else:
     gpuDeltaNetStep(engine.ssm.recState[ssmSlot].devPtr, qPtr, kPtr, vPtr,
-                    gatePtr, betaPtr, s2, nKHeads, nVHeads, headDim, headDim, seqLen, stream)
+                    gatePtr, betaPtr, s2, nKHeads, nVHeads, headDim, headDim, seqLen, stream,
+                    snapOut = recSnapPtr)
     if isQwen4:
       gpuGatedRmsNormSigmoid(s3, s2, zPtr, lw.ssmNorm.devPtr, nVHeads, headDim, seqLen, hp.rmsEps, stream)
     else:
@@ -864,7 +1026,7 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, hp: HParams, seqLen: int) 
     if gpuMoePrefillGrouped(engine.ws.scratch0.devPtr, engine.ws.moeInter.devPtr, xNorm,
                             engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
                             engine.ws.moeExpertCounts.devPtr, engine.ws.moeExpertOffsets.devPtr,
-                            engine.ws.moeSortedPairs.devPtr,
+                            engine.ws.moeActiveExperts.devPtr, engine.ws.moeSortedPairs.devPtr,
                             lw.moeGateExps, lw.moeUpExps, lw.moeDownExps,
                             hp.nExperts, hp.nExpertsUsed, seqLen, stream):
       if lw.moeShUp.buf.devPtr != nil:
@@ -913,7 +1075,8 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, hp: HParams, seqLen: int) 
                            xNorm, lw.moeShGateScalar.devPtr, hp.nEmb, seqLen, stream)
 
 proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
-                    seqLen, startPos: int, useDevPos: bool) =
+                    seqLen, startPos: int, useDevPos: bool,
+                    allTokenLogits = false, saveSsmSnap = false) =
   ## Run GPU transformer layers from tokenIdBuf (+ pleEmb for qwen4exp), leaving logits in act0.
   let stream = engine.ws.stream
   gpuEmbedding(engine.ws.act0.devPtr, engine.weights.tokEmb,
@@ -929,7 +1092,7 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
       let lw = engine.weights.layers[l]
       if lw.hasPle:
         timeOp(pleMs, stream):
-          runPleLayer(engine, lw, l, hp, seqLen)
+          runPleLayer(engine, lw, l, hp, seqLen, saveSnap = saveSsmSnap)
         attnXnPrecomputed = false
 
       timeOp(hcMs, stream):
@@ -938,7 +1101,7 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
                  wantInject = true, xnPrecomputed = attnXnPrecomputed)
       if lw.kind == alkQwen4Ssm:
         timeOp(deltaNetMs, stream):
-          runDeltaNet(engine, lw, l, hp, seqLen, isQwen4 = true)
+          runDeltaNet(engine, lw, l, hp, seqLen, isQwen4 = true, saveSnap = saveSsmSnap)
       else:
         timeOp(fullAttnMs, stream):
           runGatedAttention(engine, lw, l, hp, startPos, seqLen, hasQGate = true,
@@ -965,37 +1128,41 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
                                      engine.weights.layers[l + 1].hcAttnNorm.devPtr,
                                      hp.hcMult, hp.nEmb, seqLen, hp.rmsEps, stream)
           attnXnPrecomputed = true
-        elif l == hp.nLayer - 1 and seqLen == 1:
+        elif l == hp.nLayer - 1 and (seqLen == 1 or allTokenLogits):
           gpuHcCombineGroupedRmsNorm(engine.ws.hcScratch.devPtr, engine.ws.hcState.devPtr,
                                      engine.ws.scratch0.devPtr, engine.ws.hcInject.devPtr,
                                      engine.weights.outputHcNorm.devPtr,
-                                     hp.hcMult, hp.nEmb, 1, hp.rmsEps, stream)
+                                     hp.hcMult, hp.nEmb, seqLen, hp.rmsEps, stream)
           finalXnPrecomputed = true
         else:
           gpuHcCombine(engine.ws.hcState.devPtr, engine.ws.scratch0.devPtr,
                        engine.ws.hcInject.devPtr, hp.hcMult, hp.nEmb, seqLen, stream)
           attnXnPrecomputed = false
 
-    # Final HC collapse on last token only -> LM head logits in act0.
-    let hcDim = hp.hcMult * hp.nEmb
-    let lastHcOff = (seqLen - 1) * hcDim * sizeof(float32)
-    let lastHcPtr = cast[pointer](cast[uint](engine.ws.hcState.devPtr) + uint(lastHcOff))
+    # Final HC collapse -> LM head logits in act0 (all tokens during MTP verify, last token otherwise).
     var emptyMat: GpuQuantMatrix
+    let logitsSeq = if allTokenLogits: seqLen else: 1
+    let headHcPtr = if allTokenLogits:
+      engine.ws.hcState.devPtr
+    else:
+      let hcDim = hp.hcMult * hp.nEmb
+      let lastHcOff = (seqLen - 1) * hcDim * sizeof(float32)
+      cast[pointer](cast[uint](engine.ws.hcState.devPtr) + uint(lastHcOff))
     timeOp(hcMs, stream):
-      runHcMix(engine, lastHcPtr, engine.weights.outputHcNorm, emptyMat,
+      runHcMix(engine, headHcPtr, engine.weights.outputHcNorm, emptyMat,
                engine.weights.outputHcDown, emptyMat, engine.weights.outputHcUp,
-               hp, 1, wantInject = false, xnPrecomputed = finalXnPrecomputed)
+               hp, logitsSeq, wantInject = false, xnPrecomputed = finalXnPrecomputed)
     timeOp(lmHeadMs, stream):
-      gpuLinear(engine.ws.act0.devPtr, engine.ws.act1.devPtr, engine.weights.outputWeight, 1, stream)
+      gpuLinear(engine.ws.act0.devPtr, engine.ws.act1.devPtr, engine.weights.outputWeight, logitsSeq, stream)
 
     when defined(profileHippo):
-      if seqLen == 1:
+      if seqLen == 1 or allTokenLogits:
         inc gProfileStats.decodeSteps
         if gProfileStats.decodeSteps == 10:
           let n = float64(gProfileStats.decodeSteps)
           let tot = (gProfileStats.hcMs + gProfileStats.pleMs + gProfileStats.deltaNetMs +
                      gProfileStats.fullAttnMs + gProfileStats.moeRoutedMs + gProfileStats.lmHeadMs) / n
-          echo &"[PROFILE avg/tok over {gProfileStats.decodeSteps} decode steps, sum={tot:.2f} ms]"
+          echo &"[PROFILE avg/step (seqLen={seqLen}) over {gProfileStats.decodeSteps} steps, sum={tot:.2f} ms]"
           echo &"  HC (81x)      : {gProfileStats.hcMs/n:6.2f} ms ({100.0*gProfileStats.hcMs/n/tot:4.1f}%)"
           echo &"  PLE (1x)      : {gProfileStats.pleMs/n:6.2f} ms ({100.0*gProfileStats.pleMs/n/tot:4.1f}%)"
           echo &"  DeltaNet (30x): {gProfileStats.deltaNetMs/n:6.2f} ms ({100.0*gProfileStats.deltaNetMs/n/tot:4.1f}%)"
@@ -1180,3 +1347,290 @@ proc forwardDecodeTokenTimed*(engine: var HippoEngine, hp: HParams,
   hippoMemcpy(addr nextTok, engine.ws.argmaxResult.devPtr,
               sizeof(cint), HippoMemcpyDeviceToHost)
   int32(nextTok)
+
+proc runMtpForwardBody(engine: var HippoEngine, hp: HParams, hInPtr: pointer,
+                       seqLen, startPos: int, wantLogits, useDevPos: bool) =
+  ## Run Qwen4 MTP layer (blk.<nLayer>) from tokenIdBuf and hInPtr, leaving h_mtp in hcState.
+  let stream = engine.ws.stream
+  let mtp = engine.weights.mtp
+  let hc = hp.hcMult
+  let hcDim = hc * hp.nEmb
+
+  gpuEmbedding(engine.ws.act0.devPtr, engine.weights.tokEmb,
+               engine.ws.tokenIdBuf.devPtr, seqLen, stream)
+  gpuRmsNorm(engine.ws.act1.devPtr, engine.ws.act0.devPtr,
+             mtp.eNorm.devPtr, hp.nEmb, seqLen, hp.rmsEps, stream)
+  gpuRmsNorm(engine.ws.scratch1.devPtr, hInPtr,
+             mtp.hNorm.devPtr, hcDim, seqLen, hp.rmsEps, stream)
+  gpuMtpConcatEh(engine.ws.scratch0.devPtr, engine.ws.act1.devPtr,
+                 engine.ws.scratch1.devPtr, hc, hp.nEmb, seqLen, stream)
+  gpuLinear(engine.ws.hcState.devPtr, engine.ws.scratch0.devPtr,
+            mtp.ehProj, seqLen * hc, stream)
+
+  let lw = mtp.layer
+  runHcMix(engine, engine.ws.hcState.devPtr, lw.hcAttnNorm, lw.hcAttnDownInject,
+           lw.hcAttnDown, lw.hcAttnInject, lw.hcAttnUp, hp, seqLen,
+           wantInject = true, xnPrecomputed = false)
+  runGatedAttention(engine, lw, hp.nLayer, hp, startPos, seqLen, hasQGate = true,
+                    isQwen4 = true, useDevPos = useDevPos)
+  gpuHcCombineGroupedRmsNorm(engine.ws.hcScratch.devPtr, engine.ws.hcState.devPtr,
+                             engine.ws.scratch0.devPtr, engine.ws.hcInject.devPtr,
+                             lw.hcFfnNorm.devPtr, hc, hp.nEmb, seqLen, hp.rmsEps, stream)
+  runHcMix(engine, engine.ws.hcState.devPtr, lw.hcFfnNorm, lw.hcFfnDownInject,
+           lw.hcFfnDown, lw.hcFfnInject, lw.hcFfnUp, hp, seqLen,
+           wantInject = true, xnPrecomputed = true)
+  if lw.moeRouterW.buf.devPtr != nil:
+    runMoeFfn(engine, lw, hp, seqLen)
+  else:
+    runDenseFfn(engine, lw, seqLen)
+
+  if wantLogits and seqLen == 1:
+    gpuHcCombineGroupedRmsNorm(engine.ws.hcScratch.devPtr, engine.ws.hcState.devPtr,
+                               engine.ws.scratch0.devPtr, engine.ws.hcInject.devPtr,
+                               mtp.hcHeadNorm.devPtr, hc, hp.nEmb, 1, hp.rmsEps, stream)
+    var emptyMat: GpuQuantMatrix
+    runHcMix(engine, engine.ws.hcState.devPtr, mtp.hcHeadNorm, emptyMat,
+             mtp.hcHeadDown, emptyMat, mtp.hcHeadUp,
+             hp, 1, wantInject = false, xnPrecomputed = true)
+    gpuLinear(engine.ws.act0.devPtr, engine.ws.act1.devPtr, engine.weights.outputWeight, 1, stream)
+    gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream)
+  else:
+    gpuHcCombine(engine.ws.hcState.devPtr, engine.ws.scratch0.devPtr,
+                 engine.ws.hcInject.devPtr, hc, hp.nEmb, seqLen, stream)
+
+proc runMtpForward(engine: var HippoEngine, hp: HParams, hInPtr: pointer,
+                   tokens: openArray[int32], startPos: int, wantLogits: bool) =
+  ## Upload tokens and run Qwen4 MTP layer on (hInPtr, tokens) at startPos, leaving h_mtp in hcState.
+  let seqLen = tokens.len
+  hippoMemcpyAsync(engine.ws.tokenIdBuf.devPtr, unsafeAddr tokens[0],
+                   seqLen * sizeof(int32), HippoMemcpyHostToDevice, engine.ws.stream)
+  runMtpForwardBody(engine, hp, hInPtr, seqLen, startPos, wantLogits = wantLogits, useDevPos = false)
+
+proc initMtpAfterPrefill*(engine: var HippoEngine, hp: HParams,
+                          promptTokens: openArray[int32]) =
+  ## Populate MTP KV cache over promptTokens using shifted trunk hidden states and save pending_h.
+  if not engine.weights.mtp.present or promptTokens.len == 0:
+    return
+  let seqLen = promptTokens.len
+  let stream = engine.ws.stream
+  let hcDim = hp.hcMult * hp.nEmb
+  let rowBytes = hcDim * sizeof(float32)
+
+  let oldScratchPtr = engine.ws.scratch0.devPtr
+  initWorkspace(engine.ws, hp, seqLen, engine.maxContextLen)
+  if engine.ws.scratch0.devPtr != oldScratchPtr:
+    invalidateDecodeGraph(engine)
+
+  # Save last prompt token's trunk hidden state as pending_h for draft step 0.
+  let lastHcPtr = cast[pointer](cast[uint](engine.ws.hcState.devPtr) + uint((seqLen - 1) * rowBytes))
+  hippoMemcpyAsync(engine.ws.mtpPendingH.devPtr, lastHcPtr, rowBytes,
+                   HippoMemcpyDeviceToDevice, stream)
+
+  # Pair (0, prompt[0]) and (h_trunk[p-1], prompt[p]) for p = 1..<seqLen into mtpHIn.
+  hippoMemsetAsync(engine.ws.mtpHIn.devPtr, 0, rowBytes, stream)
+  if seqLen > 1:
+    let dstShift = cast[pointer](cast[uint](engine.ws.mtpHIn.devPtr) + uint(rowBytes))
+    hippoMemcpyAsync(dstShift, engine.ws.hcState.devPtr, (seqLen - 1) * rowBytes,
+                     HippoMemcpyDeviceToDevice, stream)
+
+  runMtpForward(engine, hp, engine.ws.mtpHIn.devPtr, promptTokens, startPos = 0, wantLogits = false)
+  hippoStreamSynchronize(stream)
+
+proc forwardMtpStepTimed*(engine: var HippoEngine, hp: HParams,
+                          lastToken: int32, nDrafts, maxEmit: int,
+                          stopTokenIds: openArray[int32],
+                          emittedOut: var seq[int32],
+                          acceptedOut, draftedOut: var int,
+                          gpuMs: var float32) =
+  ## Draft up to nDrafts tokens via Qwen4 MTP, verify in parallel on the main trunk,
+  ## roll back rejected recurrent/KV state, and emit 1..(nDrafts+1) lossless greedy tokens.
+  emittedOut.setLen(0)
+  acceptedOut = 0
+  draftedOut = 0
+  let startPos = engine.kv.curLen
+  let maxCtxDrafts = engine.maxContextLen - startPos - 1
+  var kDraft = min(nDrafts, min(maxCtxDrafts, maxEmit - 1))
+  if kDraft <= 0 or not engine.weights.mtp.present:
+    let nextTok = forwardDecodeTokenTimed(engine, hp, lastToken, gpuMs)
+    emittedOut.add(nextTok)
+    return
+
+  let verifyMax = kDraft + 1
+  let oldScratchPtr = engine.ws.scratch0.devPtr
+  initWorkspace(engine.ws, hp, verifyMax, engine.maxContextLen)
+  if engine.ws.scratch0.devPtr != oldScratchPtr:
+    invalidateDecodeGraph(engine)
+  ensureMtpSnapshots(engine, hp, kDraft)
+
+  let stream = engine.ws.stream
+  let hcDim = hp.hcMult * hp.nEmb
+  let rowBytes = hcDim * sizeof(float32)
+
+  when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
+    let canUseMtpGraph = (hp.indexerTopK == 0) or (startPos + verifyMax <= hp.indexerTopK)
+    if canUseMtpGraph:
+      if not engine.mtpDraftGraphReady:
+        hippoStreamSynchronize(stream)
+        hippoStreamBeginCapture(stream)
+        runMtpForwardBody(engine, hp, engine.ws.mtpDraftH.devPtr, 1, 0,
+                          wantLogits = true, useDevPos = true)
+        hippoMemcpyAsync(engine.ws.mtpDraftH.devPtr, engine.ws.hcState.devPtr, rowBytes,
+                         HippoMemcpyDeviceToDevice, stream)
+        let dGraph = hippoStreamEndCapture(stream)
+        engine.mtpDraftGraphExec = hippoGraphInstantiate(dGraph)
+        hippoGraphDestroy(dGraph)
+        engine.mtpDraftGraphReady = true
+      if verifyMax == nDrafts + 1 and
+         (not engine.mtpVerifyGraphReady or engine.mtpVerifyGraphLen != verifyMax):
+        if engine.mtpVerifyGraphReady:
+          hippoGraphExecDestroy(engine.mtpVerifyGraphExec)
+          engine.mtpVerifyGraphReady = false
+        hippoStreamSynchronize(stream)
+        hippoStreamBeginCapture(stream)
+        forwardGpuBody(engine, hp, verifyMax, 0, useDevPos = true,
+                       allTokenLogits = true, saveSsmSnap = true)
+        gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr,
+                       hp.nVocab, verifyMax, stream)
+        let vGraph = hippoStreamEndCapture(stream)
+        engine.mtpVerifyGraphExec = hippoGraphInstantiate(vGraph)
+        hippoGraphDestroy(vGraph)
+        engine.mtpVerifyGraphReady = true
+        engine.mtpVerifyGraphLen = verifyMax
+
+  hippoEventRecord(engine.ws.benchStartEvt, stream)
+  when defined(profileMtp):
+    let evDraftEnd = hippoEventCreate()
+    let evVerifyEnd = hippoEventCreate()
+    let evRollbackEnd = hippoEventCreate()
+
+  # Phase A: Draft up to kDraft candidate tokens using the 1-layer MTP head.
+  var drafts = newSeq[int32](kDraft)
+  var actualDrafts = 0
+  var curTok = lastToken
+  when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
+    if canUseMtpGraph and engine.mtpDraftGraphReady:
+      hippoMemcpyAsync(engine.ws.mtpDraftH.devPtr, engine.ws.mtpPendingH.devPtr, rowBytes,
+                       HippoMemcpyDeviceToDevice, stream)
+      for d in 0 ..< kDraft:
+        var dPos = cint(startPos + d)
+        hippoMemcpyAsync(engine.ws.tokenIdBuf.devPtr, addr curTok, sizeof(int32),
+                         HippoMemcpyHostToDevice, stream)
+        hippoMemcpyAsync(engine.ws.posBuf.devPtr, addr dPos, sizeof(cint),
+                         HippoMemcpyHostToDevice, stream)
+        hippoGraphLaunch(engine.mtpDraftGraphExec, stream)
+        hippoStreamSynchronize(stream)
+        var dTok: cint
+        hippoMemcpy(addr dTok, engine.ws.argmaxResult.devPtr, sizeof(cint), HippoMemcpyDeviceToHost)
+        curTok = int32(dTok)
+        drafts[d] = curTok
+        actualDrafts = d + 1
+        if curTok in stopTokenIds:
+          break
+    else:
+      for d in 0 ..< kDraft:
+        let hSrc = if d == 0: engine.ws.mtpPendingH.devPtr else: engine.ws.mtpDraftH.devPtr
+        runMtpForward(engine, hp, hSrc, [curTok], startPos + d, wantLogits = true)
+        if d + 1 < kDraft:
+          hippoMemcpyAsync(engine.ws.mtpDraftH.devPtr, engine.ws.hcState.devPtr, rowBytes,
+                           HippoMemcpyDeviceToDevice, stream)
+        hippoStreamSynchronize(stream)
+        var dTok: cint
+        hippoMemcpy(addr dTok, engine.ws.argmaxResult.devPtr, sizeof(cint), HippoMemcpyDeviceToHost)
+        curTok = int32(dTok)
+        drafts[d] = curTok
+        actualDrafts = d + 1
+        if curTok in stopTokenIds:
+          break
+  else:
+    for d in 0 ..< kDraft:
+      let hSrc = if d == 0: engine.ws.mtpPendingH.devPtr else: engine.ws.mtpDraftH.devPtr
+      runMtpForward(engine, hp, hSrc, [curTok], startPos + d, wantLogits = true)
+      if d + 1 < kDraft:
+        hippoMemcpyAsync(engine.ws.mtpDraftH.devPtr, engine.ws.hcState.devPtr, rowBytes,
+                         HippoMemcpyDeviceToDevice, stream)
+      hippoStreamSynchronize(stream)
+      var dTok: cint
+      hippoMemcpy(addr dTok, engine.ws.argmaxResult.devPtr, sizeof(cint), HippoMemcpyDeviceToHost)
+      curTok = int32(dTok)
+      drafts[d] = curTok
+      actualDrafts = d + 1
+      if curTok in stopTokenIds:
+        break
+  kDraft = actualDrafts
+  draftedOut = kDraft
+  when defined(profileMtp):
+    hippoEventRecord(evDraftEnd, stream)
+
+  # Phase B: Verify [lastToken, drafts[0..kDraft-1]] in parallel through the 40-layer trunk.
+  let verifyLen = kDraft + 1
+  var verifyToks = newSeq[int32](verifyLen)
+  verifyToks[0] = lastToken
+  for d in 0 ..< kDraft:
+    verifyToks[d + 1] = drafts[d]
+
+  hippoMemcpyAsync(engine.ws.tokenIdBuf.devPtr, addr verifyToks[0],
+                   verifyLen * sizeof(int32), HippoMemcpyHostToDevice, stream)
+  if hp.arch == "qwen4exp":
+    pleLookupAndUpload(engine, hp, verifyToks, startPos)
+
+  var usedVerifyGraph = false
+  when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
+    if canUseMtpGraph and engine.mtpVerifyGraphReady and engine.mtpVerifyGraphLen == verifyLen:
+      var vPos = cint(startPos)
+      hippoMemcpyAsync(engine.ws.posBuf.devPtr, addr vPos, sizeof(cint),
+                       HippoMemcpyHostToDevice, stream)
+      hippoGraphLaunch(engine.mtpVerifyGraphExec, stream)
+      usedVerifyGraph = true
+  if not usedVerifyGraph:
+    forwardGpuBody(engine, hp, verifyLen, startPos, useDevPos = false,
+                   allTokenLogits = true, saveSsmSnap = true)
+    gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, verifyLen, stream)
+  when defined(profileMtp):
+    hippoEventRecord(evVerifyEnd, stream)
+  hippoStreamSynchronize(stream)
+
+  var targetPreds = newSeq[cint](verifyLen)
+  hippoMemcpy(addr targetPreds[0], engine.ws.argmaxResult.devPtr,
+              verifyLen * sizeof(cint), HippoMemcpyDeviceToHost)
+
+  # Phase C: Lossless greedy acceptance check and exact state commit/rollback.
+  var nAcc = 0
+  while nAcc < kDraft and int32(targetPreds[nAcc]) == drafts[nAcc]:
+    inc nAcc
+  acceptedOut = nAcc
+
+  for j in 0 ..< nAcc:
+    emittedOut.add(drafts[j])
+  emittedOut.add(int32(targetPreds[nAcc]))
+
+  if hp.arch == "qwen4exp":
+    for j in 0 .. nAcc:
+      engine.prevTokens.add(verifyToks[j])
+  engine.kv.curLen = startPos + nAcc + 1
+  if nAcc < kDraft:
+    rollbackSsmState(engine, hp, nAcc)
+  when defined(profileMtp):
+    hippoEventRecord(evRollbackEnd, stream)
+
+  # Phase D: Save true trunk hidden state at accepted tip and refresh MTP KV for accepted drafts.
+  let accHcPtr = cast[pointer](cast[uint](engine.ws.hcState.devPtr) + uint(nAcc * rowBytes))
+  hippoMemcpyAsync(engine.ws.mtpPendingH.devPtr, accHcPtr, rowBytes,
+                   HippoMemcpyDeviceToDevice, stream)
+  if nAcc > 0:
+    hippoMemcpyAsync(engine.ws.mtpHIn.devPtr, engine.ws.hcState.devPtr, nAcc * rowBytes,
+                     HippoMemcpyDeviceToDevice, stream)
+    runMtpForward(engine, hp, engine.ws.mtpHIn.devPtr, drafts[0 ..< nAcc],
+                  startPos = startPos + 1, wantLogits = false)
+
+  hippoEventRecord(engine.ws.benchEndEvt, stream)
+  hippoStreamSynchronize(stream)
+  gpuMs = hippoEventElapsedTime(engine.ws.benchStartEvt, engine.ws.benchEndEvt)
+  when defined(profileMtp):
+    let dMs = hippoEventElapsedTime(engine.ws.benchStartEvt, evDraftEnd)
+    let vMs = hippoEventElapsedTime(evDraftEnd, evVerifyEnd)
+    let rMs = hippoEventElapsedTime(evVerifyEnd, evRollbackEnd)
+    let cMs = hippoEventElapsedTime(evRollbackEnd, engine.ws.benchEndEvt)
+    echo &"[MTP step pos={startPos} k={kDraft} acc={nAcc}] total={gpuMs:.1f}ms (draft={dMs:.1f} verify={vMs:.1f} rollback={rMs:.1f} catchup={cMs:.1f})"
+    hippoEventDestroy(evDraftEnd)
+    hippoEventDestroy(evVerifyEnd)
+    hippoEventDestroy(evRollbackEnd)

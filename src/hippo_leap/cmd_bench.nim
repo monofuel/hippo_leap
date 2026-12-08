@@ -14,6 +14,7 @@ Options:
   --context <int>       Max context length (default: 2048)
   --runs, -r <int>      Number of benchmark runs (default: 5)
   --warmup <int>        Warmup runs before timing (default: 3)
+  --mtp <int>           MTP speculative draft tokens per step (default: 0, off)
   --raw                 Send prompt verbatim without chat template"""
 
 proc cmdBench*(args: seq[string]) =
@@ -23,6 +24,7 @@ proc cmdBench*(args: seq[string]) =
   var maxContext = 2048
   var runs = 5
   var warmup = 3
+  var mtpDrafts = 0
   var rawPrompt = false
 
   var i = 0
@@ -64,6 +66,12 @@ proc cmdBench*(args: seq[string]) =
         echo "Error: --warmup requires a number"
         quit(1)
       warmup = parseInt(args[i])
+    of "--mtp":
+      inc i
+      if i >= args.len:
+        echo "Error: --mtp requires a number"
+        quit(1)
+      mtpDrafts = parseInt(args[i])
     of "--raw":
       rawPrompt = true
     of "--help", "-h":
@@ -85,7 +93,7 @@ proc cmdBench*(args: seq[string]) =
   echo "Loading model..."
   stdout.flushFile()
   let tLoad0 = epochTime()
-  var ctx = loadInferenceContext(modelPath, maxContext)
+  var ctx = loadInferenceContext(modelPath, maxContext, loadMtp = (mtpDrafts > 0))
   defer: unloadInferenceContext(ctx)
   let loadSec = epochTime() - tLoad0
 
@@ -94,6 +102,8 @@ proc cmdBench*(args: seq[string]) =
   echo &"Prompt: \"{prompt}\""
   echo &"Max tokens: {maxTokens}"
   echo &"Context: {maxContext}"
+  if mtpDrafts > 0:
+    echo &"MTP drafts: {mtpDrafts}"
   echo &"Runs: {runs} ({warmup} warmup)"
   echo ""
   stdout.flushFile()
@@ -101,7 +111,7 @@ proc cmdBench*(args: seq[string]) =
   for w in 0 ..< warmup:
     echo &"Warmup {w + 1}/{warmup}..."
     stdout.flushFile()
-    discard generate(ctx, prompt, maxTokens, rawPrompt = rawPrompt)
+    discard generate(ctx, prompt, maxTokens, rawPrompt = rawPrompt, mtpDrafts = mtpDrafts)
 
   echo ""
   echo " Run  Tokens  Time(ms)   tok/s   GPU(ms)  gpu tok/s"
@@ -110,10 +120,16 @@ proc cmdBench*(args: seq[string]) =
   var toksSec: seq[float64]
   var gpuToksSec: seq[float64]
   var lastText = ""
+  var lastMtpSteps = 0
+  var lastMtpDrafts = 0
+  var lastMtpAccepted = 0
 
   for r in 0 ..< runs:
-    let res = generate(ctx, prompt, maxTokens, rawPrompt = rawPrompt)
+    let res = generate(ctx, prompt, maxTokens, rawPrompt = rawPrompt, mtpDrafts = mtpDrafts)
     lastText = res.text
+    lastMtpSteps = res.mtpSteps
+    lastMtpDrafts = res.mtpDrafts
+    lastMtpAccepted = res.mtpAccepted
     let tps = if res.elapsedMs > 0:
       float64(res.completionTokens) / (res.elapsedMs / 1000.0)
     else:
@@ -147,5 +163,9 @@ proc cmdBench*(args: seq[string]) =
   echo ""
   echo statsLine("Wall", toksSec)
   echo statsLine("GPU ", gpuToksSec)
+  if lastMtpSteps > 0 and lastMtpDrafts > 0:
+    let accRate = 100.0 * float64(lastMtpAccepted) / float64(lastMtpDrafts)
+    let tokPerStep = float64(lastMtpAccepted + lastMtpSteps) / float64(lastMtpSteps)
+    echo &"MTP : {lastMtpAccepted}/{lastMtpDrafts} drafts accepted ({accRate:.1f}%), {tokPerStep:.2f} tok/step over {lastMtpSteps} steps"
   echo ""
   echo "Output: ", lastText

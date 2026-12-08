@@ -5,7 +5,9 @@ import
   openai_leap/common as oai_common,
   ./[common, inference]
 
-var inferCtx*: ptr InferenceContext
+var
+  inferCtx*: ptr InferenceContext
+  inferMtpDrafts*: int = 0
 
 proc healthHandler*(request: Request) =
   ## Handle GET /health.
@@ -71,7 +73,7 @@ proc chatCompletionsHandler*(request: Request) {.gcsafe.} =
 
     var genResult: GenerateResult
     try:
-      genResult = generate(inferCtx[], text, maxTok)
+      genResult = generate(inferCtx[], text, maxTok, mtpDrafts = inferMtpDrafts)
     except CatchableError as e:
       request.respond(500, headers,
         """{"error": {"message": """ & e.msg.toJson() & """, "type": "server_error"}}""")

@@ -100,6 +100,16 @@ type
     pleNormConv*: GpuBuf
     pleConv1dW*: GpuBuf
 
+  GpuMtpWeights* = object
+    present*: bool
+    layer*: GpuLayer
+    ehProj*: GpuQuantMatrix
+    eNorm*: GpuBuf
+    hNorm*: GpuBuf
+    hcHeadNorm*: GpuBuf
+    hcHeadDown*: GpuQuantMatrix
+    hcHeadUp*: GpuQuantMatrix
+
   GpuModelWeights* = object
     tokEmb*: GpuQuantMatrix
     outputNorm*: GpuBuf
@@ -117,6 +127,7 @@ type
     pleTableHeadDim*: int
     pleTableScale*: float32
     layers*: seq[GpuLayer]
+    mtp*: GpuMtpWeights
     loaded*: bool
 
   GpuKvCache* = object
@@ -136,6 +147,11 @@ type
     ssmLayerMap*: seq[int]
     pleConvState*: seq[GpuBuf]
     pleLayerMap*: seq[int]
+    # Optional MTP speculative-verify rollback snapshots (allocated lazily on first MTP step)
+    convSnap*: seq[GpuBuf]
+    recSnap*: seq[GpuBuf]
+    pleConvSnap*: seq[GpuBuf]
+    snapMaxSteps*: int
 
   GpuWorkspace* = object
     stream*: HippoStream
@@ -144,6 +160,9 @@ type
     hcState*: GpuBuf
     hcScratch*: GpuBuf
     hcInject*: GpuBuf
+    mtpPendingH*: GpuBuf
+    mtpDraftH*: GpuBuf
+    mtpHIn*: GpuBuf
     pleEmb*: GpuBuf
     qsaPoolK*: GpuBuf
     qsaScores*: GpuBuf
@@ -158,6 +177,7 @@ type
     moeDownBuf*: GpuBuf
     moeExpertCounts*: GpuBuf
     moeExpertOffsets*: GpuBuf
+    moeActiveExperts*: GpuBuf
     moeSortedPairs*: GpuBuf
     attnScores*: GpuBuf
     tokenIdBuf*: GpuBuf

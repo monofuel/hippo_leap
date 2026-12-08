@@ -11,9 +11,12 @@ proc runServer*(cfg: ServerConfig) =
 
   if cfg.modelPath.len > 0:
     echo &"Loading model: {cfg.modelPath}"
-    ctx = loadInferenceContext(cfg.modelPath, cfg.maxContextLen)
+    ctx = loadInferenceContext(cfg.modelPath, cfg.maxContextLen, loadMtp = (cfg.mtpDrafts > 0))
     inferCtx = addr ctx
+    inferMtpDrafts = cfg.mtpDrafts
     echo &"Model loaded: {ctx.model.hparams.arch}, {ctx.model.hparams.nLayer} layers, {ctx.model.hparams.nVocab} vocab"
+    if cfg.mtpDrafts > 0:
+      echo &"MTP speculative decoding enabled: {cfg.mtpDrafts} draft tokens/step"
   else:
     echo "WARNING: No model path set. Inference will be unavailable."
     echo "Set HIPPO_LEAP_MODEL=/path/to/model.gguf to enable inference."

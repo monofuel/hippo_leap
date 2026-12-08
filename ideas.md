@@ -6,19 +6,16 @@ verdicts below. Failed experiments remain here as negative evidence.
 
 ## Candidate queue
 
-*Primary Qwen4 benchmark targets going forward: `monofuel/racha-qwen4-35b-a3b-v9/racha-qwen4-35b-a3b-v9-Q6_K.gguf` and `unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` (do not benchmark `OpenUncensored`).*
+*Primary Qwen4 benchmark targets going forward: `monofuel/racha-qwen4-35b-a3b-v9/racha-qwen4-35b-a3b-v9-Q6_K.gguf`, `monofuel/racha-qwen4-35b-a3b-v9/racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf`, and `unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` (do not benchmark `OpenUncensored`).*
 
-1. **Matched `llama.cpp` baselines & parity on `racha-qwen4-35b-a3b-v9-Q6_K` and `Qwen4-35B-A3B-UD-Q4_K_XL`:**
-   - Capture `llama-bench` (`pp128` + `tg64`) and greedy parity strings on Azem for both stock `UD-Q4_K_XL` and `racha-qwen4-35b-a3b-v9-Q6_K.gguf`.
+1. **Matched `llama.cpp` baselines & parity on `racha-qwen4-35b-a3b-v9` (`Q6_K`, `Q4_K_XL`) and `Qwen4-35B-A3B-UD-Q4_K_XL`:**
+   - Capture `llama-bench` (`pp128` + `tg64`) and greedy parity strings on Azem for stock `UD-Q4_K_XL` and `racha-qwen4-35b-a3b-v9`.
 2. **RDNA3.5 WMMA (`hippoWmmaF32_16x16x16_f16`) tiled GEMM + Chunked WY DeltaNet prefill:**
    - Dequantize weight tiles to FP16 in LDS and run RDNA3/3.5 matrix cores via `hippoWmmaF32_16x16x16_f16` for `seqLen >= 16` dense + grouped-MoE prefill (supporting `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`).
    - Replace sequential `t = 0 ..< seqLen` state RMW in `deltaNetRecurrentGatedKernel` with chunked WY-representation prefill.
-3. **Q6_K & Q8_0 HC / small-row optimizations for `racha-v9-Q6_K` and `UD-Q4_K_XL`:**
-   - Vectorize odd-`nBlocks` (`nBlocks = 1`) `q6kRowDot` for `Q6_K` HC up-projections (`racha-qwen4-35b-a3b-v9-Q6_K.gguf`, currently `53.18 tok/s` GPU on Azem).
-   - Add small-row `Q8_0` kernel (`hc_down_inject`, `ssm_beta_alpha`) + fused HC `Q8_0` path for `UD-Q4_K_XL` (currently `39.48 tok/s` GPU on Azem).
-4. **Qwen4 MTP speculative decoding (`blk.40` / `nextn`):**
-   - Load `blk.40.*` and the 6 `nextn` tensors already present in `racha-qwen4-35b-a3b-v9-Q6_K.gguf` and `Qwen4-35B-A3B-UD-Q4_K_XL`, draft 3–4 tokens via the 1-layer MTP head, verify in parallel with the existing tiled GEMM + grouped MoE kernels, and add cheap (~60 MiB) DeltaNet state snapshot/rollback for lossless ~1.7–2.2× decode speedup.
-5. **Runtime LoRA adapters (no full-GGUF rebaking for Racha fine-tunes):**
+3. **Fused HC `Q8_0` / `Q6_K` path for `UD-Q4_K_XL` & `racha-v9`:**
+   - Fuse `hc_down_inject + silu` and `hc_up + gated_mean` for `Q8_0` and `Q6_K` HC tensors (matching the existing BF16 fused HC kernels) to cut remaining HC launch/bandwidth overhead on `UD-Q4_K_XL` and `racha-v9`.
+4. **Runtime LoRA adapters (no full-GGUF rebaking for Racha fine-tunes):**
    - Load LoRA adapter weights (`lora_a` / `lora_b` + `alpha/r` scaling, e.g. GGUF LoRA or safetensors) directly on top of a shared base quantized GGUF at runtime (`y = W_base·x + scale · B·(A·x)`), avoiding baking and storing a separate 25–40 GB GGUF per fine-tune checkpoint.
    - Enables fast checkpoint evaluation, instant adapter switching (or per-request LoRA selection in the HTTP server), and major NAS/RAM savings when iterating on `racha-qwen4` fine-tunes.
 
@@ -92,3 +89,26 @@ For each completed experiment record:
   - `azem` `monofuel/racha-qwen4-35b-a3b-v9-Q6_K.gguf` (39 GB total, 29.5 GB GPU zero-copy): jumped from `11.96 tok/s` -> **`53.18 ± 0.36 tok/s` GPU (`51.15 ± 0.40 tok/s` wall, 4.45× speedup!)** with small-row `Q6_K` GEMV + dual-row `Q6_K` MoE gate+up — even faster than `Q4_K_M` (`47.34 tok/s`) because `Q6_K` HC weights shrink HC bandwidth from 684 MB/tok (BF16) to ~280 MB/tok.
   - `azem` 2-shard split-GGUF `unsloth/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` (36 GB total, 24.7 GB GPU zero-copy across both shards, mixed `Q4_K`/`Q5_K`/`Q8_0`/`IQ4_NL`): **`39.48 ± 0.06 tok/s` GPU (`37.81 ± 0.07 tok/s` wall)** after adding `embeddingIQ4NLKernel` (`a5c6922`).
 - **Verdict:** `promote` (all three Qwen4 variants validated on Azem; next prefill leap requires WMMA + chunked WY DeltaNet).
+
+### 2026-12-08 — Phase 4 Opt #9: Qwen4 MTP speculative decoding (`blk.40` / `nextn`) + zero-spill scalar-VGPR prefill + small-row `Q4_K`/`Q8_0`
+- **Hypothesis:** Loading the built-in Qwen4 `blk.40.*` + `nextn.*` speculative head (`--mtp K` / `HIPPO_LEAP_MTP`), adding exact Conv1D / DeltaNet / PLE rollback snapshots, eliminating LLVM AMDGPU private-scratch spills in tiled prefill/MoE/HC kernels via unrolled scalar-VGPR `TileT = 4` accumulators, adding small-row `Q4_K`/`Q8_0` kernels, and capturing both MTP draft (`seqLen = 1`) and MTP verify (`seqLen = K + 1`, fused non-atomic MoE for `seqLen <= 7`) in HIP Graphs will deliver lossless greedy speedup on Qwen4 models.
+- **Key findings:**
+  - Runtime-indexed `array[N, cfloat]` accumulators spilled to AMDGPU private scratch memory; replacing them with 4 scalar VGPRs (`PrefillTileT = 4`, `HcPrefillTileT = 4`, `MoePrefillTileT = 4`) sped up 4-token `LM Head` by **2.36×**.
+  - `K = 3` (`verifyLen = 4`) is the sweet spot because it fills exactly one `TileT = 4` tile; `K = 4` (`verifyLen = 5`) spills into a second tile and doubles dense weight reads.
+  - For `verifyLen = 4` (25–28 unique experts across 4 tokens), keeping fused non-atomic `moe*WithSh` (`seqLen < 8`) beat atomic grouped MoE by **+11.4%** (`144.07 -> 160.5 tok/s` GPU on High Steel).
+  - Fixed ~300 MiB VRAM over-allocation in `initWorkspace` (`scratch0..3` no longer sized to `nVocab = 248,320`), enabling `racha-v9-Q4_K_XL` + MTP to fit inside High Steel's 24 GB VRAM.
+- **Measured evidence (128-tok Nim BST prompt, `--raw -n 128`, 100% bit-exact greedy parity `--mtp 0` vs `--mtp 3` on all 3 models):**
+  - **`high-steel` (`gfx1100`) `racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf` (`--context 512`)**:
+    - `MTP=0`: `85.3 -> 110.3 tok/s` GPU (`106.2` wall) after small-row `Q4_K`/`Q8_0` fix
+    - `MTP=3`: **`160.5 tok/s` GPU (`152.4` wall)** (**+45.5%** over `MTP=0`, **+88%** over pre-fix baseline; `87/118 = 73.7%` drafts accepted, `3.17 tok/step` over 40 steps)
+  - **`azem` (`gfx1151`, shared GPU host) `racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf` (`--context 2048`, `0.9s` warm zero-copy load)**:
+    - `MTP=0`: `47.24 ± 0.40 tok/s` GPU (`45.61` wall)
+    - `MTP=3`: **`68.33 ± 0.28 tok/s` GPU (`64.65` wall)** (**+44.6%**; `73.7%` accepted, `3.17 tok/step`)
+  - **`azem` `racha-qwen4-35b-a3b-v9-Q6_K.gguf` (`--context 2048`, `1.4s` warm zero-copy load)**:
+    - `MTP=0`: `49.22 ± 0.11 tok/s` GPU (`47.38` wall)
+    - `MTP=3`: **`62.24 ± 0.25 tok/s` GPU (`59.24` wall)** (**+26.5%**; `81/135 = 60.0%` accepted, `2.80 tok/step`)
+  - **`azem` `unsloth/Qwen4-35B-A3B-UD-Q4_K_XL` (2-shard split-GGUF, `--context 2048`, `0.8s` warm zero-copy load)**:
+    - `MTP=0`: `36.8 tok/s` GPU clean run (`33.15 ± 3.69` mean with background GPU load)
+    - `MTP=3`: **`38.31 ± 0.19 tok/s` GPU (`36.94` wall)** (`74/159 = 46.5%` accepted, `2.40 tok/step`)
+  - `make test` + `make test-kernels` (`SIMPLE` CPU) + HIP GPU kernel tests (`testMtpKernelsAndSnapshots`): PASS.
+- **Verdict:** `promote` (default `--mtp 0` preserved; `--mtp 3` / `HIPPO_LEAP_MTP=3` delivers up to +45% lossless decode speedup).

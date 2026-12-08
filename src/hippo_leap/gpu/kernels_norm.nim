@@ -609,3 +609,42 @@ proc gpuArgmax*(resultBuf, logits: pointer, nElems: int, stream: HippoStream) =
   var rPtr = resultBuf; var lPtr = logits; var n = nElems.cint
   hippoLaunchKernel(argmaxKernel, gridDim = grid, blockDim = blk,
                     stream = stream, args = hippoArgs(rPtr, lPtr, n))
+
+proc argmaxBatchKernel(resultOut: ptr cint, logits: ptr cfloat, n: cint) {.hippoGlobal.} =
+  ## Compute per-token argmax over [seqLen, n] logits into resultOut[0 ..< seqLen].
+  var sVal {.hippoShared.}: array[GpuBlockSize, cfloat]
+  var sIdx {.hippoShared.}: array[GpuBlockSize, cint]
+  let tok = cint(blockIdx.x)
+  let tid = int(threadIdx.x)
+  let arr = cast[ptr UncheckedArray[cfloat]](logits)
+  let base = int64(tok) * int64(n)
+  var bestVal = -1e30'f32
+  var bestIdx = 0'i32
+  var i = cint(tid)
+  while i < n:
+    let v = arr[base + int64(i)]
+    if v > bestVal:
+      bestVal = v
+      bestIdx = i
+    i = i + GpuBlockSize.cint
+  sVal[tid] = bestVal
+  sIdx[tid] = bestIdx
+  hippoSyncthreads()
+  var stride = GpuBlockSize shr 1
+  while stride > 0:
+    if tid < stride:
+      if sVal[tid + stride] > sVal[tid]:
+        sVal[tid] = sVal[tid + stride]
+        sIdx[tid] = sIdx[tid + stride]
+    hippoSyncthreads()
+    stride = stride shr 1
+  if tid == 0:
+    cast[ptr UncheckedArray[cint]](resultOut)[tok] = sIdx[0]
+
+proc gpuArgmaxBatch*(resultBuf, logits: pointer, nElems, seqLen: int, stream: HippoStream) =
+  ## Compute argmax for each of seqLen token rows in logits[seqLen, nElems] on GPU.
+  let grid = newDim3(seqLen.uint32)
+  let blk = newDim3(GpuBlockSize.uint32)
+  var rPtr = resultBuf; var lPtr = logits; var n = nElems.cint
+  hippoLaunchKernel(argmaxBatchKernel, gridDim = grid, blockDim = blk,
+                    stream = stream, args = hippoArgs(rPtr, lPtr, n))
