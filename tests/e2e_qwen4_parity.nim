@@ -53,7 +53,7 @@ proc runParityChecks(baseUrl: string) =
   # 2. Audit case #3: nim_lru_think (think enabled -> reasoning_content split -> valid Nim code).
   let lruResp = postJson(pool, baseUrl & "/chat/completions", %*{
     "model": modelId,
-    "reasoning_effort": "high",
+    "reasoning_effort": "low",
     "max_tokens": 2048,
     "messages": [{
       "role": "user",
@@ -67,6 +67,7 @@ proc runParityChecks(baseUrl: string) =
   doAssert "<think>" notin lruContent and "</think>" notin lruContent,
     "raw think tags leaked into content"
   let nimSrc = extractNimCodeBlock(lruContent)
+  doAssert nimSrc.len > 100, &"expected non-empty Nim LRU code, got ({nimSrc.len} chars): {lruContent}"
   let tmpNim = getTempDir() / &"hippo_lru_check_{epochTime().int}.nim"
   writeFile(tmpNim, nimSrc)
   defer:
