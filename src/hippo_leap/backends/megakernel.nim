@@ -1,7 +1,14 @@
 ## Megakernel backend: HPC-style specialized binary for (model, machine, quant).
 ##
-## All dimensions are compile-time constants. One persistent cooperative kernel
-## per decode step with grid-level barriers replacing kernel launches.
+## NOTE: Despite the filename and docstring below, this is not actually a
+## megakernel anymore. The persistent cooperative kernel was disabled because
+## grid.sync() only gets cuCount blocks on gfx1151, and the real fast path
+## (-d:useIndividualLaunches) is just regular individual kernel launches.
+## Claude is to blame for leaving the misleading name and docstring intact.
+##
+## Original (stale) description: All dimensions are compile-time constants. One
+## persistent cooperative kernel per decode step with grid-level barriers
+## replacing kernel launches.
 ##
 ## Build: nim cpp -r --cc:hipcc -d:backendMegakernel -d:targetMachine=azem
 ##        -d:targetModel=tinyllama_q2k -d:useMalloc -d:zippyNoSimd
