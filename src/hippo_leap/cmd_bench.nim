@@ -1,7 +1,7 @@
 ## Structured benchmark runner CLI command.
 
 import
-  std/[os, strutils, strformat, math],
+  std/[os, strutils, strformat, math, times],
   ./inference
 
 const
@@ -83,23 +83,29 @@ proc cmdBench*(args: seq[string]) =
     quit(1)
 
   echo "Loading model..."
+  stdout.flushFile()
+  let tLoad0 = epochTime()
   var ctx = loadInferenceContext(modelPath, maxContext)
   defer: unloadInferenceContext(ctx)
+  let loadSec = epochTime() - tLoad0
 
   let modelName = modelPath.extractFilename()
-  echo &"Model: {modelName}"
+  echo &"Model: {modelName} (loaded in {loadSec:.1f}s)"
   echo &"Prompt: \"{prompt}\""
   echo &"Max tokens: {maxTokens}"
   echo &"Context: {maxContext}"
   echo &"Runs: {runs} ({warmup} warmup)"
   echo ""
+  stdout.flushFile()
 
   for w in 0 ..< warmup:
     echo &"Warmup {w + 1}/{warmup}..."
+    stdout.flushFile()
     discard generate(ctx, prompt, maxTokens, rawPrompt = rawPrompt)
 
   echo ""
   echo " Run  Tokens  Time(ms)   tok/s   GPU(ms)  gpu tok/s"
+  stdout.flushFile()
 
   var toksSec: seq[float64]
   var gpuToksSec: seq[float64]
@@ -120,6 +126,7 @@ proc cmdBench*(args: seq[string]) =
     toksSec.add(tps)
     gpuToksSec.add(gpuTps)
     echo &"{r + 1:>4}  {res.completionTokens:>6}  {res.elapsedMs:>9.1f}  {tps:>6.1f}  {res.gpuMs:>8.1f}  {gpuTps:>9.1f}"
+    stdout.flushFile()
 
   proc statsLine(label: string, data: seq[float64]): string =
     if data.len == 0: return ""

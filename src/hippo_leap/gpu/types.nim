@@ -158,6 +158,7 @@ type
     moeDownBuf*: GpuBuf
     attnScores*: GpuBuf
     tokenIdBuf*: GpuBuf
+    posBuf*: GpuBuf
     argmaxResult*: GpuBuf
     benchStartEvt*: HippoEvent
     benchEndEvt*: HippoEvent
@@ -171,12 +172,10 @@ proc allocGpuBuf*(sizeBytes: int): GpuBuf =
   GpuBuf(alloc: a, devPtr: a.p, sizeBytes: allocSize)
 
 proc uploadGpuBuf*(src: pointer, sizeBytes: int, stream: HippoStream = nil): GpuBuf =
-  ## Allocate a GPU buffer and copy host bytes into it.
+  ## Allocate a GPU buffer and copy host bytes into it safely (unpinned mmap compatible).
+  discard stream
   result = allocGpuBuf(sizeBytes)
-  if stream != nil:
-    hippoMemcpyAsync(result.devPtr, src, sizeBytes, HippoMemcpyHostToDevice, stream)
-  else:
-    hippoMemcpy(result.devPtr, src, sizeBytes, HippoMemcpyHostToDevice)
+  hippoMemcpy(result.devPtr, src, sizeBytes, HippoMemcpyHostToDevice)
 
 proc zeroGpuBuf*(buf: GpuBuf, stream: HippoStream = nil) =
   ## Zero-fill an allocated GPU buffer.

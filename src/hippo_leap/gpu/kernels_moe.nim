@@ -142,7 +142,46 @@ template defineMoeGateUpKernel(procName: untyped, blockElems: static int,
       cast[ptr UncheckedArray[cfloat]](interOut)[outIdx] =
         (gAcc / (1.0'f32 + hippoExpf(-gAcc))) * uAcc
 
-defineMoeGateUpKernel(moeGateUpSiluQ4KKernel, 256, 144, q4kRowDot)
+proc moeGateUpSiluQ4KKernel(interOut, xData: ptr cfloat,
+                            gateExps, upExps: ptr uint8,
+                            indicesData: ptr int32,
+                            nCols, expertRows, topK: cint,
+                            gateSliceBytes, upSliceBytes: int64) {.hippoGlobal.} =
+  ## Fused Q4_K multi-expert Gate+Up+SiLU reading xRow once for both gate and up weights.
+  let tid = cint(threadIdx.x)
+  when HippoWarpSize >= 32:
+    let warpId = tid shr 5'i32
+    let lane = tid and 31'i32
+    let laneStride = 32'i32
+    let row = cint(blockIdx.x) * RowsPerBlock.cint + warpId
+  else:
+    let lane = 0'i32
+    let laneStride = 1'i32
+    let row = cint(blockIdx.x) * RowsPerBlock.cint + tid
+    if tid >= RowsPerBlock.cint:
+      return
+  if row >= expertRows:
+    return
+  let slotTok = cint(blockIdx.y)
+  let tok = slotTok div topK
+  let slot = slotTok mod topK
+  let eidx = cast[ptr UncheckedArray[int32]](indicesData)[tok * topK + slot]
+  let gw = cast[ptr UncheckedArray[uint8]](addr cast[ptr UncheckedArray[uint8]](gateExps)[int64(eidx) * gateSliceBytes])
+  let uw = cast[ptr UncheckedArray[uint8]](addr cast[ptr UncheckedArray[uint8]](upExps)[int64(eidx) * upSliceBytes])
+  let xRow = cast[ptr UncheckedArray[cfloat]](addr cast[ptr UncheckedArray[cfloat]](xData)[tok * nCols])
+  let nBlocks = nCols div 256'i32
+  let rowBase = int64(row) * int64(nBlocks) * 144'i64
+  var gAcc = 0.0'f32
+  var uAcc = 0.0'f32
+  q4kDualRowDot(gw, uw, xRow, rowBase, rowBase, nBlocks, lane, laneStride, gAcc, uAcc)
+  when HippoWarpSize >= 32:
+    gAcc = warpReduceSum(gAcc)
+    uAcc = warpReduceSum(uAcc)
+  if lane == 0'i32:
+    let outIdx = (tok * topK + slot) * expertRows + row
+    cast[ptr UncheckedArray[cfloat]](interOut)[outIdx] =
+      (gAcc / (1.0'f32 + hippoExpf(-gAcc))) * uAcc
+
 defineMoeGateUpKernel(moeGateUpSiluQ5KKernel, 256, 176, q5kRowDot)
 defineMoeGateUpKernel(moeGateUpSiluQ6KKernel, 256, 210, q6kRowDot)
 defineMoeGateUpKernel(moeGateUpSiluQ8_0Kernel, 32, 34, q8_0RowDot)
@@ -210,6 +249,41 @@ defineMoeDownSumKernel(moeDownSumIQ4NLKernel, 32, 18, iq4nlRowDot)
 # ---------------------------------------------------------------------------
 # Shared expert scalar gate: out[t, i] *= sigmoid(dot(input[t], gateWeight))
 # ---------------------------------------------------------------------------
+
+proc sharedExpertGateAddKernel(dstData, shOutData, inpData, gateW: ptr cfloat,
+                               nEmb: cint) {.hippoGlobal.} =
+  ## Fused dst[t, i] += shOut[t, i] * sigmoid(dot(inp[t], gateW)).
+  var sdata {.hippoShared.}: array[GpuBlockSize, cfloat]
+  let tok = cint(blockIdx.x)
+  let tid = int(threadIdx.x)
+  let dst = cast[ptr UncheckedArray[cfloat]](dstData)
+  let sh = cast[ptr UncheckedArray[cfloat]](shOutData)
+  let inp = cast[ptr UncheckedArray[cfloat]](inpData)
+  let gw = cast[ptr UncheckedArray[cfloat]](gateW)
+  let base = tok * nEmb
+  var dot = 0.0'f32
+  var i = cint(tid)
+  while i < nEmb:
+    dot = hippoFmaf(inp[base + i], gw[i], dot)
+    i = i + GpuBlockSize.cint
+  sdata[tid] = dot
+  hippoSyncthreads()
+  blockReduceSumShared(sdata, tid, GpuBlockSize)
+  let scale = 1.0'f32 / (1.0'f32 + hippoExpf(-sdata[0]))
+  i = cint(tid)
+  while i < nEmb:
+    dst[base + i] = hippoFmaf(sh[base + i], scale, dst[base + i])
+    i = i + GpuBlockSize.cint
+
+proc gpuSharedExpertGateAdd*(dstData, shOutData, inpData, gateW: pointer,
+                             nEmb, seqLen: int, stream: HippoStream) =
+  ## Fuse shared expert sigmoid gating and accumulation into routed MoE output.
+  let grid = newDim3(seqLen.uint32)
+  let blk = newDim3(GpuBlockSize.uint32)
+  var dPtr = dstData; var sPtr = shOutData; var iPtr = inpData; var gPtr = gateW
+  var ne = nEmb.cint
+  hippoLaunchKernel(sharedExpertGateAddKernel, gridDim = grid, blockDim = blk,
+                    stream = stream, args = hippoArgs(dPtr, sPtr, iPtr, gPtr, ne))
 
 proc sharedExpertGateKernel(outData, inpData, gateW: ptr cfloat, nEmb: cint) {.hippoGlobal.} =
   var sdata {.hippoShared.}: array[GpuBlockSize, cfloat]
