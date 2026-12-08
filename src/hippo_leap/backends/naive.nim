@@ -5544,3 +5544,18 @@ proc forwardDecodeToken*(m: var Model, token: int32, cache: var KvCache): int32 
   result = gpuArgmax(xPtr, modelPtrs.outputShape1, stream)
   cache.curLen = pos + 1
   cache.gpuCache.curLen = cache.curLen
+
+proc forwardDecodeTokenTimed*(m: var Model, token: int32, cache: var KvCache,
+                               gpuMs: var float32): int32 =
+  ## Run one decode step and record GPU elapsed time in milliseconds.
+  ensureGpuContext()
+  let evtStart = hippoEventCreate()
+  let evtEnd = hippoEventCreate()
+  defer:
+    hippoEventDestroy(evtStart)
+    hippoEventDestroy(evtEnd)
+  hippoEventRecord(evtStart, gpuCtx.stream)
+  result = forwardDecodeToken(m, token, cache)
+  hippoEventRecord(evtEnd, gpuCtx.stream)
+  hippoEventSynchronize(evtEnd)
+  gpuMs = hippoEventElapsedTime(evtStart, evtEnd)
