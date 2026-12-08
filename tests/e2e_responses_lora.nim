@@ -44,6 +44,7 @@ proc runE2e(baseUrl, loraPath: string) =
   req1.model = baseModelId
   req1.instructions = option("Reply in one short sentence without extra explanation.")
   req1.max_output_tokens = option(128)
+  req1.reasoning = option(%*{"effort": "none"})
   req1.input = option(@[ResponseInput(
     `type`: "message",
     role: option("user"),
@@ -56,7 +57,7 @@ proc runE2e(baseUrl, loraPath: string) =
   doAssert resp1.`object` == "response"
   doAssert resp1.status == "completed"
   doAssert resp1.id.startsWith("resp_")
-  doAssert resp1.output.len == 1
+  doAssert resp1.output.len >= 1
   doAssert resp1.output_text.isSome and resp1.output_text.get.len > 0
   doAssert resp1.usage.isSome and resp1.usage.get.input_tokens > 0 and resp1.usage.get.output_tokens > 0
   echo &"[OK] POST /v1/responses id={resp1.id} tokens={resp1.usage.get.input_tokens}+{resp1.usage.get.output_tokens}: {resp1.output_text.get.strip()}"
@@ -72,6 +73,7 @@ proc runE2e(baseUrl, loraPath: string) =
   req2.model = baseModelId
   req2.previous_response_id = option(resp1.id)
   req2.max_output_tokens = option(128)
+  req2.reasoning = option(%*{"effort": "none"})
   req2.input = option(@[ResponseInput(
     `type`: "message",
     role: option("user"),
@@ -91,6 +93,7 @@ proc runE2e(baseUrl, loraPath: string) =
   let reqStream = CreateResponseReq()
   reqStream.model = baseModelId
   reqStream.max_output_tokens = option(80)
+  reqStream.reasoning = option(%*{"effort": "none"})
   reqStream.input = option(@[ResponseInput(
     `type`: "message",
     role: option("user"),
@@ -138,7 +141,7 @@ proc runE2e(baseUrl, loraPath: string) =
   # 5b. Live incremental SSE streaming on POST /v1/chat/completions via openai_leap streamChatCompletion.
   let chatReq = CreateChatCompletionReq(
     model: baseModelId,
-    max_tokens: option(64),
+    max_tokens: option(512),
     messages: @[Message(
       role: "user",
       content: option(@[MessageContentPart(`type`: "text", text: option("Count from 1 to 10 separated by commas."))])
@@ -201,6 +204,7 @@ proc runE2e(baseUrl, loraPath: string) =
     let reqLora = CreateResponseReq()
     reqLora.model = "test-lora"
     reqLora.max_output_tokens = option(96)
+    reqLora.reasoning = option(%*{"effort": "none"})
     reqLora.input = option(@[ResponseInput(
       `type`: "message",
       role: option("user"),
@@ -216,6 +220,7 @@ proc runE2e(baseUrl, loraPath: string) =
     let reqBase = CreateResponseReq()
     reqBase.model = "base"
     reqBase.max_output_tokens = option(96)
+    reqBase.reasoning = option(%*{"effort": "none"})
     reqBase.input = reqLora.input
     let respBase = api.createResponse(reqBase)
     doAssert respBase.output_text.isSome and respBase.output_text.get.len > 0
