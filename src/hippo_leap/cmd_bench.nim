@@ -2,21 +2,22 @@
 
 import
   std/[os, strutils, strformat, math, times],
-  ./[inference, safetensors]
+  ./[inference, safetensors, tokenizer]
 
 const
   BenchUsage = """Usage: hippo_leap bench [options]
 
 Options:
-  --model, -m <path>    GGUF model file (or HIPPO_LEAP_MODEL env)
-  --prompt, -p <text>   Prompt text (default: "Write a short story about a cat.")
-  --tokens, -n <int>    Max tokens to generate (default: 128)
-  --context <int>       Max context length (default: 2048)
-  --runs, -r <int>      Number of benchmark runs (default: 5)
-  --warmup <int>        Warmup runs before timing (default: 3)
-  --mtp <int>           MTP speculative draft tokens per step (default: 0, off)
-  --lora <path[:scale]> Runtime LoRA adapter (repeatable; use "base" for no LoRA)
-  --raw                 Send prompt verbatim without chat template"""
+  --model, -m <path>         GGUF model file (or HIPPO_LEAP_MODEL env)
+  --prompt, -p <text>        Prompt text (default: "Write a short story about a cat.")
+  --tokens, -n <int>         Max tokens to generate (default: 128)
+  --context <int>            Max context length (default: 2048)
+  --runs, -r <int>           Number of benchmark runs (default: 5)
+  --warmup <int>             Warmup runs before timing (default: 3)
+  --mtp <int>                MTP speculative draft tokens per step (default: 0, off)
+  --lora <path[:scale]>      Runtime LoRA adapter (repeatable; use "base" for no LoRA)
+  --reasoning-effort <lvl>   Qwen4 reasoning effort (off/none, low, high, xhigh)
+  --raw                      Send prompt verbatim without chat template"""
 
 proc cmdBench*(args: seq[string]) =
   ## Run structured inference benchmarks, optionally sweeping multiple runtime LoRA adapters.
@@ -28,6 +29,7 @@ proc cmdBench*(args: seq[string]) =
   var warmup = 3
   var mtpDrafts = 0
   var rawPrompt = false
+  var reasoningEffort = ""
   var loraSpecs: seq[string]
 
   var i = 0
@@ -81,6 +83,12 @@ proc cmdBench*(args: seq[string]) =
         echo "Error: --lora requires a path[:scale] or 'base'"
         quit(1)
       loraSpecs.add(args[i])
+    of "--reasoning-effort":
+      inc i
+      if i >= args.len:
+        echo "Error: --reasoning-effort requires a level (off, low, high, xhigh)"
+        quit(1)
+      reasoningEffort = args[i]
     of "--raw":
       rawPrompt = true
     of "--help", "-h":
@@ -151,10 +159,13 @@ proc cmdBench*(args: seq[string]) =
       echo ""
     stdout.flushFile()
 
+    let chatOpts = ChatFormatOptions(reasoningEffort: reasoningEffort)
+
     for w in 0 ..< warmup:
       echo &"Warmup {w + 1}/{warmup}..."
       stdout.flushFile()
-      discard generate(ctx, prompt, maxTokens, rawPrompt = rawPrompt, mtpDrafts = mtpDrafts)
+      discard generate(ctx, prompt, maxTokens, rawPrompt = rawPrompt,
+                       mtpDrafts = mtpDrafts, chatOpts = chatOpts)
 
     echo ""
     echo " Run  Tokens  Time(ms)   tok/s   GPU(ms)  gpu tok/s"
@@ -168,7 +179,8 @@ proc cmdBench*(args: seq[string]) =
     var lastMtpAccepted = 0
 
     for r in 0 ..< runs:
-      let res = generate(ctx, prompt, maxTokens, rawPrompt = rawPrompt, mtpDrafts = mtpDrafts)
+      let res = generate(ctx, prompt, maxTokens, rawPrompt = rawPrompt,
+                         mtpDrafts = mtpDrafts, chatOpts = chatOpts)
       lastText = res.text
       lastMtpSteps = res.mtpSteps
       lastMtpDrafts = res.mtpDrafts

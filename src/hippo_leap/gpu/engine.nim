@@ -1622,6 +1622,58 @@ proc forwardDecodeTokenTimed*(engine: var HippoEngine, hp: HParams,
               sizeof(cint), HippoMemcpyDeviceToHost)
   int32(nextTok)
 
+proc forwardDecodeTokenLogitsTimed*(engine: var HippoEngine, hp: HParams,
+                                    token: int32, logitsOut: var seq[float32],
+                                    gpuMs: var float32) =
+  ## Run one decode step on GPU (via captured HIP Graph when available) and copy logits [nVocab] to host.
+  let stream = engine.ws.stream
+  let startPos = engine.kv.curLen
+  if startPos + 1 > engine.maxContextLen:
+    raise newException(ValueError, "KV cache full")
+  var tokVal = token
+  var posVal = cint(startPos)
+  logitsOut.setLen(hp.nVocab)
+
+  when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
+    let canUseGraph = (hp.indexerTopK == 0) or (startPos + 1 <= hp.indexerTopK)
+    if canUseGraph:
+      if not engine.decodeGraphReady:
+        hippoStreamSynchronize(stream)
+        hippoStreamBeginCapture(stream)
+        forwardGpuBody(engine, hp, 1, 0, useDevPos = true)
+        gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream)
+        let graph = hippoStreamEndCapture(stream)
+        engine.decodeGraphExec = hippoGraphInstantiate(graph)
+        hippoGraphDestroy(graph)
+        engine.decodeGraphReady = true
+
+      hippoEventRecord(engine.ws.benchStartEvt, stream)
+      hippoMemcpyAsync(engine.ws.tokenIdBuf.devPtr, addr tokVal, sizeof(int32),
+                       HippoMemcpyHostToDevice, stream)
+      hippoMemcpyAsync(engine.ws.posBuf.devPtr, addr posVal, sizeof(cint),
+                       HippoMemcpyHostToDevice, stream)
+      if hp.arch == "qwen4exp":
+        pleLookupAndUpload(engine, hp, [tokVal], startPos)
+      hippoGraphLaunch(engine.decodeGraphExec, stream)
+      hippoEventRecord(engine.ws.benchEndEvt, stream)
+      hippoStreamSynchronize(stream)
+      gpuMs = hippoEventElapsedTime(engine.ws.benchStartEvt, engine.ws.benchEndEvt)
+      if hp.arch == "qwen4exp":
+        engine.prevTokens.add(tokVal)
+      engine.kv.curLen = startPos + 1
+      hippoMemcpy(addr logitsOut[0], engine.ws.act0.devPtr,
+                  hp.nVocab * sizeof(float32), HippoMemcpyDeviceToHost)
+      return
+
+  let toks = [tokVal]
+  hippoEventRecord(engine.ws.benchStartEvt, stream)
+  forwardTokensGpu(engine, hp, toks, startPos)
+  hippoEventRecord(engine.ws.benchEndEvt, stream)
+  hippoStreamSynchronize(stream)
+  gpuMs = hippoEventElapsedTime(engine.ws.benchStartEvt, engine.ws.benchEndEvt)
+  hippoMemcpy(addr logitsOut[0], engine.ws.act0.devPtr,
+              hp.nVocab * sizeof(float32), HippoMemcpyDeviceToHost)
+
 proc runMtpForwardBody(engine: var HippoEngine, hp: HParams, hInPtr: pointer,
                        seqLen, startPos: int, wantLogits, useDevPos: bool) =
   ## Run Qwen4 MTP layer (blk.<nLayer>) from tokenIdBuf and hInPtr, leaving h_mtp in hcState.

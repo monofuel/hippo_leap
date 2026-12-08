@@ -1,21 +1,8 @@
-## Minimal tokenizer for GGUF models (SPM/LLaMA style).
+## Tokenizer and chat template renderer for GGUF models (SPM and byte-level BPE).
 
 import
-  std/[tables, heapqueue, strutils, sequtils, algorithm, unicode],
+  std/[algorithm, heapqueue, json, strutils, tables, unicode],
   ./gguf_loader
-
-const
-  TokenModelKey = "tokenizer.ggml.model"
-  TokenListKey = "tokenizer.ggml.tokens"
-  TokenScoresKey = "tokenizer.ggml.scores"
-  TokenTypesKey = "tokenizer.ggml.token_type"
-  TokenAddBosKey = "tokenizer.ggml.add_bos_token"
-  TokenAddEosKey = "tokenizer.ggml.add_eos_token"
-  TokenAddPrefixKey = "tokenizer.ggml.add_space_prefix"
-  TokenBosIdKey = "tokenizer.ggml.bos_token_id"
-  TokenEosIdKey = "tokenizer.ggml.eos_token_id"
-  TokenUnkIdKey = "tokenizer.ggml.unknown_token_id"
-  TokenChatTemplateKey = "tokenizer.chat_template"
 
 type
   TokenAttr* = enum
@@ -37,12 +24,27 @@ type
     eosId*: int32
     unkId*: int32
     modelType*: string
+    preType*: string
     chatTemplate*: string
     stopTokenIds*: seq[int32]
+    specialTokens*: seq[string]
+
+  ChatToolCall* = object
+    id*: string
+    name*: string
+    arguments*: string
 
   ChatTurn* = object
     role*: string
     content*: string
+    reasoning*: string
+    toolCalls*: seq[ChatToolCall]
+    toolCallId*: string
+
+  ChatFormatOptions* = object
+    reasoningEffort*: string
+    tools*: seq[JsonNode]
+    omitGenerationPrompt*: bool
 
   Symbol = object
     prev, next: int
@@ -54,12 +56,89 @@ type
     left, right: int
     size: int
 
+  BpeNode = object
+    prev, next: int
+    piece: string
+    alive: bool
+
+  BpeMergeItem = object
+    rank: int
+    left: int
+    right: int
+    leftLen: int
+    rightLen: int
+
+const
+  TokenModelKey = "tokenizer.ggml.model"
+  TokenPreKey = "tokenizer.ggml.pre"
+  TokenListKey = "tokenizer.ggml.tokens"
+  TokenScoresKey = "tokenizer.ggml.scores"
+  TokenTypesKey = "tokenizer.ggml.token_type"
+  TokenAddBosKey = "tokenizer.ggml.add_bos_token"
+  TokenAddEosKey = "tokenizer.ggml.add_eos_token"
+  TokenAddPrefixKey = "tokenizer.ggml.add_space_prefix"
+  TokenBosIdKey = "tokenizer.ggml.bos_token_id"
+  TokenEosIdKey = "tokenizer.ggml.eos_token_id"
+  TokenUnkIdKey = "tokenizer.ggml.unknown_token_id"
+  TokenChatTemplateKey = "tokenizer.chat_template"
+
+  GgufTokTypeNormal = 1'i32
+  GgufTokTypeUnknown = 2'i32
+  GgufTokTypeControl = 3'i32
+  GgufTokTypeUserDefined = 4'i32
+  GgufTokTypeUnused = 5'i32
+  GgufTokTypeByte = 6'i32
+
+  FallbackSpecialTokens = [
+    "<|user|>", "<|assistant|>", "<|system|>", "</s>", "<s>",
+    "<|begin_of_text|>", "<|end_of_text|>", "<|start_header_id|>",
+    "<|end_header_id|>", "<|eot_id|>", "<|im_start|>", "<|im_end|>",
+    "<think>", "</think>", "<tool_call>", "</tool_call>",
+    "<tool_response>", "</tool_response>",
+  ]
+
+  Qwen4TemplateMarker = "Reasoning effort is set to "
+
+proc buildByteToUnicode(): array[256, string] =
+  ## Build the GPT-2 byte-to-unicode reversible mapping table.
+  var n = 0
+  for b in 0..255:
+    if (b >= 33 and b <= 126) or (b >= 161 and b <= 172) or (b >= 174 and b <= 255):
+      var s: string
+      s.add(Rune(b))
+      result[b] = s
+    else:
+      var s: string
+      s.add(Rune(256 + n))
+      result[b] = s
+      inc n
+
+proc buildUnicodeToByte(table: array[256, string]): Table[Rune, byte] =
+  ## Build the inverse mapping from GPT-2 unicode characters back to raw bytes.
+  result = initTable[Rune, byte](512)
+  for b in 0..255:
+    var r: Rune
+    fastRuneAt(table[b], 0, r, false)
+    result[r] = byte(b)
+
+let
+  byteToUnicode = buildByteToUnicode()
+  unicodeToByte = buildUnicodeToByte(byteToUnicode)
+
 proc `<`(a, b: Bigram): bool =
+  ## Order SPM bigrams by highest score first (stored negated), breaking ties left-to-right.
   if a.keyScore == b.keyScore:
     return a.keyLeft < b.keyLeft
   a.keyScore < b.keyScore
 
+proc `<`(a, b: BpeMergeItem): bool =
+  ## Order BPE merge candidates by lowest merge rank first, breaking ties left-to-right.
+  if a.rank == b.rank:
+    return a.left < b.left
+  a.rank < b.rank
+
 proc utf8Len(b: byte): int =
+  ## Return the UTF-8 byte length implied by a leading byte.
   if b < 0x80: return 1
   if b < 0xE0: return 2
   if b < 0xF0: return 3
@@ -67,13 +146,16 @@ proc utf8Len(b: byte): int =
   1
 
 proc escapeWhitespace(s: string): string =
+  ## Replace ASCII spaces with the SentencePiece metaspace character.
   result = s.replace(" ", "\xE2\x96\x81")
 
 proc hexByte(ch: byte): string =
-  const hex = "0123456789ABCDEF"
-  result = "<0x" & $hex[int(ch) shr 4] & $hex[int(ch) and 15] & ">"
+  ## Format a byte as a SentencePiece hex fallback token like <0x0A>.
+  const HexDigits = "0123456789ABCDEF"
+  result = "<0x" & $HexDigits[int(ch) shr 4] & $HexDigits[int(ch) and 15] & ">"
 
 proc byteToToken(v: Vocab, ch: byte): int32 =
+  ## Map a raw byte to its SentencePiece byte-fallback token ID.
   let t1 = hexByte(ch)
   if v.tokenToId.hasKey(t1):
     return int32(v.tokenToId[t1])
@@ -82,10 +164,38 @@ proc byteToToken(v: Vocab, ch: byte): int32 =
     return int32(v.tokenToId[t2])
   v.unkId
 
+proc mapGgufTokenAttr(rawType: int32): TokenAttr =
+  ## Convert a GGUF llama_token_type integer into a TokenAttr enum value.
+  case rawType
+  of GgufTokTypeNormal: tokNormal
+  of GgufTokTypeUnknown: tokUnknown
+  of GgufTokTypeControl: tokControl
+  of GgufTokTypeUserDefined: tokUserDefined
+  of GgufTokTypeUnused: tokUnused
+  of GgufTokTypeByte: tokByte
+  else: tokNormal
+
+proc collectSpecialTokens(v: Vocab): seq[string] =
+  ## Collect non-empty control and user-defined special tokens sorted longest-first.
+  var seen = initTable[string, bool]()
+  for td in v.tokens:
+    if td.text.len > 0 and td.attr in {tokControl, tokUserDefined}:
+      if not seen.hasKey(td.text):
+        seen[td.text] = true
+        result.add(td.text)
+  for tok in FallbackSpecialTokens:
+    if v.tokenToId.hasKey(tok) and not seen.hasKey(tok):
+      seen[tok] = true
+      result.add(tok)
+  result.sort(proc(a, b: string): int = cmp(b.len, a.len))
+
 proc loadVocab*(g: GgufFile): Vocab =
-  ## Load the tokenizer vocabulary from a GGUF file.
+  ## Load the tokenizer vocabulary, token attributes, merges, and chat template from a GGUF file.
   var modelType: string
   discard g.getKvStr(TokenModelKey, modelType)
+  var preType: string
+  discard g.getKvStr(TokenPreKey, preType)
+
   var tokenList: seq[string]
   let okTokens = g.getKvArrStr(TokenListKey, tokenList)
   if not okTokens:
@@ -127,6 +237,7 @@ proc loadVocab*(g: GgufFile): Vocab =
       unkId = int32(u)
 
   result.modelType = modelType
+  result.preType = preType
   result.addBos = addBos
   result.addEos = addEos
   result.addSpacePrefix = addSpacePrefix
@@ -139,7 +250,7 @@ proc loadVocab*(g: GgufFile): Vocab =
   for i, tok in tokenList:
     result.tokens[i].text = tok
     result.tokens[i].score = scores[i]
-    result.tokens[i].attr = tokNormal
+    result.tokens[i].attr = mapGgufTokenAttr(tokenTypes[i])
 
   result.tokenToId = initTable[string, int](tokenList.len * 2)
   for i, tok in tokenList:
@@ -164,7 +275,10 @@ proc loadVocab*(g: GgufFile): Vocab =
       if id notin result.stopTokenIds:
         result.stopTokenIds.add(id)
 
+  result.specialTokens = collectSpecialTokens(result)
+
 proc tokenizeSpm(v: Vocab, text: string): seq[int32] =
+  ## Tokenize text with SentencePiece greedy score-ranked bigram merging.
   var raw = text
   if v.addSpacePrefix and raw.len > 0:
     raw = " " & raw
@@ -194,9 +308,9 @@ proc tokenizeSpm(v: Vocab, text: string): seq[int32] =
     let b = symbols[right]
     if a.len == 0 or b.len == 0: return
     let textLen = a.len + b.len
-    let text = raw.substr(a.start, a.start + textLen - 1)
-    if not v.tokenToId.hasKey(text): return
-    let id = v.tokenToId[text]
+    let piece = raw.substr(a.start, a.start + textLen - 1)
+    if not v.tokenToId.hasKey(piece): return
+    let id = v.tokenToId[piece]
     if id < 0 or id >= v.tokens.len: return
     let score = v.tokens[id].score
     work.push(Bigram(
@@ -204,9 +318,9 @@ proc tokenizeSpm(v: Vocab, text: string): seq[int32] =
       keyLeft: left,
       left: left,
       right: right,
-      size: textLen
+      size: textLen,
     ))
-    revMerge[text] = (left, right)
+    revMerge[piece] = (left, right)
 
   for i in 1 ..< symbols.len:
     tryAddBigram(i - 1, i)
@@ -232,12 +346,12 @@ proc tokenizeSpm(v: Vocab, text: string): seq[int32] =
   proc resegment(idx: int, outp: var seq[int32]) =
     let sym = symbols[idx]
     if sym.len == 0: return
-    let text = raw.substr(sym.start, sym.start + sym.len - 1)
-    if v.tokenToId.hasKey(text):
-      outp.add(int32(v.tokenToId[text]))
+    let piece = raw.substr(sym.start, sym.start + sym.len - 1)
+    if v.tokenToId.hasKey(piece):
+      outp.add(int32(v.tokenToId[piece]))
       return
-    if revMerge.hasKey(text):
-      let (l, r) = revMerge[text]
+    if revMerge.hasKey(piece):
+      let (l, r) = revMerge[piece]
       resegment(l, outp)
       resegment(r, outp)
       return
@@ -260,63 +374,229 @@ proc tokenizeSpm(v: Vocab, text: string): seq[int32] =
 
   outp
 
-proc buildByteToUnicode(): array[256, string] =
-  ## GPT-2 byte-to-unicode mapping.
-  var n = 0
-  for b in 0..255:
-    if (b >= 33 and b <= 126) or (b >= 161 and b <= 172) or (b >= 174 and b <= 255):
-      var s: string
-      let r = Rune(b)
-      s.add(r)
-      result[b] = s
-    else:
-      var s: string
-      let r = Rune(256 + n)
-      s.add(r)
-      result[b] = s
-      inc n
+proc isUnicodeNumber(r: Rune): bool {.inline.} =
+  ## Return true if a Unicode rune belongs to the Number (\p{N}) category.
+  let cp = int32(r)
+  if cp >= ord('0') and cp <= ord('9'):
+    return true
+  if cp < 0x80:
+    return false
+  (cp >= 0x00B2 and cp <= 0x00B3) or cp == 0x00B9 or
+    (cp >= 0x00BC and cp <= 0x00BE) or
+    (cp >= 0x0660 and cp <= 0x0669) or
+    (cp >= 0x06F0 and cp <= 0x06F9) or
+    (cp >= 0x0966 and cp <= 0x096F) or
+    (cp >= 0x2070 and cp <= 0x2089) or
+    (cp >= 0x2150 and cp <= 0x2189) or
+    (cp >= 0xFF10 and cp <= 0xFF19)
 
-let byteToUnicode = buildByteToUnicode()
+proc isAsciiLower(r: Rune, ch: char): bool {.inline.} =
+  ## Return true if a rune matches an ASCII lowercase letter case-insensitively.
+  let cp = int32(r)
+  cp == ord(ch) or cp == ord(ch) - 32
 
-proc buildUnicodeToByte(): Table[Rune, byte] =
-  result = initTable[Rune, byte]()
-  for b in 0..255:
-    var r: Rune
-    fastRuneAt(byteToUnicode[b], 0, r, false)
-    result[r] = byte(b)
+proc isNewline(r: Rune): bool {.inline.} =
+  ## Return true if a rune is CR or LF.
+  let cp = int32(r)
+  cp == 0x0D or cp == 0x0A
 
-let unicodeToByte = buildUnicodeToByte()
-
-proc tokenizeBpe(v: Vocab, text: string): seq[int32] =
-  ## Byte-level BPE tokenizer for GPT-2 style models (Llama 3, etc.).
+proc preTokenizeBpe*(text: string, maxDigits = 1, includeMarks = true): seq[string] =
+  ## Split text using the Qwen2/Qwen3.5/Qwen4 or Llama-3 byte-level BPE pre-tokenization pattern.
   if text.len == 0:
     return @[]
 
-  var parts: seq[string]
-  for b in text:
-    parts.add(byteToUnicode[int(byte(b))])
+  var runes = newSeqOfCap[Rune](text.len)
+  var starts = newSeqOfCap[int](text.len + 1)
+  var bytePos = 0
+  while bytePos < text.len:
+    starts.add(bytePos)
+    var r: Rune
+    fastRuneAt(text, bytePos, r, true)
+    runes.add(r)
+  starts.add(text.len)
 
-  while parts.len >= 2:
-    var bestRank = high(int)
-    var bestIdx = -1
-    for i in 0 ..< parts.len - 1:
-      let pair = parts[i] & " " & parts[i + 1]
-      if v.mergeRank.hasKey(pair):
-        let rank = v.mergeRank[pair]
-        if rank < bestRank:
-          bestRank = rank
-          bestIdx = i
-    if bestIdx < 0:
-      break
-    let merged = parts[bestIdx] & parts[bestIdx + 1]
-    parts.delete(bestIdx + 1)
-    parts[bestIdx] = merged
+  let n = runes.len
 
-  for p in parts:
-    if v.tokenToId.hasKey(p):
-      result.add(int32(v.tokenToId[p]))
+  template isLetterOrMark(r: Rune): bool =
+    isAlpha(r) or (includeMarks and isCombining(r))
+
+  template isPunctSym(r: Rune): bool =
+    not isWhiteSpace(r) and not isLetterOrMark(r) and not isUnicodeNumber(r)
+
+  var i = 0
+  while i < n:
+    let r = runes[i]
+    var nextIdx = i + 1
+
+    # Branch 1: (?i:'s|'t|'re|'ve|'m|'ll|'d)
+    var matched = false
+    if int32(r) == ord('\'') and i + 1 < n:
+      let r1 = runes[i + 1]
+      if isAsciiLower(r1, 's') or isAsciiLower(r1, 't') or
+         isAsciiLower(r1, 'm') or isAsciiLower(r1, 'd'):
+        nextIdx = i + 2
+        matched = true
+      elif i + 2 < n:
+        let r2 = runes[i + 2]
+        if (isAsciiLower(r1, 'r') and isAsciiLower(r2, 'e')) or
+           (isAsciiLower(r1, 'v') and isAsciiLower(r2, 'e')) or
+           (isAsciiLower(r1, 'l') and isAsciiLower(r2, 'l')):
+          nextIdx = i + 3
+          matched = true
+
+    # Branch 2: [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
+    if not matched:
+      if isLetterOrMark(r):
+        var j = i + 1
+        while j < n and isLetterOrMark(runes[j]):
+          inc j
+        nextIdx = j
+        matched = true
+      elif not isNewline(r) and not isUnicodeNumber(r) and
+           i + 1 < n and isLetterOrMark(runes[i + 1]):
+        var j = i + 2
+        while j < n and isLetterOrMark(runes[j]):
+          inc j
+        nextIdx = j
+        matched = true
+
+    # Branch 3: \p{N} (Qwen) or \p{N}{1,3} (Llama 3)
+    if not matched and isUnicodeNumber(r):
+      var j = i + 1
+      let limit = min(n, i + maxDigits)
+      while j < limit and isUnicodeNumber(runes[j]):
+        inc j
+      nextIdx = j
+      matched = true
+
+    # Branch 4: ` ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*`
+    if not matched:
+      if int32(r) == ord(' ') and i + 1 < n and isPunctSym(runes[i + 1]):
+        var j = i + 2
+        while j < n and isPunctSym(runes[j]):
+          inc j
+        while j < n and isNewline(runes[j]):
+          inc j
+        nextIdx = j
+        matched = true
+      elif isPunctSym(r):
+        var j = i + 1
+        while j < n and isPunctSym(runes[j]):
+          inc j
+        while j < n and isNewline(runes[j]):
+          inc j
+        nextIdx = j
+        matched = true
+
+    # Branches 5, 6, 7: `\s*[\r\n]+` | `\s+(?!\S)` | `\s+`
+    if not matched and isWhiteSpace(r):
+      var wsEnd = i
+      var lastNl = -1
+      while wsEnd < n and isWhiteSpace(runes[wsEnd]):
+        if isNewline(runes[wsEnd]):
+          lastNl = wsEnd
+        inc wsEnd
+      if lastNl >= i:
+        nextIdx = lastNl + 1
+      elif wsEnd == n:
+        nextIdx = wsEnd
+      elif wsEnd - i >= 2:
+        nextIdx = wsEnd - 1
+      else:
+        nextIdx = wsEnd
+      matched = true
+
+    result.add(text[starts[i] ..< starts[nextIdx]])
+    i = nextIdx
+
+proc tokenizeBpeChunk(v: Vocab, chunk: string): seq[int32] =
+  ## Run O(M log M) priority-queue BPE merging on a single pre-tokenized chunk.
+  if chunk.len == 0:
+    return @[]
+  if chunk.len == 1:
+    let piece = byteToUnicode[int(byte(chunk[0]))]
+    if v.tokenToId.hasKey(piece):
+      return @[int32(v.tokenToId[piece])]
+    return @[v.unkId]
+
+  var nodes = newSeq[BpeNode](chunk.len)
+  for i in 0 ..< chunk.len:
+    nodes[i] = BpeNode(
+      prev: i - 1,
+      next: (if i + 1 < chunk.len: i + 1 else: -1),
+      piece: byteToUnicode[int(byte(chunk[i]))],
+      alive: true,
+    )
+
+  var heap = initHeapQueue[BpeMergeItem]()
+
+  proc pushPair(left, right: int) =
+    if left < 0 or right < 0:
+      return
+    if not nodes[left].alive or not nodes[right].alive:
+      return
+    let key = nodes[left].piece & " " & nodes[right].piece
+    let rank = v.mergeRank.getOrDefault(key, -1)
+    if rank >= 0:
+      heap.push(BpeMergeItem(
+        rank: rank,
+        left: left,
+        right: right,
+        leftLen: nodes[left].piece.len,
+        rightLen: nodes[right].piece.len,
+      ))
+
+  for i in 0 ..< nodes.len - 1:
+    pushPair(i, i + 1)
+
+  while heap.len > 0:
+    let item = heap.pop()
+    if not nodes[item.left].alive or not nodes[item.right].alive:
+      continue
+    if nodes[item.left].next != item.right:
+      continue
+    if nodes[item.left].piece.len != item.leftLen or
+       nodes[item.right].piece.len != item.rightLen:
+      continue
+
+    nodes[item.left].piece.add(nodes[item.right].piece)
+    nodes[item.right].alive = false
+    let after = nodes[item.right].next
+    nodes[item.left].next = after
+    if after >= 0:
+      nodes[after].prev = item.left
+
+    pushPair(nodes[item.left].prev, item.left)
+    pushPair(item.left, after)
+
+  var idx = 0
+  while idx >= 0:
+    if nodes[idx].alive:
+      let p = nodes[idx].piece
+      if v.tokenToId.hasKey(p):
+        result.add(int32(v.tokenToId[p]))
+      else:
+        result.add(v.unkId)
+    idx = nodes[idx].next
+
+proc tokenizeBpe(v: Vocab, text: string): seq[int32] =
+  ## Tokenize text with byte-level BPE pre-tokenization and per-chunk memoization.
+  if text.len == 0:
+    return @[]
+
+  let isLlamaBpe = v.preType == "llama3" or v.preType == "llama-bpe"
+  let maxDigits = if isLlamaBpe: 3 else: 1
+  let includeMarks = not isLlamaBpe
+  let chunks = preTokenizeBpe(text, maxDigits = maxDigits, includeMarks = includeMarks)
+
+  var cache = initTable[string, seq[int32]](min(max(chunks.len, 16), 4096))
+  for chunk in chunks:
+    if cache.hasKey(chunk):
+      result.add(cache[chunk])
     else:
-      result.add(v.unkId)
+      let ids = tokenizeBpeChunk(v, chunk)
+      cache[chunk] = ids
+      result.add(ids)
 
 proc tokenize*(v: Vocab, text: string, addSpecial = true): seq[int32] =
   ## Tokenize text, dispatching between SPM and BPE based on model type.
@@ -330,40 +610,51 @@ proc tokenize*(v: Vocab, text: string, addSpecial = true): seq[int32] =
     result.add(v.eosId)
 
 proc tokenizeRaw(v: Vocab, text: string): seq[int32] =
+  ## Tokenize plain text without inserting BOS/EOS or matching special tokens.
   if v.modelType == "gpt2":
     tokenizeBpe(v, text)
   else:
     tokenizeSpm(v, text)
 
 proc tokenizeWithSpecial*(v: Vocab, text: string, addSpecial = true): seq[int32] =
-  ## Tokenize text while preserving special tokens as single token IDs.
-  var specials = @["<|user|>", "<|assistant|>", "<|system|>", "</s>", "<s>",
-                   "<|begin_of_text|>", "<|end_of_text|>", "<|start_header_id|>",
-                   "<|end_header_id|>", "<|eot_id|>",
-                   "<|im_start|>", "<|im_end|>"]
-  specials = specials.filterIt(v.tokenToId.hasKey(it))
+  ## Tokenize text while preserving all GGUF control and user-defined special tokens as single IDs.
+  let specials = if v.specialTokens.len > 0:
+    v.specialTokens
+  else:
+    collectSpecialTokens(v)
+
   if specials.len == 0:
     return tokenize(v, text, addSpecial)
 
-  specials.sort(proc(a, b: string): int = cmp(b.len, a.len))
+  var byFirstByte: array[256, seq[int]]
+  for idx, tok in specials:
+    if tok.len > 0:
+      byFirstByte[int(byte(tok[0]))].add(idx)
 
-  var pos = 0
   var outTokens: seq[int32] = @[]
+  var spanStart = 0
+  var pos = 0
   while pos < text.len:
-    var bestIdx = -1
-    var bestTok = ""
-    for s in specials:
-      let i = text.find(s, pos)
-      if i >= 0 and (bestIdx == -1 or i < bestIdx or (i == bestIdx and s.len > bestTok.len)):
-        bestIdx = i
-        bestTok = s
-    if bestIdx == -1:
-      outTokens.add(tokenizeRaw(v, text.substr(pos)))
-      break
-    if bestIdx > pos:
-      outTokens.add(tokenizeRaw(v, text.substr(pos, bestIdx - 1)))
-    outTokens.add(int32(v.tokenToId[bestTok]))
-    pos = bestIdx + bestTok.len
+    let candidates = byFirstByte[int(byte(text[pos]))]
+    var matchedTok = ""
+    if candidates.len > 0:
+      for idx in candidates:
+        let tok = specials[idx]
+        if pos + tok.len <= text.len and
+           text.continuesWith(tok, pos):
+          matchedTok = tok
+          break
+    if matchedTok.len > 0:
+      if pos > spanStart:
+        outTokens.add(tokenizeRaw(v, text[spanStart ..< pos]))
+      outTokens.add(int32(v.tokenToId[matchedTok]))
+      pos += matchedTok.len
+      spanStart = pos
+    else:
+      inc pos
+
+  if spanStart < text.len:
+    outTokens.add(tokenizeRaw(v, text[spanStart ..< text.len]))
 
   if addSpecial and v.addBos:
     outTokens.insert(v.bosId, 0)
@@ -372,14 +663,14 @@ proc tokenizeWithSpecial*(v: Vocab, text: string, addSpecial = true): seq[int32]
   outTokens
 
 proc tokenToPiece*(v: Vocab, id: int32): string =
-  ## Convert a token ID back to its string piece.
+  ## Convert a token ID back to its raw vocabulary piece string.
   let idx = int(id)
   if idx < 0 or idx >= v.tokens.len:
     return ""
   result = v.tokens[idx].text
 
 proc detokenize*(v: Vocab, tokens: seq[int32]): string =
-  ## Convert a sequence of token IDs back to text.
+  ## Convert a sequence of token IDs back to UTF-8 text, omitting stop and pipe-delimited control tokens.
   result = ""
   for t in tokens:
     if t in v.stopTokenIds or t == v.bosId:
@@ -409,8 +700,153 @@ proc detokenize*(v: Vocab, tokens: seq[int32]): string =
   else:
     result = result.replace("\xE2\x96\x81", " ")
 
-proc formatChatMessages*(v: Vocab, turns: seq[ChatTurn]): string =
-  ## Format multi-turn chat messages (system/developer/user/assistant) using the model's chat template.
+proc isQwen4Template*(v: Vocab): bool =
+  ## Return true when the vocabulary uses Qwen4's reasoning-effort ChatML template.
+  v.chatTemplate.contains(Qwen4TemplateMarker) or (
+    v.chatTemplate.contains("<|im_start|>") and
+    v.tokenToId.hasKey("<think>") and
+    v.tokenToId.hasKey("</think>") and
+    v.chatTemplate.contains("<think>")
+  )
+
+proc normalizeReasoningEffort*(effort: string): string =
+  ## Map OpenAI and Qwen4 reasoning effort strings to Qwen4's canonical effort levels.
+  case effort.strip().toLowerAscii()
+  of "none", "off", "disabled", "false": "off"
+  of "low": "low"
+  of "xhigh": "xhigh"
+  of "medium", "high", "": "high"
+  else: "high"
+
+proc promptStartsInThink*(v: Vocab, opts: ChatFormatOptions = ChatFormatOptions()): bool =
+  ## Return true when formatting opens an unclosed <think> block at the end of the prompt.
+  isQwen4Template(v) and not opts.omitGenerationPrompt and
+    normalizeReasoningEffort(opts.reasoningEffort) != "off"
+
+proc normalizeToolDefinition(tool: JsonNode): JsonNode =
+  ## Normalize a Chat Completions or Responses API tool schema to Qwen4's {type, function} shape.
+  if tool.kind != JObject:
+    return tool
+  if tool.hasKey("type") and tool["type"].kind == JString and
+     tool["type"].getStr() == "function" and tool.hasKey("function"):
+    return tool
+  if tool.hasKey("function"):
+    return %*{"type": "function", "function": tool["function"]}
+  var fnObj = newJObject()
+  for k, val in tool.pairs:
+    if k != "type":
+      fnObj[k] = val
+  %*{"type": "function", "function": fnObj}
+
+proc renderQwen4Tools(tools: seq[JsonNode]): string =
+  ## Render OpenAI tool definitions using Qwen4's XML <tools> specification block.
+  result = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n" &
+           "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
+  for tool in tools:
+    let normalized = normalizeToolDefinition(tool)
+    result.add($normalized & "\n")
+  result.add("</tools>\n\nIf you choose to call a function, use exactly this format:\n" &
+             "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n" &
+             "{parameter-value}\n</parameter>\n</function>\n</tool_call>")
+
+proc renderQwen4ToolCalls(calls: seq[ChatToolCall]): string =
+  ## Render assistant tool calls into Qwen4's XML <tool_call><function=...><parameter=...> format.
+  for tc in calls:
+    result.add("<tool_call>\n<function=" & tc.name & ">\n")
+    let trimmedArgs = tc.arguments.strip()
+    if trimmedArgs.len > 0:
+      try:
+        let argsNode = parseJson(trimmedArgs)
+        if argsNode.kind == JObject:
+          for argName, argVal in argsNode.pairs:
+            result.add("<parameter=" & argName & ">\n")
+            if argVal.kind == JString:
+              result.add(argVal.getStr())
+            else:
+              result.add($argVal)
+            result.add("\n</parameter>\n")
+      except CatchableError:
+        discard
+    result.add("</function>\n</tool_call>")
+
+proc reorderQwen4ToolResults(turns: seq[ChatTurn]): seq[ChatTurn] =
+  ## Reorder consecutive tool turns to match the preceding assistant turn's tool_call IDs when unambiguous.
+  var callIds: seq[string]
+  var pending: seq[tuple[pos: int, turn: ChatTurn]]
+  var unresolved = false
+
+  proc flushPending(dst: var seq[ChatTurn], items: var seq[tuple[pos: int, turn: ChatTurn]],
+                    bad: var bool) =
+    if items.len > 0:
+      if not bad:
+        items.sort(proc(a, b: tuple[pos: int, turn: ChatTurn]): int = cmp(a.pos, b.pos))
+      for it in items:
+        dst.add(it.turn)
+      items.setLen(0)
+    bad = false
+
+  for t in turns:
+    if t.role != "tool":
+      flushPending(result, pending, unresolved)
+      if t.role == "assistant":
+        callIds.setLen(0)
+        for tc in t.toolCalls:
+          if tc.id.len > 0:
+            callIds.add(tc.id)
+      result.add(t)
+    else:
+      var matchPos = -1
+      if t.toolCallId.len > 0:
+        for idx, cid in callIds:
+          if cid == t.toolCallId:
+            matchPos = idx
+            break
+      if matchPos < 0:
+        unresolved = true
+      pending.add((matchPos, t))
+
+  flushPending(result, pending, unresolved)
+
+proc formatQwen4Messages(turns: seq[ChatTurn], opts: ChatFormatOptions): string =
+  ## Format conversation turns with Qwen4's exact ChatML, reasoning-effort, and XML tool template.
+  let effort = normalizeReasoningEffort(opts.reasoningEffort)
+  result.add("<|im_start|>system\nReasoning effort is set to " & effort & ".")
+  if opts.tools.len > 0:
+    result.add("\n\n")
+    result.add(renderQwen4Tools(opts.tools))
+  result.add("<|im_end|>\n")
+
+  let orderedTurns = reorderQwen4ToolResults(turns)
+  for t in orderedTurns:
+    let role = if t.role == "developer": "system" else: t.role
+    case role
+    of "system", "user":
+      result.add("<|im_start|>" & role & "\n" & t.content & "<|im_end|>\n")
+    of "assistant":
+      let reasoning = t.reasoning.strip()
+      let content = t.content.strip()
+      result.add("<|im_start|>assistant\n<think>")
+      if effort == "off" and reasoning.len == 0:
+        result.add("</think>")
+      else:
+        result.add(reasoning & "</think>")
+      result.add(content)
+      if t.toolCalls.len > 0:
+        result.add(renderQwen4ToolCalls(t.toolCalls))
+      result.add("<|im_end|>\n")
+    of "tool":
+      result.add("<|im_start|>tool\n" & t.content & "\n<|im_end|>\n")
+    else:
+      result.add("<|im_start|>" & role & "\n" & t.content & "<|im_end|>\n")
+
+  if not opts.omitGenerationPrompt:
+    result.add("<|im_start|>assistant\n<think>")
+    if effort == "off":
+      result.add("</think>")
+
+proc formatChatMessages*(v: Vocab, turns: seq[ChatTurn],
+                         opts: ChatFormatOptions = ChatFormatOptions()): string =
+  ## Format multi-turn chat messages using the model's chat template and optional reasoning/tool settings.
   if turns.len == 0:
     return ""
   if v.chatTemplate.len == 0:
@@ -419,19 +855,24 @@ proc formatChatMessages*(v: Vocab, turns: seq[ChatTurn]): string =
       parts.add(t.content)
     return parts.join("\n")
 
+  if isQwen4Template(v):
+    return formatQwen4Messages(turns, opts)
+
   if v.chatTemplate.contains("<|start_header_id|>"):
     result = "<|begin_of_text|>"
     for t in turns:
       let role = if t.role == "developer": "system" else: t.role
       result.add("<|start_header_id|>" & role & "<|end_header_id|>\n\n" & t.content & "<|eot_id|>")
-    result.add("<|start_header_id|>assistant<|end_header_id|>\n\n")
+    if not opts.omitGenerationPrompt:
+      result.add("<|start_header_id|>assistant<|end_header_id|>\n\n")
     return
 
   if v.chatTemplate.contains("<|im_start|>"):
     for t in turns:
       let role = if t.role == "developer": "system" else: t.role
       result.add("<|im_start|>" & role & "\n" & t.content & "<|im_end|>\n")
-    result.add("<|im_start|>assistant\n")
+    if not opts.omitGenerationPrompt:
+      result.add("<|im_start|>assistant\n")
     return
 
   if v.chatTemplate.contains("<|user|>") and v.chatTemplate.contains("<|assistant|>"):
@@ -445,7 +886,8 @@ proc formatChatMessages*(v: Vocab, turns: seq[ChatTurn]): string =
         result.add("<|assistant|>\n" & t.content & eosPiece)
       else:
         result.add("<|user|>\n" & t.content & eosPiece)
-    result.add("<|assistant|>")
+    if not opts.omitGenerationPrompt:
+      result.add("<|assistant|>")
     return
 
   var parts: seq[string]
@@ -453,6 +895,7 @@ proc formatChatMessages*(v: Vocab, turns: seq[ChatTurn]): string =
     parts.add(t.content)
   result = parts.join("\n")
 
-proc formatChatPrompt*(v: Vocab, userText: string): string =
+proc formatChatPrompt*(v: Vocab, userText: string,
+                       opts: ChatFormatOptions = ChatFormatOptions()): string =
   ## Format single-turn user text using the model's chat template.
-  formatChatMessages(v, @[ChatTurn(role: "user", content: userText)])
+  formatChatMessages(v, @[ChatTurn(role: "user", content: userText)], opts)

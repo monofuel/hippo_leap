@@ -1,7 +1,7 @@
 ## Compile-time backend dispatch and generation loop.
 
 import
-  std/[locks, times],
+  std/[locks, options, random, tables, times],
   ./[model, tokenizer, sampling]
 
 const UseHippoEngine* = not defined(backendNaive) and not defined(backendMegakernel)
@@ -51,6 +51,35 @@ type
     maxContextLen*: int
     lock*: Lock
     loaded*: bool
+
+proc completeUtf8PrefixLen(s: string): int =
+  ## Return the byte length of s excluding any trailing incomplete multi-byte UTF-8 sequence.
+  let n = s.len
+  if n == 0:
+    return 0
+  var i = n - 1
+  var contCount = 0
+  while i >= 0 and contCount < 3 and (byte(s[i]) and 0xC0'u8) == 0x80'u8:
+    inc contCount
+    dec i
+  if i < 0:
+    return n
+  let lead = byte(s[i])
+  var expected = 1
+  if (lead and 0x80'u8) == 0'u8:
+    expected = 1
+  elif (lead and 0xE0'u8) == 0xC0'u8:
+    expected = 2
+  elif (lead and 0xF0'u8) == 0xE0'u8:
+    expected = 3
+  elif (lead and 0xF8'u8) == 0xF0'u8:
+    expected = 4
+  else:
+    return n
+  let actual = n - i
+  if actual < expected:
+    return i
+  n
 
 proc loadInferenceContext*(modelPath: string, maxContextLen: int,
                            loadMtp = true): InferenceContext =
@@ -119,6 +148,7 @@ proc activeLoraStatus*(ctx: InferenceContext): LoraStatus =
 
 proc generateFromTokens(ctx: var InferenceContext, promptTokens: seq[int32],
                         maxTokens: int, mtpDrafts = 0,
+                        sampling: SamplingParams = defaultSamplingParams(),
                         onToken: TokenCallback = nil): GenerateResult =
   ## Run prefill + decode loop from pre-tokenized prompt IDs and emit optional text deltas.
   let t0 = epochTime()
@@ -133,9 +163,18 @@ proc generateFromTokens(ctx: var InferenceContext, promptTokens: seq[int32],
                           completionTokens: 0, totalTokens: promptTokens.len,
                           elapsedMs: 0.0, finishReason: "length")
 
+  let greedy = isGreedy(sampling)
+  var rng = if sampling.seed.isSome:
+    initRand(sampling.seed.get)
+  else:
+    initRand(int64(epochTime() * 1_000_000.0))
+
+  var seenCounts = initTable[int32, int]()
+  var logitsVec: seq[float32]
+
   when UseHippoEngine:
     var logits = forwardPrefillLastLogits(ctx.engine, hp, promptTokens)
-    let useMtp = mtpDrafts > 0 and hasMtp(ctx.engine)
+    let useMtp = greedy and mtpDrafts > 0 and hasMtp(ctx.engine)
     if useMtp:
       initMtpAfterPrefill(ctx.engine, hp, promptTokens)
   else:
@@ -143,17 +182,25 @@ proc generateFromTokens(ctx: var InferenceContext, promptTokens: seq[int32],
     ctx.cache.curLen = 0
     var logits = forwardPrefill(ctx.model, promptTokens, ctx.cache)
 
-  var nextToken = argmaxLast(logits, hp.nVocab)
+  var nextToken: int32
+  if greedy:
+    nextToken = argmaxLast(logits, hp.nVocab)
+  else:
+    extractLastLogits(logits, hp.nVocab, logitsVec)
+    nextToken = sampleFromLogits(logitsVec, seenCounts, sampling, rng)
+    seenCounts[nextToken] = seenCounts.getOrDefault(nextToken) + 1
+
   var generated: seq[int32]
   generated.add(nextToken)
 
   var emittedTextLen = 0
-  template emitDeltaIfNeeded() =
+  template emitDeltaIfNeeded(flushAll: bool = false) =
     if onToken != nil:
       let fullNow = ctx.vocab.detokenize(generated)
-      if fullNow.len > emittedTextLen:
-        let delta = fullNow[emittedTextLen .. ^1]
-        emittedTextLen = fullNow.len
+      let safeLen = if flushAll: fullNow.len else: completeUtf8PrefixLen(fullNow)
+      if safeLen > emittedTextLen:
+        let delta = fullNow[emittedTextLen ..< safeLen]
+        emittedTextLen = safeLen
         onToken(delta)
 
   emitDeltaIfNeeded()
@@ -187,13 +234,26 @@ proc generateFromTokens(ctx: var InferenceContext, promptTokens: seq[int32],
           if generated.len >= maxGen:
             break
         emitDeltaIfNeeded()
-    else:
+    elif greedy:
       for i in 1 ..< maxGen:
         if hitStop:
           break
         var stepMs: float32
         nextToken = forwardDecodeTokenTimed(ctx.engine, hp, nextToken, stepMs)
         totalGpuMs += stepMs
+        generated.add(nextToken)
+        if nextToken in ctx.vocab.stopTokenIds:
+          hitStop = true
+        emitDeltaIfNeeded()
+    else:
+      for i in 1 ..< maxGen:
+        if hitStop:
+          break
+        var stepMs: float32
+        forwardDecodeTokenLogitsTimed(ctx.engine, hp, nextToken, logitsVec, stepMs)
+        totalGpuMs += stepMs
+        nextToken = sampleFromLogits(logitsVec, seenCounts, sampling, rng)
+        seenCounts[nextToken] = seenCounts.getOrDefault(nextToken) + 1
         generated.add(nextToken)
         if nextToken in ctx.vocab.stopTokenIds:
           hitStop = true
@@ -209,6 +269,8 @@ proc generateFromTokens(ctx: var InferenceContext, promptTokens: seq[int32],
       if nextToken in ctx.vocab.stopTokenIds:
         hitStop = true
       emitDeltaIfNeeded()
+
+  emitDeltaIfNeeded(flushAll = true)
 
   let t1 = epochTime()
   let outText = ctx.vocab.detokenize(generated)
@@ -228,15 +290,21 @@ proc generateFromTokens(ctx: var InferenceContext, promptTokens: seq[int32],
   )
 
 proc generateTurns*(ctx: var InferenceContext, turns: seq[ChatTurn], maxTokens: int,
-                    mtpDrafts = 0, onToken: TokenCallback = nil): GenerateResult =
+                    mtpDrafts = 0,
+                    sampling: SamplingParams = defaultSamplingParams(),
+                    chatOpts: ChatFormatOptions = ChatFormatOptions(),
+                    onToken: TokenCallback = nil): GenerateResult =
   ## Run multi-turn chat generation under the context lock.
   acquire(ctx.lock)
   defer: release(ctx.lock)
-  let promptTokens = encodeChatTokens(ctx.vocab, turns)
-  generateFromTokens(ctx, promptTokens, maxTokens, mtpDrafts = mtpDrafts, onToken = onToken)
+  let promptTokens = encodeChatTokens(ctx.vocab, turns, chatOpts)
+  generateFromTokens(ctx, promptTokens, maxTokens, mtpDrafts = mtpDrafts,
+                     sampling = sampling, onToken = onToken)
 
 proc generate*(ctx: var InferenceContext, text: string, maxTokens: int,
                rawPrompt = false, mtpDrafts = 0,
+               sampling: SamplingParams = defaultSamplingParams(),
+               chatOpts: ChatFormatOptions = ChatFormatOptions(),
                onToken: TokenCallback = nil): GenerateResult =
   ## Run prefill + decode loop (with optional Qwen4 MTP speculative decoding) and return timing stats.
   acquire(ctx.lock)
@@ -244,5 +312,6 @@ proc generate*(ctx: var InferenceContext, text: string, maxTokens: int,
   let promptTokens = if rawPrompt:
     tokenizeWithSpecial(ctx.vocab, text, addSpecial = false)
   else:
-    encodePromptTokens(ctx.vocab, text)
-  generateFromTokens(ctx, promptTokens, maxTokens, mtpDrafts = mtpDrafts, onToken = onToken)
+    encodePromptTokens(ctx.vocab, text, chatOpts)
+  generateFromTokens(ctx, promptTokens, maxTokens, mtpDrafts = mtpDrafts,
+                     sampling = sampling, onToken = onToken)

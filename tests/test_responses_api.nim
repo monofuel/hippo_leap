@@ -138,7 +138,156 @@ proc testResponseStoreAndSse() =
   doAssert chatDecoded.choices[0].delta.get.content == "hi"
   doAssert formatChatStreamDone() == "data: [DONE]\n\n"
 
+proc testReasoningAndToolParsing() =
+  ## Verify <think> splitting, Qwen4 XML & JSON <tool_call> parsing, and schema-aware argument typing.
+  let tools = @[%*{
+    "type": "function",
+    "function": {
+      "name": "lookup_weather",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "city": {"type": "string"},
+          "zip": {"type": "string"},
+          "days": {"type": "integer"},
+        },
+      },
+    },
+  }]
+
+  let rawThink = "Let me check.\n</think>\n\n<tool_call>\n<function=lookup_weather>\n" &
+                 "<parameter=city>\nSeattle\n</parameter>\n" &
+                 "<parameter=zip>\n02134\n</parameter>\n" &
+                 "<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>"
+  let parsed = parseAssistantOutput(rawThink, startedInThink = true, callIdPrefix = "c", tools = tools)
+  doAssert parsed.reasoning == "Let me check."
+  doAssert parsed.content == ""
+  doAssert parsed.toolCalls.len == 1
+  doAssert parsed.toolCalls[0].id == "c_1"
+  doAssert parsed.toolCalls[0].name == "lookup_weather"
+  let args = parseJson(parsed.toolCalls[0].arguments)
+  doAssert args["city"].getStr() == "Seattle"
+  doAssert args["zip"].kind == JString and args["zip"].getStr() == "02134"
+  doAssert args["days"].kind == JInt and args["days"].getInt() == 3
+
+  let truncated = parseAssistantOutput("Still thinking about LRU...", startedInThink = true)
+  doAssert truncated.reasoning == "Still thinking about LRU..."
+  doAssert truncated.content == ""
+  doAssert truncated.toolCalls.len == 0
+
+  let jsonFallback = parseAssistantOutput(
+    """<tool_call>{"name":"ping","arguments":{"host":"azem"}}</tool_call>""",
+    startedInThink = false,
+  )
+  doAssert jsonFallback.toolCalls.len == 1
+  doAssert jsonFallback.toolCalls[0].name == "ping"
+  doAssert parseJson(jsonFallback.toolCalls[0].arguments)["host"].getStr() == "azem"
+
+proc testStreamOutputParser() =
+  ## Verify incremental StreamOutputParser splits reasoning, content, and tool calls across split tags.
+  let raw = "Plan step 1.</think>\nHello!<tool_call>\n<function=echo>\n<parameter=msg>\nhi\n</parameter>\n</function>\n</tool_call>"
+  var parser = initStreamOutputParser(startedInThink = true, callIdPrefix = "sc")
+  var gotReasoning = ""
+  var gotContent = ""
+  var gotCalls: seq[ChatToolCall]
+
+  var pos = 0
+  while pos < raw.len:
+    let step = min(3, raw.len - pos)
+    for d in parser.feed(raw[pos ..< pos + step]):
+      case d.kind
+      of sdkReasoning: gotReasoning.add(d.text)
+      of sdkContent: gotContent.add(d.text)
+      of sdkToolCall: gotCalls.add(d.toolCall)
+    pos += step
+  for d in parser.flush():
+    case d.kind
+    of sdkReasoning: gotReasoning.add(d.text)
+    of sdkContent: gotContent.add(d.text)
+    of sdkToolCall: gotCalls.add(d.toolCall)
+
+  doAssert gotReasoning == "Plan step 1."
+  doAssert gotContent == "Hello!"
+  doAssert gotCalls.len == 1
+  doAssert gotCalls[0].name == "echo"
+  doAssert parseJson(gotCalls[0].arguments)["msg"].getStr() == "hi"
+
+proc testChatRequestAndResponseFormats() =
+  ## Verify sampling params, reasoning_effort, tools, and openai_leap response deserialization.
+  let reqJson = $(%*{
+    "model": "racha-v9",
+    "temperature": 0.2,
+    "top_p": 0.9,
+    "top_k": 40,
+    "min_p": 0.05,
+    "presence_penalty": 0.5,
+    "seed": 99,
+    "reasoning_effort": "none",
+    "stream": true,
+    "stream_options": {"include_usage": true},
+    "tools": [{"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}],
+    "messages": [
+      {"role": "system", "content": "Be brief."},
+      {"role": "user", "content": "Ping azem"},
+      {
+        "role": "assistant",
+        "content": "",
+        "reasoning_content": "Need ping.",
+        "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "ping", "arguments": "{}"}}],
+      },
+      {"role": "tool", "tool_call_id": "c1", "content": "pong"},
+    ],
+  })
+  let parsed = parseChatCompletionRequest(reqJson)
+  doAssert parsed.includeUsage
+  doAssert parsed.chatOpts.reasoningEffort == "none"
+  doAssert parsed.chatOpts.tools.len == 1
+  doAssert parsed.sampling.temperature > 0.19'f32 and parsed.sampling.temperature < 0.21'f32
+  doAssert parsed.sampling.topK == 40
+  doAssert parsed.sampling.presencePenalty > 0.49'f32
+  doAssert parsed.sampling.seed == some(99'i64)
+  doAssert parsed.turns.len == 4
+  doAssert parsed.turns[2].toolCalls.len == 1
+  doAssert parsed.turns[2].reasoning == "Need ping."
+  doAssert parsed.turns[3].role == "tool" and parsed.turns[3].toolCallId == "c1"
+
+  let outParsed = ParsedAssistantOutput(
+    reasoning: "Checked host.",
+    content: "",
+    toolCalls: @[ChatToolCall(id: "call_1", name: "ping", arguments: """{"host":"azem"}""")],
+  )
+  let respJson = formatChatCompletionResp("chatcmpl-9", "racha-v9", 100, outParsed, "stop", 20, 8)
+  let rawNode = parseJson(respJson)
+  doAssert rawNode["choices"][0]["finish_reason"].getStr() == "tool_calls"
+  doAssert rawNode["choices"][0]["message"]["reasoning_content"].getStr() == "Checked host."
+  doAssert rawNode["usage"]["completion_tokens"].getInt() == 8
+  let decoded = fromJson(respJson, CreateChatCompletionResp)
+  doAssert decoded.choices[0].finish_reason == "tool_calls"
+  doAssert decoded.choices[0].message.isSome
+  doAssert decoded.choices[0].message.get.tool_calls.isSome
+  doAssert decoded.choices[0].message.get.tool_calls.get[0].function.name == "ping"
+
+  let respApi = buildOpenAiResponse(
+    respId = "resp_9",
+    msgId = "msg_9",
+    modelName = "racha-v9",
+    outText = "",
+    inputTokens = 20,
+    outputTokens = 8,
+    reasoningText = "Checked host.",
+    toolCalls = outParsed.toolCalls,
+  )
+  let respApiDecoded = fromJson(toOpenAiJson(respApi), OpenAiResponse)
+  doAssert respApiDecoded.output.len == 2
+  doAssert respApiDecoded.output[0].`type` == "reasoning"
+  doAssert respApiDecoded.output[1].`type` == "function_call"
+  doAssert respApiDecoded.output[1].call_id == some("call_1")
+  doAssert respApiDecoded.output[1].name == some("ping")
+
 when isMainModule:
   testMultiTurnTemplates()
   testRequestParsingAndRoundTrip()
   testResponseStoreAndSse()
+  testReasoningAndToolParsing()
+  testStreamOutputParser()
+  testChatRequestAndResponseFormats()

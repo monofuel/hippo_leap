@@ -228,13 +228,13 @@ proc sseHeaders(): HttpHeaders =
   result["X-Accel-Buffering"] = "no"
 
 proc chatCompletionsHandler*(request: Request) {.gcsafe.} =
-  ## Handle POST /v1/chat/completions with multi-turn messages, live SSE streaming, and per-request LoRA switching.
+  ## Handle POST /v1/chat/completions with multi-turn ChatML, tools, reasoning split, sampling, and SSE.
   var headers: HttpHeaders
   headers["Content-Type"] = "application/json"
 
-  var parsed: tuple[model: string, turns: seq[ChatTurn], maxTokens: Option[int], stream: bool]
+  var parsed: ParsedChatReq
   try:
-    parsed = parseChatCompletionTurns(request.body)
+    parsed = parseChatCompletionRequest(request.body)
   except CatchableError as e:
     jsonError(request, 400, "invalid JSON: " & e.msg, "invalid_request_error")
     return
@@ -243,10 +243,12 @@ proc chatCompletionsHandler*(request: Request) {.gcsafe.} =
     jsonError(request, 400, "no message text found", "invalid_request_error")
     return
 
-  let chatId = "chatcmpl-" & $epochTime().int
   let createdTs = epochTime().int
+  let chatId = "chatcmpl-" & $createdTs
+  let callIdPrefix = "call_" & $createdTs
   var genResult: GenerateResult
   var effectiveModel = parsed.model
+  var startedInThink = false
 
   {.cast(gcsafe).}:
     if inferCtx == nil or not inferCtx[].loaded:
@@ -263,50 +265,67 @@ proc chatCompletionsHandler*(request: Request) {.gcsafe.} =
       jsonError(request, 400, e.msg, "invalid_request_error")
       return
 
+    startedInThink = promptStartsInThink(inferCtx[].vocab, parsed.chatOpts)
+
     if parsed.stream:
       request.startStream(200, sseHeaders())
+      var streamParser = initStreamOutputParser(startedInThink, callIdPrefix, parsed.chatOpts.tools)
+      var emittedToolCalls = 0
+
+      proc emitDeltas(deltas: seq[StreamDelta]) =
+        for d in deltas:
+          case d.kind
+          of sdkReasoning:
+            if d.text.len > 0:
+              request.sendChunk(formatChatChunkDelta(chatId, effectiveModel, createdTs, "",
+                                                     reasoningContent = d.text))
+          of sdkContent:
+            if d.text.len > 0:
+              request.sendChunk(formatChatChunkDelta(chatId, effectiveModel, createdTs, d.text))
+          of sdkToolCall:
+            request.sendChunk(formatChatChunkToolCall(chatId, effectiveModel, createdTs,
+                                                      d.toolCall, emittedToolCalls))
+            inc emittedToolCalls
+
       let onTok: TokenCallback = proc(delta: string) =
-        if delta.len > 0:
-          request.sendChunk(formatChatChunkDelta(chatId, effectiveModel, createdTs, delta))
+        emitDeltas(streamParser.feed(delta))
+
       try:
         genResult = generateTurns(inferCtx[], parsed.turns, maxTok,
-                                  mtpDrafts = inferMtpDrafts, onToken = onTok)
-        let finishReason = if genResult.finishReason.len > 0: genResult.finishReason else: "stop"
+                                  mtpDrafts = inferMtpDrafts,
+                                  sampling = parsed.sampling,
+                                  chatOpts = parsed.chatOpts,
+                                  onToken = onTok)
+        emitDeltas(streamParser.flush())
+        let finishReason = if emittedToolCalls > 0: "tool_calls"
+                           elif genResult.finishReason.len > 0: genResult.finishReason
+                           else: "stop"
         request.sendChunk(formatChatChunkDelta(chatId, effectiveModel, createdTs, "", finishReason))
+        if parsed.includeUsage:
+          request.sendChunk(formatChatChunkUsage(chatId, effectiveModel, createdTs,
+                                                 genResult.promptTokens, genResult.completionTokens))
         request.sendChunk(formatChatStreamDone())
       finally:
         request.finishStream()
       return
 
     try:
-      genResult = generateTurns(inferCtx[], parsed.turns, maxTok, mtpDrafts = inferMtpDrafts)
+      genResult = generateTurns(inferCtx[], parsed.turns, maxTok,
+                                mtpDrafts = inferMtpDrafts,
+                                sampling = parsed.sampling,
+                                chatOpts = parsed.chatOpts)
     except CatchableError as e:
       jsonError(request, 500, e.msg, "server_error")
       return
 
-  let resp = CreateChatCompletionResp(
-    id: chatId,
-    choices: @[CreateChatMessage(
-      finish_reason: if genResult.finishReason.len > 0: genResult.finishReason else: "stop",
-      index: 0,
-      message: some(RespMessage(
-        content: genResult.text,
-        role: "assistant",
-      )),
-    )],
-    created: createdTs,
-    model: effectiveModel,
-    system_fingerprint: "hippo_leap",
-    `object`: "chat.completion",
-    usage: Usage(
-      prompt_tokens: genResult.promptTokens,
-      total_tokens: genResult.totalTokens,
-    ),
-  )
-  request.respond(200, headers, resp.toJson())
+  let parsedOut = parseAssistantOutput(genResult.text, startedInThink, callIdPrefix, parsed.chatOpts.tools)
+  let body = formatChatCompletionResp(chatId, effectiveModel, createdTs, parsedOut,
+                                      genResult.finishReason,
+                                      genResult.promptTokens, genResult.completionTokens)
+  request.respond(200, headers, body)
 
 proc createResponseHandler*(request: Request) {.gcsafe.} =
-  ## Handle POST /v1/responses using openai_leap types with live chunked SSE streaming and state chaining.
+  ## Handle POST /v1/responses using openai_leap types with tools, reasoning split, sampling, and SSE.
   var parsed: ParsedResponseReq
   try:
     parsed = parseResponseRequest(request.body)
@@ -342,7 +361,9 @@ proc createResponseHandler*(request: Request) {.gcsafe.} =
     let maxTok = if parsed.maxOutputTokens.isSome: parsed.maxOutputTokens.get else: inferDefaultMaxTokens
     let effectiveModel = if parsed.model.len > 0: parsed.model else: inferBaseModelId
     let (respId, msgId) = nextResponseIds(responseStore)
+    let callIdPrefix = "call_" & respId
     let createdAt = epochTime().int
+    let startedInThink = promptStartsInThink(inferCtx[].vocab, parsed.chatOpts)
 
     if parsed.stream:
       request.startStream(200, sseHeaders())
@@ -350,14 +371,52 @@ proc createResponseHandler*(request: Request) {.gcsafe.} =
         respId, msgId, effectiveModel, createdAt,
         parsed.instructions, parsed.previousResponseId,
         parsed.maxOutputTokens, parsed.metadata, some(true),
+        openMessageImmediately = false,
       ))
+      var streamParser = initStreamOutputParser(startedInThink, callIdPrefix, parsed.chatOpts.tools)
+      var nextOutIdx = 0
+      var sawReasoning = false
+      var reasoningOutIdx = 0
+      var msgOpened = false
+      var msgOutIdx = 0
+      var toolIdx = 0
+
+      proc emitResponseDeltas(deltas: seq[StreamDelta]) =
+        for d in deltas:
+          case d.kind
+          of sdkReasoning:
+            if d.text.len > 0:
+              if not sawReasoning:
+                reasoningOutIdx = nextOutIdx
+                inc nextOutIdx
+                sawReasoning = true
+              request.sendChunk(formatResponseReasoningDelta(respId, d.text, reasoningOutIdx))
+          of sdkContent:
+            if d.text.len > 0:
+              if not msgOpened:
+                msgOutIdx = nextOutIdx
+                inc nextOutIdx
+                msgOpened = true
+                request.sendChunk(formatResponseMessageOpen(msgId, msgOutIdx))
+              request.sendChunk(formatResponseTextDelta(msgId, d.text, msgOutIdx))
+          of sdkToolCall:
+            inc toolIdx
+            let outIdx = nextOutIdx
+            inc nextOutIdx
+            request.sendChunk(formatResponseToolCallEvents(respId, d.toolCall, outIdx, toolIdx))
+
       let onTok: TokenCallback = proc(delta: string) =
-        let ev = formatResponseTextDelta(msgId, delta)
-        if ev.len > 0:
-          request.sendChunk(ev)
+        emitResponseDeltas(streamParser.feed(delta))
+
       try:
         let genResult = generateTurns(inferCtx[], allTurns, maxTok,
-                                      mtpDrafts = inferMtpDrafts, onToken = onTok)
+                                      mtpDrafts = inferMtpDrafts,
+                                      sampling = parsed.sampling,
+                                      chatOpts = parsed.chatOpts,
+                                      onToken = onTok)
+        emitResponseDeltas(streamParser.flush())
+        let parsedOut = parseAssistantOutput(genResult.text, startedInThink,
+                                             callIdPrefix, parsed.chatOpts.tools)
         let statusStr = if genResult.completionTokens == 0 and genResult.finishReason == "length":
           "incomplete"
         else:
@@ -366,7 +425,7 @@ proc createResponseHandler*(request: Request) {.gcsafe.} =
           respId = respId,
           msgId = msgId,
           modelName = effectiveModel,
-          outText = genResult.text,
+          outText = parsedOut.content,
           inputTokens = genResult.promptTokens,
           outputTokens = genResult.completionTokens,
           status = statusStr,
@@ -375,22 +434,36 @@ proc createResponseHandler*(request: Request) {.gcsafe.} =
           maxOutputTokens = parsed.maxOutputTokens,
           metadata = parsed.metadata,
           storeFlag = some(true),
+          reasoningText = parsedOut.reasoning,
+          toolCalls = parsedOut.toolCalls,
         )
         var fullHistory = allTurns
-        fullHistory.add(ChatTurn(role: "assistant", content: genResult.text))
+        fullHistory.add(ChatTurn(
+          role: "assistant",
+          content: parsedOut.content,
+          reasoning: parsedOut.reasoning,
+          toolCalls: parsedOut.toolCalls,
+        ))
         putResponse(responseStore, resp, fullHistory)
-        request.sendChunk(formatResponseStreamEnd(resp, msgId))
+        request.sendChunk(formatResponseStreamEnd(resp, msgId,
+                                                  closeMessage = msgOpened,
+                                                  msgOutputIndex = msgOutIdx))
       finally:
         request.finishStream()
       return
 
     var genResult: GenerateResult
     try:
-      genResult = generateTurns(inferCtx[], allTurns, maxTok, mtpDrafts = inferMtpDrafts)
+      genResult = generateTurns(inferCtx[], allTurns, maxTok,
+                                mtpDrafts = inferMtpDrafts,
+                                sampling = parsed.sampling,
+                                chatOpts = parsed.chatOpts)
     except CatchableError as e:
       jsonError(request, 500, e.msg, "server_error")
       return
 
+    let parsedOut = parseAssistantOutput(genResult.text, startedInThink,
+                                         callIdPrefix, parsed.chatOpts.tools)
     let statusStr = if genResult.completionTokens == 0 and genResult.finishReason == "length":
       "incomplete"
     else:
@@ -399,7 +472,7 @@ proc createResponseHandler*(request: Request) {.gcsafe.} =
       respId = respId,
       msgId = msgId,
       modelName = effectiveModel,
-      outText = genResult.text,
+      outText = parsedOut.content,
       inputTokens = genResult.promptTokens,
       outputTokens = genResult.completionTokens,
       status = statusStr,
@@ -408,10 +481,17 @@ proc createResponseHandler*(request: Request) {.gcsafe.} =
       maxOutputTokens = parsed.maxOutputTokens,
       metadata = parsed.metadata,
       storeFlag = some(true),
+      reasoningText = parsedOut.reasoning,
+      toolCalls = parsedOut.toolCalls,
     )
 
     var fullHistory = allTurns
-    fullHistory.add(ChatTurn(role: "assistant", content: genResult.text))
+    fullHistory.add(ChatTurn(
+      role: "assistant",
+      content: parsedOut.content,
+      reasoning: parsedOut.reasoning,
+      toolCalls: parsedOut.toolCalls,
+    ))
     putResponse(responseStore, resp, fullHistory)
 
     var headers: HttpHeaders
