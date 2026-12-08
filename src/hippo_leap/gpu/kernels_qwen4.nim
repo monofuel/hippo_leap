@@ -185,21 +185,55 @@ proc hcCombineGroupedRmsNormKernel(xnOut, resHc, blockOut, inject, normW: ptr cf
   let wBase = c * nEmb
 
   var sumSq = 0.0'f32
-  var i = cint(tid)
-  while i < nEmb:
-    let v = hippoFmaf(wInj, bArr[bBase + i], rArr[base + i])
-    rArr[base + i] = v
+  let nVec = nEmb and (not 3'i32)
+  var i = cint(tid) * 4'i32
+  while i < nVec:
+    var r0, r1, r2, r3, b0, b1, b2, b3: cfloat
+    when declared(hippoLoadF32x4):
+      hippoLoadF32x4(addr rArr[base + i], r0, r1, r2, r3)
+      hippoLoadF32x4(addr bArr[bBase + i], b0, b1, b2, b3)
+    else:
+      r0 = rArr[base + i]; r1 = rArr[base + i + 1'i32]
+      r2 = rArr[base + i + 2'i32]; r3 = rArr[base + i + 3'i32]
+      b0 = bArr[bBase + i]; b1 = bArr[bBase + i + 1'i32]
+      b2 = bArr[bBase + i + 2'i32]; b3 = bArr[bBase + i + 3'i32]
+    let v0 = hippoFmaf(wInj, b0, r0); rArr[base + i] = v0
+    let v1 = hippoFmaf(wInj, b1, r1); rArr[base + i + 1'i32] = v1
+    let v2 = hippoFmaf(wInj, b2, r2); rArr[base + i + 2'i32] = v2
+    let v3 = hippoFmaf(wInj, b3, r3); rArr[base + i + 3'i32] = v3
+    sumSq = hippoFmaf(v0, v0, hippoFmaf(v1, v1, hippoFmaf(v2, v2, hippoFmaf(v3, v3, sumSq))))
+    i = i + GpuBlockSize.cint * 4'i32
+  var rem = nVec + cint(tid)
+  while rem < nEmb:
+    let v = hippoFmaf(wInj, bArr[bBase + rem], rArr[base + rem])
+    rArr[base + rem] = v
     sumSq = hippoFmaf(v, v, sumSq)
-    i = i + GpuBlockSize.cint
+    rem = rem + GpuBlockSize.cint
   sdata[tid] = sumSq
   hippoSyncthreads()
   blockReduceSumShared(sdata, tid, GpuBlockSize)
   let invRms = hippoRsqrtf(sdata[0] / cfloat(nEmb) + eps)
 
-  i = cint(tid)
-  while i < nEmb:
-    oArr[base + i] = rArr[base + i] * invRms * wArr[wBase + i]
-    i = i + GpuBlockSize.cint
+  i = cint(tid) * 4'i32
+  while i < nVec:
+    var v0, v1, v2, v3, nw0, nw1, nw2, nw3: cfloat
+    when declared(hippoLoadF32x4):
+      hippoLoadF32x4(addr rArr[base + i], v0, v1, v2, v3)
+      hippoLoadF32x4(addr wArr[wBase + i], nw0, nw1, nw2, nw3)
+    else:
+      v0 = rArr[base + i]; v1 = rArr[base + i + 1'i32]
+      v2 = rArr[base + i + 2'i32]; v3 = rArr[base + i + 3'i32]
+      nw0 = wArr[wBase + i]; nw1 = wArr[wBase + i + 1'i32]
+      nw2 = wArr[wBase + i + 2'i32]; nw3 = wArr[wBase + i + 3'i32]
+    oArr[base + i] = v0 * invRms * nw0
+    oArr[base + i + 1'i32] = v1 * invRms * nw1
+    oArr[base + i + 2'i32] = v2 * invRms * nw2
+    oArr[base + i + 3'i32] = v3 * invRms * nw3
+    i = i + GpuBlockSize.cint * 4'i32
+  rem = nVec + cint(tid)
+  while rem < nEmb:
+    oArr[base + rem] = rArr[base + rem] * invRms * wArr[wBase + rem]
+    rem = rem + GpuBlockSize.cint
 
 proc gpuHcCombineGroupedRmsNorm*(xnOut, resHc, blockOut, inject, normW: pointer,
                                  hc, nEmb, seqLen: int, eps: float32, stream: HippoStream) =
@@ -393,31 +427,61 @@ proc hcUpGatedMeanBf16Kernel(mixedOut, xn, lo: ptr cfloat, wUpData: ptr uint8,
       let nVec = hcLowRank and (not 3'i32)
       var c = lane * 4'i32
       while c < nVec:
-        let l0 = loArr[loBase + c]
-        let l1 = loArr[loBase + c + 1'i32]
-        let l2 = loArr[loBase + c + 2'i32]
-        let l3 = loArr[loBase + c + 3'i32]
+        var l0, l1, l2, l3: cfloat
+        when declared(hippoLoadF32x4):
+          hippoLoadF32x4(addr loArr[loBase + c], l0, l1, l2, l3)
+        else:
+          l0 = loArr[loBase + c]
+          l1 = loArr[loBase + c + 1'i32]
+          l2 = loArr[loBase + c + 2'i32]
+          l3 = loArr[loBase + c + 3'i32]
         let bo = int64(c) * 2'i64
-        let a0 = hippoLoadU32(addr w[wBase0 + bo]); let b0 = hippoLoadU32(addr w[wBase0 + bo + 4'i64])
-        g0 = hippoFmaf(cast[cfloat](a0 shl 16'u32), l0, g0)
-        g0 = hippoFmaf(cast[cfloat](a0 and 0xFFFF0000'u32), l1, g0)
-        g0 = hippoFmaf(cast[cfloat](b0 shl 16'u32), l2, g0)
-        g0 = hippoFmaf(cast[cfloat](b0 and 0xFFFF0000'u32), l3, g0)
-        let a1 = hippoLoadU32(addr w[wBase1 + bo]); let b1 = hippoLoadU32(addr w[wBase1 + bo + 4'i64])
-        g1 = hippoFmaf(cast[cfloat](a1 shl 16'u32), l0, g1)
-        g1 = hippoFmaf(cast[cfloat](a1 and 0xFFFF0000'u32), l1, g1)
-        g1 = hippoFmaf(cast[cfloat](b1 shl 16'u32), l2, g1)
-        g1 = hippoFmaf(cast[cfloat](b1 and 0xFFFF0000'u32), l3, g1)
-        let a2 = hippoLoadU32(addr w[wBase2 + bo]); let b2 = hippoLoadU32(addr w[wBase2 + bo + 4'i64])
-        g2 = hippoFmaf(cast[cfloat](a2 shl 16'u32), l0, g2)
-        g2 = hippoFmaf(cast[cfloat](a2 and 0xFFFF0000'u32), l1, g2)
-        g2 = hippoFmaf(cast[cfloat](b2 shl 16'u32), l2, g2)
-        g2 = hippoFmaf(cast[cfloat](b2 and 0xFFFF0000'u32), l3, g2)
-        let a3 = hippoLoadU32(addr w[wBase3 + bo]); let b3 = hippoLoadU32(addr w[wBase3 + bo + 4'i64])
-        g3 = hippoFmaf(cast[cfloat](a3 shl 16'u32), l0, g3)
-        g3 = hippoFmaf(cast[cfloat](a3 and 0xFFFF0000'u32), l1, g3)
-        g3 = hippoFmaf(cast[cfloat](b3 shl 16'u32), l2, g3)
-        g3 = hippoFmaf(cast[cfloat](b3 and 0xFFFF0000'u32), l3, g3)
+        when declared(hippoLoadU64):
+          let q0 = hippoLoadU64(addr w[wBase0 + bo])
+          let a0 = uint32(q0 and 0xFFFFFFFF'u64); let b0 = uint32(q0 shr 32'u64)
+          g0 = hippoFmaf(cast[cfloat](a0 shl 16'u32), l0, g0)
+          g0 = hippoFmaf(cast[cfloat](a0 and 0xFFFF0000'u32), l1, g0)
+          g0 = hippoFmaf(cast[cfloat](b0 shl 16'u32), l2, g0)
+          g0 = hippoFmaf(cast[cfloat](b0 and 0xFFFF0000'u32), l3, g0)
+          let q1 = hippoLoadU64(addr w[wBase1 + bo])
+          let a1 = uint32(q1 and 0xFFFFFFFF'u64); let b1 = uint32(q1 shr 32'u64)
+          g1 = hippoFmaf(cast[cfloat](a1 shl 16'u32), l0, g1)
+          g1 = hippoFmaf(cast[cfloat](a1 and 0xFFFF0000'u32), l1, g1)
+          g1 = hippoFmaf(cast[cfloat](b1 shl 16'u32), l2, g1)
+          g1 = hippoFmaf(cast[cfloat](b1 and 0xFFFF0000'u32), l3, g1)
+          let q2 = hippoLoadU64(addr w[wBase2 + bo])
+          let a2 = uint32(q2 and 0xFFFFFFFF'u64); let b2 = uint32(q2 shr 32'u64)
+          g2 = hippoFmaf(cast[cfloat](a2 shl 16'u32), l0, g2)
+          g2 = hippoFmaf(cast[cfloat](a2 and 0xFFFF0000'u32), l1, g2)
+          g2 = hippoFmaf(cast[cfloat](b2 shl 16'u32), l2, g2)
+          g2 = hippoFmaf(cast[cfloat](b2 and 0xFFFF0000'u32), l3, g2)
+          let q3 = hippoLoadU64(addr w[wBase3 + bo])
+          let a3 = uint32(q3 and 0xFFFFFFFF'u64); let b3 = uint32(q3 shr 32'u64)
+          g3 = hippoFmaf(cast[cfloat](a3 shl 16'u32), l0, g3)
+          g3 = hippoFmaf(cast[cfloat](a3 and 0xFFFF0000'u32), l1, g3)
+          g3 = hippoFmaf(cast[cfloat](b3 shl 16'u32), l2, g3)
+          g3 = hippoFmaf(cast[cfloat](b3 and 0xFFFF0000'u32), l3, g3)
+        else:
+          let a0 = hippoLoadU32(addr w[wBase0 + bo]); let b0 = hippoLoadU32(addr w[wBase0 + bo + 4'i64])
+          g0 = hippoFmaf(cast[cfloat](a0 shl 16'u32), l0, g0)
+          g0 = hippoFmaf(cast[cfloat](a0 and 0xFFFF0000'u32), l1, g0)
+          g0 = hippoFmaf(cast[cfloat](b0 shl 16'u32), l2, g0)
+          g0 = hippoFmaf(cast[cfloat](b0 and 0xFFFF0000'u32), l3, g0)
+          let a1 = hippoLoadU32(addr w[wBase1 + bo]); let b1 = hippoLoadU32(addr w[wBase1 + bo + 4'i64])
+          g1 = hippoFmaf(cast[cfloat](a1 shl 16'u32), l0, g1)
+          g1 = hippoFmaf(cast[cfloat](a1 and 0xFFFF0000'u32), l1, g1)
+          g1 = hippoFmaf(cast[cfloat](b1 shl 16'u32), l2, g1)
+          g1 = hippoFmaf(cast[cfloat](b1 and 0xFFFF0000'u32), l3, g1)
+          let a2 = hippoLoadU32(addr w[wBase2 + bo]); let b2 = hippoLoadU32(addr w[wBase2 + bo + 4'i64])
+          g2 = hippoFmaf(cast[cfloat](a2 shl 16'u32), l0, g2)
+          g2 = hippoFmaf(cast[cfloat](a2 and 0xFFFF0000'u32), l1, g2)
+          g2 = hippoFmaf(cast[cfloat](b2 shl 16'u32), l2, g2)
+          g2 = hippoFmaf(cast[cfloat](b2 and 0xFFFF0000'u32), l3, g2)
+          let a3 = hippoLoadU32(addr w[wBase3 + bo]); let b3 = hippoLoadU32(addr w[wBase3 + bo + 4'i64])
+          g3 = hippoFmaf(cast[cfloat](a3 shl 16'u32), l0, g3)
+          g3 = hippoFmaf(cast[cfloat](a3 and 0xFFFF0000'u32), l1, g3)
+          g3 = hippoFmaf(cast[cfloat](b3 shl 16'u32), l2, g3)
+          g3 = hippoFmaf(cast[cfloat](b3 and 0xFFFF0000'u32), l3, g3)
         c = c + 128'i32
       g0 = warpReduceSum(g0)
       g1 = warpReduceSum(g1)

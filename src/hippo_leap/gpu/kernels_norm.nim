@@ -10,23 +10,64 @@ import
   ./types
 
 template blockReduceSumShared*(sdata: untyped, tid: int, nThreads: int) =
-  ## Reduce `sdata[0 ..< nThreads]` into `sdata[0]` using power-of-two shared reduction.
-  ## Works inside any hippoGlobal kernel on both HIP and SIMPLE.
-  var stride = nThreads shr 1
-  while stride > 0:
-    if tid < stride:
-      sdata[tid] = sdata[tid] + sdata[tid + stride]
+  ## Reduce `sdata[0 ..< nThreads]` into `sdata[0]` using warp-shuffle-first reduction on GPU.
+  when HippoWarpSize >= 32:
+    var v = sdata[tid]
     hippoSyncthreads()
-    stride = stride shr 1
+    v = warpReduceSum(v)
+    let lane = tid and 31
+    let warpId = tid shr 5
+    if lane == 0:
+      sdata[warpId] = v
+    hippoSyncthreads()
+    let nWarps = nThreads shr 5
+    if warpId == 0:
+      var wv = if lane < nWarps: sdata[lane] else: 0.0'f32
+      wv = warpReduceSum(wv)
+      if lane == 0:
+        sdata[0] = wv
+    hippoSyncthreads()
+  else:
+    var stride = nThreads shr 1
+    while stride > 0:
+      if tid < stride:
+        sdata[tid] = sdata[tid] + sdata[tid + stride]
+      hippoSyncthreads()
+      stride = stride shr 1
 
 template blockReduceMaxShared*(sdata: untyped, tid: int, nThreads: int) =
-  ## Reduce `sdata[0 ..< nThreads]` max into `sdata[0]`.
-  var stride = nThreads shr 1
-  while stride > 0:
-    if tid < stride:
-      sdata[tid] = hippoFmaxf(sdata[tid], sdata[tid + stride])
+  ## Reduce `sdata[0 ..< nThreads]` max into `sdata[0]` using warp-shuffle-first reduction on GPU.
+  when HippoWarpSize >= 32:
+    var v = sdata[tid]
     hippoSyncthreads()
-    stride = stride shr 1
+    v = hippoFmaxf(v, hippoShflDown(v, 16'i32))
+    v = hippoFmaxf(v, hippoShflDown(v, 8'i32))
+    v = hippoFmaxf(v, hippoShflDown(v, 4'i32))
+    v = hippoFmaxf(v, hippoShflDown(v, 2'i32))
+    v = hippoFmaxf(v, hippoShflDown(v, 1'i32))
+    let lane = tid and 31
+    let warpId = tid shr 5
+    if lane == 0:
+      sdata[warpId] = v
+    hippoSyncthreads()
+    let nWarps = nThreads shr 5
+    if warpId == 0:
+      var wv = if lane < nWarps: sdata[lane] else: -1e30'f32
+      wv = hippoFmaxf(wv, hippoShflDown(wv, 16'i32))
+      wv = hippoFmaxf(wv, hippoShflDown(wv, 8'i32))
+      wv = hippoFmaxf(wv, hippoShflDown(wv, 4'i32))
+      wv = hippoFmaxf(wv, hippoShflDown(wv, 2'i32))
+      wv = hippoFmaxf(wv, hippoShflDown(wv, 1'i32))
+      if lane == 0:
+        sdata[0] = wv
+    hippoSyncthreads()
+  else:
+    var stride = nThreads shr 1
+    while stride > 0:
+      if tid < stride:
+        sdata[tid] = hippoFmaxf(sdata[tid], sdata[tid + stride])
+      hippoSyncthreads()
+      stride = stride shr 1
 
 proc bf16BitsToFloat*(b: uint16): cfloat {.hippoDeviceInline.} =
   ## Convert IEEE bfloat16 bits to float32 on device.
@@ -41,6 +82,22 @@ proc getScaleMinK4Device*(j: cint, scales: ptr UncheckedArray[uint8],
   else:
     sc = (scales[j + 4'i32] and 0x0F'u8) or ((scales[j - 4'i32] shr 6'u8) shl 4'u8)
     mn = (scales[j + 4'i32] shr 4'u8) or ((scales[j] shr 6'u8) shl 4'u8)
+
+proc getScaleMinK4PairWords*(sub: cint, w0, w1, w2: uint32,
+                             sc0, mn0, sc1, mn1: var uint32) {.hippoDeviceInline.} =
+  ## Unpack sub-group scale/min pair directly from 3 uniform uint32 scale words (zero byte loads).
+  if sub < 2'i32:
+    let sh = uint32(sub) * 16'u32
+    sc0 = (w0 shr sh) and 63'u32
+    mn0 = (w1 shr sh) and 63'u32
+    sc1 = (w0 shr (sh + 8'u32)) and 63'u32
+    mn1 = (w1 shr (sh + 8'u32)) and 63'u32
+  else:
+    let sh = uint32(sub - 2'i32) * 16'u32
+    sc0 = ((w2 shr sh) and 0x0F'u32) or (((w0 shr (sh + 6'u32)) and 3'u32) shl 4'u32)
+    mn0 = ((w2 shr (sh + 4'u32)) and 0x0F'u32) or (((w1 shr (sh + 6'u32)) and 3'u32) shl 4'u32)
+    sc1 = ((w2 shr (sh + 8'u32)) and 0x0F'u32) or (((w0 shr (sh + 14'u32)) and 3'u32) shl 4'u32)
+    mn1 = ((w2 shr (sh + 12'u32)) and 0x0F'u32) or (((w1 shr (sh + 14'u32)) and 3'u32) shl 4'u32)
 
 # ---------------------------------------------------------------------------
 # Quantized / F32 / F16 / BF16 embedding lookup (no 2 GB F32 expansion!)
