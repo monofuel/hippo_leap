@@ -77,8 +77,25 @@ proc testBlockSizeConstants() =
   doAssert BlockQ8_0Size == 34
   echo "[OK] Block size constants"
 
+proc testBf16Conversions() =
+  ## Verify bfloat16 <-> float32 conversions and row size.
+  doAssert bf16ToFloat(0x0000'u16) == 0.0'f32
+  doAssert bf16ToFloat(0x3F80'u16) == 1.0'f32
+  doAssert bf16ToFloat(0xBF80'u16) == -1.0'f32
+  doAssert bf16ToFloat(0x4000'u16) == 2.0'f32
+  doAssert bf16ToFloat(0x3F00'u16) == 0.5'f32
+  doAssert floatToBf16(1.0'f32) == 0x3F80'u16
+  doAssert floatToBf16(-1.0'f32) == 0xBF80'u16
+  doAssert rowSizeBF16(128) == 256
+  var raw: array[4, uint16] = [0x3F80'u16, 0xBF80'u16, 0x4000'u16, 0x3F00'u16]
+  var dst: array[4, float32]
+  dequantRowBF16(cast[ptr UncheckedArray[byte]](addr raw[0]),
+                 cast[ptr UncheckedArray[float32]](addr dst[0]), 4)
+  doAssert dst == [1.0'f32, -1.0'f32, 2.0'f32, 0.5'f32]
+
 when isMainModule:
   testHalfToFloat()
+  testBf16Conversions()
   testRowSizeCalculations()
   testRowSizeInvalidAlignment()
   testBlockSizeConstants()

@@ -19,6 +19,7 @@ const
   GgmlTypeQ5K* = 13
   GgmlTypeQ6K* = 14
   GgmlTypeIQ4NL* = 20
+  GgmlTypeBF16* = 30
 
 type
   HParams* = object
@@ -48,6 +49,25 @@ type
     expertWeightsScale*: float32
     fullAttnInterval*: int
     ropeDimSections*: seq[int32]
+    recurrentLayers*: seq[bool]
+    nextnPredictLayers*: int
+    # Qwen4 (qwen4exp) extensions
+    hcMult*: int
+    hcLowRank*: int
+    indexerNHead*: int
+    indexerHeadSize*: int
+    indexerTopK*: int
+    compressRatios*: seq[int32]
+    pleLayers*: seq[int32]
+    pleNgramSize*: int
+    pleHeadsPerNgram*: int
+    pleConvKernel*: int
+    pleEosTokenId*: int32
+    pleImageTokenId*: int32
+    pleEmbDim*: int
+    pleLayerMultipliers*: seq[uint64]
+    pleHeadOffsets*: seq[uint64]
+    pleHeadVocabSizes*: seq[uint64]
 
   Model* = object
     hparams*: HParams
@@ -68,6 +88,24 @@ proc tensorShape(info: GgufTensorInfo): seq[int] =
   result = newSeq[int](int(info.nDims))
   for i in 0 ..< int(info.nDims):
     result[i] = int(info.ne[i])
+
+proc rowSizeForType*(elemType: int32, nCols: int): int =
+  ## Compute byte size of one row of length nCols for a GGML tensor element type.
+  case elemType
+  of GgmlTypeF32: rowSizeF32(nCols)
+  of GgmlTypeF16: rowSizeF16(nCols)
+  of GgmlTypeBF16: rowSizeBF16(nCols)
+  of GgmlTypeQ5_0: rowSizeQ5_0(nCols)
+  of GgmlTypeQ5_1: rowSizeQ5_1(nCols)
+  of GgmlTypeQ8_0: rowSizeQ8_0(nCols)
+  of GgmlTypeQ2K: rowSizeQ2K(nCols)
+  of GgmlTypeQ3K: rowSizeQ3K(nCols)
+  of GgmlTypeQ4K: rowSizeQ4K(nCols)
+  of GgmlTypeQ5K: rowSizeQ5K(nCols)
+  of GgmlTypeQ6K: rowSizeQ6K(nCols)
+  of GgmlTypeIQ4NL: rowSizeIQ4NL(nCols)
+  else:
+    raise newException(ValueError, "unsupported ggml type: " & $elemType)
 
 proc loadTensorF32(g: GgufFile, info: GgufTensorInfo): Tensor =
   let count = tensorElemCount(info)
@@ -138,6 +176,12 @@ proc loadTensorF32(g: GgufFile, info: GgufTensorInfo): Tensor =
       let src = cast[ptr UncheckedArray[byte]](addr dataPtr[r * rowSize])
       let dst = cast[ptr UncheckedArray[float32]](addr result.data[r * rowLen])
       dequantRowIQ4NL(src, dst, rowLen)
+  of GgmlTypeBF16:
+    let rowSize = rowSizeBF16(rowLen)
+    for r in 0 ..< rows:
+      let src = cast[ptr UncheckedArray[byte]](addr dataPtr[r * rowSize])
+      let dst = cast[ptr UncheckedArray[float32]](addr result.data[r * rowLen])
+      dequantRowBF16(src, dst, rowLen)
   else:
     raise newException(ValueError, "unsupported ggml type: " & $info.elemType)
 
@@ -168,6 +212,10 @@ proc loadHParams(g: GgufFile): HParams =
   if g.getKvU32(prefix & "expert_shared_feed_forward_length", v): result.sharedExpertFfnDim = int(v)
   if g.getKvF32(prefix & "expert_weights_scale", f): result.expertWeightsScale = f
   if g.getKvU32(prefix & "full_attention_interval", v): result.fullAttnInterval = int(v)
+  if g.getKvU32(prefix & "nextn_predict_layers", v):
+    result.nextnPredictLayers = int(v)
+    if result.nLayer > result.nextnPredictLayers:
+      result.nLayer -= result.nextnPredictLayers
   var arrI32: seq[int32]
   if g.getKvArrI32(prefix & "feed_forward_length", arrI32):
     result.layerNFfn = arrI32.mapIt(int(it))
@@ -175,6 +223,31 @@ proc loadHParams(g: GgufFile): HParams =
     result.layerNHeadKv = arrI32.mapIt(int(it))
   if g.getKvArrI32(prefix & "rope.dimension_sections", arrI32):
     result.ropeDimSections = arrI32
+  var arrBool: seq[bool]
+  if g.getKvArrBool(prefix & "attention.recurrent_layers", arrBool):
+    result.recurrentLayers = arrBool
+  if g.getKvU32(prefix & "hyper_connection.count", v): result.hcMult = int(v)
+  if g.getKvU32(prefix & "hyper_connection.low_rank", v): result.hcLowRank = int(v)
+  if g.getKvU32(prefix & "attention.indexer.head_count", v): result.indexerNHead = int(v)
+  if g.getKvU32(prefix & "attention.indexer.key_length", v): result.indexerHeadSize = int(v)
+  if g.getKvU32(prefix & "attention.indexer.top_k", v): result.indexerTopK = int(v)
+  if g.getKvArrI32(prefix & "attention.compress_ratios", arrI32):
+    result.compressRatios = arrI32
+  if g.getKvArrI32(prefix & "ple.layers", arrI32):
+    result.pleLayers = arrI32
+  if g.getKvU32(prefix & "ple.ngram_size", v): result.pleNgramSize = int(v)
+  if g.getKvU32(prefix & "ple.heads_per_ngram", v): result.pleHeadsPerNgram = int(v)
+  if g.getKvU32(prefix & "ple.conv_kernel", v): result.pleConvKernel = int(v)
+  if g.getKvU32(prefix & "ple.eos_token_id", v): result.pleEosTokenId = int32(v)
+  if g.getKvU32(prefix & "ple.image_token_id", v): result.pleImageTokenId = int32(v)
+  if g.getKvU32(prefix & "embedding_length_per_layer_input", v): result.pleEmbDim = int(v)
+  var arrU64: seq[uint64]
+  if g.getKvArrU64(prefix & "ple.layer_multipliers", arrU64):
+    result.pleLayerMultipliers = arrU64
+  if g.getKvArrU64(prefix & "ple.head_offsets", arrU64):
+    result.pleHeadOffsets = arrU64
+  if g.getKvArrU64(prefix & "ple.head_vocab_sizes", arrU64):
+    result.pleHeadVocabSizes = arrU64
   if result.headDim == 0 and result.nHead > 0 and result.nEmb > 0:
     result.headDim = result.nEmb div result.nHead
   if result.arch == "qwen35moe" and result.ssmGroupCount == 0 and result.ssmStateSize > 0:

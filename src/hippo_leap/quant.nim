@@ -73,7 +73,35 @@ proc rowSizeIQ4NL*(rowLen: int): int =
   (rowLen div QK4_NL) * BlockIQ4NLSize
 
 proc rowSizeF16*(rowLen: int): int =
+  ## Compute byte size of an F16 row.
   rowLen * 2
+
+proc rowSizeBF16*(rowLen: int): int =
+  ## Compute byte size of a BF16 row.
+  rowLen * 2
+
+proc rowSizeF32*(rowLen: int): int =
+  ## Compute byte size of an F32 row.
+  rowLen * 4
+
+proc bf16ToFloat*(b: uint16): float32 =
+  ## Convert IEEE bfloat16 bits to float32.
+  cast[float32](uint32(b) shl 16)
+
+proc floatToBf16*(f: float32): uint16 =
+  ## Convert float32 to bfloat16 with round-to-nearest-even.
+  let bits = cast[uint32](f)
+  let roundingBias = 0x7FFF'u32 + ((bits shr 16) and 1'u32)
+  uint16((bits + roundingBias) shr 16)
+
+proc dequantRowBF16*(src: ptr UncheckedArray[byte], dst: ptr UncheckedArray[float32], k: int) =
+  ## Dequantize a row of k bfloat16 elements into float32.
+  let s16 = cast[ptr UncheckedArray[uint16]](src)
+  for i in 0 ..< k:
+    var u = s16[i]
+    when cpuEndian != littleEndian:
+      u = swapEndian(u)
+    dst[i] = bf16ToFloat(u)
 
 proc halfToFloat*(h: uint16): float32 =
   ## Convert IEEE 754 half-precision to float32.

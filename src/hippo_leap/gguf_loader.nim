@@ -1,7 +1,8 @@
 ## Minimal GGUF loader with memfiles for demand paging.
 ## Focused on reading metadata, KV pairs, and tensor table.
 
-import std/[memfiles]
+import
+  std/[memfiles, os, strformat, strutils]
 
 when cpuEndian != littleEndian:
   import std/endians
@@ -64,6 +65,13 @@ type
     ne*: array[ggufMaxDims, uint64]
     elemType*: int32
     offset*: uint64
+    shardIdx*: int
+
+  GgufShard* = object
+    mem*: MemFile
+    data*: ptr UncheckedArray[byte]
+    size*: int
+    dataOffset*: uint64
 
   GgufFile* = object
     mem*: MemFile
@@ -73,6 +81,7 @@ type
     dataOffset*: uint64
     kv*: seq[GgufKv]
     tensors*: seq[GgufTensorInfo]
+    shards*: seq[GgufShard]
 
 when cpuEndian == littleEndian:
   template fromLE(x: untyped): untyped = x
@@ -85,7 +94,14 @@ else:
   proc fromLE(x: int64): int64 = cast[int64](swapEndian(cast[uint64](x)))
 
 proc close*(g: var GgufFile) =
-  memfiles.close(g.mem)
+  ## Close all memory-mapped GGUF shard files.
+  for i in 0 ..< g.shards.len:
+    memfiles.close(g.shards[i].mem)
+    g.shards[i].data = nil
+    g.shards[i].size = 0
+  if g.shards.len == 0 and g.data != nil:
+    memfiles.close(g.mem)
+  g.shards.setLen(0)
   g.data = nil
   g.size = 0
 
@@ -191,11 +207,15 @@ proc alignUp(x: uint64, alignment: uint32): uint64 =
   let a = uint64(alignment)
   (x + a - 1) and not (a - 1)
 
-proc openGguf*(path: string; debug = false): GgufFile =
+proc openSingleShard(path: string, shardIdx: int,
+                     kvOut: var seq[GgufKv],
+                     tensorsOut: var seq[GgufTensorInfo],
+                     alignmentOut: var uint32): GgufShard =
+  ## Open one GGUF file shard, parsing its KV entries and tensor headers.
   result.mem = memfiles.open(path, fmRead)
   result.data = cast[ptr UncheckedArray[byte]](result.mem.mem)
   result.size = result.mem.size
-  result.alignment = ggufDefaultAlignment
+  var alignment = ggufDefaultAlignment
   var pos = 0
 
   ensure(result.size >= 4, "GGUF: file too small")
@@ -211,16 +231,15 @@ proc openGguf*(path: string; debug = false): GgufFile =
   let nTensors = readU64(result.data, result.size, pos)
   let nKv = readU64(result.data, result.size, pos)
 
-  result.kv.setLen(int(nKv))
   for i in 0 ..< int(nKv):
     let key = readString(result.data, result.size, pos)
     let typ = GgufType(readU32(result.data, result.size, pos))
     let value = readValue(result.data, result.size, pos, typ)
-    result.kv[i] = GgufKv(key: key, value: value)
+    if shardIdx == 0:
+      kvOut.add(GgufKv(key: key, value: value))
     if key == "general.alignment" and value.kind == gvkU32:
-      result.alignment = value.u32
+      alignment = value.u32
 
-  result.tensors.setLen(int(nTensors))
   for i in 0 ..< int(nTensors):
     var info: GgufTensorInfo
     info.name = readString(result.data, result.size, pos)
@@ -232,9 +251,51 @@ proc openGguf*(path: string; debug = false): GgufFile =
       info.ne[d] = readU64(result.data, result.size, pos)
     info.elemType = readI32(result.data, result.size, pos)
     info.offset = readU64(result.data, result.size, pos)
-    result.tensors[i] = info
+    info.shardIdx = shardIdx
+    tensorsOut.add(info)
 
-  result.dataOffset = alignUp(uint64(pos), result.alignment)
+  result.dataOffset = alignUp(uint64(pos), alignment)
+  if shardIdx == 0:
+    alignmentOut = alignment
+
+proc resolveSplitPaths(path: string, splitCount: int): seq[string] =
+  ## Resolve sibling shard paths for a split GGUF (e.g. *-00001-of-00002.gguf).
+  let suffix = &"-00001-of-{splitCount:05d}.gguf"
+  if not path.endsWith(suffix):
+    raise newException(IOError, "GGUF: split file path must end with " & suffix)
+  let prefix = path[0 ..< path.len - suffix.len]
+  result = newSeq[string](splitCount)
+  for idx in 0 ..< splitCount:
+    result[idx] = &"{prefix}-{idx + 1:05d}-of-{splitCount:05d}.gguf"
+
+proc openGguf*(path: string; debug = false): GgufFile =
+  ## Open a single-file or multi-shard split GGUF model via memory mapping.
+  result.alignment = ggufDefaultAlignment
+  let firstShard = openSingleShard(path, 0, result.kv, result.tensors, result.alignment)
+  result.shards.add(firstShard)
+  result.mem = firstShard.mem
+  result.data = firstShard.data
+  result.size = firstShard.size
+  result.dataOffset = firstShard.dataOffset
+
+  var splitCount = 1
+  for kv in result.kv:
+    if kv.key == "split.count":
+      case kv.value.kind
+      of gvkU16: splitCount = int(kv.value.u16)
+      of gvkU32: splitCount = int(kv.value.u32)
+      of gvkI32: splitCount = int(kv.value.i32)
+      else: discard
+      break
+
+  if splitCount > 1:
+    let shardPaths = resolveSplitPaths(path, splitCount)
+    var dummyAlign = ggufDefaultAlignment
+    for idx in 1 ..< splitCount:
+      if not fileExists(shardPaths[idx]):
+        raise newException(IOError, "GGUF: missing split shard: " & shardPaths[idx])
+      let shard = openSingleShard(shardPaths[idx], idx, result.kv, result.tensors, dummyAlign)
+      result.shards.add(shard)
 
 proc findKv*(g: GgufFile, key: string, value: var GgufValue): bool =
   for kv in g.kv:
@@ -312,6 +373,7 @@ proc getKvArrI32*(g: GgufFile, key: string, value: var seq[int32]): bool =
   false
 
 proc getKvArrU32*(g: GgufFile, key: string, value: var seq[uint32]): bool =
+  ## Read a uint32 array KV value.
   var v: GgufValue
   if g.findKv(key, v) and v.kind == gvkArr and v.arr.elemType == ggufUint32:
     let n = int(v.arr.n)
@@ -324,8 +386,35 @@ proc getKvArrU32*(g: GgufFile, key: string, value: var seq[uint32]): bool =
     return true
   false
 
+proc getKvArrU64*(g: GgufFile, key: string, value: var seq[uint64]): bool =
+  ## Read a uint64 array KV value.
+  var v: GgufValue
+  if g.findKv(key, v) and v.kind == gvkArr and v.arr.elemType == ggufUint64:
+    let n = int(v.arr.n)
+    value.setLen(n)
+    for i in 0 ..< n:
+      let offset = i * 8
+      var tmp: uint64
+      copyMem(addr tmp, addr v.arr.data[offset], 8)
+      value[i] = fromLE(tmp)
+    return true
+  false
+
+proc getKvArrBool*(g: GgufFile, key: string, value: var seq[bool]): bool =
+  ## Read a boolean array KV value.
+  var v: GgufValue
+  if g.findKv(key, v) and v.kind == gvkArr and v.arr.elemType == ggufBool:
+    let n = int(v.arr.n)
+    value.setLen(n)
+    for i in 0 ..< n:
+      value[i] = v.arr.data[i] != 0'u8
+    return true
+  false
+
 proc tensorDataPtr*(g: GgufFile, info: GgufTensorInfo): ptr UncheckedArray[byte] =
-  let off = int(g.dataOffset + info.offset)
-  if off < 0 or off >= g.size:
+  ## Return a raw byte pointer to the tensor payload in its owning GGUF shard.
+  let shard = g.shards[info.shardIdx]
+  let off = int(shard.dataOffset + info.offset)
+  if off < 0 or off >= shard.size:
     raise newException(IOError, "GGUF: tensor data offset out of range")
-  cast[ptr UncheckedArray[byte]](addr g.data[off])
+  cast[ptr UncheckedArray[byte]](addr shard.data[off])
