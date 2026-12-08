@@ -244,6 +244,50 @@ proc embeddingQ6KKernel(dst: ptr cfloat, weight: ptr uint8,
   let scIdx = half * 8'i32 + (rem shr 4'i32)
   o[t * nEmb + d] = dScale * cfloat(sc[scIdx]) * cfloat(q)
 
+proc iq4nlLutDevice(idx: uint8): cfloat {.hippoDeviceInline.} =
+  ## Non-linear 4-bit lookup table for IQ4_NL embedding dequantization.
+  case idx
+  of 0'u8: -127.0'f32
+  of 1'u8: -104.0'f32
+  of 2'u8: -83.0'f32
+  of 3'u8: -65.0'f32
+  of 4'u8: -49.0'f32
+  of 5'u8: -35.0'f32
+  of 6'u8: -22.0'f32
+  of 7'u8: -10.0'f32
+  of 8'u8: 1.0'f32
+  of 9'u8: 13.0'f32
+  of 10'u8: 25.0'f32
+  of 11'u8: 38.0'f32
+  of 12'u8: 53.0'f32
+  of 13'u8: 69.0'f32
+  of 14'u8: 89.0'f32
+  else: 113.0'f32
+
+proc embeddingIQ4NLKernel(dst: ptr cfloat, weight: ptr uint8,
+                          tokenIds: ptr int32, nEmb, seqLen, nVocab: cint) {.hippoGlobal.} =
+  ## Dequantize IQ4_NL (18 bytes / 32 elements) token embeddings on GPU.
+  let idx = cint(blockIdx.x * blockDim.x + threadIdx.x)
+  let total = nEmb * seqLen
+  if idx >= total:
+    return
+  let t = idx div nEmb
+  let d = idx mod nEmb
+  let tok = cast[ptr UncheckedArray[int32]](tokenIds)[t]
+  let o = cast[ptr UncheckedArray[cfloat]](dst)
+  if tok < 0'i32 or tok >= nVocab:
+    o[t * nEmb + d] = 0.0'f32
+    return
+  let w = cast[ptr UncheckedArray[uint8]](weight)
+  let nBlocks = nEmb div 32'i32
+  let blk = d shr 5'i32
+  let inBlk = d and 31'i32
+  let bs = (int64(tok) * int64(nBlocks) + int64(blk)) * 18'i64
+  let dScale = hippoHalfToFloat(uint16(w[bs]) or (uint16(w[bs + 1]) shl 8))
+  let qByte = w[bs + 2'i64 + int64(inBlk and 15'i32)]
+  let qIdx = if inBlk < 16'i32: (qByte and 0x0F'u8) else: (qByte shr 4'u8)
+  o[t * nEmb + d] = dScale * iq4nlLutDevice(qIdx)
+
 proc gpuEmbedding*(dst: pointer, tokEmb: GpuQuantMatrix, tokenIds: pointer,
                    seqLen: int, stream: HippoStream) =
   ## Look up token embeddings directly from quantized or floating-point weights on GPU.
@@ -275,6 +319,9 @@ proc gpuEmbedding*(dst: pointer, tokEmb: GpuQuantMatrix, tokenIds: pointer,
                       stream = stream, args = hippoArgs(dPtr, wPtr, tPtr, ne, sl, nv))
   of GgmlTypeQ6K:
     hippoLaunchKernel(embeddingQ6KKernel, gridDim = grid, blockDim = blk,
+                      stream = stream, args = hippoArgs(dPtr, wPtr, tPtr, ne, sl, nv))
+  of GgmlTypeIQ4NL:
+    hippoLaunchKernel(embeddingIQ4NLKernel, gridDim = grid, blockDim = blk,
                       stream = stream, args = hippoArgs(dPtr, wPtr, tPtr, ne, sl, nv))
   else:
     raise newException(ValueError, "unsupported token_embd quant type: " & $tokEmb.qType)
