@@ -971,24 +971,34 @@ proc runHcMix(engine: var HippoEngine, hcStatePtr: pointer,
     if wDownInject.qType == GgmlTypeBF16:
       gpuHcDownInjectSiluBf16(s2, injPtr, xn, wDownInject.buf.devPtr,
                               hcDim, lr, hc, wDownInject.nRows, seqLen, stream)
-    else:
+    elif not gpuHcDownInjectSiluQuant(s2, injPtr, xn, wDownInject.buf.devPtr, nil,
+                                      wDownInject.qType, wDownInject.qType,
+                                      hcDim, lr, hc, seqLen, wantInject, false, stream):
       gpuLinear(s1, xn, wDownInject, seqLen, stream)
       gpuHcScaleSiluSplit(s2, injPtr, s1, lr, hc, seqLen, stream)
   else:
     if wDown.qType == GgmlTypeBF16:
       gpuHcDownInjectSiluBf16(s2, nil, xn, wDown.buf.devPtr,
                               hcDim, lr, hc, wDown.nRows, seqLen, stream)
-    else:
+      if wantInject and wInject.buf.devPtr != nil:
+        gpuLinear(s1, xn, wInject, seqLen, stream)
+        gpuHcScaleSiluSplit(s1, injPtr, s1, 0, hc, seqLen, stream)
+    elif not gpuHcDownInjectSiluQuant(s2, injPtr, xn, wDown.buf.devPtr, wInject.buf.devPtr,
+                                      wDown.qType, wInject.qType,
+                                      hcDim, lr, hc, seqLen,
+                                      wantInject and wInject.buf.devPtr != nil,
+                                      true, stream):
       gpuLinear(s1, xn, wDown, seqLen, stream)
       gpuHcScaleSiluSplit(s2, nil, s1, lr, hc, seqLen, stream)
-    if wantInject and wInject.buf.devPtr != nil:
-      gpuLinear(s1, xn, wInject, seqLen, stream)
-      gpuHcScaleSiluSplit(s1, injPtr, s1, 0, hc, seqLen, stream)
+      if wantInject and wInject.buf.devPtr != nil:
+        gpuLinear(s1, xn, wInject, seqLen, stream)
+        gpuHcScaleSiluSplit(s1, injPtr, s1, 0, hc, seqLen, stream)
 
   if wUp.qType == GgmlTypeBF16:
     gpuHcUpGatedMeanBf16(engine.ws.act1.devPtr, xn, s2, wUp.buf.devPtr,
                          hc, hp.nEmb, lr, seqLen, stream)
-  else:
+  elif not gpuHcUpGatedMeanQuant(engine.ws.act1.devPtr, xn, s2, wUp.buf.devPtr,
+                                 wUp.qType, hc, hp.nEmb, lr, seqLen, stream):
     gpuLinear(s1, s2, wUp, seqLen, stream)
     gpuHcGatedMean(engine.ws.act1.devPtr, xn, s1, hc, hp.nEmb, seqLen, stream)
 

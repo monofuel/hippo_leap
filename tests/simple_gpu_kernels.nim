@@ -627,6 +627,98 @@ proc testFp16KvAttention(stream: HippoStream) =
         doAssert approxEq(got[idx], float32(acc), 2e-3'f32),
           "FP16 KV attention mismatch at idx " & $idx & ": got=" & $got[idx] & " exp=" & $acc
 
+proc testFusedQuantHc(stream: HippoStream) =
+  ## Verify fused quantized HC down+inject and up+gatedMean kernels match unfused gpuLinear + ops.
+  when HippoWarpSize >= 32:
+    const
+      Hc = 4
+      NEmb = 64
+      HcDim = Hc * NEmb # 256 (1 super-block / 8 Q8_0 blocks)
+      HcLowRank = 256
+      SeqLen = 5
+    var xnHost = newSeq[float32](SeqLen * HcDim)
+    for i in 0 ..< xnHost.len:
+      xnHost[i] = float32(((i * 11 + 5) mod 23) - 11) * 0.04'f32
+    let xnBuf = uploadGpuBuf(addr xnHost[0], xnHost.len * sizeof(float32), stream)
+
+    # Build Q8_0 weights for wDownInject [260, 256] and wUp [256, 256] (4 streams * 64 emb).
+    let nDownRows = HcLowRank + Hc
+    let downRowBytes = (HcDim div 32) * 34
+    var wDownBytes = newSeq[uint8](nDownRows * downRowBytes)
+    for r in 0 ..< nDownRows:
+      for b in 0 ..< (HcDim div 32):
+        let bs = r * downRowBytes + b * 34
+        let sc = float32(0.01 * float((r + b) mod 7 + 1))
+        let hBits = quant.floatToHalf(sc)
+        wDownBytes[bs] = uint8(hBits and 0xFF'u16)
+        wDownBytes[bs + 1] = uint8(hBits shr 8)
+        for j in 0 ..< 32:
+          let qv = int8(((r * 7 + b * 13 + j * 3) mod 19) - 9)
+          wDownBytes[bs + 2 + j] = cast[uint8](qv)
+
+    let upRowBytes = (HcLowRank div 32) * 34
+    var wUpBytes = newSeq[uint8](HcDim * upRowBytes)
+    for r in 0 ..< HcDim:
+      for b in 0 ..< (HcLowRank div 32):
+        let bs = r * upRowBytes + b * 34
+        let sc = float32(0.01 * float((r * 3 + b) mod 5 + 1))
+        let hBits = quant.floatToHalf(sc)
+        wUpBytes[bs] = uint8(hBits and 0xFF'u16)
+        wUpBytes[bs + 1] = uint8(hBits shr 8)
+        for j in 0 ..< 32:
+          let qv = int8(((r * 5 + b * 11 + j * 7) mod 17) - 8)
+          wUpBytes[bs + 2 + j] = cast[uint8](qv)
+
+    let wDownMat = GpuQuantMatrix(
+      buf: uploadGpuBuf(addr wDownBytes[0], wDownBytes.len, stream),
+      nCols: HcDim, nRows: nDownRows, qType: GgmlTypeQ8_0,
+    )
+    let wUpMat = GpuQuantMatrix(
+      buf: uploadGpuBuf(addr wUpBytes[0], wUpBytes.len, stream),
+      nCols: HcLowRank, nRows: HcDim, qType: GgmlTypeQ8_0,
+    )
+
+    let s1 = allocGpuBuf(SeqLen * max(nDownRows, HcDim) * sizeof(float32))
+    let loRef = allocGpuBuf(SeqLen * HcLowRank * sizeof(float32))
+    let injRef = allocGpuBuf(SeqLen * Hc * sizeof(float32))
+    let mixRef = allocGpuBuf(SeqLen * NEmb * sizeof(float32))
+
+    gpuLinear(s1.devPtr, xnBuf.devPtr, wDownMat, SeqLen, stream)
+    gpuHcScaleSiluSplit(loRef.devPtr, injRef.devPtr, s1.devPtr, HcLowRank, Hc, SeqLen, stream)
+    gpuLinear(s1.devPtr, loRef.devPtr, wUpMat, SeqLen, stream)
+    gpuHcGatedMean(mixRef.devPtr, xnBuf.devPtr, s1.devPtr, Hc, NEmb, SeqLen, stream)
+
+    let loGot = allocGpuBuf(SeqLen * HcLowRank * sizeof(float32))
+    let injGot = allocGpuBuf(SeqLen * Hc * sizeof(float32))
+    let mixGot = allocGpuBuf(SeqLen * NEmb * sizeof(float32))
+    doAssert gpuHcDownInjectSiluQuant(loGot.devPtr, injGot.devPtr, xnBuf.devPtr,
+                                      wDownMat.buf.devPtr, nil, GgmlTypeQ8_0, GgmlTypeQ8_0,
+                                      HcDim, HcLowRank, Hc, SeqLen, true, false, stream)
+    doAssert gpuHcUpGatedMeanQuant(mixGot.devPtr, xnBuf.devPtr, loGot.devPtr,
+                                   wUpMat.buf.devPtr, GgmlTypeQ8_0, Hc, NEmb, HcLowRank,
+                                   SeqLen, stream)
+    hippoStreamSynchronize(stream)
+
+    var rLo = newSeq[float32](SeqLen * HcLowRank)
+    var gLo = newSeq[float32](SeqLen * HcLowRank)
+    var rInj = newSeq[float32](SeqLen * Hc)
+    var gInj = newSeq[float32](SeqLen * Hc)
+    var rMix = newSeq[float32](SeqLen * NEmb)
+    var gMix = newSeq[float32](SeqLen * NEmb)
+    hippoMemcpy(addr rLo[0], loRef.devPtr, rLo.len * sizeof(float32), HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr gLo[0], loGot.devPtr, gLo.len * sizeof(float32), HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr rInj[0], injRef.devPtr, rInj.len * sizeof(float32), HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr gInj[0], injGot.devPtr, gInj.len * sizeof(float32), HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr rMix[0], mixRef.devPtr, rMix.len * sizeof(float32), HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr gMix[0], mixGot.devPtr, gMix.len * sizeof(float32), HippoMemcpyDeviceToHost)
+
+    for i in 0 ..< rLo.len:
+      doAssert approxEq(gLo[i], rLo[i], 1e-4'f32)
+    for i in 0 ..< rInj.len:
+      doAssert approxEq(gInj[i], rInj[i], 1e-4'f32)
+    for i in 0 ..< rMix.len:
+      doAssert approxEq(gMix[i], rMix[i], 1e-4'f32)
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -639,6 +731,7 @@ proc main() =
   testMtpKernelsAndSnapshots(stream)
   testLoraKernels(stream)
   testFp16KvAttention(stream)
+  testFusedQuantHc(stream)
 
 when isMainModule:
   main()

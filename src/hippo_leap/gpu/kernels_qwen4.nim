@@ -9,6 +9,7 @@ when not defined(cpp):
 import
   std/math,
   hippo,
+  ../model,
   ./[types, kernels_norm, kernels_attn]
 
 # ---------------------------------------------------------------------------
@@ -699,6 +700,393 @@ proc gpuHcUpGatedMeanBf16*(mixedOut, xn, lo, wUp: pointer,
   let blk = when HippoWarpSize >= 32: newDim3(GpuBlockSize.uint32) else: newDim3(GpuWarpsPerBlock.uint32)
   hippoLaunchKernel(hcUpGatedMeanBf16Kernel, gridDim = grid, blockDim = blk,
                     stream = stream, args = hippoArgs(mp, xp, lp, wp, c, ne, lr, invHc))
+
+# ---------------------------------------------------------------------------
+# Fused Quantized Hyper-Connections kernels (Q4_K, Q6_K, Q8_0)
+# Eliminates separate wInject launch, scale+SiLU launch, gate buffer, and gatedMean launch.
+# ---------------------------------------------------------------------------
+
+when HippoWarpSize >= 32:
+  template hcDownRowDotQ4K(wPtr: ptr UncheckedArray[uint8], xPtr: ptr UncheckedArray[cfloat],
+                           rowIdx, hcDim, tokBase, nTok, warpId, lane: cint,
+                           a0, a1, a2, a3: var cfloat) =
+    let nBlocks = hcDim div 256'i32
+    let rowBase = int64(rowIdx) * int64(nBlocks) * 144'i64
+    let sub = lane shr 3'i32
+    let subLane = lane and 7'i32
+    let qOff = sub * 32'i32 + subLane * 4'i32
+    let xOff = sub * 64'i32 + subLane * 4'i32
+    var blkIdx = warpId
+    while blkIdx < nBlocks:
+      let bs = rowBase + int64(blkIdx) * 144'i64
+      let xb = blkIdx * 256'i32 + xOff
+      let ddm = hippoLoadU32(addr wPtr[bs])
+      let dAll = hippoHalfToFloat(uint16(ddm and 0xFFFF'u32))
+      let dMin = hippoHalfToFloat(uint16(ddm shr 16))
+      var sc0, mn0, sc1, mn1: uint32
+      getScaleMinK4PairWords(sub, hippoLoadU32(addr wPtr[bs + 4'i64]),
+                             hippoLoadU32(addr wPtr[bs + 8'i64]),
+                             hippoLoadU32(addr wPtr[bs + 12'i64]), sc0, mn0, sc1, mn1)
+      let d0 = dAll * cfloat(sc0); let m0 = dMin * cfloat(mn0)
+      let d1 = dAll * cfloat(sc1); let m1 = dMin * cfloat(mn1)
+      let q4 = hippoLoadU32(addr wPtr[bs + 16'i64 + int64(qOff)])
+      let b0 = q4 and 0xFF'u32; let b1 = (q4 shr 8'u32) and 0xFF'u32
+      let b2 = (q4 shr 16'u32) and 0xFF'u32; let b3 = q4 shr 24'u32
+      let w0 = hippoFmaf(d0, cfloat(b0 and 0x0F'u32), -m0)
+      let w1 = hippoFmaf(d0, cfloat(b1 and 0x0F'u32), -m0)
+      let w2 = hippoFmaf(d0, cfloat(b2 and 0x0F'u32), -m0)
+      let w3 = hippoFmaf(d0, cfloat(b3 and 0x0F'u32), -m0)
+      let w4 = hippoFmaf(d1, cfloat(b0 shr 4'u32), -m1)
+      let w5 = hippoFmaf(d1, cfloat(b1 shr 4'u32), -m1)
+      let w6 = hippoFmaf(d1, cfloat(b2 shr 4'u32), -m1)
+      let w7 = hippoFmaf(d1, cfloat(b3 shr 4'u32), -m1)
+      forHcTile4(nTok, a0, a1, a2, a3):
+        let tb = (tokBase + t) * hcDim + xb
+        var x0, x1, x2, x3, x4, x5, x6, x7: cfloat
+        when declared(hippoLoadF32x4):
+          hippoLoadF32x4(addr xPtr[tb], x0, x1, x2, x3)
+          hippoLoadF32x4(addr xPtr[tb + 32'i32], x4, x5, x6, x7)
+        else:
+          x0 = xPtr[tb]; x1 = xPtr[tb + 1'i32]; x2 = xPtr[tb + 2'i32]; x3 = xPtr[tb + 3'i32]
+          x4 = xPtr[tb + 32'i32]; x5 = xPtr[tb + 33'i32]; x6 = xPtr[tb + 34'i32]; x7 = xPtr[tb + 35'i32]
+        accVar = hippoFmaf(w0, x0, hippoFmaf(w1, x1, hippoFmaf(w2, x2, hippoFmaf(w3, x3,
+                 hippoFmaf(w4, x4, hippoFmaf(w5, x5, hippoFmaf(w6, x6, hippoFmaf(w7, x7, accVar))))))))
+      blkIdx = blkIdx + GpuWarpsPerBlock.cint
+
+  template hcDownRowDotQ6K(wPtr: ptr UncheckedArray[uint8], xPtr: ptr UncheckedArray[cfloat],
+                           rowIdx, hcDim, tokBase, nTok, warpId, lane: cint,
+                           a0, a1, a2, a3: var cfloat) =
+    let nBlocks = hcDim div 256'i32
+    let rowBase = int64(rowIdx) * int64(nBlocks) * 210'i64
+    let isOff = lane shr 4'i32
+    var blkIdx = warpId
+    while blkIdx < nBlocks:
+      let bs = rowBase + int64(blkIdx) * 210'i64
+      let eb = blkIdx * 256'i32
+      let ql = cast[ptr UncheckedArray[uint8]](addr wPtr[bs])
+      let qh = cast[ptr UncheckedArray[uint8]](addr wPtr[bs + 128'i64])
+      let sc = cast[ptr UncheckedArray[int8]](addr wPtr[bs + 192'i64])
+      let dScale = hippoHalfToFloat(uint16(wPtr[bs + 208'i64]) or (uint16(wPtr[bs + 209'i64]) shl 8))
+      for h2 in 0'i32 .. 1'i32:
+        let qlBase = h2 * 64'i32
+        let qhBase = h2 * 32'i32
+        let scBase = h2 * 8'i32
+        let xBase = eb + h2 * 128'i32
+        let ql0 = ql[qlBase + lane]
+        let ql1 = ql[qlBase + 32'i32 + lane]
+        let qhb = qh[qhBase + lane]
+        let w1 = dScale * cfloat(sc[scBase + isOff]) *
+                 cfloat(cint((ql0 and 0x0F'u8) or (((qhb shr 0'u8) and 3'u8) shl 4'u8)) - 32'i32)
+        let w2 = dScale * cfloat(sc[scBase + isOff + 2'i32]) *
+                 cfloat(cint((ql1 and 0x0F'u8) or (((qhb shr 2'u8) and 3'u8) shl 4'u8)) - 32'i32)
+        let w3 = dScale * cfloat(sc[scBase + isOff + 4'i32]) *
+                 cfloat(cint((ql0 shr 4'u8) or (((qhb shr 4'u8) and 3'u8) shl 4'u8)) - 32'i32)
+        let w4 = dScale * cfloat(sc[scBase + isOff + 6'i32]) *
+                 cfloat(cint((ql1 shr 4'u8) or (((qhb shr 6'u8) and 3'u8) shl 4'u8)) - 32'i32)
+        forHcTile4(nTok, a0, a1, a2, a3):
+          let tb = (tokBase + t) * hcDim + xBase + lane
+          accVar = hippoFmaf(w1, xPtr[tb],
+                   hippoFmaf(w2, xPtr[tb + 32'i32],
+                   hippoFmaf(w3, xPtr[tb + 64'i32],
+                   hippoFmaf(w4, xPtr[tb + 96'i32], accVar))))
+      blkIdx = blkIdx + GpuWarpsPerBlock.cint
+
+  template hcDownRowDotQ8_0(wPtr: ptr UncheckedArray[uint8], xPtr: ptr UncheckedArray[cfloat],
+                            rowIdx, hcDim, tokBase, nTok, warpId, lane: cint,
+                            a0, a1, a2, a3: var cfloat) =
+    let nBlocks = hcDim div 32'i32
+    let rowBase = int64(rowIdx) * int64(nBlocks) * 34'i64
+    let blkPar = lane shr 3'i32
+    let subOff = (lane and 7'i32) * 4'i32
+    let nQuads = nBlocks and (not 3'i32)
+    var blkIdx = warpId * 4'i32
+    while blkIdx < nQuads:
+      let curBlk = blkIdx + blkPar
+      let bs = rowBase + int64(curBlk) * 34'i64
+      let dScale = hippoHalfToFloat(uint16(wPtr[bs]) or (uint16(wPtr[bs + 1'i64]) shl 8))
+      let q4 = hippoLoadU32(addr wPtr[bs + 2'i64 + int64(subOff)])
+      let w0 = dScale * cfloat(cast[int8](q4 and 0xFF'u32))
+      let w1 = dScale * cfloat(cast[int8]((q4 shr 8'u32) and 0xFF'u32))
+      let w2 = dScale * cfloat(cast[int8]((q4 shr 16'u32) and 0xFF'u32))
+      let w3 = dScale * cfloat(cast[int8](q4 shr 24'u32))
+      let xb = curBlk * 32'i32 + subOff
+      forHcTile4(nTok, a0, a1, a2, a3):
+        let tb = (tokBase + t) * hcDim + xb
+        var x0, x1, x2, x3: cfloat
+        when declared(hippoLoadF32x4):
+          hippoLoadF32x4(addr xPtr[tb], x0, x1, x2, x3)
+        else:
+          x0 = xPtr[tb]; x1 = xPtr[tb + 1'i32]; x2 = xPtr[tb + 2'i32]; x3 = xPtr[tb + 3'i32]
+        accVar = hippoFmaf(w0, x0, hippoFmaf(w1, x1, hippoFmaf(w2, x2, hippoFmaf(w3, x3, accVar))))
+      blkIdx = blkIdx + GpuWarpsPerBlock.cint * 4'i32
+
+  template defineHcDownInjectQuantKernel(procName: untyped, dotDown, dotInj: untyped) =
+    proc procName(loOut, injectOut, xn: ptr cfloat, wDownData, wInjData: ptr uint8,
+                  hcDim, hcLowRank, hc, seqLen: cint,
+                  invHc: cfloat, separateInj: cint) {.hippoGlobal.} =
+      ## Fused 8-warp/row quantized HC down+inject matmul + 1/hc scale + SiLU/split (TileT=4).
+      var sWarp {.hippoShared.}: array[GpuWarpsPerBlock * HcPrefillTileT, cfloat]
+      let row = cint(blockIdx.x)
+      let tokBase = cint(blockIdx.y) * HcPrefillTileT.cint
+      let nTok = min(HcPrefillTileT.cint, seqLen - tokBase)
+      let tid = int(threadIdx.x)
+      let warpId = cint(tid shr 5)
+      let lane = cint(tid and 31)
+      let x = cast[ptr UncheckedArray[cfloat]](xn)
+
+      var a0 = 0.0'f32; var a1 = 0.0'f32; var a2 = 0.0'f32; var a3 = 0.0'f32
+      if row < hcLowRank:
+        let wD = cast[ptr UncheckedArray[uint8]](wDownData)
+        dotDown(wD, x, row, hcDim, tokBase, nTok, warpId, lane, a0, a1, a2, a3)
+      elif separateInj != 0'i32:
+        let wI = cast[ptr UncheckedArray[uint8]](wInjData)
+        dotInj(wI, x, row - hcLowRank, hcDim, tokBase, nTok, warpId, lane, a0, a1, a2, a3)
+      else:
+        let wD = cast[ptr UncheckedArray[uint8]](wDownData)
+        dotDown(wD, x, row, hcDim, tokBase, nTok, warpId, lane, a0, a1, a2, a3)
+
+      forHcTile4(nTok, a0, a1, a2, a3):
+        let s = warpReduceSum(accVar)
+        if lane == 0'i32:
+          sWarp[int(t) * GpuWarpsPerBlock + int(warpId)] = s
+      hippoSyncthreads()
+
+      if tid < int(nTok):
+        var total = 0.0'f32
+        let baseW = tid * GpuWarpsPerBlock
+        for wIdx in 0 ..< GpuWarpsPerBlock:
+          total = total + sWarp[baseW + wIdx]
+        let val = total * invHc
+        let tok = tokBase + cint(tid)
+        if row < hcLowRank:
+          cast[ptr UncheckedArray[cfloat]](loOut)[tok * hcLowRank + row] =
+            val / (1.0'f32 + hippoExpf(-val))
+        else:
+          cast[ptr UncheckedArray[cfloat]](injectOut)[tok * hc + (row - hcLowRank)] = val
+
+  defineHcDownInjectQuantKernel(hcDownInjectQ4K_Q4K, hcDownRowDotQ4K, hcDownRowDotQ4K)
+  defineHcDownInjectQuantKernel(hcDownInjectQ6K_Q4K, hcDownRowDotQ6K, hcDownRowDotQ4K)
+  defineHcDownInjectQuantKernel(hcDownInjectQ6K_Q6K, hcDownRowDotQ6K, hcDownRowDotQ6K)
+  defineHcDownInjectQuantKernel(hcDownInjectQ8_0_Q8_0, hcDownRowDotQ8_0, hcDownRowDotQ8_0)
+
+  template hcUpStreamDotQ4K(w: ptr UncheckedArray[uint8], sLo: untyped,
+                            rowIdx, hcLowRank, nTok, lane: cint,
+                            g0, g1, g2, g3: var cfloat) =
+    let nBlocks = hcLowRank div 256'i32
+    let rowBase = int64(rowIdx) * int64(nBlocks) * 144'i64
+    let sub = lane shr 3'i32
+    let subLane = lane and 7'i32
+    let qOff = sub * 32'i32 + subLane * 4'i32
+    let xOff = sub * 64'i32 + subLane * 4'i32
+    var blkIdx = 0'i32
+    while blkIdx < nBlocks:
+      let bs = rowBase + int64(blkIdx) * 144'i64
+      let xb = blkIdx * 256'i32 + xOff
+      let ddm = hippoLoadU32(addr w[bs])
+      let dAll = hippoHalfToFloat(uint16(ddm and 0xFFFF'u32))
+      let dMin = hippoHalfToFloat(uint16(ddm shr 16))
+      var sc0, mn0, sc1, mn1: uint32
+      getScaleMinK4PairWords(sub, hippoLoadU32(addr w[bs + 4'i64]),
+                             hippoLoadU32(addr w[bs + 8'i64]),
+                             hippoLoadU32(addr w[bs + 12'i64]), sc0, mn0, sc1, mn1)
+      let d0 = dAll * cfloat(sc0); let m0 = dMin * cfloat(mn0)
+      let d1 = dAll * cfloat(sc1); let m1 = dMin * cfloat(mn1)
+      let q4 = hippoLoadU32(addr w[bs + 16'i64 + int64(qOff)])
+      let b0 = q4 and 0xFF'u32; let b1 = (q4 shr 8'u32) and 0xFF'u32
+      let b2 = (q4 shr 16'u32) and 0xFF'u32; let b3 = q4 shr 24'u32
+      let w0 = hippoFmaf(d0, cfloat(b0 and 0x0F'u32), -m0)
+      let w1 = hippoFmaf(d0, cfloat(b1 and 0x0F'u32), -m0)
+      let w2 = hippoFmaf(d0, cfloat(b2 and 0x0F'u32), -m0)
+      let w3 = hippoFmaf(d0, cfloat(b3 and 0x0F'u32), -m0)
+      let w4 = hippoFmaf(d1, cfloat(b0 shr 4'u32), -m1)
+      let w5 = hippoFmaf(d1, cfloat(b1 shr 4'u32), -m1)
+      let w6 = hippoFmaf(d1, cfloat(b2 shr 4'u32), -m1)
+      let w7 = hippoFmaf(d1, cfloat(b3 shr 4'u32), -m1)
+      forHcTile4(nTok, g0, g1, g2, g3):
+        let lb = int(t * hcLowRank + xb)
+        accVar = hippoFmaf(w0, sLo[lb], hippoFmaf(w1, sLo[lb + 1], hippoFmaf(w2, sLo[lb + 2],
+                 hippoFmaf(w3, sLo[lb + 3], hippoFmaf(w4, sLo[lb + 32], hippoFmaf(w5, sLo[lb + 33],
+                 hippoFmaf(w6, sLo[lb + 34], hippoFmaf(w7, sLo[lb + 35], accVar))))))))
+      blkIdx = blkIdx + 1'i32
+
+  template hcUpStreamDotQ6K(w: ptr UncheckedArray[uint8], sLo: untyped,
+                            rowIdx, hcLowRank, nTok, lane: cint,
+                            g0, g1, g2, g3: var cfloat) =
+    let nBlocks = hcLowRank div 256'i32
+    let rowBase = int64(rowIdx) * int64(nBlocks) * 210'i64
+    let isOff = lane shr 4'i32
+    var blkIdx = 0'i32
+    while blkIdx < nBlocks:
+      let bs = rowBase + int64(blkIdx) * 210'i64
+      let eb = blkIdx * 256'i32
+      let ql = cast[ptr UncheckedArray[uint8]](addr w[bs])
+      let qh = cast[ptr UncheckedArray[uint8]](addr w[bs + 128'i64])
+      let sc = cast[ptr UncheckedArray[int8]](addr w[bs + 192'i64])
+      let dScale = hippoHalfToFloat(uint16(w[bs + 208'i64]) or (uint16(w[bs + 209'i64]) shl 8))
+      for h2 in 0'i32 .. 1'i32:
+        let qlBase = h2 * 64'i32
+        let qhBase = h2 * 32'i32
+        let scBase = h2 * 8'i32
+        let xBase = eb + h2 * 128'i32 + lane
+        let ql0 = ql[qlBase + lane]
+        let ql1 = ql[qlBase + 32'i32 + lane]
+        let qhb = qh[qhBase + lane]
+        let w1 = dScale * cfloat(sc[scBase + isOff]) *
+                 cfloat(cint((ql0 and 0x0F'u8) or (((qhb shr 0'u8) and 3'u8) shl 4'u8)) - 32'i32)
+        let w2 = dScale * cfloat(sc[scBase + isOff + 2'i32]) *
+                 cfloat(cint((ql1 and 0x0F'u8) or (((qhb shr 2'u8) and 3'u8) shl 4'u8)) - 32'i32)
+        let w3 = dScale * cfloat(sc[scBase + isOff + 4'i32]) *
+                 cfloat(cint((ql0 shr 4'u8) or (((qhb shr 4'u8) and 3'u8) shl 4'u8)) - 32'i32)
+        let w4 = dScale * cfloat(sc[scBase + isOff + 6'i32]) *
+                 cfloat(cint((ql1 shr 4'u8) or (((qhb shr 6'u8) and 3'u8) shl 4'u8)) - 32'i32)
+        forHcTile4(nTok, g0, g1, g2, g3):
+          let lb = int(t * hcLowRank + xBase)
+          accVar = hippoFmaf(w1, sLo[lb],
+                   hippoFmaf(w2, sLo[lb + 32],
+                   hippoFmaf(w3, sLo[lb + 64],
+                   hippoFmaf(w4, sLo[lb + 96], accVar))))
+      blkIdx = blkIdx + 1'i32
+
+  template hcUpStreamDotQ8_0(w: ptr UncheckedArray[uint8], sLo: untyped,
+                             rowIdx, hcLowRank, nTok, lane: cint,
+                             g0, g1, g2, g3: var cfloat) =
+    let nBlocks = hcLowRank div 32'i32
+    let rowBase = int64(rowIdx) * int64(nBlocks) * 34'i64
+    let blkPar = lane shr 3'i32
+    let subOff = (lane and 7'i32) * 4'i32
+    let nQuads = nBlocks and (not 3'i32)
+    var blkIdx = 0'i32
+    while blkIdx < nQuads:
+      let curBlk = blkIdx + blkPar
+      let bs = rowBase + int64(curBlk) * 34'i64
+      let dScale = hippoHalfToFloat(uint16(w[bs]) or (uint16(w[bs + 1'i64]) shl 8))
+      let q4 = hippoLoadU32(addr w[bs + 2'i64 + int64(subOff)])
+      let w0 = dScale * cfloat(cast[int8](q4 and 0xFF'u32))
+      let w1 = dScale * cfloat(cast[int8]((q4 shr 8'u32) and 0xFF'u32))
+      let w2 = dScale * cfloat(cast[int8]((q4 shr 16'u32) and 0xFF'u32))
+      let w3 = dScale * cfloat(cast[int8](q4 shr 24'u32))
+      let xb = curBlk * 32'i32 + subOff
+      forHcTile4(nTok, g0, g1, g2, g3):
+        let lb = int(t * hcLowRank + xb)
+        accVar = hippoFmaf(w0, sLo[lb], hippoFmaf(w1, sLo[lb + 1],
+                 hippoFmaf(w2, sLo[lb + 2], hippoFmaf(w3, sLo[lb + 3], accVar))))
+      blkIdx = blkIdx + 4'i32
+
+  template defineHcUpGatedMeanQuantKernel(procName: untyped, streamDot: untyped) =
+    proc procName(mixedOut, xn, lo: ptr cfloat, wUpData: ptr uint8,
+                  hc, nEmb, hcLowRank, seqLen: cint, invHc: cfloat) {.hippoGlobal.} =
+      ## Fused quantized HC wUp*lo + sigmoid gate + stream mean (LDS-cached lo, TileT=4).
+      var sLo {.hippoShared.}: array[HcPrefillTileT * 256, cfloat]
+      let tid = cint(threadIdx.x)
+      let warpId = tid shr 5'i32
+      let lane = tid and 31'i32
+      let tokBase = cint(blockIdx.y) * HcPrefillTileT.cint
+      let nTok = min(HcPrefillTileT.cint, seqLen - tokBase)
+      let loArr = cast[ptr UncheckedArray[cfloat]](lo)
+      var ti = 0'i32
+      while ti < nTok:
+        var c = tid
+        while c < hcLowRank:
+          sLo[int(ti * hcLowRank + c)] = loArr[(tokBase + ti) * hcLowRank + c]
+          c = c + GpuBlockSize.cint
+        ti = ti + 1'i32
+      hippoSyncthreads()
+
+      let d = cint(blockIdx.x) * GpuWarpsPerBlock.cint + warpId
+      if d >= nEmb:
+        return
+      let w = cast[ptr UncheckedArray[uint8]](wUpData)
+      let x = cast[ptr UncheckedArray[cfloat]](xn)
+      var s0 = 0.0'f32; var s1 = 0.0'f32; var s2 = 0.0'f32; var s3 = 0.0'f32
+      var s = 0'i32
+      while s < hc:
+        var g0 = 0.0'f32; var g1 = 0.0'f32; var g2 = 0.0'f32; var g3 = 0.0'f32
+        streamDot(w, sLo, s * nEmb + d, hcLowRank, nTok, lane, g0, g1, g2, g3)
+        let gv0 = warpReduceSum(g0)
+        let gv1 = warpReduceSum(g1)
+        let gv2 = warpReduceSum(g2)
+        let gv3 = warpReduceSum(g3)
+        if lane == 0'i32:
+          if nTok > 0'i32: s0 = s0 + x[((tokBase + 0'i32) * hc + s) * nEmb + d] / (1.0'f32 + hippoExpf(-gv0))
+          if nTok > 1'i32: s1 = s1 + x[((tokBase + 1'i32) * hc + s) * nEmb + d] / (1.0'f32 + hippoExpf(-gv1))
+          if nTok > 2'i32: s2 = s2 + x[((tokBase + 2'i32) * hc + s) * nEmb + d] / (1.0'f32 + hippoExpf(-gv2))
+          if nTok > 3'i32: s3 = s3 + x[((tokBase + 3'i32) * hc + s) * nEmb + d] / (1.0'f32 + hippoExpf(-gv3))
+        s = s + 1'i32
+      if lane == 0'i32:
+        if nTok > 0'i32: cast[ptr UncheckedArray[cfloat]](mixedOut)[(tokBase + 0'i32) * nEmb + d] = s0 * invHc
+        if nTok > 1'i32: cast[ptr UncheckedArray[cfloat]](mixedOut)[(tokBase + 1'i32) * nEmb + d] = s1 * invHc
+        if nTok > 2'i32: cast[ptr UncheckedArray[cfloat]](mixedOut)[(tokBase + 2'i32) * nEmb + d] = s2 * invHc
+        if nTok > 3'i32: cast[ptr UncheckedArray[cfloat]](mixedOut)[(tokBase + 3'i32) * nEmb + d] = s3 * invHc
+
+  defineHcUpGatedMeanQuantKernel(hcUpGatedMeanQ4KKernel, hcUpStreamDotQ4K)
+  defineHcUpGatedMeanQuantKernel(hcUpGatedMeanQ6KKernel, hcUpStreamDotQ6K)
+  defineHcUpGatedMeanQuantKernel(hcUpGatedMeanQ8_0Kernel, hcUpStreamDotQ8_0)
+
+proc gpuHcDownInjectSiluQuant*(loOut, injectOut, xn, wDownData, wInjData: pointer,
+                               qDownType, qInjType: int32,
+                               hcDim, hcLowRank, hc, seqLen: int,
+                               wantInject, separateInj: bool,
+                               stream: HippoStream): bool =
+  ## Launch fused quantized HC down+inject+scale+SiLU kernel when supported, returning false otherwise.
+  when HippoWarpSize >= 32:
+    if (hcDim and 255) != 0:
+      return false
+    let nRows = if wantInject: hcLowRank + hc else: hcLowRank
+    let grid = newDim3(nRows.uint32, ((seqLen + HcPrefillTileT - 1) div HcPrefillTileT).uint32)
+    let blk = newDim3(GpuBlockSize.uint32)
+    var lp = loOut; var ip = injectOut; var xp = xn
+    var wd = wDownData; var wi = wInjData
+    var hd = hcDim.cint; var lr = hcLowRank.cint; var c = hc.cint; var sl = seqLen.cint
+    var invHc = cfloat(1.0 / float(hc))
+    var sep = if separateInj: 1'i32 else: 0'i32
+    let effInjType = if separateInj and wantInject: qInjType else: qDownType
+    if qDownType == GgmlTypeQ4_K and effInjType == GgmlTypeQ4_K:
+      hippoLaunchKernel(hcDownInjectQ4K_Q4K, gridDim = grid, blockDim = blk, stream = stream,
+                        args = hippoArgs(lp, ip, xp, wd, wi, hd, lr, c, sl, invHc, sep))
+      return true
+    if qDownType == GgmlTypeQ6_K and effInjType == GgmlTypeQ4_K:
+      hippoLaunchKernel(hcDownInjectQ6K_Q4K, gridDim = grid, blockDim = blk, stream = stream,
+                        args = hippoArgs(lp, ip, xp, wd, wi, hd, lr, c, sl, invHc, sep))
+      return true
+    if qDownType == GgmlTypeQ6_K and effInjType == GgmlTypeQ6_K:
+      hippoLaunchKernel(hcDownInjectQ6K_Q6K, gridDim = grid, blockDim = blk, stream = stream,
+                        args = hippoArgs(lp, ip, xp, wd, wi, hd, lr, c, sl, invHc, sep))
+      return true
+    if qDownType == GgmlTypeQ8_0 and effInjType == GgmlTypeQ8_0:
+      hippoLaunchKernel(hcDownInjectQ8_0_Q8_0, gridDim = grid, blockDim = blk, stream = stream,
+                        args = hippoArgs(lp, ip, xp, wd, wi, hd, lr, c, sl, invHc, sep))
+      return true
+  false
+
+proc gpuHcUpGatedMeanQuant*(mixedOut, xn, lo, wUpData: pointer,
+                            qType: int32, hc, nEmb, hcLowRank, seqLen: int,
+                            stream: HippoStream): bool =
+  ## Launch fused quantized HC wUp+sigmoid+streamMean kernel when supported, returning false otherwise.
+  when HippoWarpSize >= 32:
+    if hcLowRank > 256 or (hcLowRank and 255) != 0:
+      return false
+    let grid = newDim3(((nEmb + GpuWarpsPerBlock - 1) div GpuWarpsPerBlock).uint32,
+                       ((seqLen + HcPrefillTileT - 1) div HcPrefillTileT).uint32)
+    let blk = newDim3(GpuBlockSize.uint32)
+    var mp = mixedOut; var xp = xn; var lp = lo; var wp = wUpData
+    var c = hc.cint; var ne = nEmb.cint; var lr = hcLowRank.cint; var sl = seqLen.cint
+    var invHc = cfloat(1.0 / float(hc))
+    case qType
+    of GgmlTypeQ4_K:
+      hippoLaunchKernel(hcUpGatedMeanQ4KKernel, gridDim = grid, blockDim = blk, stream = stream,
+                        args = hippoArgs(mp, xp, lp, wp, c, ne, lr, sl, invHc))
+      return true
+    of GgmlTypeQ6_K:
+      hippoLaunchKernel(hcUpGatedMeanQ6KKernel, gridDim = grid, blockDim = blk, stream = stream,
+                        args = hippoArgs(mp, xp, lp, wp, c, ne, lr, sl, invHc))
+      return true
+    of GgmlTypeQ8_0:
+      hippoLaunchKernel(hcUpGatedMeanQ8_0Kernel, gridDim = grid, blockDim = blk, stream = stream,
+                        args = hippoArgs(mp, xp, lp, wp, c, ne, lr, sl, invHc))
+      return true
+    else:
+      discard
+  false
 
 # ---------------------------------------------------------------------------
 # Per-Layer Embeddings (PLE): gate + dilated causal conv1d + SiLU + residual add
