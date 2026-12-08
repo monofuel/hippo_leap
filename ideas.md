@@ -16,6 +16,11 @@ verdicts below. Failed experiments remain here as negative evidence.
 3. **Q6_K & Q8_0 HC / small-row optimizations for `racha-v9-Q6_K` and `UD-Q4_K_XL`:**
    - Vectorize odd-`nBlocks` (`nBlocks = 1`) `q6kRowDot` for `Q6_K` HC up-projections (`racha-qwen4-35b-a3b-v9-Q6_K.gguf`, currently `53.18 tok/s` GPU on Azem).
    - Add small-row `Q8_0` kernel (`hc_down_inject`, `ssm_beta_alpha`) + fused HC `Q8_0` path for `UD-Q4_K_XL` (currently `39.48 tok/s` GPU on Azem).
+4. **Qwen4 MTP speculative decoding (`blk.40` / `nextn`):**
+   - Load `blk.40.*` and the 6 `nextn` tensors already present in `racha-qwen4-35b-a3b-v9-Q6_K.gguf` and `Qwen4-35B-A3B-UD-Q4_K_XL`, draft 3–4 tokens via the 1-layer MTP head, verify in parallel with the existing tiled GEMM + grouped MoE kernels, and add cheap (~60 MiB) DeltaNet state snapshot/rollback for lossless ~1.7–2.2× decode speedup.
+5. **Runtime LoRA adapters (no full-GGUF rebaking for Racha fine-tunes):**
+   - Load LoRA adapter weights (`lora_a` / `lora_b` + `alpha/r` scaling, e.g. GGUF LoRA or safetensors) directly on top of a shared base quantized GGUF at runtime (`y = W_base·x + scale · B·(A·x)`), avoiding baking and storing a separate 25–40 GB GGUF per fine-tune checkpoint.
+   - Enables fast checkpoint evaluation, instant adapter switching (or per-request LoRA selection in the HTTP server), and major NAS/RAM savings when iterating on `racha-qwen4` fine-tunes.
 
 ## Experiment log
 
