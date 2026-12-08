@@ -379,16 +379,156 @@ proc hcDownInjectSiluBf16Kernel(loOut, injectOut, xn: ptr cfloat, wData: ptr uin
     elif hasInject != 0'i32:
       cast[ptr UncheckedArray[cfloat]](injectOut)[tok * hc + (row - hcLowRank)] = val
 
+when HippoWarpSize >= 32:
+  const HcPrefillTileT = 8
+
+  proc hcDownInjectSiluBf16PrefillKernel(loOut, injectOut, xn: ptr cfloat, wData: ptr uint8,
+                                         hcDim, hcLowRank, hc, nRows, seqLen: cint,
+                                         invHc: cfloat, hasInject: cint) {.hippoGlobal.} =
+    ## Tiled BF16 HC down+inject prefill kernel reusing each weight row across HcPrefillTileT tokens.
+    let tid = cint(threadIdx.x)
+    let warpId = tid shr 5'i32
+    let lane = tid and 31'i32
+    let row = cint(blockIdx.x) * GpuWarpsPerBlock.cint + warpId
+    if row >= nRows:
+      return
+    let tokBase = cint(blockIdx.y) * HcPrefillTileT.cint
+    let nTok = min(HcPrefillTileT.cint, seqLen - tokBase)
+    let w = cast[ptr UncheckedArray[uint8]](wData)
+    let x = cast[ptr UncheckedArray[cfloat]](xn)
+    let wBase = int64(row) * int64(hcDim) * 2'i64
+    let nVec = hcDim and (not 3'i32)
+
+    var acc {.noinit.}: array[HcPrefillTileT, cfloat]
+    for t in 0 ..< HcPrefillTileT:
+      acc[t] = 0.0'f32
+
+    var c = lane * 4'i32
+    while c < nVec:
+      let bo = wBase + int64(c) * 2'i64
+      when declared(hippoLoadU64):
+        let qw = hippoLoadU64(addr w[bo])
+        let u0 = uint32(qw and 0xFFFFFFFF'u64)
+        let u1 = uint32(qw shr 32'u64)
+      else:
+        let u0 = hippoLoadU32(addr w[bo])
+        let u1 = hippoLoadU32(addr w[bo + 4'i64])
+      let w0 = cast[cfloat](u0 shl 16'u32)
+      let w1 = cast[cfloat](u0 and 0xFFFF0000'u32)
+      let w2 = cast[cfloat](u1 shl 16'u32)
+      let w3 = cast[cfloat](u1 and 0xFFFF0000'u32)
+      var t = 0'i32
+      while t < nTok:
+        var x0, x1, x2, x3: cfloat
+        let xb = (tokBase + t) * hcDim + c
+        when declared(hippoLoadF32x4):
+          hippoLoadF32x4(addr x[xb], x0, x1, x2, x3)
+        else:
+          x0 = x[xb]; x1 = x[xb + 1'i32]; x2 = x[xb + 2'i32]; x3 = x[xb + 3'i32]
+        acc[t] = hippoFmaf(w0, x0, hippoFmaf(w1, x1, hippoFmaf(w2, x2, hippoFmaf(w3, x3, acc[t]))))
+        t = t + 1'i32
+      c = c + 128'i32
+
+    var t = 0'i32
+    while t < nTok:
+      let sum = warpReduceSum(acc[t])
+      if lane == 0'i32:
+        let val = sum * invHc
+        let tok = tokBase + t
+        if row < hcLowRank:
+          cast[ptr UncheckedArray[cfloat]](loOut)[tok * hcLowRank + row] =
+            val / (1.0'f32 + hippoExpf(-val))
+        elif hasInject != 0'i32:
+          cast[ptr UncheckedArray[cfloat]](injectOut)[tok * hc + (row - hcLowRank)] = val
+      t = t + 1'i32
+
+  proc hcUpGatedMeanBf16PrefillKernel(mixedOut, xn, lo: ptr cfloat, wUpData: ptr uint8,
+                                      hc, nEmb, hcLowRank, seqLen: cint,
+                                      invHc: cfloat) {.hippoGlobal.} =
+    ## Tiled BF16 HC up-projection + sigmoid gate + stream mean reusing weights across HcPrefillTileT tokens.
+    let tid = cint(threadIdx.x)
+    let warpId = tid shr 5'i32
+    let lane = tid and 31'i32
+    let d = cint(blockIdx.x) * GpuWarpsPerBlock.cint + warpId
+    if d >= nEmb:
+      return
+    let tokBase = cint(blockIdx.y) * HcPrefillTileT.cint
+    let nTok = min(HcPrefillTileT.cint, seqLen - tokBase)
+    let w = cast[ptr UncheckedArray[uint8]](wUpData)
+    let x = cast[ptr UncheckedArray[cfloat]](xn)
+    let loArr = cast[ptr UncheckedArray[cfloat]](lo)
+    let rowBytes = int64(hcLowRank) * 2'i64
+    let nVec = hcLowRank and (not 3'i32)
+
+    var sumOut {.noinit.}: array[HcPrefillTileT, cfloat]
+    for t in 0 ..< HcPrefillTileT:
+      sumOut[t] = 0.0'f32
+
+    var s = 0'i32
+    while s < hc:
+      let wBase = int64(s * nEmb + d) * rowBytes
+      var gAcc {.noinit.}: array[HcPrefillTileT, cfloat]
+      for t in 0 ..< HcPrefillTileT:
+        gAcc[t] = 0.0'f32
+      var c = lane * 4'i32
+      while c < nVec:
+        let bo = wBase + int64(c) * 2'i64
+        when declared(hippoLoadU64):
+          let qw = hippoLoadU64(addr w[bo])
+          let u0 = uint32(qw and 0xFFFFFFFF'u64)
+          let u1 = uint32(qw shr 32'u64)
+        else:
+          let u0 = hippoLoadU32(addr w[bo])
+          let u1 = hippoLoadU32(addr w[bo + 4'i64])
+        let w0 = cast[cfloat](u0 shl 16'u32)
+        let w1 = cast[cfloat](u0 and 0xFFFF0000'u32)
+        let w2 = cast[cfloat](u1 shl 16'u32)
+        let w3 = cast[cfloat](u1 and 0xFFFF0000'u32)
+        var t = 0'i32
+        while t < nTok:
+          var l0, l1, l2, l3: cfloat
+          let lb = (tokBase + t) * hcLowRank + c
+          when declared(hippoLoadF32x4):
+            hippoLoadF32x4(addr loArr[lb], l0, l1, l2, l3)
+          else:
+            l0 = loArr[lb]; l1 = loArr[lb + 1'i32]; l2 = loArr[lb + 2'i32]; l3 = loArr[lb + 3'i32]
+          gAcc[t] = hippoFmaf(w0, l0, hippoFmaf(w1, l1, hippoFmaf(w2, l2, hippoFmaf(w3, l3, gAcc[t]))))
+          t = t + 1'i32
+        c = c + 128'i32
+      var t = 0'i32
+      while t < nTok:
+        let g = warpReduceSum(gAcc[t])
+        if lane == 0'i32:
+          let tok = tokBase + t
+          sumOut[t] = sumOut[t] + x[(tok * hc + s) * nEmb + d] / (1.0'f32 + hippoExpf(-g))
+        t = t + 1'i32
+      s = s + 1'i32
+
+    if lane == 0'i32:
+      var t = 0'i32
+      while t < nTok:
+        cast[ptr UncheckedArray[cfloat]](mixedOut)[(tokBase + t) * nEmb + d] = sumOut[t] * invHc
+        t = t + 1'i32
+
 proc gpuHcDownInjectSiluBf16*(loOut, injectOut, xn, wDownInject: pointer,
                               hcDim, hcLowRank, hc, nRows, seqLen: int,
                               stream: HippoStream) =
-  ## Fused BF16 HC down+inject matmul (1 block/row) + 1/hc scale + SiLU/split.
-  let grid = newDim3(nRows.uint32, seqLen.uint32)
-  let blk = newDim3(GpuBlockSize.uint32)
+  ## Fused BF16 HC down+inject matmul + 1/hc scale + SiLU/split (tiled across tokens during prefill).
   var lp = loOut; var ip = injectOut; var xp = xn; var wp = wDownInject
   var hd = hcDim.cint; var lr = hcLowRank.cint; var c = hc.cint
   var invHc = cfloat(1.0 / float(hc))
   var hi = if injectOut != nil: 1'i32 else: 0'i32
+  when HippoWarpSize >= 32:
+    if seqLen >= 4 and (hcDim and 3) == 0:
+      let gridP = newDim3(((nRows + GpuWarpsPerBlock - 1) div GpuWarpsPerBlock).uint32,
+                          ((seqLen + HcPrefillTileT - 1) div HcPrefillTileT).uint32)
+      var nr = nRows.cint; var sl = seqLen.cint
+      hippoLaunchKernel(hcDownInjectSiluBf16PrefillKernel, gridDim = gridP,
+                        blockDim = newDim3(GpuBlockSize.uint32), stream = stream,
+                        args = hippoArgs(lp, ip, xp, wp, hd, lr, c, nr, sl, invHc, hi))
+      return
+  let grid = newDim3(nRows.uint32, seqLen.uint32)
+  let blk = newDim3(GpuBlockSize.uint32)
   hippoLaunchKernel(hcDownInjectSiluBf16Kernel, gridDim = grid, blockDim = blk,
                     stream = stream, args = hippoArgs(lp, ip, xp, wp, hd, lr, c, invHc, hi))
 
@@ -534,11 +674,20 @@ proc hcUpGatedMeanBf16Kernel(mixedOut, xn, lo: ptr cfloat, wUpData: ptr uint8,
 proc gpuHcUpGatedMeanBf16*(mixedOut, xn, lo, wUp: pointer,
                            hc, nEmb, hcLowRank, seqLen: int, stream: HippoStream) =
   ## Fused BF16 HC up-projection + sigmoid gate + stream mean into mixedOut [seqLen, nEmb].
-  let grid = newDim3(((nEmb + GpuWarpsPerBlock - 1) div GpuWarpsPerBlock).uint32, seqLen.uint32)
-  let blk = when HippoWarpSize >= 32: newDim3(GpuBlockSize.uint32) else: newDim3(GpuWarpsPerBlock.uint32)
   var mp = mixedOut; var xp = xn; var lp = lo; var wp = wUp
   var c = hc.cint; var ne = nEmb.cint; var lr = hcLowRank.cint
   var invHc = cfloat(1.0 / float(hc))
+  when HippoWarpSize >= 32:
+    if seqLen >= 4 and (hcLowRank and 3) == 0:
+      let gridP = newDim3(((nEmb + GpuWarpsPerBlock - 1) div GpuWarpsPerBlock).uint32,
+                          ((seqLen + HcPrefillTileT - 1) div HcPrefillTileT).uint32)
+      var sl = seqLen.cint
+      hippoLaunchKernel(hcUpGatedMeanBf16PrefillKernel, gridDim = gridP,
+                        blockDim = newDim3(GpuBlockSize.uint32), stream = stream,
+                        args = hippoArgs(mp, xp, lp, wp, c, ne, lr, sl, invHc))
+      return
+  let grid = newDim3(((nEmb + GpuWarpsPerBlock - 1) div GpuWarpsPerBlock).uint32, seqLen.uint32)
+  let blk = when HippoWarpSize >= 32: newDim3(GpuBlockSize.uint32) else: newDim3(GpuWarpsPerBlock.uint32)
   hippoLaunchKernel(hcUpGatedMeanBf16Kernel, gridDim = grid, blockDim = blk,
                     stream = stream, args = hippoArgs(mp, xp, lp, wp, c, ne, lr, invHc))
 
