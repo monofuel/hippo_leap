@@ -2,19 +2,8 @@
 ## Run against a live server: nim r tests/e2e_qwen4_parity.nim --url http://127.0.0.1:18935/v1
 
 import
-  std/[json, options, os, osproc, strformat, strutils, times],
+  std/[json, options, os, strformat, strutils, times],
   curly, openai_leap, webby/httpheaders
-
-proc extractNimCodeBlock(text: string): string =
-  ## Extract the first fenced Nim code block (or fallback to raw text if unfenced).
-  for marker in ["```nim\n", "```nim\r\n", "```\n", "```\r\n"]:
-    let sIdx = text.find(marker)
-    if sIdx >= 0:
-      let bodyStart = sIdx + marker.len
-      let eIdx = text.find("```", bodyStart)
-      if eIdx > bodyStart:
-        return text[bodyStart ..< eIdx]
-  text
 
 proc postJson(pool: Curly, url: string, body: JsonNode, timeoutSec = 180): JsonNode =
   ## Send a JSON POST request and assert HTTP 200 before parsing the response body.
@@ -50,33 +39,40 @@ proc runParityChecks(baseUrl: string) =
     "expected 42 in non-thinking content: " & $noThinkMsg
   echo &"[OK] reasoning_effort=none -> content={noThinkMsg[\"content\"].getStr().strip()}"
 
-  # 2. Think-enabled Nim coding check (reasoning_content split + valid compiled & executed Nim code).
-  let codeResp = postJson(pool, baseUrl & "/chat/completions", %*{
+  # 2. Think-enabled math_logic + strict JSON check (reasoning_content split + intact quotes).
+  let mathResp = postJson(pool, baseUrl & "/chat/completions", %*{
     "model": modelId,
     "reasoning_effort": "high",
-    "max_tokens": 2048,
+    "max_tokens": 1024,
     "messages": [{
       "role": "user",
-      "content": "Write a compact Nim 2.2 iterative `proc fib*(n: int): int` and a `when isMainModule:` block asserting `fib(0) == 0`, `fib(1) == 1`, and `fib(10) == 55`.",
+      "content": "A bat and a ball cost $1.10 in total. The bat costs $1.00 more than the ball. How much does the ball cost? Explain briefly and give the exact final answer.",
     }],
   })
-  let codeMsg = codeResp["choices"][0]["message"]
-  let codeReasoning = if codeMsg.hasKey("reasoning_content"): codeMsg["reasoning_content"].getStr() else: ""
-  let codeContent = codeMsg["content"].getStr()
-  doAssert codeReasoning.len > 20, "expected substantive reasoning_content on think coding task"
-  doAssert "<think>" notin codeContent and "</think>" notin codeContent,
+  let mathMsg = mathResp["choices"][0]["message"]
+  let mathReasoning = if mathMsg.hasKey("reasoning_content"): mathMsg["reasoning_content"].getStr() else: ""
+  let mathContent = mathMsg["content"].getStr()
+  doAssert mathReasoning.len > 40, "expected substantive reasoning_content on math_logic"
+  doAssert "<think>" notin mathContent and "</think>" notin mathContent,
     "raw think tags leaked into content"
-  let nimSrc = extractNimCodeBlock(codeContent)
-  doAssert nimSrc.len > 60, &"expected non-empty Nim code, got ({nimSrc.len} chars): {codeContent}"
-  let tmpNim = getTempDir() / &"hippo_code_check_{epochTime().int}.nim"
-  writeFile(tmpNim, nimSrc)
-  defer:
-    if fileExists(tmpNim): removeFile(tmpNim)
-    let tmpBin = tmpNim.changeFileExt("")
-    if fileExists(tmpBin): removeFile(tmpBin)
-  let (compileOut, compileCode) = execCmdEx(&"nim c -r --hints:off {quoteShell(tmpNim)}")
-  doAssert compileCode == 0, &"generated Nim code failed to compile/run (rc={compileCode}):\n{compileOut}\n---\n{nimSrc}"
-  echo &"[OK] think-enabled Nim code compiled & passed (reasoning={codeReasoning.len} chars, code={nimSrc.len} chars)"
+  doAssert "0.05" in mathContent, &"expected 0.05 in math_logic answer, got: {mathContent}"
+  echo &"[OK] math_logic thinking split (reasoning={mathReasoning.len} chars, ans={mathContent.strip().splitLines()[0]})"
+
+  let jsonResp = postJson(pool, baseUrl & "/chat/completions", %*{
+    "model": modelId,
+    "reasoning_effort": "none",
+    "max_tokens": 128,
+    "messages": [{
+      "role": "user",
+      "content": "Return ONLY a valid JSON object with keys host (string 'azem'), ports (array [1234, 8788]), and healthy (boolean true). No markdown fences.",
+    }],
+  })
+  let jsonStr = jsonResp["choices"][0]["message"]["content"].getStr().strip()
+  let parsedJson = parseJson(jsonStr)
+  doAssert parsedJson["host"].getStr() == "azem"
+  doAssert parsedJson["ports"].len == 2 and parsedJson["ports"][0].getInt() == 1234
+  doAssert parsedJson["healthy"].getBool()
+  echo &"[OK] json_strict valid JSON with quotes intact: {jsonStr}"
 
   # 3. Chat Completions multi-turn tool calling (tools -> tool_calls -> tool role -> final answer).
   let toolsDef = %*[{
