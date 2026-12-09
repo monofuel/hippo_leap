@@ -96,6 +96,13 @@ proc testLoraSpecAndDiscovery() =
   let (p3, s3) = parseLoraSpec("/tmp/foo/adapter")
   doAssert p3 == "/tmp/foo/adapter" and abs(s3 - 1.0'f32) < 1e-6'f32
 
+  let soup = parseLoraSpecs("/tmp/a:0.75+/tmp/b:0.5")
+  doAssert soup.len == 2
+  doAssert soup[0].path == "/tmp/a" and abs(soup[0].scale - 0.75'f32) < 1e-6'f32
+  doAssert soup[1].path == "/tmp/b" and abs(soup[1].scale - 0.5'f32) < 1e-6'f32
+  let (soupPath, soupScale) = parseLoraSpec("/tmp/a:0.75+/tmp/b:0.5")
+  doAssert soupPath == "/tmp/a:0.75+/tmp/b:0.5" and abs(soupScale - 1.0'f32) < 1e-6'f32
+
   let root = getTempDir() / "hippo_leap_test_lora_discover"
   createDir(root / "ckpt-50")
   createDir(root / "final-adapter")

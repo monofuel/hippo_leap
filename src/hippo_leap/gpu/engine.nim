@@ -1158,127 +1158,250 @@ proc transposePackF16(src: seq[float32], rows, cols: int): seq[uint16] =
     for c in 0 ..< cols:
       result[c * rows + r] = quant.floatToHalf(src[rOff + c])
 
+proc reorderVHeadsRows*(src: seq[float32], rows, cols, rowOffset, nKHeads, nVPerK, headDim: int): seq[float32] =
+  ## Reorder V-head rows [rowOffset ..< rowOffset + nKHeads*nVPerK*headDim] from HF grouped
+  ## order [G0_v0..v{r-1}, G1_v0..v{r-1}, ...] into llama.cpp tiled order [G0_v0, G1_v0, ...].
+  result = src
+  let vRows = nKHeads * nVPerK * headDim
+  if rowOffset < 0 or rowOffset + vRows > rows:
+    return
+  for v in 0 ..< nVPerK:
+    for k in 0 ..< nKHeads:
+      let srcHeadRow = rowOffset + (k * nVPerK + v) * headDim
+      let dstHeadRow = rowOffset + (v * nKHeads + k) * headDim
+      for d in 0 ..< headDim:
+        let sOff = (srcHeadRow + d) * cols
+        let dOff = (dstHeadRow + d) * cols
+        for c in 0 ..< cols:
+          result[dOff + c] = src[sOff + c]
+
+proc reorderVHeadsCols*(src: seq[float32], rows, cols, nKHeads, nVPerK, headDim: int): seq[float32] =
+  ## Reorder V-head columns of a [rows, cols] matrix from HF grouped order into llama.cpp tiled order.
+  result = newSeq[float32](src.len)
+  let vCols = nKHeads * nVPerK * headDim
+  if vCols != cols:
+    return src
+  for r in 0 ..< rows:
+    let rOff = r * cols
+    for v in 0 ..< nVPerK:
+      for k in 0 ..< nKHeads:
+        let srcCol = (k * nVPerK + v) * headDim
+        let dstCol = (v * nKHeads + k) * headDim
+        for d in 0 ..< headDim:
+          result[rOff + dstCol + d] = src[rOff + srcCol + d]
+
+proc applyDeltaNetLoraReorder(hp: HParams, modPath: string, aF32, bF32: var seq[float32],
+                              inDim, outDim, rank: int) =
+  ## Permute HF PEFT DeltaNet LoRA A/B weights to match llama.cpp's tiled V-head GGUF layout.
+  let nKHeads = hp.ssmGroupCount
+  let nVHeads = hp.ssmDtRank
+  if nKHeads <= 0 or nVHeads <= 0 or nKHeads == nVHeads or (nVHeads mod nKHeads) != 0:
+    return
+  let nVPerK = nVHeads div nKHeads
+  let headKDim = hp.ssmStateSize
+  let headVDim = if hp.ssmInnerSize > 0 and (hp.ssmInnerSize mod nVHeads) == 0:
+    hp.ssmInnerSize div nVHeads
+  else:
+    headKDim
+  case modPath
+  of "linear_attn.in_proj_qkv":
+    let qkDim = 2 * nKHeads * headKDim
+    if qkDim + nVHeads * headVDim == outDim:
+      bF32 = reorderVHeadsRows(bF32, outDim, rank, qkDim, nKHeads, nVPerK, headVDim)
+  of "linear_attn.in_proj_z":
+    if nVHeads * headVDim == outDim:
+      bF32 = reorderVHeadsRows(bF32, outDim, rank, 0, nKHeads, nVPerK, headVDim)
+  of "linear_attn.in_proj_a", "linear_attn.in_proj_b":
+    if nVHeads == outDim:
+      bF32 = reorderVHeadsRows(bF32, outDim, rank, 0, nKHeads, nVPerK, 1)
+  of "linear_attn.out_proj":
+    if nVHeads * headVDim == inDim:
+      aF32 = reorderVHeadsCols(aF32, rank, inDim, nKHeads, nVPerK, headVDim)
+  else:
+    discard
+
 proc loadLoraAdapter*(engine: var HippoEngine, hp: HParams, path: string,
                       userScale: float32 = 1.0'f32, adapterName = "") =
-  ## Load a PEFT SafeTensors LoRA adapter onto GPU without reloading base model weights.
+  ## Load one or more ('+'-delimited soup) PEFT SafeTensors LoRA adapters onto GPU without reloading base weights.
   if engine.ws.initialized:
     hippoStreamSynchronize(engine.ws.stream)
   invalidateDecodeGraph(engine)
 
-  let (weightsPath, configPath) = resolveLoraPaths(path)
-  let cfg = loadLoraConfig(configPath)
-  var sf = openSafeTensors(weightsPath)
-  defer: sf.close()
+  let specs = parseLoraSpecs(path)
+  if specs.len == 0:
+    raise newException(ValueError, &"No valid LoRA adapter path in spec: {path}")
 
-  type PairKey = tuple[layerIdx: int, modPath: string]
-  var aInfos = initTable[PairKey, SafeTensorInfo]()
-  var bInfos = initTable[PairKey, SafeTensorInfo]()
+  type
+    PairKey = tuple[layerIdx: int, modPath: string]
+    LoraComponent = object
+      aF32: seq[float32]
+      bF32: seq[float32]
+      inDim: int
+      outDim: int
+      rank: int
+      effScale: float32
 
-  for name, info in sf.tensors.pairs:
-    let parsed = parsePeftLoraKey(name)
-    if not parsed.ok:
-      continue
-    let pk: PairKey = (parsed.layerIdx, parsed.modulePath)
-    if parsed.isA:
-      aInfos[pk] = info
-    else:
-      bInfos[pk] = info
+  var grouped = initTable[PairKey, seq[LoraComponent]]()
+  var firstAlpha = 0.0'f32
+  var unmatched: seq[string]
+
+  for specIdx, spec in specs:
+    let (weightsPath, configPath) = resolveLoraPaths(spec.path)
+    let cfg = loadLoraConfig(configPath)
+    if specIdx == 0:
+      firstAlpha = cfg.loraAlpha
+    var sf = openSafeTensors(weightsPath)
+    defer: sf.close()
+
+    var aInfos = initTable[PairKey, SafeTensorInfo]()
+    var bInfos = initTable[PairKey, SafeTensorInfo]()
+    for name, info in sf.tensors.pairs:
+      let parsed = parsePeftLoraKey(name)
+      if not parsed.ok:
+        continue
+      let pk: PairKey = (parsed.layerIdx, parsed.modulePath)
+      if parsed.isA:
+        aInfos[pk] = info
+      else:
+        bInfos[pk] = info
+
+    for pk, aInfo in aInfos.pairs:
+      if not bInfos.hasKey(pk):
+        raise newException(ValueError, &"LoRA missing lora_B for layer {pk.layerIdx} {pk.modPath}")
+      let bInfo = bInfos[pk]
+      if aInfo.shape.len != 2 or bInfo.shape.len != 2:
+        raise newException(ValueError, &"LoRA tensor must be 2D: {aInfo.name}")
+      let rank = aInfo.shape[0]
+      let inDim = aInfo.shape[1]
+      let outDim = bInfo.shape[0]
+      if bInfo.shape[1] != rank:
+        raise newException(ValueError, &"LoRA rank mismatch for {aInfo.name}: A={aInfo.shape}, B={bInfo.shape}")
+      if pk.layerIdx < 0 or pk.layerIdx >= hp.nLayer:
+        continue
+
+      let lw = engine.weights.layers[pk.layerIdx]
+      var expectedIn = 0
+      var expectedOut = 0
+      case pk.modPath
+      of "self_attn.q_proj":
+        expectedIn = lw.wq.nCols; expectedOut = lw.wq.nRows
+      of "self_attn.k_proj":
+        expectedIn = lw.wk.nCols; expectedOut = lw.wk.nRows
+      of "self_attn.v_proj":
+        expectedIn = lw.wv.nCols; expectedOut = lw.wv.nRows
+      of "self_attn.o_proj":
+        expectedIn = lw.wo.nCols; expectedOut = lw.wo.nRows
+      of "linear_attn.in_proj_qkv":
+        if lw.wqkvGate.buf.devPtr != nil:
+          expectedIn = lw.wqkvGate.nCols
+          expectedOut = 2 * hp.ssmGroupCount * hp.ssmStateSize + hp.ssmInnerSize
+        else:
+          expectedIn = lw.wqkv.nCols; expectedOut = lw.wqkv.nRows
+      of "linear_attn.in_proj_z":
+        if lw.wqkvGate.buf.devPtr != nil:
+          expectedIn = lw.wqkvGate.nCols
+          expectedOut = hp.ssmInnerSize
+        else:
+          expectedIn = lw.ssmGate.nCols; expectedOut = lw.ssmGate.nRows
+      of "linear_attn.in_proj_a":
+        if lw.ssmBetaAlpha.buf.devPtr != nil:
+          expectedIn = lw.ssmBetaAlpha.nCols; expectedOut = hp.ssmDtRank
+        else:
+          expectedIn = lw.ssmAlpha.nCols; expectedOut = lw.ssmAlpha.nRows
+      of "linear_attn.in_proj_b":
+        if lw.ssmBetaAlpha.buf.devPtr != nil:
+          expectedIn = lw.ssmBetaAlpha.nCols; expectedOut = hp.ssmDtRank
+        else:
+          expectedIn = lw.ssmBeta.nCols; expectedOut = lw.ssmBeta.nRows
+      of "linear_attn.out_proj":
+        expectedIn = lw.ssmOut.nCols; expectedOut = lw.ssmOut.nRows
+      of "mlp.shared_expert.gate_proj":
+        expectedIn = lw.moeShGate.nCols; expectedOut = lw.moeShGate.nRows
+      of "mlp.shared_expert.up_proj":
+        expectedIn = lw.moeShUp.nCols; expectedOut = lw.moeShUp.nRows
+      of "mlp.shared_expert.down_proj":
+        expectedIn = lw.moeShDown.nCols; expectedOut = lw.moeShDown.nRows
+      of "mlp.gate_proj":
+        expectedIn = lw.wGate.nCols; expectedOut = lw.wGate.nRows
+      of "mlp.up_proj":
+        expectedIn = lw.wUp.nCols; expectedOut = lw.wUp.nRows
+      of "mlp.down_proj":
+        expectedIn = lw.wDown.nCols; expectedOut = lw.wDown.nRows
+      else:
+        unmatched.add(pk.modPath)
+        continue
+
+      if expectedIn != inDim or expectedOut != outDim:
+        raise newException(ValueError,
+          &"LoRA shape mismatch at layer {pk.layerIdx} {pk.modPath}: adapter=[{outDim}, {inDim}], model=[{expectedOut}, {expectedIn}]")
+
+      var aF32 = sf.readTensorF32(aInfo)
+      var bF32 = sf.readTensorF32(bInfo)
+      applyDeltaNetLoraReorder(hp, pk.modPath, aF32, bF32, inDim, outDim, rank)
+      let effScale = loraEffectiveScale(cfg, rank, spec.scale * userScale)
+      grouped.mgetOrPut(pk, @[]).add(LoraComponent(
+        aF32: aF32,
+        bF32: bF32,
+        inDim: inDim,
+        outDim: outDim,
+        rank: rank,
+        effScale: effScale,
+      ))
 
   var adapter = GpuLoraAdapter(
     active: false,
-    name: if adapterName.len > 0: adapterName else: extractFilename(path.strip(trailing = true, chars = {'/'})),
+    name: if adapterName.len > 0: adapterName else: extractFilename(specs[0].path.strip(trailing = true, chars = {'/'})),
     path: path,
     userScale: userScale,
-    alpha: cfg.loraAlpha,
+    alpha: firstAlpha,
     maxRank: 0,
     pairCount: 0,
     layers: newSeq[GpuLayerLora](hp.nLayer),
   )
 
-  var unmatched: seq[string]
-  for pk, aInfo in aInfos.pairs:
-    if not bInfos.hasKey(pk):
-      raise newException(ValueError, &"LoRA missing lora_B for layer {pk.layerIdx} {pk.modPath}")
-    let bInfo = bInfos[pk]
-    if aInfo.shape.len != 2 or bInfo.shape.len != 2:
-      raise newException(ValueError, &"LoRA tensor must be 2D: {aInfo.name}")
-    let rank = aInfo.shape[0]
-    let inDim = aInfo.shape[1]
-    let outDim = bInfo.shape[0]
-    if bInfo.shape[1] != rank:
-      raise newException(ValueError, &"LoRA rank mismatch for {aInfo.name}: A={aInfo.shape}, B={bInfo.shape}")
-    if pk.layerIdx < 0 or pk.layerIdx >= hp.nLayer:
-      continue
+  for pk, comps in grouped.pairs:
+    let inDim = comps[0].inDim
+    let outDim = comps[0].outDim
+    var totalRank = 0
+    for c in comps:
+      totalRank += c.rank
 
-    let lw = engine.weights.layers[pk.layerIdx]
-    var expectedIn = 0
-    var expectedOut = 0
-    case pk.modPath
-    of "self_attn.q_proj":
-      expectedIn = lw.wq.nCols; expectedOut = lw.wq.nRows
-    of "self_attn.k_proj":
-      expectedIn = lw.wk.nCols; expectedOut = lw.wk.nRows
-    of "self_attn.v_proj":
-      expectedIn = lw.wv.nCols; expectedOut = lw.wv.nRows
-    of "self_attn.o_proj":
-      expectedIn = lw.wo.nCols; expectedOut = lw.wo.nRows
-    of "linear_attn.in_proj_qkv":
-      if lw.wqkvGate.buf.devPtr != nil:
-        expectedIn = lw.wqkvGate.nCols
-        expectedOut = 2 * hp.ssmGroupCount * hp.ssmStateSize + hp.ssmInnerSize
-      else:
-        expectedIn = lw.wqkv.nCols; expectedOut = lw.wqkv.nRows
-    of "linear_attn.in_proj_z":
-      if lw.wqkvGate.buf.devPtr != nil:
-        expectedIn = lw.wqkvGate.nCols
-        expectedOut = hp.ssmInnerSize
-      else:
-        expectedIn = lw.ssmGate.nCols; expectedOut = lw.ssmGate.nRows
-    of "linear_attn.in_proj_a":
-      if lw.ssmBetaAlpha.buf.devPtr != nil:
-        expectedIn = lw.ssmBetaAlpha.nCols; expectedOut = hp.ssmDtRank
-      else:
-        expectedIn = lw.ssmAlpha.nCols; expectedOut = lw.ssmAlpha.nRows
-    of "linear_attn.in_proj_b":
-      if lw.ssmBetaAlpha.buf.devPtr != nil:
-        expectedIn = lw.ssmBetaAlpha.nCols; expectedOut = hp.ssmDtRank
-      else:
-        expectedIn = lw.ssmBeta.nCols; expectedOut = lw.ssmBeta.nRows
-    of "linear_attn.out_proj":
-      expectedIn = lw.ssmOut.nCols; expectedOut = lw.ssmOut.nRows
-    of "mlp.shared_expert.gate_proj":
-      expectedIn = lw.moeShGate.nCols; expectedOut = lw.moeShGate.nRows
-    of "mlp.shared_expert.up_proj":
-      expectedIn = lw.moeShUp.nCols; expectedOut = lw.moeShUp.nRows
-    of "mlp.shared_expert.down_proj":
-      expectedIn = lw.moeShDown.nCols; expectedOut = lw.moeShDown.nRows
-    of "mlp.gate_proj":
-      expectedIn = lw.wGate.nCols; expectedOut = lw.wGate.nRows
-    of "mlp.up_proj":
-      expectedIn = lw.wUp.nCols; expectedOut = lw.wUp.nRows
-    of "mlp.down_proj":
-      expectedIn = lw.wDown.nCols; expectedOut = lw.wDown.nRows
+    var aHost: seq[uint16]
+    var bTHost: seq[uint16]
+    var pairScale: float32
+    if comps.len == 1:
+      aHost = packF16(comps[0].aF32)
+      bTHost = transposePackF16(comps[0].bF32, outDim, totalRank)
+      pairScale = comps[0].effScale
     else:
-      unmatched.add(pk.modPath)
-      continue
+      # Exact multi-LoRA soup: sum_i (s_i * B_i @ A_i) == [s_1*B_1 | s_2*B_2 ...] @ [A_1; A_2 ...]
+      aHost = newSeq[uint16](totalRank * inDim)
+      bTHost = newSeq[uint16](totalRank * outDim)
+      var rCursor = 0
+      for c in comps:
+        for r in 0 ..< c.rank:
+          let srcAOff = r * inDim
+          let dstAOff = (rCursor + r) * inDim
+          for col in 0 ..< inDim:
+            aHost[dstAOff + col] = quant.floatToHalf(c.aF32[srcAOff + col])
+        for o in 0 ..< outDim:
+          let srcBOff = o * c.rank
+          for r in 0 ..< c.rank:
+            bTHost[(rCursor + r) * outDim + o] = quant.floatToHalf(c.bF32[srcBOff + r] * c.effScale)
+        rCursor += c.rank
+      pairScale = 1.0'f32
 
-    if expectedIn != inDim or expectedOut != outDim:
-      raise newException(ValueError,
-        &"LoRA shape mismatch at layer {pk.layerIdx} {pk.modPath}: adapter=[{outDim}, {inDim}], model=[{expectedOut}, {expectedIn}]")
-
-    let aHost = packF16(sf.readTensorF32(aInfo))
-    let bTHost = transposePackF16(sf.readTensorF32(bInfo), outDim, rank)
     let pair = GpuLoraPair(
       a: uploadGpuBuf(unsafeAddr aHost[0], aHost.len * sizeof(uint16)),
       bT: uploadGpuBuf(unsafeAddr bTHost[0], bTHost.len * sizeof(uint16)),
       inDim: inDim,
       outDim: outDim,
-      rank: rank,
-      scale: loraEffectiveScale(cfg, rank, userScale),
+      rank: totalRank,
+      scale: pairScale,
     )
 
-    if rank > adapter.maxRank:
-      adapter.maxRank = rank
+    if totalRank > adapter.maxRank:
+      adapter.maxRank = totalRank
     inc adapter.pairCount
 
     case pk.modPath
@@ -1310,7 +1433,7 @@ proc loadLoraAdapter*(engine: var HippoEngine, hp: HParams, path: string,
     else: discard
 
   if adapter.pairCount == 0:
-    raise newException(ValueError, &"No compatible LoRA pairs found in {weightsPath} (unmatched: {unmatched.len})")
+    raise newException(ValueError, &"No compatible LoRA pairs found in {path} (unmatched: {unmatched.len})")
 
   adapter.active = true
   let neededTmpBytes = max(engine.maxContextLen, 256) * max(adapter.maxRank, 64) * sizeof(float32)

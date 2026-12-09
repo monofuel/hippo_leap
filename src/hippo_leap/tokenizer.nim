@@ -44,6 +44,7 @@ type
   ChatFormatOptions* = object
     reasoningEffort*: string
     tools*: seq[JsonNode]
+    responseFormatInstruction*: string
     omitGenerationPrompt*: bool
 
   Symbol = object
@@ -835,6 +836,9 @@ proc formatQwen4Messages(turns: seq[ChatTurn], opts: ChatFormatOptions): string 
   if opts.tools.len > 0:
     result.add("\n\n")
     result.add(renderQwen4Tools(opts.tools))
+  if opts.responseFormatInstruction.len > 0:
+    result.add("\n\n")
+    result.add(opts.responseFormatInstruction)
   result.add("<|im_end|>\n")
 
   let orderedTurns = reorderQwen4ToolResults(turns)

@@ -224,10 +224,12 @@ proc loraEffectiveScale*(cfg: LoraAdapterConfig, rank: int, userScale: float32 =
   result = baseScale * userScale
 
 proc parseLoraSpec*(spec: string): tuple[path: string, scale: float32] =
-  ## Parse a LoRA spec of the form "path" or "path:scale" into path and scale multiplier.
+  ## Parse a LoRA spec of the form "path", "path:scale", or '+'-delimited multi-LoRA soup.
   let trimmed = spec.strip()
   if trimmed.len == 0 or trimmed.toLowerAscii() in ["none", "off", "base"]:
     return ("", 1.0'f32)
+  if '+' in trimmed and not (fileExists(trimmed) or dirExists(trimmed)):
+    return (trimmed, 1.0'f32)
   let colonIdx = trimmed.rfind(':')
   if colonIdx > 0 and colonIdx < trimmed.len - 1:
     let tail = trimmed[colonIdx + 1 .. ^1]
@@ -239,6 +241,18 @@ proc parseLoraSpec*(spec: string): tuple[path: string, scale: float32] =
     except ValueError:
       discard
   result = (trimmed, 1.0'f32)
+
+proc parseLoraSpecs*(spec: string): seq[tuple[path: string, scale: float32]] =
+  ## Parse a single or '+'-delimited multi-LoRA soup spec ("p1:s1+p2:s2") into (path, scale) pairs.
+  let trimmed = spec.strip()
+  if trimmed.len == 0 or trimmed.toLowerAscii() in ["none", "off", "base"]:
+    return @[]
+  if fileExists(trimmed) or dirExists(trimmed):
+    return @[(trimmed, 1.0'f32)]
+  for part in trimmed.split('+'):
+    let parsed = parseLoraSpec(part)
+    if parsed.path.len > 0:
+      result.add(parsed)
 
 proc discoverLoraAdapters*(rootDir: string, maxDepth = 3): seq[LoraEntry] =
   ## Discover PEFT LoRA adapter directories under rootDir up to maxDepth levels deep.

@@ -208,7 +208,23 @@ proc loadLoraHandler*(request: Request) {.gcsafe.} =
     var scale = 1.0'f32
     try:
       let root = parseJson(request.body)
-      if root.hasKey("path") and root["path"].kind == JString:
+      if root.hasKey("adapters") and root["adapters"].kind == JArray:
+        var parts: seq[string]
+        for item in root["adapters"]:
+          if item.kind == JString:
+            let s = item.getStr().strip()
+            if s.len > 0:
+              parts.add(s)
+          elif item.kind == JObject and item.hasKey("path") and item["path"].kind == JString:
+            let p = item["path"].getStr().strip()
+            let sc = if item.hasKey("scale") and item["scale"].kind in {JInt, JFloat}:
+              item["scale"].getFloat()
+            else:
+              1.0
+            if p.len > 0:
+              parts.add(&"{p}:{sc}")
+        path = parts.join("+")
+      elif root.hasKey("path") and root["path"].kind == JString:
         path = root["path"].getStr()
       if root.hasKey("name") and root["name"].kind == JString:
         name = root["name"].getStr()
@@ -219,13 +235,14 @@ proc loadLoraHandler*(request: Request) {.gcsafe.} =
       return
 
     if path.len == 0:
-      jsonError(request, 400, "missing required 'path' field", "invalid_request_error")
+      jsonError(request, 400, "missing required 'path' or 'adapters' field", "invalid_request_error")
       return
 
     let resolvedName = if name.len > 0:
       name
     else:
-      extractFilename(path.strip(trailing = true, chars = {'/'}))
+      let firstPart = path.split('+')[0].strip()
+      extractFilename(firstPart.strip(trailing = true, chars = {'/'}))
 
     let t0 = epochTime()
     try:
@@ -319,7 +336,8 @@ proc chatCompletionsHandler*(request: Request) {.gcsafe.} =
 
     if parsed.stream:
       request.startStream(200, sseHeaders())
-      var streamParser = initStreamOutputParser(startedInThink, callIdPrefix, parsed.chatOpts.tools)
+      var streamParser = initStreamOutputParser(startedInThink, callIdPrefix, parsed.chatOpts.tools,
+                                                allowToolCalls = parsed.chatOpts.tools.len > 0)
       var emittedToolCalls = 0
 
       proc emitDeltas(deltas: seq[StreamDelta]) =
@@ -366,7 +384,8 @@ proc chatCompletionsHandler*(request: Request) {.gcsafe.} =
       jsonError(request, 500, e.msg, "server_error")
       return
 
-  let parsedOut = parseAssistantOutput(genResult.text, startedInThink, callIdPrefix, parsed.chatOpts.tools)
+  let parsedOut = parseAssistantOutput(genResult.text, startedInThink, callIdPrefix, parsed.chatOpts.tools,
+                                       allowToolCalls = parsed.chatOpts.tools.len > 0)
   let body = formatChatCompletionResp(chatId, effectiveModel, createdTs, parsedOut,
                                       genResult.finishReason,
                                       genResult.promptTokens, genResult.completionTokens)
@@ -422,7 +441,8 @@ proc createResponseHandler*(request: Request) {.gcsafe.} =
         parsed.maxOutputTokens, parsed.metadata, some(true),
         openMessageImmediately = false,
       ))
-      var streamParser = initStreamOutputParser(startedInThink, callIdPrefix, parsed.chatOpts.tools)
+      var streamParser = initStreamOutputParser(startedInThink, callIdPrefix, parsed.chatOpts.tools,
+                                                allowToolCalls = parsed.chatOpts.tools.len > 0)
       var nextOutIdx = 0
       var sawReasoning = false
       var reasoningOutIdx = 0
@@ -464,7 +484,8 @@ proc createResponseHandler*(request: Request) {.gcsafe.} =
                                          onToken = onTok)
         emitResponseDeltas(streamParser.flush())
         let parsedOut = parseAssistantOutput(genResult.text, startedInThink,
-                                             callIdPrefix, parsed.chatOpts.tools)
+                                             callIdPrefix, parsed.chatOpts.tools,
+                                             allowToolCalls = parsed.chatOpts.tools.len > 0)
         let statusStr = if genResult.completionTokens == 0 and genResult.finishReason == "length":
           "incomplete"
         else:
@@ -510,7 +531,8 @@ proc createResponseHandler*(request: Request) {.gcsafe.} =
       return
 
     let parsedOut = parseAssistantOutput(genResult.text, startedInThink,
-                                         callIdPrefix, parsed.chatOpts.tools)
+                                         callIdPrefix, parsed.chatOpts.tools,
+                                         allowToolCalls = parsed.chatOpts.tools.len > 0)
     let statusStr = if genResult.completionTokens == 0 and genResult.finishReason == "length":
       "incomplete"
     else:

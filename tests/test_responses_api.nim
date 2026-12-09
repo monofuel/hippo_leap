@@ -284,6 +284,46 @@ proc testChatRequestAndResponseFormats() =
   doAssert respApiDecoded.output[1].call_id == some("call_1")
   doAssert respApiDecoded.output[1].name == some("ping")
 
+proc testResponseFormatAndNoToolCalls() =
+  ## Verify response_format json_schema/json_object parsing and allowToolCalls=false behavior.
+  let schemaReq = $(%*{
+    "model": "racha-v9",
+    "response_format": {
+      "type": "json_schema",
+      "json_schema": {
+        "name": "cls",
+        "schema": {"type": "object", "properties": {"kind": {"type": "string"}}, "required": ["kind"]},
+      },
+    },
+    "messages": [{"role": "user", "content": "Classify"}],
+  })
+  let parsedSchema = parseChatCompletionRequest(schemaReq)
+  doAssert "JSON Schema" in parsedSchema.chatOpts.responseFormatInstruction
+  doAssert "\"kind\"" in parsedSchema.chatOpts.responseFormatInstruction
+
+  let objReq = $(%*{
+    "model": "racha-v9",
+    "response_format": {"type": "json_object"},
+    "messages": [{"role": "user", "content": "Return JSON"}],
+  })
+  let parsedObj = parseChatCompletionRequest(objReq)
+  doAssert "valid JSON object" in parsedObj.chatOpts.responseFormatInstruction
+
+  let rawLeaked = "<tool_call><function=game_action></function></tool_call>"
+  let noTools = parseAssistantOutput(rawLeaked, startedInThink = false, allowToolCalls = false)
+  doAssert noTools.toolCalls.len == 0
+  doAssert noTools.content == rawLeaked
+
+  var sp = initStreamOutputParser(startedInThink = false, allowToolCalls = false)
+  var gotText = ""
+  for d in sp.feed(rawLeaked):
+    doAssert d.kind == sdkContent
+    gotText.add(d.text)
+  for d in sp.flush():
+    doAssert d.kind == sdkContent
+    gotText.add(d.text)
+  doAssert gotText == rawLeaked
+
 when isMainModule:
   testMultiTurnTemplates()
   testRequestParsingAndRoundTrip()
@@ -291,3 +331,4 @@ when isMainModule:
   testReasoningAndToolParsing()
   testStreamOutputParser()
   testChatRequestAndResponseFormats()
+  testResponseFormatAndNoToolCalls()

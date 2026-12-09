@@ -58,6 +58,7 @@ type
     callIdPrefix: string
     toolCallSeq: int
     tools: seq[JsonNode]
+    allowToolCalls: bool
 
   StoredResponse* = object
     response*: OpenAiResponse
@@ -219,6 +220,33 @@ proc parseChatFormatOptions(root: JsonNode): ChatFormatOptions =
     for tool in root["tools"]:
       if tool.kind == JObject:
         result.tools.add(tool)
+
+  var rfNode: JsonNode = nil
+  if root.hasKey("response_format") and root["response_format"].kind == JObject:
+    rfNode = root["response_format"]
+  elif root.hasKey("text") and root["text"].kind == JObject and
+       root["text"].hasKey("format") and root["text"]["format"].kind == JObject:
+    rfNode = root["text"]["format"]
+  if not rfNode.isNil and rfNode.hasKey("type") and rfNode["type"].kind == JString:
+    let rfType = rfNode["type"].getStr().toLowerAscii()
+    if rfType == "json_schema":
+      var schemaNode: JsonNode = nil
+      if rfNode.hasKey("json_schema") and rfNode["json_schema"].kind == JObject:
+        let jsObj = rfNode["json_schema"]
+        if jsObj.hasKey("schema") and jsObj["schema"].kind == JObject:
+          schemaNode = jsObj["schema"]
+      elif rfNode.hasKey("schema") and rfNode["schema"].kind == JObject:
+        schemaNode = rfNode["schema"]
+      if not schemaNode.isNil:
+        result.responseFormatInstruction =
+          "You MUST respond ONLY with a single valid JSON object matching this exact JSON Schema (no markdown fences, no prose): " &
+          $schemaNode
+      else:
+        result.responseFormatInstruction =
+          "You MUST respond ONLY with a single valid JSON object (no markdown fences, no prose)."
+    elif rfType == "json_object":
+      result.responseFormatInstruction =
+        "You MUST respond ONLY with a single valid JSON object (no markdown fences, no prose)."
 
 proc parseToolCallsField(node: JsonNode): seq[ChatToolCall] =
   ## Parse an OpenAI assistant message tool_calls array into ChatToolCall values.
@@ -522,7 +550,8 @@ proc parseSingleToolCallBody*(body: string, callId: string,
 
 proc parseAssistantOutput*(rawText: string, startedInThink: bool,
                            callIdPrefix = "call",
-                           tools: seq[JsonNode] = @[]): ParsedAssistantOutput =
+                           tools: seq[JsonNode] = @[],
+                           allowToolCalls = true): ParsedAssistantOutput =
   ## Split raw generated model text into reasoning_content, visible content, and structured tool_calls.
   var remainder = rawText
   var hadThink = false
@@ -558,6 +587,10 @@ proc parseAssistantOutput*(rawText: string, startedInThink: bool,
       inc trimStart
     if trimStart > 0:
       remainder = remainder[trimStart .. ^1]
+
+  if not allowToolCalls:
+    result.content = remainder
+    return
 
   var visible = ""
   var pos = 0
@@ -606,7 +639,8 @@ proc longestTagPrefixSuffix(s: string, tags: openArray[string]): int =
   maxKeep
 
 proc initStreamOutputParser*(startedInThink: bool, callIdPrefix = "call",
-                             tools: seq[JsonNode] = @[]): StreamOutputParser =
+                             tools: seq[JsonNode] = @[],
+                             allowToolCalls = true): StreamOutputParser =
   ## Create an incremental streaming parser separating reasoning, visible text, and tool calls.
   StreamOutputParser(
     state: if startedInThink: spThinking else: spContent,
@@ -616,6 +650,7 @@ proc initStreamOutputParser*(startedInThink: bool, callIdPrefix = "call",
     callIdPrefix: callIdPrefix,
     toolCallSeq: 0,
     tools: tools,
+    allowToolCalls: allowToolCalls,
   )
 
 proc feed*(p: var StreamOutputParser, chunk: string): seq[StreamDelta] =
@@ -656,7 +691,7 @@ proc feed*(p: var StreamOutputParser, chunk: string): seq[StreamDelta] =
         else:
           break
 
-      let tcIdx = p.pending.find(ToolCallOpenTag)
+      let tcIdx = if p.allowToolCalls: p.pending.find(ToolCallOpenTag) else: -1
       let thIdx = if not p.sawThinkBlock: p.pending.find(ThinkOpenTag) else: -1
       if thIdx >= 0 and (tcIdx < 0 or thIdx < tcIdx):
         if thIdx > 0:
@@ -673,10 +708,16 @@ proc feed*(p: var StreamOutputParser, chunk: string): seq[StreamDelta] =
         p.state = spToolCall
         continue
 
-      let keep = if p.sawThinkBlock:
-        longestTagPrefixSuffix(p.pending, [ToolCallOpenTag])
+      let keep = if p.allowToolCalls:
+        if p.sawThinkBlock:
+          longestTagPrefixSuffix(p.pending, [ToolCallOpenTag])
+        else:
+          longestTagPrefixSuffix(p.pending, [ToolCallOpenTag, ThinkOpenTag])
       else:
-        longestTagPrefixSuffix(p.pending, [ToolCallOpenTag, ThinkOpenTag])
+        if p.sawThinkBlock:
+          0
+        else:
+          longestTagPrefixSuffix(p.pending, [ThinkOpenTag])
       let emitLen = p.pending.len - keep
       if emitLen > 0:
         result.add(StreamDelta(kind: sdkContent, text: p.pending[0 ..< emitLen]))
