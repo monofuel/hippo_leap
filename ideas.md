@@ -1677,3 +1677,18 @@ For each completed experiment record:
   - `moeGateUpFlat32 3Blk` (dropping `sTok`/`sSlot` + XOR-packed `sX[32×64]` -> `21,504 B` LDS = `3` blks/WGP): `26.299 ms` vs `25.024 ms` (`0.95×`, `maxDiff=0.0e+00`) — 3 blocks/WGP increased VGPRs (`144 -> 153`) and L1/LDS contention on a weight-bandwidth-bound kernel. **Verdict: REJECT.**
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt79MoeFlat64`), `tests/integration_chunked_prefill.nim` (`2560` tok = `1024+1024+512`, `16/16` greedy bit-exact, `0.00e+00` slot diff), `make build-hippo` — all PASS.
 - **Verdict:** **PROMOTE**
+
+### Azem (`gfx1151`, Framework Desktop) Queued 3-Model Verification for Opt #78 + #79 (`de06895`)
+- **Queued GPU job:** `hippo-leap-phase5-bench-de06895` (`succeeded`, `HIP_KERNELS_OK` + `ALL_AZEM_BENCHMARKS_DONE`, clean uncontended run).
+- **3-model live results on `azem` (`570d52e` -> `de06895`):**
+  - **`racha-qwen4-35b-a3b-v9-Q4_K_XL` (32 GB):**
+    - **`pp2000`**: `1,620.5` -> **`1,687.1 ± 1.9 tok/s` (peak `1,689.0 tok/s`, `+66.6 tok/s` / `+4.1%`!! `3.13×` over `539.6` at `3bf10c5`)**
+    - **`pp3200 QSA`**: `1,603.8` -> **`1,677.6 ± 3.0 tok/s` (peak `1,680.6 tok/s`, `+73.8 tok/s` / `+4.6%`!!)**
+    - **`BST B=1`**: **`71.53 tok/s` GPU**; **`BST MTP=3`**: **`113.86 tok/s` GPU**; **`pp3200 MTP=3`**: **`125.33 tok/s` GPU** (`100%` accept); **`BST B=4`**: **`196.90 tok/s` GPU** (`197.1` peak).
+  - **`racha-qwen4-35b-a3b-v9-Q6_K` (39 GB):**
+    - **`pp2000`**: `1,464.5` -> **`1,555.4 ± 1.5 tok/s` (peak `1,556.8 tok/s`, `+90.9 tok/s` / `+6.2%`!!)**
+    - **`pp3200 QSA`**: `1,359.5` -> **`1,449.5 ± 3.5 tok/s` (peak `1,453.0 tok/s`, `+90.0 tok/s` / `+6.6%`!!)**
+    - **`BST B=1`**: **`62.06 tok/s` GPU**; **`BST B=4`**: **`179.41 tok/s` GPU** (`179.9` peak).
+  - **`Qwen4-35B-A3B-UD-Q4_K_XL` (35 GB 2-shard):**
+    - **`pp3200 QSA`**: `1,575.1` -> **`1,660.9 ± 0.8 tok/s` (peak `1,661.7 tok/s`, `+85.8 tok/s` / `+5.4%`!!)**
+    - **`BST B=1`**: **`56.26 tok/s` GPU**; **`BST MTP=3`**: **`74.10 tok/s` GPU (`75.7` peak!)**; **`BST B=4`**: **`167.39 tok/s` GPU** (`172.2` peak).
