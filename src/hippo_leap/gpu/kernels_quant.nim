@@ -513,8 +513,9 @@ template q5kDualRowDot*(w0, w1: ptr UncheckedArray[uint8], xRow: ptr UncheckedAr
       doQ5Row2(w1, rowBase1, acc1)
       blkIdx = blkIdx + 2'i32
     if blkIdx < nBlocks:
-      acc0 = acc0 + q5kRowDot(w0, xRow, rowBase0 + int64(blkIdx) * 176'i64, 1'i32, lane, laneStride)
-      acc1 = acc1 + q5kRowDot(w1, xRow, rowBase1 + int64(blkIdx) * 176'i64, 1'i32, lane, laneStride)
+      let xTail = cast[ptr UncheckedArray[cfloat]](addr xRow[blkIdx * 256'i32])
+      acc0 = acc0 + q5kRowDot(w0, xTail, rowBase0 + int64(blkIdx) * 176'i64, 1'i32, lane, laneStride)
+      acc1 = acc1 + q5kRowDot(w1, xTail, rowBase1 + int64(blkIdx) * 176'i64, 1'i32, lane, laneStride)
   else:
     acc0 = acc0 + q5kRowDot(w0, xRow, rowBase0, nBlocks, lane, laneStride)
     acc1 = acc1 + q5kRowDot(w1, xRow, rowBase1, nBlocks, lane, laneStride)
@@ -693,8 +694,9 @@ template q6kDualRowDot*(wA, wB: ptr UncheckedArray[uint8], xRow: ptr UncheckedAr
       q6RowStep(wB, rowBaseB, accB)
       blkIdx = blkIdx + 2'i32
     if blkIdx < nBlocks:
-      accA = accA + q6kRowDot(wA, xRow, rowBaseA + int64(blkIdx) * 210'i64, 1'i32, lane, laneStride)
-      accB = accB + q6kRowDot(wB, xRow, rowBaseB + int64(blkIdx) * 210'i64, 1'i32, lane, laneStride)
+      let xTail = cast[ptr UncheckedArray[cfloat]](addr xRow[blkIdx * 256'i32])
+      accA = accA + q6kRowDot(wA, xTail, rowBaseA + int64(blkIdx) * 210'i64, 1'i32, lane, laneStride)
+      accB = accB + q6kRowDot(wB, xTail, rowBaseB + int64(blkIdx) * 210'i64, 1'i32, lane, laneStride)
   else:
     accA = q6kRowDot(wA, xRow, rowBaseA, nBlocks, lane, laneStride)
     accB = q6kRowDot(wB, xRow, rowBaseB, nBlocks, lane, laneStride)
@@ -1254,6 +1256,60 @@ when HippoWarpSize >= 32:
     finalizeWarpRow(acc0, lane, dst, tok * nRows + row0, false)
     if hasR1:
       finalizeWarpRow(acc1, lane, dst, tok * nRows + row1, false)
+
+  proc linearQ5K2RowKernel(dstData, xData: ptr cfloat, wData: ptr uint8,
+                           nCols, nRows: cint) {.hippoGlobal.} =
+    ## 2-rows-per-warp Q5_K GEMV sharing x loads across adjacent rows.
+    let tid = cint(threadIdx.x)
+    let warpId = tid shr 5'i32
+    let lane = tid and 31'i32
+    let row0 = (cint(blockIdx.x) * RowsPerBlock.cint + warpId) * 2'i32
+    if row0 >= nRows:
+      return
+    let tok = cint(blockIdx.y)
+    let w = cast[ptr UncheckedArray[uint8]](wData)
+    let xRow = cast[ptr UncheckedArray[cfloat]](addr cast[ptr UncheckedArray[cfloat]](xData)[tok * nCols])
+    let dst = cast[ptr UncheckedArray[cfloat]](dstData)
+    let nBlocks = nCols div 256'i32
+    let rowStride = int64(nBlocks) * 176'i64
+    let rowBase0 = int64(row0) * rowStride
+    let row1 = row0 + 1'i32
+    if row1 < nRows:
+      var acc0 = 0.0'f32
+      var acc1 = 0.0'f32
+      q5kDualRowDot(w, w, xRow, rowBase0, rowBase0 + rowStride, nBlocks, lane, 32'i32, acc0, acc1)
+      finalizeWarpRow(acc0, lane, dst, tok * nRows + row0, false)
+      finalizeWarpRow(acc1, lane, dst, tok * nRows + row1, false)
+    else:
+      var acc0 = q5kRowDot(w, xRow, rowBase0, nBlocks, lane, 32'i32)
+      finalizeWarpRow(acc0, lane, dst, tok * nRows + row0, false)
+
+  proc linearQ6K2RowKernel(dstData, xData: ptr cfloat, wData: ptr uint8,
+                           nCols, nRows: cint) {.hippoGlobal.} =
+    ## 2-rows-per-warp Q6_K GEMV sharing x loads across adjacent rows (1024 <= nRows <= 16384).
+    let tid = cint(threadIdx.x)
+    let warpId = tid shr 5'i32
+    let lane = tid and 31'i32
+    let row0 = (cint(blockIdx.x) * RowsPerBlock.cint + warpId) * 2'i32
+    if row0 >= nRows:
+      return
+    let tok = cint(blockIdx.y)
+    let w = cast[ptr UncheckedArray[uint8]](wData)
+    let xRow = cast[ptr UncheckedArray[cfloat]](addr cast[ptr UncheckedArray[cfloat]](xData)[tok * nCols])
+    let dst = cast[ptr UncheckedArray[cfloat]](dstData)
+    let nBlocks = nCols div 256'i32
+    let rowStride = int64(nBlocks) * 210'i64
+    let rowBase0 = int64(row0) * rowStride
+    let row1 = row0 + 1'i32
+    if row1 < nRows:
+      var acc0 = 0.0'f32
+      var acc1 = 0.0'f32
+      q6kDualRowDot(w, w, xRow, rowBase0, rowBase0 + rowStride, nBlocks, lane, 32'i32, acc0, acc1)
+      finalizeWarpRow(acc0, lane, dst, tok * nRows + row0, false)
+      finalizeWarpRow(acc1, lane, dst, tok * nRows + row1, false)
+    else:
+      var acc0 = q6kRowDot(w, xRow, rowBase0, nBlocks, lane, 32'i32)
+      finalizeWarpRow(acc0, lane, dst, tok * nRows + row0, false)
 
 proc linearBf16Kernel(dstData, xData: ptr cfloat, wData: ptr uint8,
                       nCols, nRows: cint, accumFlag: cint) {.hippoGlobal.} =
@@ -4552,6 +4608,11 @@ proc gpuLinear*(dst, x: pointer, w: GpuQuantMatrix, seqLen: int,
           hippoLaunchKernel(linearQ5KPrefillKernel, gridDim = gridP, blockDim = blk,
                             stream = stream, args = hippoArgs(dPtr, xPtr, wPtr, nc, nr, sl))
           return
+        if w.nRows >= 1024:
+          let grid2 = newDim3(((w.nRows + RowsPerBlock * 2 - 1) div (RowsPerBlock * 2)).uint32, seqLen.uint32)
+          hippoLaunchKernel(linearQ5K2RowKernel, gridDim = grid2, blockDim = blk,
+                            stream = stream, args = hippoArgs(dPtr, xPtr, wPtr, nc, nr))
+          return
       hippoLaunchKernel(linearQ5KKernel, gridDim = grid, blockDim = blk,
                         stream = stream, args = hippoArgs(dPtr, xPtr, wPtr, nc, nr))
   of GgmlTypeQ6K:
@@ -4599,6 +4660,11 @@ proc gpuLinear*(dst, x: pointer, w: GpuQuantMatrix, seqLen: int,
           hippoLaunchKernel(linearQ6KSmallRowKernel, gridDim = gridS,
                             blockDim = newDim3(GpuBlockSize.uint32), stream = stream,
                             args = hippoArgs(dPtr, xPtr, wPtr, nc, nr))
+          return
+        if w.nRows >= 1024 and w.nRows <= 16384:
+          let grid2 = newDim3(((w.nRows + RowsPerBlock * 2 - 1) div (RowsPerBlock * 2)).uint32, seqLen.uint32)
+          hippoLaunchKernel(linearQ6K2RowKernel, gridDim = grid2, blockDim = blk,
+                            stream = stream, args = hippoArgs(dPtr, xPtr, wPtr, nc, nr))
           return
       hippoLaunchKernel(linearQ6KKernel, gridDim = grid, blockDim = blk,
                         stream = stream, args = hippoArgs(dPtr, xPtr, wPtr, nc, nr))

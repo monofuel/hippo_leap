@@ -3712,6 +3712,50 @@ proc testOpt51MoeGateUp2Row(stream: HippoStream) =
     doAssert md48 <= 1e-3'f32, "opt51 Q4K+Q8_0 2Row s=" & $seqLen & " maxDiff=" & $md48
     doAssert md66 <= 1e-3'f32, "opt51 Q6K+Q6K 2Row s=" & $seqLen & " maxDiff=" & $md66
 
+proc testOpt53Linear2RowDecode(stream: HippoStream) =
+  ## Verify B=1 2-rows-per-warp Q5_K and Q6_K GEMV across odd nRows and even/odd nBlocks.
+  for (nRows, nCols) in [(1031, 512), (2051, 768)]:
+    let nBlocks = nCols div 256
+    var xH = newSeq[float32](nCols)
+    for i in 0 ..< nCols:
+      xH[i] = float32(((i * 19 + 7) mod 29) - 14) * 0.04'f32
+    var xB = uploadGpuBuf(addr xH[0], nCols * 4, stream)
+    defer: freeGpuBuf(xB)
+
+    for (qType, blkBytes) in [(GgmlTypeQ5K, 176), (GgmlTypeQ6K, 210)]:
+      let bytes = nRows * nBlocks * blkBytes
+      var wH = newSeq[uint8](bytes)
+      for b in 0 ..< (nRows * nBlocks):
+        let o = b * blkBytes
+        if qType == GgmlTypeQ5K:
+          wH[o] = 0x00'u8; wH[o + 1] = 0x28'u8
+          wH[o + 2] = 0x00'u8; wH[o + 3] = 0x24'u8
+          for i in 4 ..< 16: wH[o + i] = uint8((b * 5 + i) and 0x1F)
+          for i in 16 ..< 176: wH[o + i] = uint8((b * 13 + i * 3) and 0xFF)
+        else:
+          for i in 0 ..< 192: wH[o + i] = uint8((b * 7 + i * 5) and 0xFF)
+          for i in 192 ..< 208: wH[o + i] = uint8(((b + i) and 0x0F) - 8)
+          wH[o + 208] = 0x00'u8; wH[o + 209] = 0x24'u8
+      var wMat = GpuQuantMatrix(buf: uploadGpuBuf(addr wH[0], bytes, stream),
+                                qType: int32(qType), nCols: nCols, nRows: nRows, sliceBytes: bytes)
+      defer: freeGpuBuf(wMat.buf)
+      var zeros = newSeq[float32](nRows)
+      var dRef = uploadGpuBuf(addr zeros[0], nRows * 4, stream)
+      var dGot = allocGpuBuf(nRows * 4)
+      defer:
+        freeGpuBuf(dRef); freeGpuBuf(dGot)
+      gpuLinear(dRef.devPtr, xB.devPtr, wMat, 1, stream, accum = true)
+      gpuLinear(dGot.devPtr, xB.devPtr, wMat, 1, stream, accum = false)
+      hippoStreamSynchronize(stream)
+      var hRef = newSeq[float32](nRows); var hGot = newSeq[float32](nRows)
+      hippoMemcpy(addr hRef[0], dRef.devPtr, nRows * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hGot[0], dGot.devPtr, nRows * 4, HippoMemcpyDeviceToHost)
+      var maxDiff = 0.0'f32
+      for i in 0 ..< nRows:
+        maxDiff = max(maxDiff, abs(hGot[i] - hRef[i]))
+      doAssert maxDiff <= 1e-4'f32,
+        "opt53 linear 2Row mismatch qt=" & $qType & " nRows=" & $nRows & " nCols=" & $nCols & " diff=" & $maxDiff
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -3749,6 +3793,7 @@ proc main() =
   testOpt48Q6KTile4_2Row(stream)
   testOpt50MoeDown512(stream)
   testOpt51MoeGateUp2Row(stream)
+  testOpt53Linear2RowDecode(stream)
 
 when isMainModule:
   main()

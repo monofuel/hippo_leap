@@ -991,3 +991,20 @@ For each completed experiment record:
   - `HC Up Q6_K (80L) B=1`: **`0.494 -> 0.455 ms` (`1.08x`**, `maxDiff = 2.46e-7`)
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`HIP_KERNELS_OK`), `make build-hippo` — all PASS.
 - **Verdict:** **PROMOTE**
+
+---
+
+### Opt #53 — `B=1` 2-Row-Per-Warp `linearQ5K2RowKernel` & `linearQ6K2RowKernel` + Odd-`nBlocks` `xRow` Tail Fix
+
+- **Hypothesis:** At `seqLen == 1`, `gpuLinear` already used 2-rows-per-warp (`2Row`) for `Q4_K` and `Q8_0` to amortize activation loads and double weight load ILP, while `Q5_K` and `Q6_K` still used 1-row-per-warp (`linearQ5KKernel`, `linearQ6KKernel`). Adding `linearQ5K2RowKernel` (`w.nRows >= 1024`) and `linearQ6K2RowKernel` (`w.nRows in 1024..16384`, keeping `1Row` for `LM Head` `[248320×2048]` where `1Row` is `1.02x` faster) accelerates Qwen4's `wo`, `ssmOut`, `wq`, and `wqkv` decode projections.
+- **Changes (`src/hippo_leap/gpu/kernels_quant.nim`, `tests/simple_gpu_kernels.nim`):**
+  - Added `linearQ5K2RowKernel` (dispatched for `seqLen == 1`, `not accum`, `w.nRows >= 1024`) and `linearQ6K2RowKernel` (dispatched for `seqLen == 1`, `not accum`, `w.nRows in 1024..16384`), reusing `q5kDualRowDot`/`q6kDualRowDot` with clean odd-`nRows` fallback to `q5kRowDot`/`q6kRowDot`.
+  - Fixed a latent odd-`nBlocks` tail bug in `q5kDualRowDot` and `q6kDualRowDot` caught by the new parity test: the odd-superblock tail previously passed `xRow` instead of `addr xRow[blkIdx * 256]`.
+  - Added `testOpt53Linear2RowDecode` verifying odd `nRows` (`1031`, `2051`) and even/odd `nBlocks` (`nCols = 512, 768`) for both `Q5_K` and `Q6_K` against `accum = true` 1-row reference.
+- **Measurements (`high-steel` `gfx1100`, HBM-cold `B=1`):**
+  - `Q5_K [8192×2048] ×10L B=1`: **`0.289 -> 0.214 ms` (`1.35x`**, `maxDiff = 0.0`)
+  - `Q6_K [2048×2048] ×40L B=1` (`wo`, `ssmOut`): **`0.453 -> 0.344 ms` (`1.31x`**, `maxDiff = 0.0`)
+  - `Q6_K [8192×2048] ×10L B=1`: `0.201 -> 0.201 ms` (`1.00x`, `maxDiff = 0.0`)
+  - `Q6_K [248320×2048] LM Head B=1`: `0.468 -> 0.475 ms` (`0.98x` — excluded via `nRows <= 16384` guard)
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`HIP_KERNELS_OK`), `make build-hippo` — all PASS.
+- **Verdict:** **PROMOTE**
