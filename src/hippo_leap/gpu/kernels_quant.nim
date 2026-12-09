@@ -923,6 +923,71 @@ proc linearQ4K2RowKernel(dstData, xData: ptr cfloat, wData: ptr uint8,
     var acc0 = q4kRowDot(w, xRow, rowBase0, nBlocks, lane, laneStride)
     finalizeWarpRow(acc0, lane, dst, tok * nRows + row0, false)
 
+when HippoWarpSize >= 32:
+  proc linearQ8_02RowKernel(dstData, xData: ptr cfloat, wData: ptr uint8,
+                            nCols, nRows: cint) {.hippoGlobal.} =
+    ## 2-rows-per-warp Q8_0 GEMV sharing x loads across adjacent rows (1.26-1.53x on UD-Q4_K_XL).
+    let tid = cint(threadIdx.x)
+    let warpId = tid shr 5'i32
+    let lane = tid and 31'i32
+    let row0 = (cint(blockIdx.x) * RowsPerBlock.cint + warpId) * 2'i32
+    if row0 >= nRows:
+      return
+    let row1 = row0 + 1'i32
+    let hasR1 = row1 < nRows
+    let tok = cint(blockIdx.y)
+    let w = cast[ptr UncheckedArray[uint8]](wData)
+    let xRow = cast[ptr UncheckedArray[cfloat]](addr cast[ptr UncheckedArray[cfloat]](xData)[tok * nCols])
+    let dst = cast[ptr UncheckedArray[cfloat]](dstData)
+    let nBlocks = nCols div 32'i32
+    let rowStride = int64(nBlocks) * 34'i64
+    let r0Base = int64(row0) * rowStride
+    let r1Base = int64(row1) * rowStride
+    let blkPar = lane shr 3'i32
+    let subOff = (lane and 7'i32) * 4'i32
+    let nQuads = nBlocks and (not 3'i32)
+    var acc0 = 0.0'f32
+    var acc1 = 0.0'f32
+    var blkIdx = 0'i32
+    while blkIdx < nQuads:
+      let curBlk = blkIdx + blkPar
+      let offB = int64(curBlk) * 34'i64
+      let xb = curBlk * 32'i32 + subOff
+      var x0, x1, x2, x3: cfloat
+      loadX4(xRow, xb, x0, x1, x2, x3)
+      let bs0 = r0Base + offB
+      let d0 = hippoHalfToFloat(uint16(w[bs0]) or (uint16(w[bs0 + 1]) shl 8))
+      let q0 = hippoLoadU32(addr w[bs0 + 2'i64 + int64(subOff)])
+      let dot0 = hippoFmaf(cfloat(cast[int8](q0 and 0xFF'u32)), x0,
+                 hippoFmaf(cfloat(cast[int8]((q0 shr 8'u32) and 0xFF'u32)), x1,
+                 hippoFmaf(cfloat(cast[int8]((q0 shr 16'u32) and 0xFF'u32)), x2,
+                           cfloat(cast[int8](q0 shr 24'u32)) * x3)))
+      acc0 = hippoFmaf(d0, dot0, acc0)
+      if hasR1:
+        let bs1 = r1Base + offB
+        let d1 = hippoHalfToFloat(uint16(w[bs1]) or (uint16(w[bs1 + 1]) shl 8))
+        let q1 = hippoLoadU32(addr w[bs1 + 2'i64 + int64(subOff)])
+        let dot1 = hippoFmaf(cfloat(cast[int8](q1 and 0xFF'u32)), x0,
+                   hippoFmaf(cfloat(cast[int8]((q1 shr 8'u32) and 0xFF'u32)), x1,
+                   hippoFmaf(cfloat(cast[int8]((q1 shr 16'u32) and 0xFF'u32)), x2,
+                             cfloat(cast[int8](q1 shr 24'u32)) * x3)))
+        acc1 = hippoFmaf(d1, dot1, acc1)
+      blkIdx = blkIdx + 4'i32
+    while blkIdx < nBlocks:
+      let offB = int64(blkIdx) * 34'i64
+      let xv = xRow[blkIdx * 32'i32 + lane]
+      let bs0 = r0Base + offB
+      let d0 = hippoHalfToFloat(uint16(w[bs0]) or (uint16(w[bs0 + 1]) shl 8))
+      acc0 = hippoFmaf(d0 * cfloat(cast[int8](w[bs0 + 2'i64 + int64(lane)])), xv, acc0)
+      if hasR1:
+        let bs1 = r1Base + offB
+        let d1 = hippoHalfToFloat(uint16(w[bs1]) or (uint16(w[bs1 + 1]) shl 8))
+        acc1 = hippoFmaf(d1 * cfloat(cast[int8](w[bs1 + 2'i64 + int64(lane)])), xv, acc1)
+      blkIdx = blkIdx + 1'i32
+    finalizeWarpRow(acc0, lane, dst, tok * nRows + row0, false)
+    if hasR1:
+      finalizeWarpRow(acc1, lane, dst, tok * nRows + row1, false)
+
 proc linearBf16Kernel(dstData, xData: ptr cfloat, wData: ptr uint8,
                       nCols, nRows: cint, accumFlag: cint) {.hippoGlobal.} =
   ## Vectorized 2-rows-per-warp BF16 GEMV using uint32 (2x BF16) loads with x reuse.
@@ -3048,8 +3113,12 @@ proc gpuLinear*(dst, x: pointer, w: GpuQuantMatrix, seqLen: int,
           hippoLaunchKernel(linearQ8_0PrefillKernel, gridDim = gridP, blockDim = blk,
                             stream = stream, args = hippoArgs(dPtr, xPtr, wPtr, nc, nr, sl))
           return
-      hippoLaunchKernel(linearQ8_0Kernel, gridDim = grid, blockDim = blk,
-                        stream = stream, args = hippoArgs(dPtr, xPtr, wPtr, nc, nr))
+        let grid2 = newDim3(((w.nRows + RowsPerBlock * 2 - 1) div (RowsPerBlock * 2)).uint32, seqLen.uint32)
+        hippoLaunchKernel(linearQ8_02RowKernel, gridDim = grid2, blockDim = blk,
+                          stream = stream, args = hippoArgs(dPtr, xPtr, wPtr, nc, nr))
+      else:
+        hippoLaunchKernel(linearQ8_0Kernel, gridDim = grid, blockDim = blk,
+                          stream = stream, args = hippoArgs(dPtr, xPtr, wPtr, nc, nr))
   of GgmlTypeQ5_0:
     if accum:
       hippoLaunchKernel(linearQ5_0AccumKernel, gridDim = grid, blockDim = blk,

@@ -363,3 +363,13 @@ For each completed experiment record:
   - Microbenchmark `Qwen4 ShExp [512×2048]` (40L, `seq=4`): `Q4_K` `18.1 us` (`2.78×`), `Q5_K` `26.7 us` (`2.40×`), `Q6_K` `11.3 us` (`2.14×`), `Q8_0` `15.0 us` (`2.90×`).
   - Parity: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim` (`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0` at `seq=4`), `tests/integration_batch_decode.nim` (100% bit-exact across 4 prompts), `make build-hippo`, `make test`: **PASS**.
 - **Verdict:** `promote` (next: test `WmmaBk64` on Dense WMMA `64×32`/`64×64` + audit `Q8_0` / `B=1..4` decode bandwidth hotspots).
+
+### 2026-12-08 — Phase 5 Opt #24: 2-Row-per-Warp `Q8_0` Decode GEMV (`linearQ8_02RowKernel`)
+- **Hypothesis:** `Qwen4-35B-A3B-UD-Q4_K_XL` reads `~1.42 GB/tok` of `Q8_0` weights (`attn_qkv_gate` x30 `[12288×2048]`, `ssm_out` x30 `[2048×4096]`, `attn_{q,k,v,o}` x10 `[8192×2048]`, `shexp` x40, `hc_*` x40), yet `gpuLinear` still dispatched 1-row/warp `linearQ8_0Kernel` at `seq=1`, achieving only `532–688 GB/s` on High Steel (`7900 XTX`, 960 GB/s peak) due to redundant `x` loads and lower ILP per warp. Adding a 2-row/warp `linearQ8_02RowKernel` (sharing each `loadX4` across two adjacent rows with dual accumulators) will push `Q8_0` decode GEMV straight to HBM/Infinity-Cache saturation.
+- **Exact change:** Added `linearQ8_02RowKernel` (handling 4-block quads, trailing 1..3 blocks, and odd-row tails) and dispatched it in `gpuLinear` `of GgmlTypeQ8_0:` for `seqLen == 1` (`when HippoWarpSize >= 32`) in `src/hippo_leap/gpu/kernels_quant.nim`.
+- **Measured evidence (`high-steel` `gfx1100`, exact `UD-Q4_K_XL` shapes, `bench_wmma64_and_q8.nim`, best of 5 × 2 runs, `0.00e+00` bit-exact error):**
+  - `QKVGate [12288×2048]` (30L, 26.7 MB): `38.9–47.5 us` (`563–688 GB/s`) -> **`25.4–33.3 us` (`804–1,051 GB/s`, `1.43–1.53×`**, `-0.41 ms/30L` on QKVGate alone!).
+  - `AttnQ [8192×2048]` (10L, 17.8 MB): `20.7–33.5 us` (`532–860 GB/s`) -> **`16.5–25.2 us` (`708–1,083 GB/s`, `1.26–1.33×`)**.
+  - `SSMOut [2048×4096]` (30L, 8.9 MB): `14.7 -> 14.5 us` (`1.02×`).
+  - Parity: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make build-hippo`, `make test`: **PASS**.
+- **Verdict:** `promote` (next: upgrade Dense WMMA `64×32` & `64×64` for `Q4_K`/`Q5_K`/`Q6_K` to `WmmaBk64 = 64` — already measured `1.05–1.27×` across 18/18 shapes with `0.00e+00` error!).
