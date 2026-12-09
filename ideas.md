@@ -1399,3 +1399,31 @@ For each completed experiment record:
   - `MoE Down` swizzled grid `(maxTiles, mBlocks)`: broke `interArr` L2 locality across `mBlocks` (`15.03 -> 25.87 ms`). **Verdict: REJECT.**
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt71HcUpWmmaAndMoeFlat32`), `make build-hippo` — all PASS.
 - **Verdict:** **PROMOTE**
+
+---
+
+### Opt #72 — 2-Stage Chunkwise WY (`C=16`) WMMA Gated DeltaNet (`1.60×`) & `256T 64×64 Bk64 Par-sW` Fused `Gate+Up+SiLU` (`1.64×–1.97×`, `pp2000` breaks **`5,025 tok/s`**!)
+
+- **Hypothesis:** After Opt #71 brought `pp2000` to `4,851 tok/s`, two clean mid-size prefill subsystems remained:
+  1. `DeltaNet` recurrence (`30x/chunk`, `8.85 ms` on `pp512`): `deltaNet128ZeroBarrierKernel` (`grid = (nVHeads, 8)`) ran serial token-by-token vector-matrix updates across all `512` tokens. Reformulating Gated DeltaNet as a **2-stage chunkwise WY (`C = 16`) WMMA algorithm** unlocks RDNA3 `16×16×16` tensor cores without duplicating the `O(C^2)` inversion across all 8 V-tiles:
+     - **Stage 1 (`deltaNet128WyStage1Kernel`, `grid = (nVHeads, nChunks)`, `128T`):** 100% chunk-parallel across all `32×32 = 1,024` blocks; precomputes `sEg`/`sEd`/`sBg` (`32` `expf`s instead of `4,352`), builds strictly-lower-triangular `L_kk` and lower-triangular `L_qk` via `K·K^T` and `Q·K^T` WMMA, inverts `M = I + diag(β)·L_kk` via 16-step forward substitution in LDS, and writes `W_wy = M^{-1}·(β·kDec)`, `U_0 = M^{-1}·(β·V)`, `kDec`, `qDec`, `L_qk`, and `gDec` into the free tail of `ws.scratch3` (`16.51 MiB` inside `31.87 MiB` available after `gatePtr`/`betaPtr`).
+     - **Stage 2 (`deltaNet128WyStage2V16Kernel`, `grid = (nVHeads, 8)`, `128T`):** streams chunks `0..<nChunks`, holding each `128×16` state slice in **16 scalar VGPRs (zero scratch spill, zero `S` LDS)** via `hippoShflXor(16)` packing, and performs `uNew = U_0 - W_wy·S`, `O = Q_dec·S + L_qk·uNew`, and `S = gDec·S + K_dec^T·uNew` using 100% WMMA matrix multiplies, followed by `deltaNetGatedRmsNorm128Kernel`.
+  2. `Fused Gate+Up+SiLU` (`gpuFusedGateUpSilu`, `40x/chunk` Qwen4 ShExp `[512×2048]`): the previous `128T 64×64 Bk=32` kernel ran `8` barriers per `64` K-columns and held 4× as many `fragB`/accumulator VGPRs per warp. Upgrading to **`256T 64×64 Bk=64 Par-sW Coal2`** (`warps 0..3` load `sWg` and `warps 4..7` load `sWu` in parallel, `2` barriers per `64`-K tile = `4×` fewer barriers, half the accumulator VGPRs per warp) accelerates all 4 quants (`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`) with `0.00e+00` bit-exact parity.
+- **Changes (`src/hippo_leap/gpu/kernels_deltanet.nim`, `src/hippo_leap/gpu/kernels_quant.nim`, `src/hippo_leap/gpu/engine.nim`, `tests/simple_gpu_kernels.nim`):**
+  - Added `deltaNet128WyStage1Kernel` and `deltaNet128WyStage2V16Kernel`, dispatched in `gpuDeltaNetStepGated` when `seqLen >= 64 and headKDim == 128 and headVDim == 128 and snapOut == nil and workBuf != nil and workBufBytes >= needBytes` (followed by `deltaNetGatedRmsNorm128Kernel`).
+  - Passed the aligned free tail of `ws.scratch3` (`wyWorkPtr`, `wyWorkBytes`) as `workBuf`/`workBufBytes` to `gpuDeltaNetStepGated` in `engine.nim` (`runDeltaNet`).
+  - Added `defineWmmaFusedGateUp64Bk64Kernel` (`256T 64×64 Bk64 Par-sW Coal2`, `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`), wired into `gpuFusedGateUpSilu` via `launchWmmaFusedGateUp(..., blk64 = 256'u32)`.
+  - Added `testOpt72WyDeltaNetAndFusedGuBk64` verifying 2-stage WY DeltaNet (`sl in [64, 83]` including partial-chunk tail, `useSig in [false, true]`, both `O` and `S`) and `256T 64×64 Bk64` Fused Gate+Up (`sl = 130, nRows = 708`, non-64-aligned, all 4 quants) on `SIMPLE` and `HIP`.
+- **Measurements (`high-steel` `gfx1100`, warm clocks):**
+  - Microbenchmarks (`S = 512`):
+    - `DeltaNet 30L`: `ZeroBarrier` **`8.85 ms`** -> `WY S1 (2.67 ms) + S2 V16 (2.52 ms) + Norm (~0.35 ms) = ~5.54 ms` (**`1.60×`**, `-3.3 ms/chunk`, raw `O maxDiff = 1.37e-5`, `S maxDiff = 7.14e-5`)
+    - `Fused Gate+Up+SiLU Qwen4 ShExp [512×2048] ×40L`: `Q4_K` **`5.32 -> 2.70 ms` (`1.97×`, `-2.62 ms`, `0.00e+00`)**; `Q6_K` **`4.49 -> 2.65 ms` (`1.69×`, `-1.83 ms`, `0.00e+00`)**; `Q8_0` **`3.52 -> 2.15 ms` (`1.64×`, `-1.37 ms`, `0.00e+00`)**
+    - `Fused Gate+Up+SiLU Qwen3.5 FFN [9216×2560] ×32L`: `Q4_K` **`27.68 -> 24.25 ms` (`1.14×`)**; `Q6_K` **`32.47 -> 27.81 ms` (`1.17×`)**; `Q8_0` **`21.73 -> 21.55 ms` (`1.01×`)**
+  - Real end-to-end 35B `racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf` (`--context 4096 --raw -n 16`, 100% bit-exact greedy parity + 712-tok natural prompt coherence verified):
+    - **`pp2000` (`2001` toks)**: `412.5 ms` (`4847.1 tok/s`) -> **`398.2–399.5 ms` (`5017.8 ± 6.7 tok/s`, peak `5025.2 tok/s`, `+170.7 tok/s` / `+3.5%`, broke 5,000 tok/s!!)** (`+45.5%` / `+1,570 tok/s` cumulative across Opt #70–#72!)
+    - **`pp512` (`521` toks)**: `122.8–128.3 ms` (`4129.6 tok/s`) -> **`118.8–124.7 ms` (`4254.6 tok/s`, peak `4386.6 tok/s`)**
+- **Rejected side-experiments (`high-steel` `gfx1100`):**
+  - Single-stage `Chunk16 WY WMMA DeltaNet`: `17.36 ms` (`0.51×`) due to repeating `M^{-1}`/`K·K^T`/`Q·K^T`/`W_wy` 8× across V-tiles. **Verdict: REJECT.**
+  - 2-Stage WY `S2` with `V_tile = 32` (`128` blocks): `2.97 ms` vs `V_tile = 16` (`256` blocks) `2.52 ms`. **Verdict: REJECT.**
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt72WyDeltaNetAndFusedGuBk64`), `make build-hippo` — all PASS.
+- **Verdict:** **PROMOTE**

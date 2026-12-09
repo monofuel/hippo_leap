@@ -2271,10 +2271,16 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
     if hasLora:
       maybeLoraAdd(engine, s0, s2, engine.lora.layers[layerIdx].ssmOut, seqLen)
   elif headDim <= GpuBlockSize and headDim <= 256:
+    let wyWorkOff = ((2 * headVecBytes + 255) div 256) * 256
+    let wyWorkPtr = if engine.ws.scratch3.sizeBytes > wyWorkOff:
+      cast[pointer](cast[uint](s3) + uint(wyWorkOff))
+    else: nil
+    let wyWorkBytes = max(0, engine.ws.scratch3.sizeBytes - wyWorkOff)
     gpuDeltaNetStepGated(recStPtr, qPtr, kPtr, vPtr,
                          gatePtr, betaPtr, zPtr, lw.ssmNorm.devPtr, s2,
                          nKHeads, nVHeads, headDim, headDim, seqLen,
-                         hp.rmsEps, isQwen4, stream, snapOut = recSnapPtr)
+                         hp.rmsEps, isQwen4, stream, snapOut = recSnapPtr,
+                         workBuf = wyWorkPtr, workBufBytes = wyWorkBytes)
     gpuLinear(s0, s2, lw.ssmOut, seqLen, stream)
     if hasLora:
       maybeLoraAdd(engine, s0, s2, engine.lora.layers[layerIdx].ssmOut, seqLen)

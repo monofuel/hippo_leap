@@ -5146,6 +5146,136 @@ proc testOpt71HcUpWmmaAndMoeFlat32(stream: HippoStream) =
         "opt71 moeFlat32 mismatch qt=" & $qt & " i=" & $i
     discard interB
 
+proc testOpt72WyDeltaNetAndFusedGuBk64(stream: HippoStream) =
+  ## Verify Opt #72 2-stage WY WMMA DeltaNet (incl. partial-chunk tail) and 256T 64x64 Bk64 Fused GateUp.
+  # 1. 2-Stage WY WMMA DeltaNet vs ZeroBarrier reference across sl=64 & sl=83 (non-multiple of 16), sigmoid/silu.
+  const
+    NK = 4
+    NV = 8
+    HD = 128
+  for sl in [64, 83]:
+    var stH = newSeq[float32](NV * HD * HD)
+    for i in 0 ..< stH.len: stH[i] = float32(((i * 7 + 3) mod 23) - 11) * 0.01'f32
+    var qH = newSeq[float32](sl * NK * HD)
+    var kH = newSeq[float32](sl * NK * HD)
+    for t in 0 ..< sl:
+      for kHead in 0 ..< NK:
+        var sqQ = 0.0'f32; var sqK = 0.0'f32
+        for d in 0 ..< HD:
+          let qv = float32((((t * 17 + kHead * 31 + d * 13) mod 29) - 14))
+          let kv = float32((((t * 23 + kHead * 19 + d * 7) mod 29) - 14))
+          qH[(t * NK + kHead) * HD + d] = qv; sqQ += qv * qv
+          kH[(t * NK + kHead) * HD + d] = kv; sqK += kv * kv
+        let iq = 1.0'f32 / math.sqrt(sqQ + 1e-6'f32)
+        let ik = 1.0'f32 / math.sqrt(sqK + 1e-6'f32)
+        for d in 0 ..< HD:
+          qH[(t * NK + kHead) * HD + d] *= iq
+          kH[(t * NK + kHead) * HD + d] *= ik
+    var vH = newSeq[float32](sl * NV * HD)
+    var zH = newSeq[float32](sl * NV * HD)
+    for i in 0 ..< vH.len:
+      vH[i] = float32(((i * 11 + 5) mod 29) - 14) * 0.04'f32
+      zH[i] = float32(((i * 5 + 1) mod 19) - 9) * 0.08'f32
+    var nwH = newSeq[float32](HD)
+    for i in 0 ..< HD: nwH[i] = 0.8'f32 + 0.003'f32 * float32(i)
+    var gH = newSeq[float32](sl * NV)
+    var bH = newSeq[float32](sl * NV)
+    for i in 0 ..< gH.len:
+      gH[i] = -0.02'f32 - 0.01'f32 * float32(i mod 15)
+      bH[i] = 0.1'f32 + 0.02'f32 * float32(i mod 17)
+
+    let qB = uploadGpuBuf(addr qH[0], qH.len * 4, stream)
+    let kB = uploadGpuBuf(addr kH[0], kH.len * 4, stream)
+    let vB = uploadGpuBuf(addr vH[0], vH.len * 4, stream)
+    let zB = uploadGpuBuf(addr zH[0], zH.len * 4, stream)
+    let nwB = uploadGpuBuf(addr nwH[0], nwH.len * 4, stream)
+    let gB = uploadGpuBuf(addr gH[0], gH.len * 4, stream)
+    let bB = uploadGpuBuf(addr bH[0], bH.len * 4, stream)
+    let nChunks = (sl + 15) div 16
+    let workB = allocGpuBuf(NV * nChunks * (4 * 2048 * 2 + 256 * 2 + 4))
+    let outRef = allocGpuBuf(sl * NV * HD * 4)
+    let outFast = allocGpuBuf(sl * NV * HD * 4)
+
+    for useSig in [false, true]:
+      let stR = uploadGpuBuf(addr stH[0], stH.len * 4, stream)
+      let stF = uploadGpuBuf(addr stH[0], stH.len * 4, stream)
+      gpuDeltaNetStepGated(stR.devPtr, qB.devPtr, kB.devPtr, vB.devPtr, gB.devPtr, bB.devPtr,
+                           zB.devPtr, nwB.devPtr, outRef.devPtr, NK, NV, HD, HD, sl, 1e-6'f32, useSig, stream)
+      gpuDeltaNetStepGated(stF.devPtr, qB.devPtr, kB.devPtr, vB.devPtr, gB.devPtr, bB.devPtr,
+                           zB.devPtr, nwB.devPtr, outFast.devPtr, NK, NV, HD, HD, sl, 1e-6'f32, useSig, stream,
+                           workBuf = workB.devPtr, workBufBytes = workB.sizeBytes)
+      hippoStreamSynchronize(stream)
+      var hOR = newSeq[float32](sl * NV * HD); var hOF = newSeq[float32](hOR.len)
+      hippoMemcpy(addr hOR[0], outRef.devPtr, hOR.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hOF[0], outFast.devPtr, hOF.len * 4, HippoMemcpyDeviceToHost)
+      for i in 0 ..< hOR.len:
+        doAssert approxEq(hOF[i], hOR[i], max(5e-3'f32, abs(hOR[i]) * 5e-3'f32)),
+          "opt72 wyDeltaNet O mismatch sl=" & $sl & " sig=" & $useSig & " i=" & $i &
+          " got=" & $hOF[i] & " exp=" & $hOR[i]
+      var hSR = newSeq[float32](stH.len); var hSF = newSeq[float32](stH.len)
+      hippoMemcpy(addr hSR[0], stR.devPtr, hSR.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hSF[0], stF.devPtr, hSF.len * 4, HippoMemcpyDeviceToHost)
+      for i in 0 ..< hSR.len:
+        doAssert approxEq(hSF[i], hSR[i], max(2e-3'f32, abs(hSR[i]) * 2e-3'f32)),
+          "opt72 wyDeltaNet S mismatch sl=" & $sl & " sig=" & $useSig & " i=" & $i &
+          " got=" & $hSF[i] & " exp=" & $hSR[i]
+
+  # 2. 256T 64x64 Bk64 Par-sW Fused Gate+Up+SiLU across Q4_K, Q5_K, Q6_K, Q8_0 (non-64-aligned sl & nRows!).
+  const
+    GSl = 130 # 3 nBlocks64 -> 9 * 3 = 27 < 32 unless nRows >= 704! Use nRows=708 -> 12 * 3 = 36 >= 32!
+    GRows = 708
+    GCols = 512
+  var xH = newSeq[float32](GSl * GCols)
+  for i in 0 ..< xH.len: xH[i] = float32(((i * 13 + 3) mod 29) - 14) * 0.02'f32
+  let xB = uploadGpuBuf(addr xH[0], xH.len * 4, stream)
+  let tmpB = allocGpuBuf(GSl * GRows * 4)
+  let outF = allocGpuBuf(GSl * GRows * 4)
+  let outG = allocGpuBuf(GSl * GRows * 4)
+  let outU = allocGpuBuf(GSl * GRows * 4)
+  for qt in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeQ8_0]:
+    let (be, bb) =
+      case qt
+      of GgmlTypeQ4K: (256, 144)
+      of GgmlTypeQ5K: (256, 176)
+      of GgmlTypeQ6K: (256, 210)
+      else: (32, 34)
+    proc mkM(seed: int): GpuQuantMatrix =
+      let rb = (GCols div be) * bb
+      var d = newSeq[uint8](GRows * rb)
+      for b in 0 ..< (d.len div bb):
+        let o = b * bb
+        case qt
+        of GgmlTypeQ4K:
+          d[o] = 0x00'u8; d[o + 1] = 0x28'u8; d[o + 2] = 0x00'u8; d[o + 3] = 0x24'u8
+          for i in 4 ..< 16: d[o + i] = uint8((b * 3 + i + seed) and 0x1F)
+          for i in 16 ..< 144: d[o + i] = uint8((b * 7 + i * 5 + seed) and 0xFF)
+        of GgmlTypeQ5K:
+          d[o] = 0x00'u8; d[o + 1] = 0x28'u8; d[o + 2] = 0x00'u8; d[o + 3] = 0x24'u8
+          for i in 4 ..< 16: d[o + i] = uint8((b * 3 + i + seed) and 0x1F)
+          for i in 16 ..< 176: d[o + i] = uint8((b * 11 + i * 5 + seed) and 0xFF)
+        of GgmlTypeQ6K:
+          d[o + 208] = 0x00'u8; d[o + 209] = 0x28'u8
+          for i in 0 ..< 192: d[o + i] = uint8((b * 13 + i * 3 + seed) and 0xFF)
+          for i in 192 ..< 208: d[o + i] = uint8(((b + i + seed) mod 15) - 7)
+        else:
+          d[o] = 0x00'u8; d[o + 1] = 0x28'u8
+          for i in 2 ..< 34: d[o + i] = uint8(((b * 5 + i + seed) mod 25) - 12)
+      GpuQuantMatrix(buf: uploadGpuBuf(addr d[0], d.len, stream),
+                     nRows: GRows, nCols: GCols, qType: int32(qt))
+    let wG = mkM(72 + qt)
+    let wU = mkM(92 + qt)
+    gpuFusedGateUpSilu(outF.devPtr, xB.devPtr, tmpB.devPtr, wG, wU, GSl, stream)
+    gpuLinear(outG.devPtr, xB.devPtr, wG, GSl, stream)
+    gpuLinear(outU.devPtr, xB.devPtr, wU, GSl, stream)
+    gpuSiluMul(outG.devPtr, outG.devPtr, outU.devPtr, GSl * GRows, stream)
+    hippoStreamSynchronize(stream)
+    var hF = newSeq[float32](GSl * GRows); var hR = newSeq[float32](hF.len)
+    hippoMemcpy(addr hF[0], outF.devPtr, hF.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr hR[0], outG.devPtr, hR.len * 4, HippoMemcpyDeviceToHost)
+    for i in 0 ..< hF.len:
+      doAssert approxEq(hF[i], hR[i], max(5e-3'f32, abs(hR[i]) * 5e-3'f32)),
+        "opt72 fusedGuBk64 mismatch qt=" & $qt & " i=" & $i
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -5197,6 +5327,7 @@ proc main() =
   testOpt69FaTriplePlusIdxAndQ6K(stream)
   testOpt70PrefillConv1dAndHcDownWmma(stream)
   testOpt71HcUpWmmaAndMoeFlat32(stream)
+  testOpt72WyDeltaNetAndFusedGuBk64(stream)
 
 when isMainModule:
   main()
