@@ -1427,3 +1427,41 @@ For each completed experiment record:
   - 2-Stage WY `S2` with `V_tile = 32` (`128` blocks): `2.97 ms` vs `V_tile = 16` (`256` blocks) `2.52 ms`. **Verdict: REJECT.**
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt72WyDeltaNetAndFusedGuBk64`), `make build-hippo` — all PASS.
 - **Verdict:** **PROMOTE**
+
+### Azem (`gfx1151`, Framework Desktop) Queued 3-Model Verification for Opt #69–#72 (`05ec396`)
+- **Queued GPU job:** `hippo-leap-phase5-bench-05ec396` (`succeeded`, `HIP_KERNELS_OK` + `ALL_AZEM_BENCHMARKS_DONE`).
+- **3-model live results on `azem` (`c695b9b` -> `05ec396`):**
+  - **`racha-qwen4-35b-a3b-v9-Q4_K_XL` (32 GB):**
+    - **`pp2000`**: `1,069.4` -> **`1,406.0 ± 11.1 tok/s` (peak `1,417.2 tok/s`, `+32.5%`!! `2.6×` over `539.6` at `3bf10c5`)**
+    - **`pp3200 QSA`**: `970.4` -> **`1,238.7 tok/s` (`1,240.1` peak, `+27.8%`!)**
+    - **`BST B=1`**: `71.4 tok/s` R2 GPU; **`BST MTP=3`**: **`113.83 tok/s` GPU** (`107.53` wall, `81.1%` accept); **`pp3200 MTP=3`**: **`125.04 tok/s` GPU** (`100%` accept); **`BST B=4`**: `192.49 tok/s` GPU (vs `195.89` at `c695b9b`: `-0.22 ms` traced via `-d:profileHippo` to Opt #69's `64T KW2` LDS barrier on `Q6_K [2048×4096]`, being addressed in Opt #73!).
+  - **`racha-qwen4-35b-a3b-v9-Q6_K` (39 GB):**
+    - **`pp2000`**: `974.9` -> **`1,212.7 tok/s` (`1,216.5` peak, `+24.8%`!)**; **`pp3200 QSA`**: `876.0` -> **`1,042.5 tok/s` (`+19.0%`!)**
+    - **`BST MTP=3`**: `97.40` -> **`100.42 tok/s` GPU (`101.2` peak, broke 100 tok/s on 39 GB Q6_K!)**; **`BST B=4`**: `179.54 tok/s` GPU.
+  - **`Qwen4-35B-A3B-UD-Q4_K_XL` (35 GB 2-shard):**
+    - **`pp3200 QSA`**: `813.1` -> **`1,234.5 tok/s` (`1,235.2` peak, `+51.9%`!!)**; **`BST B=1`**: `56.50 tok/s` GPU; **`BST MTP=3`**: `74.16 tok/s` GPU; **`BST B=4`**: `172.5` R1 GPU (`169.55` avg).
+
+---
+
+### Opt #73 — `256T 64×128 Bk64` Dense WMMA (`1.08×–1.20×`) & Superblock-Hoisted / Half-SB-Reuse `256T` MoE WMMA (`1.12×–1.19×` Zipfian, `pp2000` -> **`5,119.6 tok/s`**!)
+
+- **Hypothesis:** After Opt #72 broke `5,000 tok/s`, `MoE Routed Prefill` (`52.6 ms` on Zipfian `S=512`) and `Dense WMMA Prefill` (`20.4 ms` on `S=512`) accounted for >60% of the remaining prefill chunk:
+  1. In `Q6_K` WMMA loaders (`wmmaLoadTile64Q6K*`), `kPair = 0` (`hiNib=0`) and `kPair = 1` (`hiNib=1`) loaded the **exact same `ql[0..63]` + `qh[0..31]` (`96 B`) twice** per half-superblock, and `dScale` four times per superblock! Similarly, `Q4_K` reloaded its `16 B` header 4× per 256-col superblock, and `Q5_K` reloaded BOTH its `16 B` header AND `32 B` `qh` 4× per superblock. Upgrading all three flat-tile `MoE GateUp` kernels (`Q4_K` Coal2 256-col header hoist, `Q5_K` Coal2 256-col header+`qh` hoist, `Q6_K` Coal4 128-col half-SB register reuse) and upgrading all three flat-tile `MoE Down` kernels from `128T (2M×2N)` to **`256T (4M×2N, 1 WMMA tile/warp, 1-pass Coal4)`** with superblock hoisting/half-SB reuse halves `Q6_K` global loads and cuts `Q4_K`/`Q5_K` metadata+`qh` loads by 4×.
+  2. For mid-sized dense prefill projections (`nRows <= 6144`: `ssmGate [4096×2048]`, `ssmOut+wo [2048×4096]`, `shDown [2048×512]`, `wqkv [6144×2048]`, `UD ssmOut [2048×4096]`), upgrading `gpuLinear` from `128T 64×64` to **`256T 64×128 Bk64`** (`2M×4N`, 1-pass `Coal4` for `Q6_K`) halves weight DRAM traffic across 128 tokens with `0.00e+00` bit-exact parity.
+- **Changes (`src/hippo_leap/gpu/kernels_quant.nim`, `src/hippo_leap/gpu/kernels_moe.nim`, `tests/simple_gpu_kernels.nim`):**
+  - Added `wmmaLoadTile64Q6KCoal4_256`, `defineWmmaPrefill64x128Kernel` (`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`), and `launchWmmaPrefill128` (dispatched for `seqLen >= 128 and nRows <= 6144 and mBlocks * nBlocks128 >= 64`).
+  - Upgraded `moeGateUpFlat32ParSkip{Q4K,Q5K,Q6K}Kernel` and `moeDownFlat32Pair{Q4K,Q5K,Q6K}Kernel` (`256T 4M×2N 1-pass Coal4`) to 256-col header/`qh` hoisting (`Q4_K`/`Q5_K`) and 128-col half-superblock register reuse (`Q6_K`), updating `gpuMoePrefillGrouped` to launch `dnGridF` with `blk256`.
+  - Added `testOpt73DenseWmma64x128AndMoeHoist` verifying `64×128` WMMA (`sl=135, nRows=2051, nCols=512`, all 4 quants, `1e-5` exact match vs `64×64` + tail vs FP32) and multi-superblock (`nCols=512`) MoE hoist/reuse (`Q4_K`/`Q5_K`/`Q6_K`, `1e-4` exact match vs legacy `GroupedWmma32` + FP32 check) on `SIMPLE` and `HIP`.
+- **Measurements (`high-steel` `gfx1100`, warm clocks, `0.00e+00` bit-exact):**
+  - Microbenchmarks (`S = 512`):
+    - `Dense 64×128`: `ssmGate Q4_K [4096×2048] ×30L` **`5.65 -> 4.79 ms` (`1.18×`)**; `ssmOut+wo Q6_K [2048×4096] ×40L` **`8.24 -> 7.19 ms` (`1.15×`)**; `shDown Q6_K [2048×512] ×40L` **`1.81 -> 1.51 ms` (`1.20×`)**; `wqkv Q6_K [6144×2048] ×13L` **`3.40 -> 3.16 ms` (`1.08×`)**; `UD ssmOut Q8_0 [2048×4096] ×30L` **`5.37 -> 4.74 ms` (`1.13×`)**.
+    - `MoE Routed Zipfian (40L, 256E/top8)`: `Q4_K+Q6_K` (`v9-Q4_K_XL`) **`52.55 -> 44.20 ms` (`1.19×`, `-8.35 ms/chunk`!! `Gu 25.23 ms`, `Dn 17.83 ms`)**; `Q6_K+Q6_K` (`v9-Q6_K`) **`71.52 -> 61.87 ms` (`1.16×`, `-9.65 ms/chunk`!! `Gu 42.90 ms`, `Dn 17.83 ms`)**; `Q4_K+Q4_K` **`44.27 -> 41.22 ms` (`1.07×`)**.
+  - Real end-to-end 35B `racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf` (`--context 4096 --raw -n 16`, 100% bit-exact greedy parity):
+    - **`pp2000` (`2001` toks)**: `398.2–399.5 ms` (`5017.8 tok/s`) -> **`390.9–392.1 ms` (`5111.4 ± 6.4 tok/s`, peak `5119.6 tok/s`, `+93.6 tok/s`!)** (`+48.5%` / `+1,671 tok/s` cumulative across Opt #70–#73!)
+    - **`pp512` (`521` toks)**: `118.8–124.7 ms` (`4254.6 tok/s`) -> **`117.7–122.5 ms` (`4313.9 tok/s`, peak `4426.2 tok/s`)**
+- **Rejected side-experiments (`high-steel` `gfx1100`):**
+  - `MoE Flat64` (`Bn = 64`, `256T 64×64 2M×4N`): `0.86×–0.89×` (`48.9 -> 56.8 ms` uniform, `52.7 -> 59.1 ms` Zipf, `56.2 -> 64.8 ms` heavy skew) due to 27 KB LDS occupancy drop + doubled VGPRs on 80% cold tiles. **Verdict: REJECT.**
+  - `Dense 64×128 ParSW` (splitting `tid < 128` for `sW` and `tid >= 128` for `sX`): trailed `64×128` Coal2/Coal4 across all shapes (`wqkv Q4_K 3.90 vs 3.69 ms`, `wq Q4_K 3.15 vs 2.88 ms`). **Verdict: REJECT.**
+  - `MoE GateUp Q4_K Coal4 Hoist256` (2 rows/thread = 12 VGPRs live): `27.93 ms` vs `Coal2 Hoist256` (1 row/thread = 6 VGPRs live) `25.23 ms`. **Verdict: REJECT Coal4 for GateUp Q4_K; keep Coal2 Hoist256.**
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt73DenseWmma64x128AndMoeHoist`), `make build-hippo` — all PASS.
+- **Verdict:** **PROMOTE**
