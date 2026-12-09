@@ -1830,6 +1830,68 @@ proc testBatchedMixedQsaSparse(stream: HippoStream) =
       doAssert approxEq(gotGraph[i], ref2[i], 2e-5'f32),
         "batched QSA Graph replay mismatch idx=" & $i & " got=" & $gotGraph[i] & " exp=" & $ref2[i]
 
+proc testFlashWmmaPrefillAttention(stream: HippoStream) =
+  ## Verify WMMA FlashAttention-2 causal prefill across headDim=128/256, non-multiple seqLen, and startPos>0.
+  proc checkCase(nHead, nHeadKv, headDim, startPos, seqLen: int) =
+    let totalCtx = startPos + seqLen
+    let qDim = nHead * headDim
+    let kvDim = nHeadKv * headDim
+    var qH = newSeq[float32](seqLen * qDim)
+    var kH = newSeq[uint16](totalCtx * kvDim)
+    var vH = newSeq[uint16](totalCtx * kvDim)
+    for i in 0 ..< qH.len:
+      qH[i] = float32(((i * 17 + 3) mod 27) - 13) * 0.05'f32
+    for i in 0 ..< kH.len:
+      kH[i] = quant.floatToHalf(float32(((i * 7 + 13) mod 29) - 14) * 0.05'f32)
+      vH[i] = quant.floatToHalf(float32(((i * 11 + 5) mod 31) - 15) * 0.04'f32)
+
+    let qB = uploadGpuBuf(addr qH[0], qH.len * 4, stream)
+    let kB = uploadGpuBuf(addr kH[0], kH.len * 2, stream)
+    let vB = uploadGpuBuf(addr vH[0], vH.len * 2, stream)
+    let dstB = allocGpuBuf(seqLen * qDim * 4)
+    gpuAttention(dstB.devPtr, qB.devPtr, kB.devPtr, vB.devPtr,
+                 nHead, nHeadKv, headDim, startPos, seqLen, stream)
+    hippoStreamSynchronize(stream)
+
+    var got = newSeq[float32](seqLen * qDim)
+    hippoMemcpy(addr got[0], dstB.devPtr, got.len * 4, HippoMemcpyDeviceToHost)
+
+    let kvGroup = nHead div nHeadKv
+    let scale = 1.0 / math.sqrt(float64(headDim))
+    # Spot-check first, mid, diagonal-boundary, and last query tokens across all heads vs FP64 reference.
+    for t in [0, 15, 16, 31, 63, seqLen div 2, seqLen - 1]:
+      if t >= seqLen: continue
+      let maxKey = startPos + t
+      for h in 0 ..< nHead:
+        let kvH = h div kvGroup
+        var maxS = -1e30
+        var scores = newSeq[float64](maxKey + 1)
+        for kp in 0 .. maxKey:
+          var dot = 0.0
+          for d in 0 ..< headDim:
+            dot += float64(qH[t * qDim + h * headDim + d]) *
+                   float64(quant.halfToFloat(kH[kp * kvDim + kvH * headDim + d]))
+          let sc = dot * scale
+          scores[kp] = sc
+          if sc > maxS: maxS = sc
+        var sumE = 0.0
+        for kp in 0 .. maxKey:
+          scores[kp] = math.exp(scores[kp] - maxS)
+          sumE += scores[kp]
+        for d in 0 ..< headDim:
+          var acc = 0.0
+          for kp in 0 .. maxKey:
+            acc += scores[kp] * float64(quant.halfToFloat(vH[kp * kvDim + kvH * headDim + d]))
+          let expVal = float32(acc / sumE)
+          let gotVal = got[t * qDim + h * headDim + d]
+          doAssert approxEq(gotVal, expVal, 6e-4'f32),
+            "WMMA FlashAttn mismatch hd=" & $headDim & " sp=" & $startPos & " sl=" & $seqLen &
+            " t=" & $t & " h=" & $h & " d=" & $d & " got=" & $gotVal & " exp=" & $expVal
+
+  checkCase(4, 2, 128, 0, 130)
+  checkCase(4, 2, 256, 0, 130)
+  checkCase(4, 2, 256, 96, 270)
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -1851,6 +1913,7 @@ proc main() =
   testFusedConvSplitL2AndAttnPrep(stream)
   testMixedQuantMoeAndFusedGateUp(stream)
   testBatchedMixedQsaSparse(stream)
+  testFlashWmmaPrefillAttention(stream)
 
 when isMainModule:
   main()

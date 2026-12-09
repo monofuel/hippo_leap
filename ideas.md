@@ -411,3 +411,24 @@ For each completed experiment record:
   - Plus full 40-layer Qwen4 batched decode now stays 100% inside a single HIP Graph launch at `ctx > 2048` instead of dropping back to ~350+ eager host launches/step.
   - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `tests/integration_batch_decode.nim` (100% bit-exact), `make build-hippo`, `make test`: **PASS**.
 - **Verdict:** `promote` (next: investigate `TileT = 8` for `B = 5..8` batched decode on `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0` and FlashAttention-2 Q-tiled prefill attention for `pp512`/`pp2048`).
+
+### 2026-12-08 — Phase 5 Opt #28: RDNA3/3.5 WMMA FlashAttention-2 Causal Prefill (`attentionFlashWmma{32,64,64D128}Kernel`)
+- **Hypothesis:** During prefill (`pp128`/`pp512`/`pp2048`), `gpuAttention` previously launched `attentionCausal8WarpKernel` (`grid = (nHead, seqLen)`), which reloads the entire FP16 KV cache independently for EVERY query token (`512×` reloads per head, `4,096×` per KV head on Qwen4!) and computes `Q·K` and `P·V` on scalar VALU. Writing a true RDNA3/3.5 `16×16×16` FP16->FP32 WMMA FlashAttention-2 prefill kernel using the transposed `S^T = K * Q^T` + `O^T = V^T * P^T` layout lets every Wave32 lane own 1 query across 8 even/odd keys, so online softmax + `P` packing needs ONLY `hippoShflXor(..., 16)` in registers (zero `P` LDS!), cuts KV cache loads by `32–64×`, and moves both `Q·K` and `P·V` onto matrix WMMA hardware.
+  - *Critical implementation finding:* Using a Nim `for dt in 0 ..< 8:` loop over `array[8, HippoWmmaHalf16]` / `array[8, HippoWmmaFloat8]` emitted a runtime loop in C++ and spilled all 128 VGPRs to scratch VRAM (`4.19 ms` on Qwen4 `chunk4`, only `2.3×`). Statically unrolling `q0..q7` and `o0..o7` into individual VGPRs eliminated all scratch spills and jumped `chunk4` from `4.19 ms` straight down to **`0.66 ms` (`14.83×` vs 8-warp!)**!
+- **Exact change:**
+  - `src/hippo_leap/gpu/kernels_attn.nim`: Added zero-spill statically unrolled WMMA FlashAttention-2 causal prefill kernels (`when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16)`):
+    - `attentionFlashWmma64D128Kernel` (`headDim <= 128`, `Br=64`, 4 warps = `4Q × 1D`, zero `sS` exchange barrier).
+    - `attentionFlashWmma64Kernel` (`headDim` in `144..256`, `seqLen >= 256`, `Br=64`, 8 warps = `4Q × 2D`, `sK + sV + sS = 25.1 KB` LDS, skips inactive warps past causal diagonal).
+    - `attentionFlashWmma32Kernel` (`headDim` in `144..256`, `seqLen` in `32..255`, `Br=32`, 4 warps = `2Q × 2D`, higher CU occupancy on shorter prompts).
+    - Dispatched in `gpuAttention` for `headDim in 16..256`, `(headDim and 15) == 0`, and `(seqLen >= 64 and startPos + seqLen >= 128) or (seqLen >= 32 and startPos + seqLen >= 256)`.
+  - `tests/simple_gpu_kernels.nim`: Added `testFlashWmmaPrefillAttention` validating `headDim=128` (`sl=130`), `headDim=256` (`sl=130` -> `Wmma32`), and `headDim=256` (`sp=96, sl=270` -> `Wmma64`) against FP64 CPU causal attention (`< 6e-4`).
+- **Measured evidence (`high-steel` `gfx1100`, `bench_flash_attn_prefill.nim`, 2 runs best of 4, `maxErr = 3.4e-5 .. 1.34e-4`):**
+  - `Qwen4 pp128 (32H/4KV, d=256, sp=0, sl=128)`: `95.6–96.2 us` -> **`48.5–49.9 us` (`1.92–1.99×`)**.
+  - `Qwen4 pp512 (sp=0, sl=512)`: `1,403.5–1,413.9 us` (`14.14 ms/10L`) -> **`182.0–183.9 us` (`1.84 ms/10L`, `7.69–7.71×`)**.
+  - `Qwen4 chunk2 (sp=512, sl=512)`: `3,586.0–3,617.7 us` (`36.18 ms/10L`) -> **`343.5–346.4 us` (`3.46 ms/10L`, `10.44×`)**.
+  - `Qwen4 chunk4 (sp=1536, sl=512)`: `9,752.3–9,808.1 us` (`98.08 ms/10L`) -> **`661.4–676.8 us` (`6.61 ms/10L`, `14.41–14.83×`, `-91.5 ms/10L`!)**. (~`196 ms` saved across a full Qwen4 `pp2048` prefill!)
+  - `Qwen3.5 pp512 (16H/4KV, d=256)`: `645.2–646.6 us` -> **`122.6–123.4 us` (`5.24–5.26×`)**; `chunk3 (sp=1024, sl=512)`: `3,022.6–3,069.8 us` -> **`272.5–274.9 us` (`11.00–11.27×`, `-22.4 ms/8L`)**.
+  - `Llama/Qwen3 d=128 pp512 (32H/8KV, 32L)`: `920.0–924.3 us` (`29.58 ms/32L`) -> **`114.0–117.0 us` (`3.65 ms/32L`, `7.90–8.07×`)**.
+  - End-to-end `tests/integration_chunked_prefill.nim` (`Qwen3.5-4B-Q4_K_M`, 1,280 tok): full prefill dropped **`492.4 -> 457.6 ms` (`2,797 tok/s`, `-34.8 ms`, `+7.6%` end-to-end)**, **`0.00e+00` max logit diff (chunk vs full & slot1 vs slot0)**, **16/16 greedy tokens bit-exact**!
+  - `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make build-hippo`, `make test`: **PASS**.
+- **Verdict:** `promote` (next: investigate `TileT = 8` for `B = 5..8` batched decode on `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`, and check WMMA FlashAttention-2 for Qwen4 QSA sparse prefill at `ctx > 2048`).
