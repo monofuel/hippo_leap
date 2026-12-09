@@ -706,29 +706,35 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
           for i in 0 ..< 16:
             hippoWmmaSetF16(fragA, i, sW[aRowBase + ko + i])
             hippoWmmaSetF16(fragB, i, sX[bTokBase + ko + i])
-          acc = hippoWmmaF32_16x16x16_f16(fragA, fragB, acc)
+          acc = hippoWmmaF32_16x16x16_f16(fragB, fragA, acc)
         stepK(0); stepK(16); stepK(32); stepK(48)
         hippoSyncthreads()
         kBase = kBase + 64'i32
 
-      let tok = tokBase + lane16
-      if tok < seqLen:
+      let r = warpId * 16'i32 + lane16
+      if r < 2'i32 * nVHeads:
         let gOut = cast[ptr UncheckedArray[cfloat]](gateOut)
         let bOut = cast[ptr UncheckedArray[cfloat]](betaOut)
         let dtb = cast[ptr UncheckedArray[cfloat]](dtBias)
         let ad = cast[ptr UncheckedArray[cfloat]](aData)
-        let rBase = warpId * 16'i32 + laneHi
-        for i in 0 ..< 8:
-          let r = rBase + cint(i * 2)
-          if r < nVHeads:
-            let v = hippoWmmaGetF32(acc, i)
-            bOut[tok * nVHeads + r] = 1.0'f32 / (1.0'f32 + hippoExpf(-v))
-          elif r < 2'i32 * nVHeads:
-            let h = r - nVHeads
-            let v = hippoWmmaGetF32(acc, i)
-            let xGate = v + dtb[h]
-            let sp = if xGate > 20.0'f32: xGate else: hippoLog(1.0'f32 + hippoExpf(xGate))
-            gOut[tok * nVHeads + h] = ad[h] * sp
+        let tBase = tokBase + laneHi
+        if r < nVHeads:
+          for i in 0 ..< 8:
+            let tok = tBase + cint(i * 2)
+            if tok < seqLen:
+              let v = hippoWmmaGetF32(acc, i)
+              bOut[tok * nVHeads + r] = 1.0'f32 / (1.0'f32 + hippoExpf(-v))
+        else:
+          let h = r - nVHeads
+          let dtVal = dtb[h]
+          let aVal = ad[h]
+          for i in 0 ..< 8:
+            let tok = tBase + cint(i * 2)
+            if tok < seqLen:
+              let v = hippoWmmaGetF32(acc, i)
+              let xGate = v + dtVal
+              let sp = if xGate > 20.0'f32: xGate else: hippoLog(1.0'f32 + hippoExpf(xGate))
+              gOut[tok * nVHeads + h] = aVal * sp
 
   template defineDeltaNetBaWmma64x16SplitKernel(procName: untyped, loadWTile64: untyped) =
     proc procName(partOut, xNorm: ptr cfloat, wBetaData, wAlphaData: ptr uint8,
@@ -803,21 +809,21 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
           for i in 0 ..< 16:
             hippoWmmaSetF16(fragA, i, sW[aRowBase + ko + i])
             hippoWmmaSetF16(fragB, i, sX[bTokBase + ko + i])
-          acc = hippoWmmaF32_16x16x16_f16(fragA, fragB, acc)
+          acc = hippoWmmaF32_16x16x16_f16(fragB, fragA, acc)
         stepK(0); stepK(16); stepK(32); stepK(48)
         hippoSyncthreads()
         kBase = kBase + 64'i32
 
-      let tok = tokBase + lane16
-      if tok < seqLen:
-        let outCols = 2'i32 * nVHeads
+      let outCols = 2'i32 * nVHeads
+      let r = warpId * 16'i32 + lane16
+      if r < outCols:
         let dst = cast[ptr UncheckedArray[cfloat]](partOut)
-        let outBase = (int64(ks) * int64(seqLen) + int64(tok)) * int64(outCols)
-        let rBase = warpId * 16'i32 + laneHi
+        let sliceBase = int64(ks) * int64(seqLen) * int64(outCols)
+        let tBase = tokBase + laneHi
         for i in 0 ..< 8:
-          let r = rBase + cint(i * 2)
-          if r < outCols:
-            dst[outBase + int64(r)] = hippoWmmaGetF32(acc, i)
+          let tok = tBase + cint(i * 2)
+          if tok < seqLen:
+            dst[sliceBase + int64(tok) * int64(outCols) + int64(r)] = hippoWmmaGetF32(acc, i)
 
   proc deltaNetBaSplitReduceKernel(gateOut, betaOut, partIn, dtBias, aData: ptr cfloat,
                                    nVHeads, seqLen, kSplits: cint) {.hippoGlobal.} =

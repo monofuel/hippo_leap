@@ -1558,3 +1558,52 @@ For each completed experiment record:
   - `MoE Down 128×32 Swap Q6_K` (2 passes of 64 rows reusing `sX`): `18.605 ms` vs `64×32 Swap` `17.925 ms` (`0.96×` — extra barrier + 2× register pressure outweighed halved `sX` loads). **Verdict: REJECT.**
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt76CoalescedWmmaAndHcUp128`), `make build-hippo` — all PASS.
 - **Verdict:** **PROMOTE**
+
+### Azem (`gfx1151`, Framework Desktop) Queued 3-Model Verification for Opt #73–#76 (`df379a4`)
+- **Queued GPU job:** `hippo-leap-phase5-bench-df379a4` (`succeeded`, `HIP_KERNELS_OK` + `ALL_AZEM_BENCHMARKS_DONE`).
+- **3-model live results on `azem` (`05ec396` -> `df379a4`):**
+  - **`racha-qwen4-35b-a3b-v9-Q4_K_XL` (32 GB):**
+    - **`pp2000`**: `1,406.0` -> **`1,538.5 ± 6.2 tok/s` (peak `1,544.6 tok/s`, `+132.5 tok/s` / `+9.4%`!! `2.86×` over `539.6` at `3bf10c5`)**
+    - **`pp3200 QSA`**: `1,238.7` -> **`1,518.2 ± 2.9 tok/s` (peak `1,521.1 tok/s`, `+279.5 tok/s` / `+22.6%`!!)**
+    - **`BST B=1`**: `71.4` -> **`71.62 tok/s` GPU** (`69.35` wall); **`BST MTP=3`**: **`113.65 tok/s` GPU** (`107.37` wall, `81.1%` accept); **`pp3200 MTP=3`**: `125.04` -> **`125.58 tok/s` GPU** (`100.0%` accept, `3.94 tok/step`); **`BST B=4`**: `192.49` -> **`197.40 tok/s` GPU (`197.5` peak — NEW ALL-TIME RECORD!)**
+  - **`racha-qwen4-35b-a3b-v9-Q6_K` (39 GB):**
+    - **`pp2000`**: `1,212.7` -> **`1,388.6 ± 6.0 tok/s` (peak `1,394.6 tok/s`, `+175.9 tok/s` / `+14.5%`!!)**
+    - **`pp3200 QSA`**: `1,042.5` -> **`1,293.9 ± 0.3 tok/s` (peak `1,294.2 tok/s`, `+251.4 tok/s` / `+24.1%`!!)**
+    - **`BST B=1`**: **`62.44 tok/s` GPU** (`60.48` wall); **`BST MTP=3`**: `100.42` -> **`101.74 tok/s` GPU (`101.9` peak!)**; **`BST B=4`**: `178.13` avg (**`180.8` peak!**).
+  - **`Qwen4-35B-A3B-UD-Q4_K_XL` (35 GB 2-shard):**
+    - **`pp3200 QSA`**: `1,234.5` -> **`1,476.1 ± 5.7 tok/s` (peak `1,481.8 tok/s`, `+241.6 tok/s` / `+19.6%`!!)**
+    - **`BST B=1`**: `56.50` -> **`56.69 tok/s` GPU** (`55.27` wall); **`BST B=4`**: `169.55` -> **`173.95 tok/s` GPU (`174.0` peak — NEW ALL-TIME RECORD!)**.
+- **`azem` `-d:profileHippo` `v9-Q4_K_XL` breakdown:**
+  - `B=1` (`sum=14.88 ms`): `MoE+Sh 4.47 (30.1%)`, `DeltaNet 4.42 (29.7%)`, `HC 2.56 (17.2%)`, `LM Head 1.82 (12.2%, 229 GB/s)`, `FullAttn 1.40 (9.4%)`, `PLE 0.21 (1.4%)`.
+  - `B=4` (`sum=20.76 ms`): `MoE+Sh 6.78 (32.7%)`, `DeltaNet 6.62 (31.9%)`, `HC 3.35 (16.2%)`, `LM Head 2.11 (10.2%)`, `FullAttn 1.68 (8.1%)`, `PLE 0.22 (1.0%)`.
+
+---
+
+### Opt #77 — Unrolled-Load `F32` WMMA (`6.9×`, MoE Router `16×64`/`32×32`), `BF16 Bk=64` WMMA (`1.52×`), Fused `FlashWmma+Gate`, Vec4 `sharedExpertGateAdd`, & Coalesced `DeltaNet BA` (`pp2000` -> **`5,793.4 tok/s`**, `pp3200 QSA` -> **`5,562.8 tok/s`**!)
+
+- **Hypothesis:** Auditing the post-Opt76 prefill profile and all Qwen4 GGUF tensor types (`v9-Q4_K_XL`, `v9-Q6_K`, `UD-Q4_K_XL`) uncovered four clean bottlenecks across every Qwen4 variant:
+  1. **`MoE Router F32 [256×2048] × 40L`:** `gpuLinear` had no WMMA path for `GgmlTypeF32`, falling back to `linearF32PrefillKernel (PrefillTileT=4)` which re-read `84 MiB` of FP32 router weights `128×` (`10.74 GB`/chunk!). Initial loop-based WMMA suffered 8 serialized `global_load_b128 -> s_waitcnt vmcnt(0)` stalls per K-tile; unrolling all `hippoLoadF32x4` loads in registers (`linearF32Wmma16x64Kernel` for `nRows <= 384, seqLen >= 128`, `128` blocks, **16× less weight traffic (`0.67 GB`)** for `azem`!; `linearF32Wmma32x32Kernel` otherwise for `seqLen >= 64`) cuts 40L router time **`7.030 -> 1.018/1.075 ms` (`6.5×–6.9×`)**.
+  2. **`FullAttn` `BF16` Indexer `Q [512×2048] + K [128×2048] × 10L`:** Previously ran `Bk=32` `linearBF16Wmma64Kernel`; adding unrolled-load `linearBF16Wmma32x32Bk64Kernel` (`128T`, `Bk=64`, `hippoLoadU64` + `hippoLoadF32x4`, coalesced `(X, W)` epilogue, dispatched for `seqLen >= 32, nRows <= 1024`) speeds up 10L Indexer Q+K **`0.842 -> 0.553 ms` (`1.52×`)**.
+  3. **Fused `gate` in `attentionFlashWmma{32,64,64D128}Kernel`:** Dense attention prefill still launched a separate `gpuAttnGate` kernel reading/writing `160 MiB` of `dst` per chunk; fusing optional sigmoid `gate` directly into `faStoreAcc` eliminates 10 launches and `160 MiB`/chunk of R+W traffic.
+  4. **1-barrier `sharedExpertGateAddVec4Kernel` (`1.31×`) & coalesced `(X, W)` `DeltaNet BA` WMMA:** Replacing 9-barrier scalar `sharedExpertGateAddKernel` with 1-barrier `warpReduceSum` + `hippoLoadF32x4` (`0.510 -> 0.388 ms`) and completing the Opt #76 swapped `(fragB, fragA)` coalesced epilogue in `defineDeltaNetBaWmma64x16{,Split}Kernel`.
+- **Changes (`src/hippo_leap/gpu/kernels_quant.nim`, `src/hippo_leap/gpu/kernels_moe.nim`, `src/hippo_leap/gpu/kernels_attn.nim`, `src/hippo_leap/gpu/kernels_qwen4.nim`, `tests/simple_gpu_kernels.nim`):**
+  - Added `linearF32Wmma32x32Kernel`, `linearF32Wmma16x64Kernel`, and `linearBF16Wmma32x32Bk64Kernel` in `kernels_quant.nim` and wired dispatch in `gpuLinear`.
+  - Added `sharedExpertGateAddVec4Kernel` in `kernels_moe.nim` (dispatched for `(nEmb and 3) == 0`).
+  - Fused optional `gateData` into `faStoreAcc`, `attentionFlashWmma{32,64,64D128}Kernel`, and `gpuAttention` in `kernels_attn.nim`.
+  - Swapped `(fragA, fragB) -> (fragB, fragA)` with coalesced feature-major epilogues in `defineDeltaNetBaWmma64x16{,Split}Kernel` in `kernels_qwen4.nim`.
+  - Added `testOpt77F32Bf16WmmaSharedGateAndFlashGate` verifying odd-shaped F32/BF16 WMMA, Vec4 shared expert gate-add, and fused FlashWmma gate across all 3 FlashWmma kernels on `SIMPLE` and `HIP`.
+- **Measurements (`high-steel` `gfx1100`, warm clocks, interleaved A/B):**
+  - Microbenchmarks (`S = 512`):
+    - `MoE Router F32 [256×2048] × 40L`: **`7.030 -> 1.018 ms` (`32×32`, `6.91×`) / `1.075 ms` (`16×64`, `6.54×`, `0.5×` W traffic for `azem`)**; `S=256`: `3.428 -> 0.882/0.941 ms`; `S=128`: `1.427 -> 0.852/0.912 ms`; `S=64`: `0.923 -> 0.848 ms`.
+    - `BF16 Indexer Q+K × 10L`: **`0.842 -> 0.553 ms` (`1.52×`)**.
+    - `sharedExpertGateAdd × 40L`: **`0.510 -> 0.388 ms` (`1.31×`)**.
+    - `FlashWmma + gate × 10L`: eliminates `0.135 ms` / `160 MiB` `gpuAttnGate` launch (`~0.7 ms` on `azem`).
+  - Profiled `S=512` chunk (`-d:profileHippo -d:profilePrefill`, `pp3200 QSA`): `sum = 98.89 -> 93.68 ms` (`-5.21 ms/chunk`: `MoE+Sh 38.99 -> 35.63`, `DeltaNet 29.96 -> 27.99`, `FullAttn 9.48 -> 8.98`).
+  - Real end-to-end 35B `racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf` (`--context 4096 --raw -n 16`, 100% bit-exact greedy parity + 1,300-tok needle `AZEM-77-ROUTER` verified exact):
+    - **`pp2000` (`2001` toks)**: `5,651.3 ± 2.8 tok/s` (`354.1 ms`) -> **`5,784.1 ± 7.9 tok/s` (`345.4–346.5 ms`, peak `5,793.4 tok/s`, `+132.8 tok/s` / `-8.1 ms`!!)** (`+67.9%` / `+2,340 tok/s` cumulative Opt #70–#77!)
+    - **`pp3200 QSA` (`3201` toks)**: `5,441.4 ± 5.1 tok/s` (`588.3 ms`) -> **`5,556.8 ± 4.3 tok/s` (`575.4–576.7 ms`, peak `5,562.8 tok/s`, `+115.4 tok/s` / `-12.3 ms`!!)**
+    - **`B=1` GPU decode**: **`183.60 tok/s`** (unchanged).
+- **Rejected side-experiments (`high-steel` `gfx1100`, warm interleaved A/B):**
+  - `Low-LDS DeltaNet WY Stage 1/2` (`15.3/15.7 KiB` -> 4 blks/WGP): extra barrier + `Stage 1` VGPRs jumping `60 -> 114` gave only `5.27 vs 5.325 ms` back-to-back (`~0.05 ms` noise). **Verdict: REJECT.**
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt77F32Bf16WmmaSharedGateAndFlashGate`), `make build-hippo` — all PASS.
+- **Verdict:** **PROMOTE**

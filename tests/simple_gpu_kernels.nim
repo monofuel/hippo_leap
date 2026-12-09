@@ -5955,6 +5955,129 @@ proc testOpt76CoalescedWmmaAndHcUp128(stream: HippoStream) =
           "opt76 hcUp64x128 mismatch qt=" & $qt & " t=" & $t & " d=" & $d &
           " got=" & $hGot[idx] & " ref=" & $hRef[idx]
 
+proc testOpt77F32Bf16WmmaSharedGateAndFlashGate(stream: HippoStream) =
+  ## Verify Opt #77 F32 16x64/32x32 WMMA, BF16 32x32 Bk=64 WMMA, Vec4 sharedExpertGateAdd, and FlashWmma fused gate.
+  # 1. F32 WMMA 16x64 (nRows=259 <= 384, seqLen=135 >= 128) & 32x32 (nRows=405 > 384, seqLen=71 >= 64)
+  for cfg in [(259, 256, 135), (405, 256, 71)]:
+    let (nRows, nCols, seqLen) = cfg
+    var hW = newSeq[float32](nRows * nCols)
+    var hX = newSeq[float32](seqLen * nCols)
+    for i in 0 ..< hW.len: hW[i] = 0.03'f32 * sin(float32(i * 7 + 3))
+    for i in 0 ..< hX.len: hX[i] = 0.04'f32 * cos(float32(i * 5 + 1))
+    var mat: GpuQuantMatrix
+    mat.buf = uploadGpuBuf(addr hW[0], hW.len * 4, stream)
+    mat.qType = GgmlTypeF32; mat.nRows = nRows; mat.nCols = nCols
+    var dX = uploadGpuBuf(addr hX[0], hX.len * 4, stream)
+    var dOut = allocGpuBuf(seqLen * nRows * 4)
+    defer: freeGpuBuf(mat.buf); freeGpuBuf(dX); freeGpuBuf(dOut)
+    gpuLinear(dOut.devPtr, dX.devPtr, mat, seqLen, stream)
+    hippoStreamSynchronize(stream)
+    var hGot = newSeq[float32](seqLen * nRows)
+    hippoMemcpy(addr hGot[0], dOut.devPtr, hGot.len * 4, HippoMemcpyDeviceToHost)
+    for t in [0, 1, 31, 32, 63, 64, seqLen - 1]:
+      for r in [0, 1, 15, 16, 31, 32, nRows - 2, nRows - 1]:
+        var refV = 0.0'f32
+        for c in 0 ..< nCols:
+          refV += hW[r * nCols + c] * hX[t * nCols + c]
+        doAssert approxEq(hGot[t * nRows + r], refV, 2e-3'f32),
+          "opt77 F32 WMMA mismatch (" & $nRows & "," & $seqLen & ") t=" & $t & " r=" & $r &
+          " got=" & $hGot[t * nRows + r] & " ref=" & $refV
+
+  # 2. BF16 WMMA 32x32 Bk=64 (nRows=133 <= 1024, nCols=256, seqLen=37 >= 32)
+  block:
+    const NRows = 133; const NCols = 256; const SeqLen = 37
+    var hBf = newSeq[uint16](NRows * NCols)
+    var hWf = newSeq[float32](NRows * NCols)
+    var hX = newSeq[float32](SeqLen * NCols)
+    for i in 0 ..< hBf.len:
+      let f = 0.03'f32 * sin(float32(i * 11 + 2))
+      let u = cast[uint32](f)
+      let bf = uint16((u + 0x7FFF'u32 + ((u shr 16) and 1'u32)) shr 16)
+      hBf[i] = bf
+      hWf[i] = cast[float32](uint32(bf) shl 16)
+    for i in 0 ..< hX.len: hX[i] = 0.04'f32 * cos(float32(i * 3 + 7))
+    var mat: GpuQuantMatrix
+    mat.buf = uploadGpuBuf(addr hBf[0], hBf.len * 2, stream)
+    mat.qType = GgmlTypeBF16; mat.nRows = NRows; mat.nCols = NCols
+    var dX = uploadGpuBuf(addr hX[0], hX.len * 4, stream)
+    var dOut = allocGpuBuf(SeqLen * NRows * 4)
+    defer: freeGpuBuf(mat.buf); freeGpuBuf(dX); freeGpuBuf(dOut)
+    gpuLinear(dOut.devPtr, dX.devPtr, mat, SeqLen, stream)
+    hippoStreamSynchronize(stream)
+    var hGot = newSeq[float32](SeqLen * NRows)
+    hippoMemcpy(addr hGot[0], dOut.devPtr, hGot.len * 4, HippoMemcpyDeviceToHost)
+    for t in [0, 1, 15, 16, 31, 32, SeqLen - 1]:
+      for r in [0, 1, 15, 16, 31, 32, NRows - 2, NRows - 1]:
+        var refV = 0.0'f32
+        for c in 0 ..< NCols:
+          refV += hWf[r * NCols + c] * hX[t * NCols + c]
+        doAssert approxEq(hGot[t * NRows + r], refV, 2e-3'f32),
+          "opt77 BF16 WMMA mismatch t=" & $t & " r=" & $r &
+          " got=" & $hGot[t * NRows + r] & " ref=" & $refV
+
+  # 3. Vectorized 1-barrier sharedExpertGateAddVec4Kernel
+  block:
+    const NEmb = 256; const SeqLen = 19
+    var hDst = newSeq[float32](SeqLen * NEmb)
+    var hSh = newSeq[float32](SeqLen * NEmb)
+    var hInp = newSeq[float32](SeqLen * NEmb)
+    var hGw = newSeq[float32](NEmb)
+    for i in 0 ..< hDst.len:
+      hDst[i] = 0.2'f32 * sin(float32(i + 1))
+      hSh[i] = 0.3'f32 * cos(float32(i * 3 + 2))
+      hInp[i] = 0.05'f32 * sin(float32(i * 5 + 4))
+    for i in 0 ..< NEmb: hGw[i] = 0.08'f32 * cos(float32(i * 7 + 1))
+    var dDst = uploadGpuBuf(addr hDst[0], hDst.len * 4, stream)
+    var dSh = uploadGpuBuf(addr hSh[0], hSh.len * 4, stream)
+    var dInp = uploadGpuBuf(addr hInp[0], hInp.len * 4, stream)
+    var dGw = uploadGpuBuf(addr hGw[0], hGw.len * 4, stream)
+    defer: freeGpuBuf(dDst); freeGpuBuf(dSh); freeGpuBuf(dInp); freeGpuBuf(dGw)
+    gpuSharedExpertGateAdd(dDst.devPtr, dSh.devPtr, dInp.devPtr, dGw.devPtr, NEmb, SeqLen, stream)
+    hippoStreamSynchronize(stream)
+    var hGot = newSeq[float32](SeqLen * NEmb)
+    hippoMemcpy(addr hGot[0], dDst.devPtr, hGot.len * 4, HippoMemcpyDeviceToHost)
+    for t in 0 ..< SeqLen:
+      var dot = 0.0'f32
+      for i in 0 ..< NEmb: dot += hInp[t * NEmb + i] * hGw[i]
+      let sc = 1.0'f32 / (1.0'f32 + exp(-dot))
+      for i in [0, 3, 64, 127, NEmb - 1]:
+        let refV = hDst[t * NEmb + i] + hSh[t * NEmb + i] * sc
+        doAssert approxEq(hGot[t * NEmb + i], refV, 1e-5'f32),
+          "opt77 sharedExpertGateAddVec4 mismatch t=" & $t & " i=" & $i
+
+  # 4. FlashWmma fused gate across D128 (64D128), D256 S=68 (Wmma32), and D256 S=260 (Wmma64)
+  for cfg in [(2, 1, 128, 64, 68), (2, 1, 256, 64, 68), (2, 1, 256, 16, 260)]:
+    let (nH, nKv, hd, sp, sl) = cfg
+    let totK = sp + sl
+    var hQ = newSeq[float32](sl * nH * hd)
+    var hG = newSeq[float32](sl * nH * hd)
+    var hKh = newSeq[uint16](totK * nKv * hd)
+    var hVh = newSeq[uint16](totK * nKv * hd)
+    for i in 0 ..< hQ.len:
+      hQ[i] = 0.12'f32 * sin(float32(i * 3 + 1))
+      hG[i] = 0.4'f32 * cos(float32(i * 5 + 2))
+    for i in 0 ..< hKh.len:
+      hKh[i] = quant.floatToHalf(0.12'f32 * cos(float32(i * 7 + 3)))
+      hVh[i] = quant.floatToHalf(0.15'f32 * sin(float32(i * 11 + 5)))
+    var dQ = uploadGpuBuf(addr hQ[0], hQ.len * 4, stream)
+    var dG = uploadGpuBuf(addr hG[0], hG.len * 4, stream)
+    var dK = uploadGpuBuf(addr hKh[0], hKh.len * 2, stream)
+    var dV = uploadGpuBuf(addr hVh[0], hVh.len * 2, stream)
+    var dOutA = allocGpuBuf(hQ.len * 4)
+    var dOutB = allocGpuBuf(hQ.len * 4)
+    defer: freeGpuBuf(dQ); freeGpuBuf(dG); freeGpuBuf(dK); freeGpuBuf(dV); freeGpuBuf(dOutA); freeGpuBuf(dOutB)
+    # Compare fused gate vs unfused gpuAttention + gpuAttnGate
+    gpuAttention(dOutA.devPtr, dQ.devPtr, dK.devPtr, dV.devPtr, nH, nKv, hd, sp, sl, stream, gate = nil)
+    gpuAttnGate(dOutA.devPtr, dG.devPtr, hQ.len, stream)
+    gpuAttention(dOutB.devPtr, dQ.devPtr, dK.devPtr, dV.devPtr, nH, nKv, hd, sp, sl, stream, gate = dG.devPtr)
+    hippoStreamSynchronize(stream)
+    var oA = newSeq[float32](hQ.len); var oB = newSeq[float32](hQ.len)
+    hippoMemcpy(addr oA[0], dOutA.devPtr, oA.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr oB[0], dOutB.devPtr, oB.len * 4, HippoMemcpyDeviceToHost)
+    for i in 0 ..< oA.len:
+      doAssert approxEq(oA[i], oB[i], 1e-5'f32),
+        "opt77 flashWmma fused gate mismatch hd=" & $hd & " sl=" & $sl & " i=" & $i
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -6011,6 +6134,7 @@ proc main() =
   testOpt74PleConvBetaAlphaAndQsaPrefill(stream)
   testOpt75Conv1dMoeVecHcDownBn32AndDnWy(stream)
   testOpt76CoalescedWmmaAndHcUp128(stream)
+  testOpt77F32Bf16WmmaSharedGateAndFlashGate(stream)
 
 when isMainModule:
   main()

@@ -2046,6 +2046,54 @@ proc sharedExpertGateAddKernel(dstData, shOutData, inpData, gateW: ptr cfloat,
     dst[base + i] = hippoFmaf(sh[base + i], scale, dst[base + i])
     i = i + GpuBlockSize.cint
 
+when HippoWarpSize >= 32:
+  proc sharedExpertGateAddVec4Kernel(dstData, shOutData, inpData, gateW: ptr cfloat,
+                                     nEmb: cint) {.hippoGlobal.} =
+    ## 1-barrier float4 vectorized dst[t, i] += shOut[t, i] * sigmoid(dot(inp[t], gateW)).
+    var sWarp {.hippoShared.}: array[8, cfloat]
+    let tok = cint(blockIdx.x)
+    let tid = cint(threadIdx.x)
+    let warpId = tid shr 5'i32
+    let lane = tid and 31'i32
+    let dst = cast[ptr UncheckedArray[cfloat]](dstData)
+    let sh = cast[ptr UncheckedArray[cfloat]](shOutData)
+    let inp = cast[ptr UncheckedArray[cfloat]](inpData)
+    let gw = cast[ptr UncheckedArray[cfloat]](gateW)
+    let base = tok * nEmb
+    var dot = 0.0'f32
+    var i = tid * 4'i32
+    while i < nEmb:
+      var a0, a1, a2, a3, b0, b1, b2, b3: cfloat
+      when declared(hippoLoadF32x4):
+        hippoLoadF32x4(addr inp[base + i], a0, a1, a2, a3)
+        hippoLoadF32x4(addr gw[i], b0, b1, b2, b3)
+      else:
+        a0 = inp[base + i]; a1 = inp[base + i + 1'i32]; a2 = inp[base + i + 2'i32]; a3 = inp[base + i + 3'i32]
+        b0 = gw[i]; b1 = gw[i + 1'i32]; b2 = gw[i + 2'i32]; b3 = gw[i + 3'i32]
+      dot = hippoFmaf(a0, b0, hippoFmaf(a1, b1, hippoFmaf(a2, b2, hippoFmaf(a3, b3, dot))))
+      i = i + (GpuBlockSize * 4).cint
+    dot = warpReduceSum(dot)
+    if lane == 0'i32:
+      sWarp[warpId] = dot
+    hippoSyncthreads()
+    var tot = if lane < 8'i32: sWarp[lane] else: 0.0'f32
+    tot = hippoShfl(warpReduceSum(tot), 0'i32)
+    let scale = 1.0'f32 / (1.0'f32 + hippoExpf(-tot))
+    i = tid * 4'i32
+    while i < nEmb:
+      var s0, s1, s2, s3, d0, d1, d2, d3: cfloat
+      when declared(hippoLoadF32x4):
+        hippoLoadF32x4(addr sh[base + i], s0, s1, s2, s3)
+        hippoLoadF32x4(addr dst[base + i], d0, d1, d2, d3)
+      else:
+        s0 = sh[base + i]; s1 = sh[base + i + 1'i32]; s2 = sh[base + i + 2'i32]; s3 = sh[base + i + 3'i32]
+        d0 = dst[base + i]; d1 = dst[base + i + 1'i32]; d2 = dst[base + i + 2'i32]; d3 = dst[base + i + 3'i32]
+      dst[base + i + 0'i32] = hippoFmaf(s0, scale, d0)
+      dst[base + i + 1'i32] = hippoFmaf(s1, scale, d1)
+      dst[base + i + 2'i32] = hippoFmaf(s2, scale, d2)
+      dst[base + i + 3'i32] = hippoFmaf(s3, scale, d3)
+      i = i + (GpuBlockSize * 4).cint
+
 proc gpuSharedExpertGateAdd*(dstData, shOutData, inpData, gateW: pointer,
                              nEmb, seqLen: int, stream: HippoStream) =
   ## Fuse shared expert sigmoid gating and accumulation into routed MoE output.
@@ -2053,6 +2101,11 @@ proc gpuSharedExpertGateAdd*(dstData, shOutData, inpData, gateW: pointer,
   let blk = newDim3(GpuBlockSize.uint32)
   var dPtr = dstData; var sPtr = shOutData; var iPtr = inpData; var gPtr = gateW
   var ne = nEmb.cint
+  when HippoWarpSize >= 32:
+    if (nEmb and 3) == 0:
+      hippoLaunchKernel(sharedExpertGateAddVec4Kernel, gridDim = grid, blockDim = blk,
+                        stream = stream, args = hippoArgs(dPtr, sPtr, iPtr, gPtr, ne))
+      return
   hippoLaunchKernel(sharedExpertGateAddKernel, gridDim = grid, blockDim = blk,
                     stream = stream, args = hippoArgs(dPtr, sPtr, iPtr, gPtr, ne))
 

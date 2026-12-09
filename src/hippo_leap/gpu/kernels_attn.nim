@@ -1336,12 +1336,16 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
     faUnroll8(ii):
       hippoWmmaSetF32(acc, ii, hippoWmmaGetF32(acc, ii) * oldScale)
 
-  template faStoreAcc(outArr: ptr UncheckedArray[cfloat], outBase, dBase, headDim: cint,
+  template faStoreAcc(outArr, gateArr: ptr UncheckedArray[cfloat], hasGate: bool,
+                      outBase, dBase, headDim: cint,
                       acc: HippoWmmaFloat8, invSum: cfloat) =
     faUnroll8(ii):
       let d = dBase + cint(ii * 2)
       if d < headDim:
-        outArr[outBase + d] = hippoWmmaGetF32(acc, ii) * invSum
+        var v = hippoWmmaGetF32(acc, ii) * invSum
+        if hasGate:
+          v = v / (1.0'f32 + hippoExpf(-gateArr[outBase + d]))
+        outArr[outBase + d] = v
 
   template faLoadKvTile(sK, sV: untyped, kArr, vArr: ptr UncheckedArray[uint16],
                         kBase, maxKeyInBlock, kvDim, kvHeadOff, headDim,
@@ -1409,7 +1413,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
 
   template defineAttnFlashWmma2DKernel(procName: untyped, qGroups: static int,
                                        rowShift, colMask, colStep: static int) =
-    proc procName(dst, qData: ptr cfloat, kCache, vCache: ptr uint16,
+    proc procName(dst, qData, gateData: ptr cfloat, kCache, vCache: ptr uint16,
                   nHead, nHeadKv, headDim, startPos, seqLen: cint,
                   scale: cfloat) {.hippoGlobal.} =
       ## RDNA3/3.5 WMMA FlashAttention-2 causal prefill (Br = qGroups*16, 2D split, headDim <= 256).
@@ -1560,19 +1564,21 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       if qValid:
         let invSum = if rowSum > 0.0'f32: 1.0'f32 / rowSum else: 0.0'f32
         let outBase = qTok * qDim + h * headDim
-        if dTiles > 0'i32: faStoreAcc(outArr, outBase, dOff + 0'i32 + laneHi, headDim, o0, invSum)
-        if dTiles > 1'i32: faStoreAcc(outArr, outBase, dOff + 16'i32 + laneHi, headDim, o1, invSum)
-        if dTiles > 2'i32: faStoreAcc(outArr, outBase, dOff + 32'i32 + laneHi, headDim, o2, invSum)
-        if dTiles > 3'i32: faStoreAcc(outArr, outBase, dOff + 48'i32 + laneHi, headDim, o3, invSum)
-        if dTiles > 4'i32: faStoreAcc(outArr, outBase, dOff + 64'i32 + laneHi, headDim, o4, invSum)
-        if dTiles > 5'i32: faStoreAcc(outArr, outBase, dOff + 80'i32 + laneHi, headDim, o5, invSum)
-        if dTiles > 6'i32: faStoreAcc(outArr, outBase, dOff + 96'i32 + laneHi, headDim, o6, invSum)
-        if dTiles > 7'i32: faStoreAcc(outArr, outBase, dOff + 112'i32 + laneHi, headDim, o7, invSum)
+        let gateArr = cast[ptr UncheckedArray[cfloat]](gateData)
+        let hasGate = gateData != nil
+        if dTiles > 0'i32: faStoreAcc(outArr, gateArr, hasGate, outBase, dOff + 0'i32 + laneHi, headDim, o0, invSum)
+        if dTiles > 1'i32: faStoreAcc(outArr, gateArr, hasGate, outBase, dOff + 16'i32 + laneHi, headDim, o1, invSum)
+        if dTiles > 2'i32: faStoreAcc(outArr, gateArr, hasGate, outBase, dOff + 32'i32 + laneHi, headDim, o2, invSum)
+        if dTiles > 3'i32: faStoreAcc(outArr, gateArr, hasGate, outBase, dOff + 48'i32 + laneHi, headDim, o3, invSum)
+        if dTiles > 4'i32: faStoreAcc(outArr, gateArr, hasGate, outBase, dOff + 64'i32 + laneHi, headDim, o4, invSum)
+        if dTiles > 5'i32: faStoreAcc(outArr, gateArr, hasGate, outBase, dOff + 80'i32 + laneHi, headDim, o5, invSum)
+        if dTiles > 6'i32: faStoreAcc(outArr, gateArr, hasGate, outBase, dOff + 96'i32 + laneHi, headDim, o6, invSum)
+        if dTiles > 7'i32: faStoreAcc(outArr, gateArr, hasGate, outBase, dOff + 112'i32 + laneHi, headDim, o7, invSum)
 
   defineAttnFlashWmma2DKernel(attentionFlashWmma32Kernel, 2, 3, 7, 32)
   defineAttnFlashWmma2DKernel(attentionFlashWmma64Kernel, 4, 4, 15, 64)
 
-  proc attentionFlashWmma64D128Kernel(dst, qData: ptr cfloat, kCache, vCache: ptr uint16,
+  proc attentionFlashWmma64D128Kernel(dst, qData, gateData: ptr cfloat, kCache, vCache: ptr uint16,
                                       nHead, nHeadKv, headDim, startPos, seqLen: cint,
                                       scale: cfloat) {.hippoGlobal.} =
     ## RDNA3/3.5 WMMA FlashAttention-2 causal prefill for headDim <= 128 (Br=64, 4 warps = 4Q x 1D, zero sS barrier).
@@ -1708,14 +1714,16 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
     if qValid:
       let invSum = if rowSum > 0.0'f32: 1.0'f32 / rowSum else: 0.0'f32
       let outBase = qTok * qDim + h * headDim
-      if dTiles > 0'i32: faStoreAcc(outArr, outBase, 0'i32 + laneHi, headDim, o0, invSum)
-      if dTiles > 1'i32: faStoreAcc(outArr, outBase, 16'i32 + laneHi, headDim, o1, invSum)
-      if dTiles > 2'i32: faStoreAcc(outArr, outBase, 32'i32 + laneHi, headDim, o2, invSum)
-      if dTiles > 3'i32: faStoreAcc(outArr, outBase, 48'i32 + laneHi, headDim, o3, invSum)
-      if dTiles > 4'i32: faStoreAcc(outArr, outBase, 64'i32 + laneHi, headDim, o4, invSum)
-      if dTiles > 5'i32: faStoreAcc(outArr, outBase, 80'i32 + laneHi, headDim, o5, invSum)
-      if dTiles > 6'i32: faStoreAcc(outArr, outBase, 96'i32 + laneHi, headDim, o6, invSum)
-      if dTiles > 7'i32: faStoreAcc(outArr, outBase, 112'i32 + laneHi, headDim, o7, invSum)
+      let gateArr = cast[ptr UncheckedArray[cfloat]](gateData)
+      let hasGate = gateData != nil
+      if dTiles > 0'i32: faStoreAcc(outArr, gateArr, hasGate, outBase, 0'i32 + laneHi, headDim, o0, invSum)
+      if dTiles > 1'i32: faStoreAcc(outArr, gateArr, hasGate, outBase, 16'i32 + laneHi, headDim, o1, invSum)
+      if dTiles > 2'i32: faStoreAcc(outArr, gateArr, hasGate, outBase, 32'i32 + laneHi, headDim, o2, invSum)
+      if dTiles > 3'i32: faStoreAcc(outArr, gateArr, hasGate, outBase, 48'i32 + laneHi, headDim, o3, invSum)
+      if dTiles > 4'i32: faStoreAcc(outArr, gateArr, hasGate, outBase, 64'i32 + laneHi, headDim, o4, invSum)
+      if dTiles > 5'i32: faStoreAcc(outArr, gateArr, hasGate, outBase, 80'i32 + laneHi, headDim, o5, invSum)
+      if dTiles > 6'i32: faStoreAcc(outArr, gateArr, hasGate, outBase, 96'i32 + laneHi, headDim, o6, invSum)
+      if dTiles > 7'i32: faStoreAcc(outArr, gateArr, hasGate, outBase, 112'i32 + laneHi, headDim, o7, invSum)
 
 proc gpuAttentionDevPos*(dst, q, kCache, vCache, posBuf: pointer,
                          nHead, nHeadKv, headDim, seqLen: int,
@@ -1782,23 +1790,22 @@ proc gpuAttention*(dst, q, kCache, vCache: pointer,
       if headDim >= 16 and headDim <= AttnFlashMaxHeadDim and (headDim and 15) == 0 and
          ((seqLen >= 64 and (startPos + seqLen) >= 128) or (seqLen >= 32 and (startPos + seqLen) >= 256)):
         var sl = seqLen.cint
+        var gp = gate
         if headDim <= 128:
           hippoLaunchKernel(attentionFlashWmma64D128Kernel,
                             gridDim = newDim3(nHead.uint32, ((seqLen + 63) div 64).uint32),
                             blockDim = newDim3(128'u32), stream = stream,
-                            args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, nh, nhk, hd, sp, sl, sc))
+                            args = hippoArgs(dPtr, qPtr, gp, kcPtr, vcPtr, nh, nhk, hd, sp, sl, sc))
         elif seqLen >= 256:
           hippoLaunchKernel(attentionFlashWmma64Kernel,
                             gridDim = newDim3(nHead.uint32, ((seqLen + 63) div 64).uint32),
                             blockDim = newDim3(256'u32), stream = stream,
-                            args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, nh, nhk, hd, sp, sl, sc))
+                            args = hippoArgs(dPtr, qPtr, gp, kcPtr, vcPtr, nh, nhk, hd, sp, sl, sc))
         else:
           hippoLaunchKernel(attentionFlashWmma32Kernel,
                             gridDim = newDim3(nHead.uint32, ((seqLen + 31) div 32).uint32),
                             blockDim = newDim3(128'u32), stream = stream,
-                            args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, nh, nhk, hd, sp, sl, sc))
-        if gate != nil:
-          gpuAttnGate(dst, gate, nHead * headDim * seqLen, stream)
+                            args = hippoArgs(dPtr, qPtr, gp, kcPtr, vcPtr, nh, nhk, hd, sp, sl, sc))
         return
     if headDim <= AttnFlashMaxHeadDim and (headDim and 3) == 0:
       if partAcc != nil and partMax != nil and partSum != nil and
