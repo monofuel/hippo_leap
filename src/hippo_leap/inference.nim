@@ -32,6 +32,7 @@ type
   GenerateResult* = object
     text*: string
     promptTokens*: int
+    cachedPromptTokens*: int
     completionTokens*: int
     totalTokens*: int
     prefillMs*: float64
@@ -135,6 +136,42 @@ proc clearLora*(ctx: var InferenceContext) =
   when UseHippoEngine:
     clearLoraAdapter(ctx.engine)
 
+proc setPrefixCacheEnabled*(ctx: var InferenceContext, enabled: bool) =
+  ## Enable or disable KV/recurrent prefix caching on the inference engine.
+  acquire(ctx.lock)
+  defer: release(ctx.lock)
+  when UseHippoEngine:
+    ctx.engine.prefixCacheEnabled = enabled
+    if not enabled:
+      clearPrefixCache(ctx.engine)
+  else:
+    discard enabled
+
+proc clearPrefixCache*(ctx: var InferenceContext) =
+  ## Drop all saved prefix checkpoints and reset live GPU sequence caches.
+  acquire(ctx.lock)
+  defer: release(ctx.lock)
+  when UseHippoEngine:
+    clearPrefixCache(ctx.engine)
+
+proc findCheckpointSplits(vocab: Vocab, tokens: openArray[int32]): seq[int] =
+  ## Return up to two turn-end (<|im_end|>/EOS) boundaries: system prompt end and last turn end.
+  if tokens.len < 40:
+    return @[]
+  var firstEnd = -1
+  var lastEnd = -1
+  for i in 0 ..< tokens.len - 3:
+    if tokens[i] in vocab.stopTokenIds:
+      let splitPos = i + 1
+      if splitPos >= 32:
+        if firstEnd < 0:
+          firstEnd = splitPos
+        lastEnd = splitPos
+  if firstEnd > 0:
+    result.add(firstEnd)
+    if lastEnd >= firstEnd + 64:
+      result.add(lastEnd)
+
 proc activeLoraStatus*(ctx: InferenceContext): LoraStatus =
   ## Return metadata for the currently active runtime LoRA adapter.
   when UseHippoEngine:
@@ -173,9 +210,14 @@ proc generateFromTokens(ctx: var InferenceContext, promptTokens: seq[int32],
   var seenCounts = initTable[int32, int]()
   var logitsVec: seq[float32]
 
+  var cachedPromptTokens = 0
   when UseHippoEngine:
-    var logits = forwardPrefillLastLogits(ctx.engine, hp, promptTokens)
     let useMtp = greedy and mtpDrafts > 0 and hasMtp(ctx.engine)
+    let splits = findCheckpointSplits(ctx.vocab, promptTokens)
+    var logits = forwardPrefillLastLogits(ctx.engine, hp, promptTokens,
+                                          needMtp = useMtp,
+                                          checkpointSplits = splits)
+    cachedPromptTokens = ctx.engine.lastPrefixReused
     if useMtp:
       initMtpAfterPrefill(ctx.engine, hp, promptTokens)
   else:
@@ -281,6 +323,7 @@ proc generateFromTokens(ctx: var InferenceContext, promptTokens: seq[int32],
   result = GenerateResult(
     text: outText,
     promptTokens: promptTokens.len,
+    cachedPromptTokens: cachedPromptTokens,
     completionTokens: generated.len,
     totalTokens: promptTokens.len + generated.len,
     prefillMs: prefillMs,

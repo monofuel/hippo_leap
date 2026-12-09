@@ -17,6 +17,7 @@ Options:
   --mtp <int>                MTP speculative draft tokens per step (default: 0, off)
   --lora <path[:scale]>      Runtime LoRA adapter (repeatable; use "base" for no LoRA)
   --reasoning-effort <lvl>   Qwen4 reasoning effort (off/none, low, high, xhigh)
+  --prefix-cache             Enable KV/SSM prefix caching across runs (default: off)
   --raw                      Send prompt verbatim without chat template"""
 
 proc cmdBench*(args: seq[string]) =
@@ -29,6 +30,7 @@ proc cmdBench*(args: seq[string]) =
   var warmup = 3
   var mtpDrafts = 0
   var rawPrompt = false
+  var prefixCache = false
   var reasoningEffort = ""
   var loraSpecs: seq[string]
 
@@ -89,6 +91,8 @@ proc cmdBench*(args: seq[string]) =
         echo "Error: --reasoning-effort requires a level (off, low, high, xhigh)"
         quit(1)
       reasoningEffort = args[i]
+    of "--prefix-cache":
+      prefixCache = true
     of "--raw":
       rawPrompt = true
     of "--help", "-h":
@@ -112,6 +116,7 @@ proc cmdBench*(args: seq[string]) =
   let tLoad0 = epochTime()
   var ctx = loadInferenceContext(modelPath, maxContext, loadMtp = (mtpDrafts > 0))
   defer: unloadInferenceContext(ctx)
+  setPrefixCacheEnabled(ctx, prefixCache)
   let loadSec = epochTime() - tLoad0
 
   let modelName = modelPath.extractFilename()

@@ -49,6 +49,10 @@ else:
 const
   ZeroCopyPageBytes = 4096
   ZeroCopyMergeGapBytes = 262144
+  MaxPrefixCheckpoints = 8
+  MaxCheckpointKvTokens = 4096
+  MinCheckpointTokens = 32
+  MinCheckpointStepTokens = 64
 
 type
   ZeroCopyRegion* = object
@@ -58,6 +62,20 @@ type
     hostPtr*: pointer
     devBase*: pointer
 
+  PrefixCheckpoint* = object
+    tokens*: seq[int32]
+    loraKey*: string
+    hasMtp*: bool
+    mtpValidLen*: int
+    lastHc*: seq[float32]
+    kvK*: seq[seq[uint16]]
+    kvV*: seq[seq[uint16]]
+    idxK*: seq[seq[float32]]
+    convState*: seq[seq[byte]]
+    recState*: seq[seq[byte]]
+    pleConvState*: seq[seq[byte]]
+    lastUsedTick*: int64
+
   HippoEngine* = object
     weights*: GpuModelWeights
     lora*: GpuLoraAdapter
@@ -65,6 +83,14 @@ type
     kv*: GpuKvCache
     ssm*: GpuSsmState
     prevTokens*: seq[int32]
+    cachedTokens*: seq[int32]
+    cachedLoraKey*: string
+    mtpValidLen*: int
+    prefixCheckpoints*: seq[PrefixCheckpoint]
+    prefixTick*: int64
+    prefixCacheEnabled*: bool
+    lastPrefixReused*: int
+    lastPrefillStartPos*: int
     hostPleBuf*: seq[float32]
     maxContextLen*: int
     zeroCopyRegions*: seq[ZeroCopyRegion]
@@ -396,11 +422,186 @@ proc resetCaches*(engine: var HippoEngine) =
   ## Reset sequence position, token history, and recurrent SSM/conv/PLE states for a new sequence.
   engine.kv.curLen = 0
   engine.prevTokens.setLen(0)
+  engine.cachedTokens.setLen(0)
+  engine.mtpValidLen = 0
+  engine.lastPrefixReused = 0
+  engine.lastPrefillStartPos = 0
   for i in 0 ..< engine.ssm.convState.len:
     zeroGpuBuf(engine.ssm.convState[i], engine.ws.stream)
     zeroGpuBuf(engine.ssm.recState[i], engine.ws.stream)
   for i in 0 ..< engine.ssm.pleConvState.len:
     zeroGpuBuf(engine.ssm.pleConvState[i], engine.ws.stream)
+
+proc clearPrefixCache*(engine: var HippoEngine) =
+  ## Clear all saved host-RAM prefix checkpoints and reset live GPU sequence caches.
+  engine.prefixCheckpoints.setLen(0)
+  engine.resetCaches()
+
+proc currentLoraKey(engine: HippoEngine): string =
+  ## Build a cache-invalidation key identifying the currently active LoRA adapter and scale.
+  if not engine.lora.active:
+    return ""
+  engine.lora.path & ":" & $engine.lora.userScale
+
+proc matchPrefixLen(a, b: openArray[int32], maxMatch: int): int =
+  ## Return longest common prefix length between a and b, clamped to maxMatch.
+  let limit = min(min(a.len, b.len), maxMatch)
+  while result < limit and a[result] == b[result]:
+    inc result
+
+proc savePrefixCheckpoint(engine: var HippoEngine, hp: HParams) =
+  ## Snapshot current live KV, SSM, Conv1D, PLE, and optional MTP tip state into host RAM.
+  if not engine.prefixCacheEnabled:
+    return
+  let tokCount = engine.cachedTokens.len
+  if tokCount < MinCheckpointTokens or tokCount > MaxCheckpointKvTokens:
+    return
+  let loraKey = currentLoraKey(engine)
+  inc engine.prefixTick
+
+  let wantMtp = engine.weights.mtp.present and engine.mtpValidLen >= tokCount
+  for idx in 0 ..< engine.prefixCheckpoints.len:
+    if engine.prefixCheckpoints[idx].loraKey == loraKey and
+       engine.prefixCheckpoints[idx].tokens == engine.cachedTokens:
+      engine.prefixCheckpoints[idx].lastUsedTick = engine.prefixTick
+      if wantMtp and not engine.prefixCheckpoints[idx].hasMtp:
+        # Upgrade existing checkpoint with newly populated MTP state.
+        let mtpSlot = engine.kv.attnLayerMap[hp.nLayer]
+        let kvElems = tokCount * engine.kv.nHeadKv * engine.kv.headDim
+        hippoStreamSynchronize(engine.ws.stream)
+        engine.prefixCheckpoints[idx].kvK[mtpSlot].setLen(kvElems)
+        engine.prefixCheckpoints[idx].kvV[mtpSlot].setLen(kvElems)
+        hippoMemcpy(addr engine.prefixCheckpoints[idx].kvK[mtpSlot][0],
+                    engine.kv.k[mtpSlot].devPtr, kvElems * sizeof(uint16), HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr engine.prefixCheckpoints[idx].kvV[mtpSlot][0],
+                    engine.kv.v[mtpSlot].devPtr, kvElems * sizeof(uint16), HippoMemcpyDeviceToHost)
+        if engine.kv.idxK[mtpSlot].devPtr != nil:
+          let idxElems = tokCount * hp.indexerHeadSize
+          engine.prefixCheckpoints[idx].idxK[mtpSlot].setLen(idxElems)
+          hippoMemcpy(addr engine.prefixCheckpoints[idx].idxK[mtpSlot][0],
+                      engine.kv.idxK[mtpSlot].devPtr, idxElems * sizeof(float32), HippoMemcpyDeviceToHost)
+        let hcDim = hp.hcMult * hp.nEmb
+        engine.prefixCheckpoints[idx].lastHc.setLen(hcDim)
+        hippoMemcpy(addr engine.prefixCheckpoints[idx].lastHc[0],
+                    engine.ws.mtpPendingH.devPtr, hcDim * sizeof(float32), HippoMemcpyDeviceToHost)
+        engine.prefixCheckpoints[idx].hasMtp = true
+        engine.prefixCheckpoints[idx].mtpValidLen = tokCount
+      return
+
+  let stream = engine.ws.stream
+  var ckpt = PrefixCheckpoint(
+    tokens: engine.cachedTokens,
+    loraKey: loraKey,
+    hasMtp: wantMtp,
+    mtpValidLen: min(engine.mtpValidLen, tokCount),
+    lastUsedTick: engine.prefixTick,
+  )
+
+  let nAttn = engine.kv.k.len
+  let kvElems = tokCount * engine.kv.nHeadKv * engine.kv.headDim
+  let kvBytes = kvElems * sizeof(uint16)
+  ckpt.kvK = newSeq[seq[uint16]](nAttn)
+  ckpt.kvV = newSeq[seq[uint16]](nAttn)
+  ckpt.idxK = newSeq[seq[float32]](nAttn)
+  for s in 0 ..< nAttn:
+    ckpt.kvK[s] = newSeq[uint16](kvElems)
+    ckpt.kvV[s] = newSeq[uint16](kvElems)
+    hippoMemcpyAsync(addr ckpt.kvK[s][0], engine.kv.k[s].devPtr, kvBytes, HippoMemcpyDeviceToHost, stream)
+    hippoMemcpyAsync(addr ckpt.kvV[s][0], engine.kv.v[s].devPtr, kvBytes, HippoMemcpyDeviceToHost, stream)
+    if s < engine.kv.idxK.len and engine.kv.idxK[s].devPtr != nil:
+      let idxElems = tokCount * hp.indexerHeadSize
+      ckpt.idxK[s] = newSeq[float32](idxElems)
+      hippoMemcpyAsync(addr ckpt.idxK[s][0], engine.kv.idxK[s].devPtr,
+                       idxElems * sizeof(float32), HippoMemcpyDeviceToHost, stream)
+
+  ckpt.convState = newSeq[seq[byte]](engine.ssm.convState.len)
+  ckpt.recState = newSeq[seq[byte]](engine.ssm.recState.len)
+  for i in 0 ..< engine.ssm.convState.len:
+    let cBytes = engine.ssm.convState[i].sizeBytes
+    ckpt.convState[i] = newSeq[byte](cBytes)
+    hippoMemcpyAsync(addr ckpt.convState[i][0], engine.ssm.convState[i].devPtr, cBytes, HippoMemcpyDeviceToHost, stream)
+    let rBytes = engine.ssm.recState[i].sizeBytes
+    ckpt.recState[i] = newSeq[byte](rBytes)
+    hippoMemcpyAsync(addr ckpt.recState[i][0], engine.ssm.recState[i].devPtr, rBytes, HippoMemcpyDeviceToHost, stream)
+
+  ckpt.pleConvState = newSeq[seq[byte]](engine.ssm.pleConvState.len)
+  for i in 0 ..< engine.ssm.pleConvState.len:
+    let pBytes = engine.ssm.pleConvState[i].sizeBytes
+    ckpt.pleConvState[i] = newSeq[byte](pBytes)
+    hippoMemcpyAsync(addr ckpt.pleConvState[i][0], engine.ssm.pleConvState[i].devPtr, pBytes, HippoMemcpyDeviceToHost, stream)
+
+  if wantMtp and engine.ws.mtpPendingH.devPtr != nil:
+    let hcDim = hp.hcMult * hp.nEmb
+    ckpt.lastHc = newSeq[float32](hcDim)
+    hippoMemcpyAsync(addr ckpt.lastHc[0], engine.ws.mtpPendingH.devPtr,
+                     hcDim * sizeof(float32), HippoMemcpyDeviceToHost, stream)
+  hippoStreamSynchronize(stream)
+
+  if engine.prefixCheckpoints.len < MaxPrefixCheckpoints:
+    engine.prefixCheckpoints.add(ckpt)
+  else:
+    var victimIdx = 0
+    for i in 1 ..< engine.prefixCheckpoints.len:
+      if engine.prefixCheckpoints[i].lastUsedTick < engine.prefixCheckpoints[victimIdx].lastUsedTick:
+        victimIdx = i
+    engine.prefixCheckpoints[victimIdx] = ckpt
+
+proc restorePrefixCheckpoint(engine: var HippoEngine, hp: HParams, ckptIdx: int) =
+  ## Restore a host-RAM prefix checkpoint onto GPU, skipping KV uploads when GPU KV still matches.
+  inc engine.prefixTick
+  engine.prefixCheckpoints[ckptIdx].lastUsedTick = engine.prefixTick
+  let stream = engine.ws.stream
+  let tokCount = engine.prefixCheckpoints[ckptIdx].tokens.len
+
+  let kvAlreadyValid =
+    engine.cachedLoraKey == engine.prefixCheckpoints[ckptIdx].loraKey and
+    engine.cachedTokens.len >= tokCount and
+    matchPrefixLen(engine.cachedTokens, engine.prefixCheckpoints[ckptIdx].tokens, tokCount) == tokCount and
+    ((not engine.prefixCheckpoints[ckptIdx].hasMtp) or engine.mtpValidLen >= tokCount)
+
+  if not kvAlreadyValid:
+    let kvBytes = tokCount * engine.kv.nHeadKv * engine.kv.headDim * sizeof(uint16)
+    for s in 0 ..< engine.prefixCheckpoints[ckptIdx].kvK.len:
+      hippoMemcpyAsync(engine.kv.k[s].devPtr, unsafeAddr engine.prefixCheckpoints[ckptIdx].kvK[s][0],
+                       kvBytes, HippoMemcpyHostToDevice, stream)
+      hippoMemcpyAsync(engine.kv.v[s].devPtr, unsafeAddr engine.prefixCheckpoints[ckptIdx].kvV[s][0],
+                       kvBytes, HippoMemcpyHostToDevice, stream)
+      if engine.prefixCheckpoints[ckptIdx].idxK[s].len > 0:
+        hippoMemcpyAsync(engine.kv.idxK[s].devPtr, unsafeAddr engine.prefixCheckpoints[ckptIdx].idxK[s][0],
+                         engine.prefixCheckpoints[ckptIdx].idxK[s].len * sizeof(float32),
+                         HippoMemcpyHostToDevice, stream)
+
+  for i in 0 ..< engine.prefixCheckpoints[ckptIdx].convState.len:
+    hippoMemcpyAsync(engine.ssm.convState[i].devPtr,
+                     unsafeAddr engine.prefixCheckpoints[ckptIdx].convState[i][0],
+                     engine.prefixCheckpoints[ckptIdx].convState[i].len,
+                     HippoMemcpyHostToDevice, stream)
+    hippoMemcpyAsync(engine.ssm.recState[i].devPtr,
+                     unsafeAddr engine.prefixCheckpoints[ckptIdx].recState[i][0],
+                     engine.prefixCheckpoints[ckptIdx].recState[i].len,
+                     HippoMemcpyHostToDevice, stream)
+
+  for i in 0 ..< engine.prefixCheckpoints[ckptIdx].pleConvState.len:
+    hippoMemcpyAsync(engine.ssm.pleConvState[i].devPtr,
+                     unsafeAddr engine.prefixCheckpoints[ckptIdx].pleConvState[i][0],
+                     engine.prefixCheckpoints[ckptIdx].pleConvState[i].len,
+                     HippoMemcpyHostToDevice, stream)
+
+  if engine.prefixCheckpoints[ckptIdx].hasMtp and engine.prefixCheckpoints[ckptIdx].lastHc.len > 0 and
+     engine.ws.mtpPendingH.devPtr != nil:
+    hippoMemcpyAsync(engine.ws.mtpPendingH.devPtr,
+                     unsafeAddr engine.prefixCheckpoints[ckptIdx].lastHc[0],
+                     engine.prefixCheckpoints[ckptIdx].lastHc.len * sizeof(float32),
+                     HippoMemcpyHostToDevice, stream)
+
+  engine.kv.curLen = tokCount
+  engine.cachedTokens = engine.prefixCheckpoints[ckptIdx].tokens
+  engine.cachedLoraKey = engine.prefixCheckpoints[ckptIdx].loraKey
+  engine.mtpValidLen = engine.prefixCheckpoints[ckptIdx].mtpValidLen
+  if hp.arch == "qwen4exp":
+    engine.prevTokens = engine.prefixCheckpoints[ckptIdx].tokens
+  else:
+    engine.prevTokens.setLen(0)
 
 proc initEngine*(m: var Model, maxContextLen: int, loadMtp = true): HippoEngine =
   ## Map (on unified-memory APUs) or upload model weights and initialize workspace and caches.
@@ -652,6 +853,7 @@ proc initEngine*(m: var Model, maxContextLen: int, loadMtp = true): HippoEngine 
       result.weights.mtp = mtp
 
   result.weights.loaded = true
+  result.prefixCacheEnabled = true
   initCaches(result, hp, maxContextLen)
   resetCaches(result)
   hippoStreamSynchronize(stream)
@@ -1566,17 +1768,9 @@ proc forwardTokensGpu*(engine: var HippoEngine, hp: HParams,
   if hp.arch == "qwen4exp":
     for tok in tokens:
       engine.prevTokens.add(tok)
+  for tok in tokens:
+    engine.cachedTokens.add(tok)
   engine.kv.curLen = startPos + seqLen
-
-proc forwardPrefillLastLogits*(engine: var HippoEngine, hp: HParams,
-                               tokens: openArray[int32]): Tensor =
-  ## Run prefill on `tokens` and return last-token logits [1, nVocab] on host.
-  engine.resetCaches()
-  forwardTokensGpu(engine, hp, tokens, 0)
-  hippoStreamSynchronize(engine.ws.stream)
-  result = newTensor(@[1, hp.nVocab])
-  hippoMemcpy(addr result.data[0], engine.ws.act0.devPtr,
-              hp.nVocab * sizeof(float32), HippoMemcpyDeviceToHost)
 
 proc forwardDecodeTokenTimed*(engine: var HippoEngine, hp: HParams,
                               token: int32, gpuMs: var float32): int32 =
@@ -1614,6 +1808,7 @@ proc forwardDecodeTokenTimed*(engine: var HippoEngine, hp: HParams,
       gpuMs = hippoEventElapsedTime(engine.ws.benchStartEvt, engine.ws.benchEndEvt)
       if hp.arch == "qwen4exp":
         engine.prevTokens.add(tokVal)
+      engine.cachedTokens.add(tokVal)
       engine.kv.curLen = startPos + 1
       var nextTok: cint
       hippoMemcpy(addr nextTok, engine.ws.argmaxResult.devPtr,
@@ -1670,6 +1865,7 @@ proc forwardDecodeTokenLogitsTimed*(engine: var HippoEngine, hp: HParams,
       gpuMs = hippoEventElapsedTime(engine.ws.benchStartEvt, engine.ws.benchEndEvt)
       if hp.arch == "qwen4exp":
         engine.prevTokens.add(tokVal)
+      engine.cachedTokens.add(tokVal)
       engine.kv.curLen = startPos + 1
       hippoMemcpy(addr logitsOut[0], engine.ws.act0.devPtr,
                   hp.nVocab * sizeof(float32), HippoMemcpyDeviceToHost)
@@ -1742,12 +1938,12 @@ proc runMtpForward(engine: var HippoEngine, hp: HParams, hInPtr: pointer,
                    seqLen * sizeof(int32), HippoMemcpyHostToDevice, engine.ws.stream)
   runMtpForwardBody(engine, hp, hInPtr, seqLen, startPos, wantLogits = wantLogits, useDevPos = false)
 
-proc initMtpAfterPrefill*(engine: var HippoEngine, hp: HParams,
-                          promptTokens: openArray[int32]) =
-  ## Populate MTP KV cache over promptTokens using shifted trunk hidden states and save pending_h.
-  if not engine.weights.mtp.present or promptTokens.len == 0:
+proc initMtpChunk(engine: var HippoEngine, hp: HParams,
+                  tokens: openArray[int32], startPos: int) =
+  ## Populate MTP KV cache over tokens[0..<seqLen] at startPos using shifted trunk hidden states.
+  if not engine.weights.mtp.present or tokens.len == 0:
     return
-  let seqLen = promptTokens.len
+  let seqLen = tokens.len
   let stream = engine.ws.stream
   let hcDim = hp.hcMult * hp.nEmb
   let rowBytes = hcDim * sizeof(float32)
@@ -1757,20 +1953,116 @@ proc initMtpAfterPrefill*(engine: var HippoEngine, hp: HParams,
   if engine.ws.scratch0.devPtr != oldScratchPtr:
     invalidateDecodeGraph(engine)
 
-  # Save last prompt token's trunk hidden state as pending_h for draft step 0.
-  let lastHcPtr = cast[pointer](cast[uint](engine.ws.hcState.devPtr) + uint((seqLen - 1) * rowBytes))
-  hippoMemcpyAsync(engine.ws.mtpPendingH.devPtr, lastHcPtr, rowBytes,
-                   HippoMemcpyDeviceToDevice, stream)
-
-  # Pair (0, prompt[0]) and (h_trunk[p-1], prompt[p]) for p = 1..<seqLen into mtpHIn.
-  hippoMemsetAsync(engine.ws.mtpHIn.devPtr, 0, rowBytes, stream)
+  # Pair (0 or prev pending_h, tokens[0]) and (h_trunk[p-1], tokens[p]) for p = 1..<seqLen into mtpHIn.
+  if startPos == 0:
+    hippoMemsetAsync(engine.ws.mtpHIn.devPtr, 0, rowBytes, stream)
+  else:
+    hippoMemcpyAsync(engine.ws.mtpHIn.devPtr, engine.ws.mtpPendingH.devPtr, rowBytes,
+                     HippoMemcpyDeviceToDevice, stream)
   if seqLen > 1:
     let dstShift = cast[pointer](cast[uint](engine.ws.mtpHIn.devPtr) + uint(rowBytes))
     hippoMemcpyAsync(dstShift, engine.ws.hcState.devPtr, (seqLen - 1) * rowBytes,
                      HippoMemcpyDeviceToDevice, stream)
 
-  runMtpForward(engine, hp, engine.ws.mtpHIn.devPtr, promptTokens, startPos = 0, wantLogits = false)
-  hippoStreamSynchronize(stream)
+  # Save last chunk token's trunk hidden state as pending_h for draft step 0 or next chunk.
+  let lastHcPtr = cast[pointer](cast[uint](engine.ws.hcState.devPtr) + uint((seqLen - 1) * rowBytes))
+  hippoMemcpyAsync(engine.ws.mtpPendingH.devPtr, lastHcPtr, rowBytes,
+                   HippoMemcpyDeviceToDevice, stream)
+
+  runMtpForward(engine, hp, engine.ws.mtpHIn.devPtr, tokens, startPos = startPos, wantLogits = false)
+  engine.mtpValidLen = startPos + seqLen
+
+proc initMtpAfterPrefill*(engine: var HippoEngine, hp: HParams,
+                          promptTokens: openArray[int32]) =
+  ## Populate MTP KV cache over the newly prefilled prompt suffix and save pending_h.
+  if not engine.weights.mtp.present or promptTokens.len == 0:
+    return
+  let startPos = engine.lastPrefillStartPos
+  initMtpChunk(engine, hp, promptTokens.toOpenArray(startPos, promptTokens.len - 1), startPos)
+  hippoStreamSynchronize(engine.ws.stream)
+
+proc forwardPrefillLastLogits*(engine: var HippoEngine, hp: HParams,
+                               tokens: openArray[int32],
+                               needMtp = false,
+                               checkpointSplits: openArray[int] = []): Tensor =
+  ## Run prefill on `tokens` (reusing live GPU prefix or host-RAM checkpoints when enabled)
+  ## and return last-token logits [1, nVocab] on host.
+  if tokens.len == 0:
+    raise newException(ValueError, "empty prompt tokens")
+  let maxReuse = tokens.len - 1
+  let loraKey = currentLoraKey(engine)
+  let hasRecurrent = engine.ssm.convState.len > 0 or engine.ssm.recState.len > 0 or
+                     engine.ssm.pleConvState.len > 0
+
+  var startPos = 0
+  if engine.prefixCacheEnabled and maxReuse > 0:
+    var liveUsable = 0
+    if engine.cachedLoraKey == loraKey and engine.cachedTokens.len > 0:
+      let lcp = matchPrefixLen(engine.cachedTokens, tokens, maxReuse)
+      if not hasRecurrent:
+        liveUsable = if needMtp: min(lcp, engine.mtpValidLen) else: lcp
+      elif lcp == engine.cachedTokens.len:
+        if (not needMtp) or engine.mtpValidLen >= lcp:
+          liveUsable = lcp
+
+    var bestCkptIdx = -1
+    var bestCkptLen = 0
+    for i in 0 ..< engine.prefixCheckpoints.len:
+      let ck = engine.prefixCheckpoints[i]
+      if ck.loraKey != loraKey or ck.tokens.len > maxReuse or ck.tokens.len <= bestCkptLen:
+        continue
+      if needMtp and not ck.hasMtp:
+        continue
+      if matchPrefixLen(ck.tokens, tokens, ck.tokens.len) == ck.tokens.len:
+        bestCkptLen = ck.tokens.len
+        bestCkptIdx = i
+
+    if liveUsable > 0 and liveUsable >= bestCkptLen:
+      if not hasRecurrent and liveUsable < engine.cachedTokens.len:
+        engine.kv.curLen = liveUsable
+        engine.cachedTokens.setLen(liveUsable)
+        engine.mtpValidLen = min(engine.mtpValidLen, liveUsable)
+      startPos = liveUsable
+    elif bestCkptIdx >= 0:
+      # Protect the matched checkpoint from LRU eviction before snapshotting live state.
+      inc engine.prefixTick
+      engine.prefixCheckpoints[bestCkptIdx].lastUsedTick = engine.prefixTick + 100
+      if engine.cachedTokens.len >= MinCheckpointTokens and
+         engine.cachedTokens.len >= bestCkptLen + MinCheckpointStepTokens:
+        savePrefixCheckpoint(engine, hp)
+      restorePrefixCheckpoint(engine, hp, bestCkptIdx)
+      startPos = engine.kv.curLen
+    else:
+      if engine.cachedTokens.len >= MinCheckpointTokens:
+        savePrefixCheckpoint(engine, hp)
+      engine.resetCaches()
+      engine.cachedLoraKey = loraKey
+      startPos = 0
+  else:
+    engine.resetCaches()
+    engine.cachedLoraKey = loraKey
+    startPos = 0
+
+  engine.lastPrefixReused = startPos
+
+  # Auto-checkpoint requested boundaries (system+tools end and major turn boundaries).
+  if engine.prefixCacheEnabled:
+    for splitPos in checkpointSplits:
+      if splitPos > startPos and splitPos <= maxReuse and
+         splitPos >= MinCheckpointTokens and splitPos <= MaxCheckpointKvTokens and
+         (startPos == 0 or splitPos - startPos >= MinCheckpointStepTokens):
+        forwardTokensGpu(engine, hp, tokens.toOpenArray(startPos, splitPos - 1), startPos)
+        if needMtp and engine.weights.mtp.present:
+          initMtpChunk(engine, hp, tokens.toOpenArray(startPos, splitPos - 1), startPos)
+        savePrefixCheckpoint(engine, hp)
+        startPos = splitPos
+
+  engine.lastPrefillStartPos = startPos
+  forwardTokensGpu(engine, hp, tokens.toOpenArray(startPos, tokens.len - 1), startPos)
+  hippoStreamSynchronize(engine.ws.stream)
+  result = newTensor(@[1, hp.nVocab])
+  hippoMemcpy(addr result.data[0], engine.ws.act0.devPtr,
+              hp.nVocab * sizeof(float32), HippoMemcpyDeviceToHost)
 
 proc forwardMtpStepTimed*(engine: var HippoEngine, hp: HParams,
                           lastToken: int32, nDrafts, maxEmit: int,
@@ -1942,6 +2234,8 @@ proc forwardMtpStepTimed*(engine: var HippoEngine, hp: HParams,
   if hp.arch == "qwen4exp":
     for j in 0 .. nAcc:
       engine.prevTokens.add(verifyToks[j])
+  for j in 0 .. nAcc:
+    engine.cachedTokens.add(verifyToks[j])
   engine.kv.curLen = startPos + nAcc + 1
   if nAcc < kDraft:
     rollbackSsmState(engine, hp, nAcc)
@@ -1957,6 +2251,7 @@ proc forwardMtpStepTimed*(engine: var HippoEngine, hp: HParams,
                      HippoMemcpyDeviceToDevice, stream)
     runMtpForward(engine, hp, engine.ws.mtpHIn.devPtr, drafts[0 ..< nAcc],
                   startPos = startPos + 1, wantLogits = false)
+  engine.mtpValidLen = engine.kv.curLen
 
   hippoEventRecord(engine.ws.benchEndEvt, stream)
   hippoStreamSynchronize(stream)
