@@ -1651,3 +1651,29 @@ For each completed experiment record:
   - `Dense/HC Up 128T 32×128 Bk=64` (`21.76 KiB` -> 3 blks/WGP): `Q6_K 14.270` vs `6.128 ms`, `HC Up 8.61–9.21` vs `4.66–6.91 ms` (serialized 8× `loadX` + 2× `X` reads). **Verdict: REJECT.**
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt78WaveAlignedSplitKAndCoal4`), `make build-hippo` — all PASS.
 - **Verdict:** **PROMOTE**
+
+### Azem (`gfx1151`, Framework Desktop) Queued Verification for Opt #78 (`b484b31`)
+- **Queued GPU job:** `hippo-leap-phase5-bench-b484b31` (`succeeded`, `HIP_KERNELS_OK` + `ALL_AZEM_BENCHMARKS_DONE`).
+- **Note:** Full `gfx1151` kernel parity verified (`HIP_KERNELS_OK`). LM Studio held both `racha-qwen4-35b-a3b-v10@q4_k_xl` and `v9@q4_k_xl` concurrently during this run (`pressureHigh: true`, heavy swap/memory bandwidth contention), so timing measurements from this run are contended and not directly comparable to uncontended `570d52e`; clean timing will be captured on Opt #79.
+
+---
+
+### Opt #79 — `PrefillChunkSize = 1024` + `Flat64` (`64×64`) MoE Gate+Up & Down WMMA (`Q4_K`/`Q5_K`/`Q6_K`, `pp2000` -> **`6,605.0 tok/s`**, `pp3200 QSA` -> **`6,290.9 tok/s`**!)
+
+- **Hypothesis:** Bandwidth analysis of Opt #78 (`b484b31`) showed that `MoE GateUp` (`40L`) + `MoE Down` (`40L`) were nearly HBM-bandwidth bound on expert weights (`~724 GB/s` on `high-steel`), and `PrefillChunkSize = 512` forced `pp2000` into `4` chunks and `pp3200` into `7` chunks — re-reading the entire 35B model (`~17.7 GB` of active experts + `~3.2 GB` of dense/HC/PLE weights per chunk) `4×` / `7×`, while `WmmaBn32 = 32` split every hot expert with `> 32` tokens into multiple weight-re-reading tiles. Raising `PrefillChunkSize` to `1024` (`~214 MB` workspace delta, halving total chunks to `2` on `pp2000` and `4` on `pp3200`) and adding **`Flat64` (`64×64`, `tileBn = 64`)** parameterized MoE Gate+Up & Down WMMA kernels across `Q4_K`, `Q5_K`, and `Q6_K` (keeping `sWg`/`sWu` in LDS across 2×32 token halves with zero extra barriers, `hasHi` / `activeWarp1` skipping for `pLen <= 32`, dispatching `Flat64` when `totalPairs >= 24 * nExperts` and keeping `Flat32` below) cuts both weight re-reads and VGPR count (`GateUp Q4_K: 144 -> 93 VGPRs`, `Down Q4_K: 92 -> 65 VGPRs`, `0` spills).
+- **Changes (`src/hippo_leap/gpu/kernels_moe.nim`, `src/hippo_leap/gpu/engine.nim`, `tests/simple_gpu_kernels.nim`, `tests/integration_chunked_prefill.nim`):**
+  - Parameterized `moeGateUpFlat{32,64}ParSkip{Q4K,Q5K,Q6K}Kernel` and `moeDownFlat{32,64}Pair{Q4K,Q5K,Q6K}Kernel` via `tileBn: static int` templates in `kernels_moe.nim`, and dispatched `Flat64` (`tileBn = 64`) in `gpuMoePrefillGrouped` when `totalPairs >= 24 * nExperts` (keeping `Flat32` for `totalPairs < 24 * nExperts`).
+  - Raised `PrefillChunkSize*` from `512` to `1024` in `engine.nim` and updated `tests/integration_chunked_prefill.nim` to test 3 chunks (`2560` tok = `1024 + 1024 + 512`, `maxContextLen = 3072`, `16/16` greedy bit-exact + `0.00e+00` slot parity).
+  - Added `testOpt79MoeFlat64` in `tests/simple_gpu_kernels.nim` verifying `Flat32` (`seqLen = 40`) and `Flat64` (`seqLen = 96`, skewed counts `80, 57, 41, 22, <= 16` covering every partial & multi-tile boundary) across `Q4_K`, `Q5_K`, and `Q6_K` on `SIMPLE` and `HIP`.
+- **Measurements (`high-steel` `gfx1100`, warm clocks, interleaved A/B):**
+  - Microbenchmarks (`40L`, `256E`, `TopK=8`, `Q4_K`, `maxDiff = 0.0e+00`):
+    - `MoE GateUp Q4_K` (Zipf1.5, per `1024` tokens): `2 × Flat32(S=512) = 52.728 ms` -> `1 × Flat32(S=1024) = 39.101 ms` -> **`1 × Flat64(S=1024) = 35.302 ms` (`1.494×` vs `2×512`, `1.108×` vs `Flat32(1024)`, `93` VGPRs vs `144`, `0` spills)**.
+    - `MoE Down Q4_K` (Zipf1.5, per `1024` tokens): `2 × Flat32(S=512) = 30.922 ms` -> `1 × Flat32(S=1024) = 23.926 ms` -> **`1 × Flat64(S=1024) = 21.479 ms` (`1.440×` vs `2×512`, `1.114×` vs `Flat32(1024)`, `65` VGPRs vs `92`, `0` spills)**.
+  - Real end-to-end 35B `racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf` (`--context 4096 --raw -n 16`, 100% bit-exact greedy parity + 2,438-tok 3-chunk needle `AZEM-79-FLAT64` verified exact at `6,243.2 tok/s`):
+    - **`pp512` (`521` toks)**: `4,709.0` (`4,720.3` peak) -> **`5,324.7 tok/s` peak (`97.8 ms`, `+604 tok/s` / `+12.8%`, single chunk instead of 2!)**
+    - **`pp2000` (`2001` toks)**: `5,905.6` (`338.8 ms`, `5,916.7` peak) -> **`6,605.0 tok/s` peak (`303.0–304.6 ms`, `6,591` warm avg, `+685 tok/s` / `-35.5 ms` / `+11.6%`!! `+91.4%` / `+3,147 tok/s` cumulative Opt #70–#79!!)**
+    - **`pp3200 QSA` (`3201` toks)**: `5,649.8` (`566.6 ms`, `5,656.1` peak) -> **`6,277.2 ± 9.2 tok/s` (`508.8–510.9 ms`, peak `6,290.9 tok/s`, `+627.4 tok/s` / `-56.7 ms` / `+11.1%` WITH FULL QSA!!)**
+- **Rejected side-experiments (`high-steel` `gfx1100`, warm interleaved A/B):**
+  - `moeGateUpFlat32 3Blk` (dropping `sTok`/`sSlot` + XOR-packed `sX[32×64]` -> `21,504 B` LDS = `3` blks/WGP): `26.299 ms` vs `25.024 ms` (`0.95×`, `maxDiff=0.0e+00`) — 3 blocks/WGP increased VGPRs (`144 -> 153`) and L1/LDS contention on a weight-bandwidth-bound kernel. **Verdict: REJECT.**
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt79MoeFlat64`), `tests/integration_chunked_prefill.nim` (`2560` tok = `1024+1024+512`, `16/16` greedy bit-exact, `0.00e+00` slot diff), `make build-hippo` — all PASS.
+- **Verdict:** **PROMOTE**

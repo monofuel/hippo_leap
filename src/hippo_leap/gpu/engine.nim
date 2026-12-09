@@ -61,7 +61,7 @@ const
   MaxCheckpointKvTokens = 4096
   MinCheckpointTokens = 32
   MinCheckpointStepTokens = 64
-  PrefillChunkSize* = 512
+  PrefillChunkSize* = 1024
   GpuCandMaxOut = 1024
   GpuCandMaxBatch = 8
 

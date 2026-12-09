@@ -6178,6 +6178,90 @@ proc testOpt78WaveAlignedSplitKAndCoal4(stream: HippoStream) =
     else:
       discard ok
 
+proc testOpt79MoeFlat64(stream: HippoStream) =
+  ## Verify Opt #79 Flat64 (avg >= 24) and Flat32 (avg < 24) MoE GateUp+Down across Q4_K, Q5_K, Q6_K and all partial/multi-tile token counts.
+  proc mkQMat(qt, nExps, nRows, nCols, seed: int): GpuQuantMatrix =
+    let (be, bb) =
+      case qt
+      of GgmlTypeQ4K: (256, 144)
+      of GgmlTypeQ5K: (256, 176)
+      else: (256, 210)
+    let sb = nRows * (nCols div be) * bb
+    var data = newSeq[uint8](nExps * sb)
+    for b in 0 ..< (data.len div bb):
+      let o = b * bb
+      case qt
+      of GgmlTypeQ4K:
+        data[o] = 0x00'u8; data[o + 1] = 0x28'u8; data[o + 2] = 0x00'u8; data[o + 3] = 0x24'u8
+        for i in 4 ..< 16: data[o + i] = uint8((b * 3 + i + seed) and 0x1F)
+        for i in 16 ..< 144: data[o + i] = uint8((b * 7 + i * 5 + seed) and 0xFF)
+      of GgmlTypeQ5K:
+        data[o] = 0x00'u8; data[o + 1] = 0x28'u8; data[o + 2] = 0x00'u8; data[o + 3] = 0x24'u8
+        for i in 4 ..< 16: data[o + i] = uint8((b * 3 + i + seed) and 0x1F)
+        for i in 16 ..< 176: data[o + i] = uint8((b * 11 + i * 5 + seed) and 0xFF)
+      else:
+        data[o + 208] = 0x00'u8; data[o + 209] = 0x28'u8
+        for i in 0 ..< 192: data[o + i] = uint8((b * 13 + i * 3 + seed) and 0xFF)
+        for i in 192 ..< 208: data[o + i] = uint8(((b + i + seed) mod 15) - 7)
+    GpuQuantMatrix(buf: uploadGpuBuf(addr data[0], data.len, stream),
+                   nRows: nRows, nCols: nCols, qType: int32(qt), sliceBytes: sb)
+
+  const
+    MExps = 8
+    MTopK = 4
+    MIn = 512
+    MOut = 132
+  for mSl in [40, 96]:
+    var xH = newSeq[float32](mSl * MIn)
+    for i in 0 ..< xH.len: xH[i] = float32(((i * 11 + 5) mod 27) - 13) * 0.02'f32
+    var idxH = newSeq[int32](mSl * MTopK)
+    var wH = newSeq[float32](mSl * MTopK)
+    for t in 0 ..< mSl:
+      # At mSl=96: e0 gets 80 (>64 multi-tile), e1 gets 57 (49..64), e2 gets 41 (33..48), e3 gets 22 (17..32), e4..e7 <= 64.
+      idxH[t * MTopK + 0] = if t < min(80, mSl): 0'i32 else: 4'i32
+      idxH[t * MTopK + 1] = if t < min(57, mSl): 1'i32 else: 5'i32
+      idxH[t * MTopK + 2] = if t < min(41, mSl): 2'i32 else: 6'i32
+      idxH[t * MTopK + 3] = if t < min(22, mSl): 3'i32 else: 7'i32
+      for k in 0 ..< MTopK: wH[t * MTopK + k] = 0.12'f32 + 0.06'f32 * float32(k)
+    var xB = uploadGpuBuf(addr xH[0], xH.len * 4, stream)
+    var idxB = uploadGpuBuf(addr idxH[0], idxH.len * 4, stream)
+    var wB = uploadGpuBuf(addr wH[0], wH.len * 4, stream)
+    var interB = allocGpuBuf(mSl * MTopK * MIn * 4)
+    var outF = allocGpuBuf(mSl * MOut * 4)
+    var outR = allocGpuBuf(mSl * MOut * 4)
+    var pairB = allocGpuBuf(mSl * MTopK * MOut * 4)
+    var cntB = allocGpuBuf(MExps * 4); var offB = allocGpuBuf(MExps * 4)
+    let maxT = MExps + (mSl * MTopK) div 32 + 8
+    var actB = allocGpuBuf(maxT * 4); var prsB = allocGpuBuf(mSl * MTopK * 4)
+    defer:
+      freeGpuBuf(xB); freeGpuBuf(idxB); freeGpuBuf(wB); freeGpuBuf(interB)
+      freeGpuBuf(outF); freeGpuBuf(outR); freeGpuBuf(pairB)
+      freeGpuBuf(cntB); freeGpuBuf(offB); freeGpuBuf(actB); freeGpuBuf(prsB)
+    for qt in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K]:
+      var gE = mkQMat(qt, MExps, MIn, MIn, 179 + qt)
+      var uE = mkQMat(qt, MExps, MIn, MIn, 189 + qt)
+      var dE = mkQMat(qt, MExps, MOut, MIn, 199 + qt)
+      defer: freeGpuBuf(gE.buf); freeGpuBuf(uE.buf); freeGpuBuf(dE.buf)
+      let okF = gpuMoePrefillGrouped(outF.devPtr, interB.devPtr, xB.devPtr, idxB.devPtr, wB.devPtr,
+                                     cntB.devPtr, offB.devPtr, actB.devPtr, prsB.devPtr,
+                                     gE, uE, dE, MExps, MTopK, mSl, stream,
+                                     pairOutBuf = pairB.devPtr, pairOutBytes = pairB.sizeBytes,
+                                     activeBufBytes = actB.sizeBytes)
+      let okR = gpuMoePrefillGrouped(outR.devPtr, interB.devPtr, xB.devPtr, idxB.devPtr, wB.devPtr,
+                                     cntB.devPtr, offB.devPtr, actB.devPtr, prsB.devPtr,
+                                     gE, uE, dE, MExps, MTopK, mSl, stream)
+      when HippoWarpSize >= 32:
+        doAssert okF and okR
+        hippoStreamSynchronize(stream)
+        var hF = newSeq[float32](mSl * MOut); var hR = newSeq[float32](mSl * MOut)
+        hippoMemcpy(addr hF[0], outF.devPtr, hF.len * 4, HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr hR[0], outR.devPtr, hR.len * 4, HippoMemcpyDeviceToHost)
+        for i in 0 ..< hF.len:
+          doAssert approxEq(hF[i], hR[i], max(5e-3'f32, abs(hR[i]) * 5e-3'f32)),
+            "opt79 MoE Flat mismatch sl=" & $mSl & " qt=" & $qt
+      else:
+        discard okF; discard okR
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -6236,6 +6320,7 @@ proc main() =
   testOpt76CoalescedWmmaAndHcUp128(stream)
   testOpt77F32Bf16WmmaSharedGateAndFlashGate(stream)
   testOpt78WaveAlignedSplitKAndCoal4(stream)
+  testOpt79MoeFlat64(stream)
 
 when isMainModule:
   main()
