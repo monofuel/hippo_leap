@@ -373,3 +373,14 @@ For each completed experiment record:
   - `SSMOut [2048×4096]` (30L, 8.9 MB): `14.7 -> 14.5 us` (`1.02×`).
   - Parity: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make build-hippo`, `make test`: **PASS**.
 - **Verdict:** `promote` (next: upgrade Dense WMMA `64×32` & `64×64` for `Q4_K`/`Q5_K`/`Q6_K` to `WmmaBk64 = 64` — already measured `1.05–1.27×` across 18/18 shapes with `0.00e+00` error!).
+
+### 2026-12-08 — Phase 5 Opt #25: `WmmaBk64 = 64` Dense WMMA `64×32` & `64×64` (`Q4_K`/`Q5_K`/`Q6_K` Prefill)
+- **Hypothesis:** Just as `WmmaBk64 = 64` sped up single-matrix MoE Down WMMA by `1.20–1.26×` in Opt #21, upgrading Dense WMMA `64×32` and `64×64` (`linear{Q4K,Q5K,Q6K}Wmma{32,64}Kernel`, used for `attn_qkv_gate`, `ssm_out`, `attn_{q,k,v,o}`, `ffn_down`, `lm_head` across all 40 Qwen4 layers and 32 Qwen3.5 layers) from `WmmaBk = 32` to `WmmaBk64 = 64` (`wmmaLoadTile64{Q4K,Q5K,Q6K}`) halves Q4_K/Q5_K/Q6_K superblock header+quant loads and halves `hippoSyncthreads()` barriers with zero parity loss.
+- **Exact change:** Added `defineWmmaPrefill32Bk64Kernel` and `defineWmmaPrefill64Bk64Kernel` and switched `linear{Q4K,Q5K,Q6K}Wmma{32,64}Kernel` instantiations to `wmmaLoadTile64{Q4K,Q5K,Q6K}` in `src/hippo_leap/gpu/kernels_quant.nim`.
+- **Measured evidence (`high-steel` `gfx1100`, `bench_wmma64_and_q8.nim`, best of 5 × 2 runs, `0.00e+00` bit-exact across ALL 18/18 cases):**
+  - `Q4_K`: `QKVGate [8192×2048]` `1.07–1.23×` (`seq=512` `1247 -> 1012 us` / `980 -> 913 us`); `Down [2560×9216]` **`1.27×`** at `seq=32` (`301 -> 238 us`), `1.08–1.09×` at `seq=128/512`.
+  - `Q5_K`: `QKVGate [8192×2048]` `1.07–1.12×`; `Down [2560×9216]` **`1.27×`** at `seq=32` (`309 -> 243 us`), `1.13–1.18×` at `seq=128/512`.
+  - `Q6_K`: `QKVGate [8192×2048]` `1.05–1.17×` (`seq=512` `1058 -> 954 us`); `Down [2560×9216]` `1.09–1.11×` (`seq=512` `1628 -> 1486 us`).
+  - End-to-end `tests/integration_chunked_prefill.nim` (`Qwen3.5-4B`, 1,280 tok): full prefill dropped **`521.6 -> 492.4 ms` (`2,599 tok/s`)**, **0.00e+00 max logit diff**, **16/16 greedy tokens bit-exact**.
+  - `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make build-hippo`, `make test`: **PASS**.
+- **Verdict:** `promote` (next: profile `Qwen3.5-4B` `B=1` & `B=4` decode + check `Q5_K` 2-row GEMV, `Q8_0` `WmmaBk64`, and batched FlashAttention / DeltaNet decode hotspots).
