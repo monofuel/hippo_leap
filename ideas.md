@@ -304,3 +304,15 @@ For each completed experiment record:
   - `seq=4` (MTP=3 verify / `B=4` batch): `156.2 -> 117.4 us` (**1.33× faster** on top of Opt #17; **1.57×** total vs original `184.3 us`; saves `1.55 ms/step` across 40 `Q5_K` layers).
   - `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make build-hippo`, `make test`: **PASS**.
 - **Verdict:** `promote` (next: profile decode hotspots with `-d:profileHippo` and target the next largest ms contributor).
+
+### 2026-12-08 — Phase 5 Opt #19: Zero-Barrier 256-Block Warp-Shuffle `128×128` Gated DeltaNet Prefill
+- **Hypothesis:** During prefill (`seqLen >= 16`), the existing register-resident `deltaNetGated128RegKernel` launches only `nVHeads = 32` blocks (leaving 67% of High Steel's 96 CUs idle!) and executes 4 `hippoSyncthreads()` barriers per token (2,048 barriers per 512-token chunk). Splitting `V` across 8 blocks/head (`256` blocks × 2 warps = 64 threads/block, each warp handling 8 contiguous `V` columns × 4 `K`-quarters) and replacing all LDS reductions with 2-instruction `shflXor(8)` + `shflXor(16)` butterfly reductions eliminates ALL barriers inside the token loop (`0` barriers, `0` LDS) and saturates all 96 CUs on High Steel & 40 CUs on Azem, followed by a 1-warp/head zero-LDS `deltaNetGatedRmsNorm128Kernel`.
+- **Exact change:** Added `deltaNet128ZeroBarrierKernel` and `deltaNetGatedRmsNorm128Kernel` in `src/hippo_leap/gpu/kernels_deltanet.nim`, dispatched in `gpuDeltaNetStepGated` for `headKDim == 128 and headVDim == 128 and seqLen >= 16 and snapOut == nil` (preserving the 1-launch fused kernel for `seqLen < 16` decode/MTP); extended `testDeltaNet128Reg` in `tests/simple_gpu_kernels.nim` with `seqLen = 64`.
+- **Measured evidence (`high-steel` `gfx1100`, exact Qwen4 `nK=16, nV=32, D=128` shapes, best of 5):**
+  - Parity: `stErr = 7.5e-9` (0–1 ULP), `outErr = 1.3e-6`; `tests/integration_chunked_prefill.nim` (1,280 tok on `Qwen3.5-4B` 24 DeltaNet layers): **16/16 bit-exact greedy tokens**.
+  - `seq=16`: `26.9 -> 16.7 us` (**1.61×**).
+  - `seq=64`: `87.3 -> 37.8 us` (**2.31×**, saves `1.48 ms` across 30L).
+  - `seq=128`: `159.6 -> 69.3 us` (**2.30×**, saves `2.70 ms` across 30L).
+  - `seq=512`: `604.0 -> 246.2 us` (**2.45×**, saves `10.74 ms` per 512-tok chunk across 30L; `~43 ms` on 2K prompts, `~86 ms` on 4K prompts).
+  - `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `tests/integration_chunked_prefill.nim`, `make build-hippo`, `make test`: **PASS**.
+- **Verdict:** `promote` (next: WMMA `F32` router prefill + WMMA fused `Gate+Up+SiLU` for prefill dense/shared FFNs).

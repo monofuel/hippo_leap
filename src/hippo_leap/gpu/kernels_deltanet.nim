@@ -594,6 +594,180 @@ when HippoWarpSize >= 32:
     forS32(j, sv):
       S[colBase + int64(j) * 128'i64] = sv
 
+  proc deltaNet128ZeroBarrierKernel(
+    stateData, qData, kData, vData, gateData, betaData, outRawData: ptr cfloat,
+    nKHeads, nVHeads, seqLen: cint,
+    qScale: cfloat
+  ) {.hippoGlobal.} =
+    ## Zero-barrier, zero-LDS, warp-shuffle 4-way K-split Gated DeltaNet for 128x128 prefill.
+    ## Each warp computes 8 contiguous V-columns x 4 K-quarters (kQ = lane >> 3, vSub = lane & 7).
+    ## Grid: (nVHeads, 8), Block: 64 threads (2 warps) -> 256 blocks on 32-head Qwen4.
+    let h = cint(blockIdx.x)
+    if h >= nVHeads:
+      return
+    let tid = cint(threadIdx.x)
+    let warpInBlk = tid shr 5'i32
+    let lane = tid and 31'i32
+    let globalWarp = cint(blockIdx.y) * 2'i32 + warpInBlk
+    let vIdx = globalWarp * 8'i32 + (lane and 7'i32)
+    if vIdx >= 128'i32:
+      return
+    let kQ = lane shr 3'i32
+    let kBase = kQ * 32'i32
+    let kh = h mod nKHeads
+
+    let S = cast[ptr UncheckedArray[cfloat]](stateData)
+    let q = cast[ptr UncheckedArray[cfloat]](qData)
+    let k = cast[ptr UncheckedArray[cfloat]](kData)
+    let v = cast[ptr UncheckedArray[cfloat]](vData)
+    let gate = cast[ptr UncheckedArray[cfloat]](gateData)
+    let beta = cast[ptr UncheckedArray[cfloat]](betaData)
+    let o = cast[ptr UncheckedArray[cfloat]](outRawData)
+
+    let stateBase = int64(h) * 16384'i64
+    let qTokStride = nKHeads * 128'i32
+    let vTokStride = nVHeads * 128'i32
+    let colBase = stateBase + int64(kBase) * 128'i64 + int64(vIdx)
+
+    var
+      s0, s1, s2, s3, s4, s5, s6, s7: cfloat
+      s8, s9, s10, s11, s12, s13, s14, s15: cfloat
+      s16, s17, s18, s19, s20, s21, s22, s23: cfloat
+      s24, s25, s26, s27, s28, s29, s30, s31: cfloat
+
+    template forS32(jSym, sSym: untyped, body: untyped) =
+      block:
+        template doOne(jSym: static[int], sSym: var cfloat) =
+          body
+        doOne(0, s0); doOne(1, s1); doOne(2, s2); doOne(3, s3)
+        doOne(4, s4); doOne(5, s5); doOne(6, s6); doOne(7, s7)
+        doOne(8, s8); doOne(9, s9); doOne(10, s10); doOne(11, s11)
+        doOne(12, s12); doOne(13, s13); doOne(14, s14); doOne(15, s15)
+        doOne(16, s16); doOne(17, s17); doOne(18, s18); doOne(19, s19)
+        doOne(20, s20); doOne(21, s21); doOne(22, s22); doOne(23, s23)
+        doOne(24, s24); doOne(25, s25); doOne(26, s26); doOne(27, s27)
+        doOne(28, s28); doOne(29, s29); doOne(30, s30); doOne(31, s31)
+
+    forS32(j, sv):
+      sv = S[colBase + int64(j) * 128'i64]
+
+    var t = 0'i32
+    while t < seqLen:
+      let qkBase = t * qTokStride + kh * 128'i32 + kBase
+      let vBase = t * vTokStride + h * 128'i32
+      let decay = hippoExpf(gate[t * nVHeads + h])
+      let b = beta[t * nVHeads + h]
+      let vVal = v[vBase + vIdx]
+
+      var
+        k0, k1, k2, k3, k4, k5, k6, k7: cfloat
+        k8, k9, k10, k11, k12, k13, k14, k15: cfloat
+        k16, k17, k18, k19, k20, k21, k22, k23: cfloat
+        k24, k25, k26, k27, k28, k29, k30, k31: cfloat
+      when declared(hippoLoadF32x4):
+        hippoLoadF32x4(addr k[qkBase + 0'i32], k0, k1, k2, k3)
+        hippoLoadF32x4(addr k[qkBase + 4'i32], k4, k5, k6, k7)
+        hippoLoadF32x4(addr k[qkBase + 8'i32], k8, k9, k10, k11)
+        hippoLoadF32x4(addr k[qkBase + 12'i32], k12, k13, k14, k15)
+        hippoLoadF32x4(addr k[qkBase + 16'i32], k16, k17, k18, k19)
+        hippoLoadF32x4(addr k[qkBase + 20'i32], k20, k21, k22, k23)
+        hippoLoadF32x4(addr k[qkBase + 24'i32], k24, k25, k26, k27)
+        hippoLoadF32x4(addr k[qkBase + 28'i32], k28, k29, k30, k31)
+      else:
+        k0 = k[qkBase + 0'i32]; k1 = k[qkBase + 1'i32]; k2 = k[qkBase + 2'i32]; k3 = k[qkBase + 3'i32]
+        k4 = k[qkBase + 4'i32]; k5 = k[qkBase + 5'i32]; k6 = k[qkBase + 6'i32]; k7 = k[qkBase + 7'i32]
+        k8 = k[qkBase + 8'i32]; k9 = k[qkBase + 9'i32]; k10 = k[qkBase + 10'i32]; k11 = k[qkBase + 11'i32]
+        k12 = k[qkBase + 12'i32]; k13 = k[qkBase + 13'i32]; k14 = k[qkBase + 14'i32]; k15 = k[qkBase + 15'i32]
+        k16 = k[qkBase + 16'i32]; k17 = k[qkBase + 17'i32]; k18 = k[qkBase + 18'i32]; k19 = k[qkBase + 19'i32]
+        k20 = k[qkBase + 20'i32]; k21 = k[qkBase + 21'i32]; k22 = k[qkBase + 22'i32]; k23 = k[qkBase + 23'i32]
+        k24 = k[qkBase + 24'i32]; k25 = k[qkBase + 25'i32]; k26 = k[qkBase + 26'i32]; k27 = k[qkBase + 27'i32]
+        k28 = k[qkBase + 28'i32]; k29 = k[qkBase + 29'i32]; k30 = k[qkBase + 30'i32]; k31 = k[qkBase + 31'i32]
+
+      var kvPart = 0.0'f32
+      kvPart = hippoFmaf(s0, k0, hippoFmaf(s1, k1, hippoFmaf(s2, k2, hippoFmaf(s3, k3, kvPart))))
+      kvPart = hippoFmaf(s4, k4, hippoFmaf(s5, k5, hippoFmaf(s6, k6, hippoFmaf(s7, k7, kvPart))))
+      kvPart = hippoFmaf(s8, k8, hippoFmaf(s9, k9, hippoFmaf(s10, k10, hippoFmaf(s11, k11, kvPart))))
+      kvPart = hippoFmaf(s12, k12, hippoFmaf(s13, k13, hippoFmaf(s14, k14, hippoFmaf(s15, k15, kvPart))))
+      kvPart = hippoFmaf(s16, k16, hippoFmaf(s17, k17, hippoFmaf(s18, k18, hippoFmaf(s19, k19, kvPart))))
+      kvPart = hippoFmaf(s20, k20, hippoFmaf(s21, k21, hippoFmaf(s22, k22, hippoFmaf(s23, k23, kvPart))))
+      kvPart = hippoFmaf(s24, k24, hippoFmaf(s25, k25, hippoFmaf(s26, k26, hippoFmaf(s27, k27, kvPart))))
+      kvPart = hippoFmaf(s28, k28, hippoFmaf(s29, k29, hippoFmaf(s30, k30, hippoFmaf(s31, k31, kvPart))))
+
+      kvPart = kvPart + shflXor(kvPart, 8'i32)
+      kvPart = kvPart + shflXor(kvPart, 16'i32)
+      let delta = b * (vVal - kvPart * decay)
+
+      var outPart = 0.0'f32
+      template upd4(sv0, sv1, sv2, sv3: var cfloat, kv0, kv1, kv2, kv3: cfloat, off: static[int]) =
+        block:
+          var q0, q1, q2, q3: cfloat
+          when declared(hippoLoadF32x4):
+            hippoLoadF32x4(addr q[qkBase + off.cint], q0, q1, q2, q3)
+          else:
+            q0 = q[qkBase + off.cint]; q1 = q[qkBase + (off + 1).cint]
+            q2 = q[qkBase + (off + 2).cint]; q3 = q[qkBase + (off + 3).cint]
+          sv0 = hippoFmaf(kv0, delta, decay * sv0)
+          sv1 = hippoFmaf(kv1, delta, decay * sv1)
+          sv2 = hippoFmaf(kv2, delta, decay * sv2)
+          sv3 = hippoFmaf(kv3, delta, decay * sv3)
+          outPart = hippoFmaf(q0, sv0, hippoFmaf(q1, sv1, hippoFmaf(q2, sv2, hippoFmaf(q3, sv3, outPart))))
+
+      upd4(s0, s1, s2, s3, k0, k1, k2, k3, 0)
+      upd4(s4, s5, s6, s7, k4, k5, k6, k7, 4)
+      upd4(s8, s9, s10, s11, k8, k9, k10, k11, 8)
+      upd4(s12, s13, s14, s15, k12, k13, k14, k15, 12)
+      upd4(s16, s17, s18, s19, k16, k17, k18, k19, 16)
+      upd4(s20, s21, s22, s23, k20, k21, k22, k23, 20)
+      upd4(s24, s25, s26, s27, k24, k25, k26, k27, 24)
+      upd4(s28, s29, s30, s31, k28, k29, k30, k31, 28)
+
+      outPart = outPart + shflXor(outPart, 8'i32)
+      outPart = outPart + shflXor(outPart, 16'i32)
+      if kQ == 0'i32:
+        o[vBase + vIdx] = qScale * outPart
+      t = t + 1'i32
+
+    forS32(j, sv):
+      S[colBase + int64(j) * 128'i64] = sv
+
+  proc deltaNetGatedRmsNorm128Kernel(outData, zData, normW: ptr cfloat,
+                                     nVHeads, seqLen: cint, eps: cfloat,
+                                     useSigmoidFlag: cint) {.hippoGlobal.} =
+    ## 1 warp per (head, token): zero-LDS RMSNorm + sigmoid/SiLU gate in-place on 128-dim heads.
+    let idx = cint(blockIdx.x)
+    if idx >= nVHeads * seqLen:
+      return
+    let lane = cint(threadIdx.x)
+    let o = cast[ptr UncheckedArray[cfloat]](outData)
+    let z = cast[ptr UncheckedArray[cfloat]](zData)
+    let nw = cast[ptr UncheckedArray[cfloat]](normW)
+    let base = idx * 128'i32 + lane * 4'i32
+    var v0, v1, v2, v3, z0, z1, z2, z3, w0, w1, w2, w3: cfloat
+    when declared(hippoLoadF32x4):
+      hippoLoadF32x4(addr o[base], v0, v1, v2, v3)
+      hippoLoadF32x4(addr z[base], z0, z1, z2, z3)
+      hippoLoadF32x4(addr nw[lane * 4'i32], w0, w1, w2, w3)
+    else:
+      v0 = o[base]; v1 = o[base + 1'i32]; v2 = o[base + 2'i32]; v3 = o[base + 3'i32]
+      z0 = z[base]; z1 = z[base + 1'i32]; z2 = z[base + 2'i32]; z3 = z[base + 3'i32]
+      let lb = lane * 4'i32
+      w0 = nw[lb]; w1 = nw[lb + 1'i32]; w2 = nw[lb + 2'i32]; w3 = nw[lb + 3'i32]
+    var sq = hippoFmaf(v0, v0, hippoFmaf(v1, v1, hippoFmaf(v2, v2, v3 * v3)))
+    sq = sq + shflXor(sq, 16'i32)
+    sq = sq + shflXor(sq, 8'i32)
+    sq = sq + shflXor(sq, 4'i32)
+    sq = sq + shflXor(sq, 2'i32)
+    sq = sq + shflXor(sq, 1'i32)
+    let invRms = hippoRsqrtf(sq * (1.0'f32 / 128.0'f32) + eps)
+    template applyG(vv, zz, ww: cfloat): cfloat =
+      let g = if useSigmoidFlag != 0'i32: 1.0'f32 / (1.0'f32 + hippoExpf(-zz))
+              else: zz / (1.0'f32 + hippoExpf(-zz))
+      vv * invRms * ww * g
+    o[base + 0'i32] = applyG(v0, z0, w0)
+    o[base + 1'i32] = applyG(v1, z1, w1)
+    o[base + 2'i32] = applyG(v2, z2, w2)
+    o[base + 3'i32] = applyG(v3, z3, w3)
+
 proc gpuDeltaNetStepGated*(state, q, k, v, gate, beta, z, normW, output: pointer,
                            nKHeads, nVHeads, headKDim, headVDim, seqLen: int,
                            eps: float32, useSigmoid: bool, stream: HippoStream,
@@ -609,10 +783,21 @@ proc gpuDeltaNetStepGated*(state, q, k, v, gate, beta, z, normW, output: pointer
   var sf = if useSigmoid: 1'i32 else: 0'i32
   when HippoWarpSize >= 32:
     if headKDim == 128 and headVDim == 128:
-      hippoLaunchKernel(deltaNetGated128RegKernel, gridDim = grid,
-                        blockDim = newDim3(512'u32), stream = stream,
-                        args = hippoArgs(sPtr, qPtr, kPtr, vPtr, gPtr, bPtr, zPtr, nwPtr, oPtr, snPtr,
-                                         nkh, nvh, sl, qs, e, sf))
+      if seqLen >= 16 and snapOut == nil:
+        let gridP = newDim3(nVHeads.uint32, 8'u32)
+        hippoLaunchKernel(deltaNet128ZeroBarrierKernel, gridDim = gridP,
+                          blockDim = newDim3(64'u32), stream = stream,
+                          args = hippoArgs(sPtr, qPtr, kPtr, vPtr, gPtr, bPtr, oPtr,
+                                           nkh, nvh, sl, qs))
+        hippoLaunchKernel(deltaNetGatedRmsNorm128Kernel,
+                          gridDim = newDim3(uint32(nVHeads * seqLen)),
+                          blockDim = newDim3(32'u32), stream = stream,
+                          args = hippoArgs(oPtr, zPtr, nwPtr, nvh, sl, e, sf))
+      else:
+        hippoLaunchKernel(deltaNetGated128RegKernel, gridDim = grid,
+                          blockDim = newDim3(512'u32), stream = stream,
+                          args = hippoArgs(sPtr, qPtr, kPtr, vPtr, gPtr, bPtr, zPtr, nwPtr, oPtr, snPtr,
+                                           nkh, nvh, sl, qs, e, sf))
       return
   # Fallback for non-128x128 head dimensions or SIMPLE CPU runtime.
   var bSize = 32

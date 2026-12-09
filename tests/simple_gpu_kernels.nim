@@ -1016,6 +1016,7 @@ proc testDeltaNet128Reg(stream: HippoStream) =
   checkSeq(1, false, false)
   checkSeq(4, true, false)
   checkSeq(16, false, true)
+  checkSeq(64, false, false)
 
 proc testFusedQuantBetaAlphaAndQsaDevPos(stream: HippoStream) =
   ## Verify fused quantized ssm_beta_alpha/split gate kernels (Q8_0, Q6_K, F32) and DevPos QSA sparse attention.
