@@ -3587,6 +3587,46 @@ proc testOpt50MoeDown512(stream: HippoStream) =
     doAssert md6 <= 1e-3'f32, "opt50 Q6K+Q6K 512 s=" & $seqLen & " maxDiff=" & $md6
     doAssert md8 <= 1e-3'f32, "opt50 Q6K+Q8_0 512 s=" & $seqLen & " maxDiff=" & $md8
 
+    const Q5RowBytes = 2 * 176
+    const Q5Slice = OutRows * Q5RowBytes
+    var hDown5 = newSeq[uint8](NExp * Q5Slice)
+    for b in 0 ..< (NExp * OutRows * 2):
+      let o = b * 176
+      hDown5[o] = 0x00'u8; hDown5[o + 1] = 0x28'u8
+      hDown5[o + 2] = 0x00'u8; hDown5[o + 3] = 0x24'u8
+      for i in 4 ..< 16: hDown5[o + i] = uint8((b * 3 + i + 5) and 0x1F)
+      for i in 16 ..< 176: hDown5[o + i] = uint8((b * 11 + i * 7 + 13) and 0xFF)
+    var d5Buf = uploadGpuBuf(addr hDown5[0], hDown5.len, stream)
+    var o5Buf = allocGpuBuf(seqLen * OutRows * 4)
+    defer:
+      freeGpuBuf(d5Buf); freeGpuBuf(o5Buf)
+    let d5Mat = GpuQuantMatrix(buf: d5Buf, qType: int32(GgmlTypeQ5K), nCols: ExpCols, nRows: OutRows, sliceBytes: Q5Slice)
+    gpuMoeDownSumWithSh(o5Buf.devPtr, iBuf.devPtr, idxBuf.devPtr, wBuf.devPtr, d5Mat, sh8Mat, TopK, seqLen, stream)
+    hippoStreamSynchronize(stream)
+    var got5 = newSeq[float32](seqLen * OutRows)
+    hippoMemcpy(addr got5[0], o5Buf.devPtr, got5.len * 4, HippoMemcpyDeviceToHost)
+    var md5 = 0.0'f32
+    for t in 0 ..< seqLen:
+      for r in 0 ..< OutRows:
+        var accR5 = 0.0'f64
+        for s in 0 ..< TopK:
+          let e = int(hIdx[t * TopK + s])
+          let ew = float64(hW[t * totalSlots + s])
+          quant.dequantRowQ5K(cast[ptr UncheckedArray[byte]](addr hDown5[e * Q5Slice + r * Q5RowBytes]),
+                              cast[ptr UncheckedArray[float32]](addr rowF[0]), ExpCols)
+          var d = 0.0'f64
+          let xb = (t * totalSlots + s) * ExpCols
+          for c in 0 ..< ExpCols: d += float64(rowF[c]) * float64(hInter[xb + c])
+          accR5 += ew * d
+        let shW = float64(hW[t * totalSlots + TopK])
+        let sxb = (t * totalSlots + TopK) * ExpCols
+        quant.dequantRowQ8_0(cast[ptr UncheckedArray[byte]](addr hSh8[r * Q8RowBytes]),
+                             cast[ptr UncheckedArray[float32]](addr rowF[0]), ExpCols)
+        var ds8 = 0.0'f64
+        for c in 0 ..< ExpCols: ds8 += float64(rowF[c]) * float64(hInter[sxb + c])
+        md5 = max(md5, abs(got5[t * OutRows + r] - float32(accR5 + shW * ds8)))
+    doAssert md5 <= 1e-3'f32, "opt55 Q5K+Q8_0 512 s=" & $seqLen & " maxDiff=" & $md5
+
 proc testOpt51MoeGateUp2Row(stream: HippoStream) =
   ## Verify 2-rows-per-warp MoE Gate+Up+SiLU (Q4_K+Q4_K, Q4_K+Q8_0, Q6_K+Q6_K) with odd expertRows.
   const

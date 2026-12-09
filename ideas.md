@@ -1027,3 +1027,17 @@ For each completed experiment record:
   - `Dual Q6K 6144 + Q4K 2048 B=4 (30L wqkv+z)`: **`1.119 -> 0.866 ms` (`1.29x`**, `diff = 1.83e-4`)
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`HIP_KERNELS_OK`), `make build-hippo` — all PASS.
 - **Verdict:** **PROMOTE**
+
+---
+
+### Opt #55 — Hoisted `expertCols == 512` `1Row` (`B=1`) + `2Row` (`B>=2`) `MoE Down Q5_K + Q8_0` (`UD-Q4_K_XL` `1.58x` B=1, `1.05x` B=4)
+
+- **Hypothesis:** GGUF inspection revealed that `Qwen4-35B-A3B-UD-Q4_K_XL` uses `Q5_K` for routed `ffn_down_exps` (`512x2048`) and `Q8_0` for `ffn_down_shexp` (`512x2048`) across all 40 layers (`MoE+Sh = 38.5%` of total step time on Azem), which had not received Opt #50's hoisted `expertCols == 512` (`nBlocks == 2`) specialization. Hoisting all lane/block offsets (`blkPar`, `sub2`, `subLane2`, `qOff2`, `hOff2`, `xb`, `shLo2`, `shHi2`, `rBlk`) outside the `topK = 8` loop and eliminating the inner `while blkIdx < nPairs` loop and odd-block branch removes heavy per-expert ALU/branch overhead.
+- **Changes (`src/hippo_leap/gpu/kernels_moe.nim`, `tests/simple_gpu_kernels.nim`):**
+  - Added `q5k512RowEval`, `moeDownSumWithShQ5K_Q8_0_512Kernel` (`seqLen == 1`, `expertCols == 512`), and `moeDownSumWithShQ5K_Q8_0_2Row512Kernel` (`seqLen >= 2`, `expertCols == 512`), with `when declared(hippoLoadU64)` fallback.
+  - Extended `testOpt50MoeDown512` to verify `Q5_K + Q8_0` at `seqLen in [1, 2, 4]` with odd `OutRows = 131` against FP64 CPU reference.
+- **Measurements (`high-steel` `gfx1100`, 40-layer HBM-cold `expertCols=512, outRows=2048, topK=8`):**
+  - `MoE Down Q5_K + Q8_0 (40L) B=1`: **`0.815 -> 0.515 ms` (`1.58x`**, `maxDiff = 0.0`)
+  - `MoE Down Q5_K + Q8_0 (40L) B=4`: **`1.356 -> 1.296 ms` (`1.05x`**, `maxDiff = 0.0`)
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`HIP_KERNELS_OK`), `make build-hippo` — all PASS.
+- **Verdict:** **PROMOTE**
