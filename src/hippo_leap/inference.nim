@@ -212,7 +212,7 @@ proc generateFromTokens(ctx: var InferenceContext, promptTokens: seq[int32],
 
   var cachedPromptTokens = 0
   when UseHippoEngine:
-    let useMtp = greedy and mtpDrafts > 0 and hasMtp(ctx.engine)
+    let useMtp = mtpDrafts > 0 and hasMtp(ctx.engine)
     let splits = findCheckpointSplits(ctx.vocab, promptTokens)
     var logits = forwardPrefillLastLogits(ctx.engine, hp, promptTokens,
                                           needMtp = useMtp,
@@ -262,8 +262,13 @@ proc generateFromTokens(ctx: var InferenceContext, promptTokens: seq[int32],
         var stepMs: float32
         var stepAcc, stepDrafted: int
         let remaining = maxGen - generated.len
-        forwardMtpStepTimed(ctx.engine, hp, nextToken, mtpDrafts, remaining,
-                            ctx.vocab.stopTokenIds, emitted, stepAcc, stepDrafted, stepMs)
+        if greedy:
+          forwardMtpStepTimed(ctx.engine, hp, nextToken, mtpDrafts, remaining,
+                              ctx.vocab.stopTokenIds, emitted, stepAcc, stepDrafted, stepMs)
+        else:
+          forwardMtpStepStochasticTimed(ctx.engine, hp, nextToken, mtpDrafts, remaining,
+                                        ctx.vocab.stopTokenIds, seenCounts, sampling, rng,
+                                        emitted, stepAcc, stepDrafted, stepMs)
         totalGpuMs += stepMs
         if stepDrafted > 0:
           inc totalMtpSteps
@@ -294,9 +299,9 @@ proc generateFromTokens(ctx: var InferenceContext, promptTokens: seq[int32],
         if hitStop:
           break
         var stepMs: float32
-        forwardDecodeTokenLogitsTimed(ctx.engine, hp, nextToken, logitsVec, stepMs)
+        nextToken = forwardDecodeTokenSampledTimed(ctx.engine, hp, nextToken,
+                                                   seenCounts, sampling, rng, stepMs)
         totalGpuMs += stepMs
-        nextToken = sampleFromLogits(logitsVec, seenCounts, sampling, rng)
         seenCounts[nextToken] = seenCounts.getOrDefault(nextToken) + 1
         generated.add(nextToken)
         if nextToken in ctx.vocab.stopTokenIds:

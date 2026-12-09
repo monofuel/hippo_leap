@@ -1145,6 +1145,57 @@ proc testFusedQuantBetaAlphaAndQsaDevPos(stream: HippoStream) =
       doAssert approxEq(h1[i], h2[i], 1e-6'f32),
         "QSA DevPos mismatch at " & $i & ": " & $h1[i] & " vs " & $h2[i]
 
+proc testGpuExtractLogitCandidates(stream: HippoStream) =
+  ## Verify GPU logit candidate extraction matches CPU threshold filtering on a batched vocab.
+  const
+    NVocab = 65536
+    SeqLen = 4
+    MaxOut = 1024
+    Delta = 2.0'f32
+
+  var logitsH = newSeq[float32](SeqLen * NVocab)
+  for i in 0 ..< logitsH.len:
+    logitsH[i] = -10.0'f32
+  # Plant known top candidates per token row.
+  for t in 0 ..< SeqLen:
+    let b = t * NVocab
+    logitsH[b + 100 + t] = 8.0'f32
+    logitsH[b + 5000 + t * 3] = 7.5'f32
+    logitsH[b + 40000 + t * 7] = 6.2'f32
+    logitsH[b + 65000 - t] = 5.5'f32  # Below 8.0 - 2.0 = 6.0 -> must be excluded.
+
+  let lBuf = uploadGpuBuf(addr logitsH[0], logitsH.len * 4, stream)
+  let argBuf = allocGpuBuf(SeqLen * sizeof(cint))
+  let cntBuf = allocGpuBuf(SeqLen * sizeof(int32))
+  let idBuf = allocGpuBuf(SeqLen * MaxOut * sizeof(int32))
+  let valBuf = allocGpuBuf(SeqLen * MaxOut * sizeof(float32))
+
+  gpuArgmaxBatch(argBuf.devPtr, lBuf.devPtr, NVocab, SeqLen, stream)
+  gpuExtractLogitCandidatesBatch(cntBuf.devPtr, idBuf.devPtr, valBuf.devPtr,
+                                 lBuf.devPtr, argBuf.devPtr, NVocab, SeqLen, MaxOut, Delta, stream)
+  hippoStreamSynchronize(stream)
+
+  var counts = newSeq[int32](SeqLen)
+  var ids = newSeq[int32](SeqLen * MaxOut)
+  var vals = newSeq[float32](SeqLen * MaxOut)
+  hippoMemcpy(addr counts[0], cntBuf.devPtr, SeqLen * 4, HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr ids[0], idBuf.devPtr, ids.len * 4, HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr vals[0], valBuf.devPtr, vals.len * 4, HippoMemcpyDeviceToHost)
+
+  for t in 0 ..< SeqLen:
+    doAssert counts[t] == 3'i32, "expected 3 candidates for tok=" & $t & ", got " & $counts[t]
+    var found100 = false; var found5000 = false; var found40000 = false
+    for j in 0 ..< 3:
+      let id = ids[t * MaxOut + j]
+      let v = vals[t * MaxOut + j]
+      if id == int32(100 + t):
+        doAssert approxEq(v, 8.0'f32, 1e-6'f32); found100 = true
+      elif id == int32(5000 + t * 3):
+        doAssert approxEq(v, 7.5'f32, 1e-6'f32); found5000 = true
+      elif id == int32(40000 + t * 7):
+        doAssert approxEq(v, 6.2'f32, 1e-6'f32); found40000 = true
+    doAssert found100 and found5000 and found40000
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -1161,6 +1212,7 @@ proc main() =
   testWmmaQuantPrefill(stream)
   testDeltaNet128Reg(stream)
   testFusedQuantBetaAlphaAndQsaDevPos(stream)
+  testGpuExtractLogitCandidates(stream)
 
 when isMainModule:
   main()

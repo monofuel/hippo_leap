@@ -7,9 +7,9 @@ when not defined(cpp):
   {.error: "gpu/engine requires Nim's C++ backend. Build with `nim cpp`.".}
 
 import
-  std/[algorithm, os, strformat, strutils, tables],
+  std/[algorithm, os, random, strformat, strutils, tables],
   hippo,
-  ../[gguf_loader, model, quant, safetensors, tensor],
+  ../[gguf_loader, model, quant, safetensors, sampling, tensor],
   ./[types, kernels_norm, kernels_quant, kernels_attn, kernels_deltanet, kernels_moe, kernels_qwen4, kernels_lora]
 
 when defined(profileHippo):
@@ -53,6 +53,8 @@ const
   MaxCheckpointKvTokens = 4096
   MinCheckpointTokens = 32
   MinCheckpointStepTokens = 64
+  GpuCandMaxOut = 1024
+  GpuCandMaxBatch = 8
 
 type
   ZeroCopyRegion* = object
@@ -281,6 +283,9 @@ proc initWorkspace(ws: var GpuWorkspace, hp: HParams, maxSeqLen, maxContextLen: 
   ensureGpuBuf(ws.tokenIdBuf, maxSeqLen * sizeof(int32))
   ensureGpuBuf(ws.posBuf, sizeof(cint))
   ensureGpuBuf(ws.argmaxResult, maxSeqLen * sizeof(cint))
+  ensureGpuBuf(ws.candCounts, GpuCandMaxBatch * sizeof(int32))
+  ensureGpuBuf(ws.candIds, GpuCandMaxBatch * GpuCandMaxOut * sizeof(int32))
+  ensureGpuBuf(ws.candVals, GpuCandMaxBatch * GpuCandMaxOut * sizeof(float32))
 
   if hp.nExperts > 0:
     let moeSlots = hp.nExpertsUsed + 1
@@ -2404,3 +2409,372 @@ proc forwardMtpStepTimed*(engine: var HippoEngine, hp: HParams,
     hippoEventDestroy(evDraftEnd)
     hippoEventDestroy(evVerifyEnd)
     hippoEventDestroy(evRollbackEnd)
+
+proc extractBatchDistributionsFromGpu(engine: var HippoEngine, hp: HParams,
+                                      seqLen: int, seenCounts: Table[int32, int],
+                                      sampling: SamplingParams): seq[seq[LogitCandidate]] =
+  ## Extract normalized candidate distributions for seqLen logit rows in act0 using GPU filtering
+  ## (falls back to full D2H copy when penalties are active or candidate count exceeds GpuCandMaxOut).
+  let stream = engine.ws.stream
+  let hasPenalties = sampling.presencePenalty != 0.0'f32 or sampling.repeatPenalty != 1.0'f32
+  result = newSeq[seq[LogitCandidate]](seqLen)
+
+  if not hasPenalties and sampling.temperature > 0.0'f32 and seqLen <= GpuCandMaxBatch:
+    let deltaCutoff = computeLogitDeltaCutoff(sampling)
+    gpuExtractLogitCandidatesBatch(engine.ws.candCounts.devPtr, engine.ws.candIds.devPtr,
+                                   engine.ws.candVals.devPtr, engine.ws.act0.devPtr,
+                                   engine.ws.argmaxResult.devPtr, hp.nVocab, seqLen,
+                                   GpuCandMaxOut, deltaCutoff, stream)
+    hippoStreamSynchronize(stream)
+    var counts = newSeq[int32](seqLen)
+    hippoMemcpy(addr counts[0], engine.ws.candCounts.devPtr, seqLen * sizeof(int32), HippoMemcpyDeviceToHost)
+
+    var allFit = true
+    var maxCount = 0
+    for t in 0 ..< seqLen:
+      if counts[t] <= 0 or counts[t] > GpuCandMaxOut.int32:
+        allFit = false
+        break
+      if int(counts[t]) > maxCount:
+        maxCount = int(counts[t])
+
+    if allFit:
+      var idsHost = newSeq[int32](GpuCandMaxOut)
+      var valsHost = newSeq[float32](GpuCandMaxOut)
+      for t in 0 ..< seqLen:
+        let cnt = int(counts[t])
+        let offBytes = uint(t * GpuCandMaxOut * sizeof(int32))
+        hippoMemcpy(addr idsHost[0],
+                    cast[pointer](cast[uint](engine.ws.candIds.devPtr) + offBytes),
+                    cnt * sizeof(int32), HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr valsHost[0],
+                    cast[pointer](cast[uint](engine.ws.candVals.devPtr) + offBytes),
+                    cnt * sizeof(float32), HippoMemcpyDeviceToHost)
+        var cands = newSeq[LogitCandidate](cnt)
+        for i in 0 ..< cnt:
+          cands[i] = LogitCandidate(id: idsHost[i], logit: valsHost[i], prob: 0.0'f32)
+        result[t] = buildSampleDistributionFromCands(cands, sampling)
+      return
+
+  # Fallback: download full logits rows when penalties are enabled or logits are unusually flat.
+  var rowBuf = newSeq[float32](hp.nVocab)
+  for t in 0 ..< seqLen:
+    let rowPtr = cast[pointer](cast[uint](engine.ws.act0.devPtr) + uint(t * hp.nVocab * sizeof(float32)))
+    hippoMemcpy(addr rowBuf[0], rowPtr, hp.nVocab * sizeof(float32), HippoMemcpyDeviceToHost)
+    result[t] = buildSampleDistribution(rowBuf, seenCounts, sampling)
+
+proc forwardDecodeTokenSampledTimed*(engine: var HippoEngine, hp: HParams,
+                                     token: int32, seenCounts: Table[int32, int],
+                                     sampling: SamplingParams, rng: var Rand,
+                                     gpuMs: var float32): int32 =
+  ## Run one decode step via captured HIP Graph and GPU candidate extraction (avoids 1 MB/tok D2H).
+  let stream = engine.ws.stream
+  let startPos = engine.kv.curLen
+  if startPos + 1 > engine.maxContextLen:
+    raise newException(ValueError, "KV cache full")
+  var tokVal = token
+  var posVal = cint(startPos)
+
+  var ranGraph = false
+  when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
+    let gMode = qsaGraphMode(hp, startPos + 1)
+    if gMode >= 0:
+      let useSparse = gMode == 1
+      if not useSparse:
+        if not engine.decodeGraphReady:
+          hippoStreamSynchronize(stream)
+          hippoStreamBeginCapture(stream)
+          forwardGpuBody(engine, hp, 1, 0, useDevPos = true, useSparse = false)
+          gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream)
+          let graph = hippoStreamEndCapture(stream)
+          engine.decodeGraphExec = hippoGraphInstantiate(graph)
+          hippoGraphDestroy(graph)
+          engine.decodeGraphReady = true
+      else:
+        if not engine.sparseDecodeGraphReady:
+          hippoStreamSynchronize(stream)
+          hippoStreamBeginCapture(stream)
+          forwardGpuBody(engine, hp, 1, 0, useDevPos = true, useSparse = true)
+          gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream)
+          let graph = hippoStreamEndCapture(stream)
+          engine.sparseDecodeGraphExec = hippoGraphInstantiate(graph)
+          hippoGraphDestroy(graph)
+          engine.sparseDecodeGraphReady = true
+
+      hippoEventRecord(engine.ws.benchStartEvt, stream)
+      hippoMemcpyAsync(engine.ws.tokenIdBuf.devPtr, addr tokVal, sizeof(int32),
+                       HippoMemcpyHostToDevice, stream)
+      hippoMemcpyAsync(engine.ws.posBuf.devPtr, addr posVal, sizeof(cint),
+                       HippoMemcpyHostToDevice, stream)
+      if hp.arch == "qwen4exp":
+        pleLookupAndUpload(engine, hp, [tokVal], startPos)
+      if not useSparse:
+        hippoGraphLaunch(engine.decodeGraphExec, stream)
+      else:
+        hippoGraphLaunch(engine.sparseDecodeGraphExec, stream)
+      hippoEventRecord(engine.ws.benchEndEvt, stream)
+      if hp.arch == "qwen4exp":
+        engine.prevTokens.add(tokVal)
+      engine.cachedTokens.add(tokVal)
+      engine.kv.curLen = startPos + 1
+      ranGraph = true
+
+  if not ranGraph:
+    let toks = [tokVal]
+    hippoEventRecord(engine.ws.benchStartEvt, stream)
+    forwardTokensGpu(engine, hp, toks, startPos)
+    gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream)
+    hippoEventRecord(engine.ws.benchEndEvt, stream)
+
+  let dists = extractBatchDistributionsFromGpu(engine, hp, 1, seenCounts, sampling)
+  gpuMs = hippoEventElapsedTime(engine.ws.benchStartEvt, engine.ws.benchEndEvt)
+  sampleFromDistribution(dists[0], rng)
+
+proc forwardMtpStepStochasticTimed*(engine: var HippoEngine, hp: HParams,
+                                    lastToken: int32, nDrafts, maxEmit: int,
+                                    stopTokenIds: openArray[int32],
+                                    seenCounts: var Table[int32, int],
+                                    sampling: SamplingParams, rng: var Rand,
+                                    emittedOut: var seq[int32],
+                                    acceptedOut, draftedOut: var int,
+                                    gpuMs: var float32) =
+  ## Lossless stochastic MTP speculative decoding (Leviathan et al. 2023) for temperature > 0.
+  ## Preserves the exact target sampling distribution while keeping MTP parallel verification speed.
+  emittedOut.setLen(0)
+  acceptedOut = 0
+  draftedOut = 0
+  let startPos = engine.kv.curLen
+  let maxCtxDrafts = engine.maxContextLen - startPos - 1
+  var kDraft = min(nDrafts, min(maxCtxDrafts, maxEmit - 1))
+  if kDraft <= 0 or not engine.weights.mtp.present:
+    let nextTok = forwardDecodeTokenSampledTimed(engine, hp, lastToken, seenCounts, sampling, rng, gpuMs)
+    seenCounts[nextTok] = seenCounts.getOrDefault(nextTok) + 1
+    emittedOut.add(nextTok)
+    return
+
+  let verifyMax = kDraft + 1
+  let oldScratchPtr = engine.ws.scratch0.devPtr
+  initWorkspace(engine.ws, hp, verifyMax, engine.maxContextLen)
+  if engine.ws.scratch0.devPtr != oldScratchPtr:
+    invalidateDecodeGraph(engine)
+  ensureMtpSnapshots(engine, hp, kDraft)
+
+  let stream = engine.ws.stream
+  let hcDim = hp.hcMult * hp.nEmb
+  let rowBytes = hcDim * sizeof(float32)
+
+  when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
+    let gModeStart = qsaGraphMode(hp, startPos + 1)
+    let gModeEnd = qsaGraphMode(hp, startPos + verifyMax)
+    let mtpGraphMode = if gModeStart >= 0 and gModeStart == gModeEnd: gModeStart else: -1
+    if mtpGraphMode >= 0:
+      let useSparse = mtpGraphMode == 1
+      if not useSparse:
+        if not engine.mtpDraftGraphReady:
+          hippoStreamSynchronize(stream)
+          hippoStreamBeginCapture(stream)
+          runMtpForwardBody(engine, hp, engine.ws.mtpDraftH.devPtr, 1, 0,
+                            wantLogits = true, useDevPos = true, useSparse = false)
+          hippoMemcpyAsync(engine.ws.mtpDraftH.devPtr, engine.ws.hcState.devPtr, rowBytes,
+                           HippoMemcpyDeviceToDevice, stream)
+          let dGraph = hippoStreamEndCapture(stream)
+          engine.mtpDraftGraphExec = hippoGraphInstantiate(dGraph)
+          hippoGraphDestroy(dGraph)
+          engine.mtpDraftGraphReady = true
+        if verifyMax == nDrafts + 1 and
+           (not engine.mtpVerifyGraphReady or engine.mtpVerifyGraphLen != verifyMax):
+          if engine.mtpVerifyGraphReady:
+            hippoGraphExecDestroy(engine.mtpVerifyGraphExec)
+            engine.mtpVerifyGraphReady = false
+          hippoStreamSynchronize(stream)
+          hippoStreamBeginCapture(stream)
+          forwardGpuBody(engine, hp, verifyMax, 0, useDevPos = true,
+                         allTokenLogits = true, saveSsmSnap = true, useSparse = false)
+          gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr,
+                         hp.nVocab, verifyMax, stream)
+          let vGraph = hippoStreamEndCapture(stream)
+          engine.mtpVerifyGraphExec = hippoGraphInstantiate(vGraph)
+          hippoGraphDestroy(vGraph)
+          engine.mtpVerifyGraphReady = true
+          engine.mtpVerifyGraphLen = verifyMax
+      else:
+        if not engine.sparseMtpDraftGraphReady:
+          hippoStreamSynchronize(stream)
+          hippoStreamBeginCapture(stream)
+          runMtpForwardBody(engine, hp, engine.ws.mtpDraftH.devPtr, 1, 0,
+                            wantLogits = true, useDevPos = true, useSparse = true)
+          hippoMemcpyAsync(engine.ws.mtpDraftH.devPtr, engine.ws.hcState.devPtr, rowBytes,
+                           HippoMemcpyDeviceToDevice, stream)
+          let dGraph = hippoStreamEndCapture(stream)
+          engine.sparseMtpDraftGraphExec = hippoGraphInstantiate(dGraph)
+          hippoGraphDestroy(dGraph)
+          engine.sparseMtpDraftGraphReady = true
+        if verifyMax == nDrafts + 1 and
+           (not engine.sparseMtpVerifyGraphReady or engine.sparseMtpVerifyGraphLen != verifyMax):
+          if engine.sparseMtpVerifyGraphReady:
+            hippoGraphExecDestroy(engine.sparseMtpVerifyGraphExec)
+            engine.sparseMtpVerifyGraphReady = false
+          hippoStreamSynchronize(stream)
+          hippoStreamBeginCapture(stream)
+          forwardGpuBody(engine, hp, verifyMax, 0, useDevPos = true,
+                         allTokenLogits = true, saveSsmSnap = true, useSparse = true)
+          gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr,
+                         hp.nVocab, verifyMax, stream)
+          let vGraph = hippoStreamEndCapture(stream)
+          engine.sparseMtpVerifyGraphExec = hippoGraphInstantiate(vGraph)
+          hippoGraphDestroy(vGraph)
+          engine.sparseMtpVerifyGraphReady = true
+          engine.sparseMtpVerifyGraphLen = verifyMax
+
+  hippoEventRecord(engine.ws.benchStartEvt, stream)
+
+  # Phase A: Draft up to kDraft candidate tokens from MTP head distribution q_d.
+  var drafts = newSeq[int32](kDraft)
+  var draftDists = newSeq[seq[LogitCandidate]](kDraft)
+  var actualDrafts = 0
+  var curTok = lastToken
+  var draftSeen = seenCounts
+
+  let useDraftGraph = when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
+    (mtpGraphMode == 0 and engine.mtpDraftGraphReady) or
+    (mtpGraphMode == 1 and engine.sparseMtpDraftGraphReady)
+  else:
+    false
+
+  if useDraftGraph:
+    hippoMemcpyAsync(engine.ws.mtpDraftH.devPtr, engine.ws.mtpPendingH.devPtr, rowBytes,
+                     HippoMemcpyDeviceToDevice, stream)
+
+  for d in 0 ..< kDraft:
+    when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
+      if useDraftGraph:
+        var dPos = cint(startPos + d)
+        hippoMemcpyAsync(engine.ws.tokenIdBuf.devPtr, addr curTok, sizeof(int32),
+                         HippoMemcpyHostToDevice, stream)
+        hippoMemcpyAsync(engine.ws.posBuf.devPtr, addr dPos, sizeof(cint),
+                         HippoMemcpyHostToDevice, stream)
+        if mtpGraphMode == 0:
+          hippoGraphLaunch(engine.mtpDraftGraphExec, stream)
+        else:
+          hippoGraphLaunch(engine.sparseMtpDraftGraphExec, stream)
+      else:
+        let hSrc = if d == 0: engine.ws.mtpPendingH.devPtr else: engine.ws.mtpDraftH.devPtr
+        runMtpForward(engine, hp, hSrc, [curTok], startPos + d, wantLogits = true)
+        if d + 1 < kDraft:
+          hippoMemcpyAsync(engine.ws.mtpDraftH.devPtr, engine.ws.hcState.devPtr, rowBytes,
+                           HippoMemcpyDeviceToDevice, stream)
+    else:
+      let hSrc = if d == 0: engine.ws.mtpPendingH.devPtr else: engine.ws.mtpDraftH.devPtr
+      runMtpForward(engine, hp, hSrc, [curTok], startPos + d, wantLogits = true)
+      if d + 1 < kDraft:
+        hippoMemcpyAsync(engine.ws.mtpDraftH.devPtr, engine.ws.hcState.devPtr, rowBytes,
+                         HippoMemcpyDeviceToDevice, stream)
+
+    let qDist = extractBatchDistributionsFromGpu(engine, hp, 1, draftSeen, sampling)[0]
+    let dTok = sampleFromDistribution(qDist, rng)
+    draftDists[d] = qDist
+    drafts[d] = dTok
+    draftSeen[dTok] = draftSeen.getOrDefault(dTok) + 1
+    curTok = dTok
+    actualDrafts = d + 1
+    if curTok in stopTokenIds:
+      break
+
+  kDraft = actualDrafts
+  draftedOut = kDraft
+
+  # Phase B: Verify [lastToken, drafts[0..kDraft-1]] in parallel through the 40-layer trunk.
+  let verifyLen = kDraft + 1
+  var verifyToks = newSeq[int32](verifyLen)
+  verifyToks[0] = lastToken
+  for d in 0 ..< kDraft:
+    verifyToks[d + 1] = drafts[d]
+
+  hippoMemcpyAsync(engine.ws.tokenIdBuf.devPtr, addr verifyToks[0],
+                   verifyLen * sizeof(int32), HippoMemcpyHostToDevice, stream)
+  if hp.arch == "qwen4exp":
+    pleLookupAndUpload(engine, hp, verifyToks, startPos)
+
+  var usedVerifyGraph = false
+  when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
+    if mtpGraphMode == 0 and engine.mtpVerifyGraphReady and engine.mtpVerifyGraphLen == verifyLen:
+      var vPos = cint(startPos)
+      hippoMemcpyAsync(engine.ws.posBuf.devPtr, addr vPos, sizeof(cint),
+                       HippoMemcpyHostToDevice, stream)
+      hippoGraphLaunch(engine.mtpVerifyGraphExec, stream)
+      usedVerifyGraph = true
+    elif mtpGraphMode == 1 and engine.sparseMtpVerifyGraphReady and engine.sparseMtpVerifyGraphLen == verifyLen:
+      var vPos = cint(startPos)
+      hippoMemcpyAsync(engine.ws.posBuf.devPtr, addr vPos, sizeof(cint),
+                       HippoMemcpyHostToDevice, stream)
+      hippoGraphLaunch(engine.sparseMtpVerifyGraphExec, stream)
+      usedVerifyGraph = true
+  if not usedVerifyGraph:
+    forwardGpuBody(engine, hp, verifyLen, startPos, useDevPos = false,
+                   allTokenLogits = true, saveSsmSnap = true)
+    gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, verifyLen, stream)
+
+  # Phase C: Lossless speculative rejection sampling and exact state commit/rollback.
+  let hasPenalties = sampling.presencePenalty != 0.0'f32 or sampling.repeatPenalty != 1.0'f32
+  var targetDists: seq[seq[LogitCandidate]]
+  var rawVerifyRow: seq[float32]
+  if not hasPenalties:
+    targetDists = extractBatchDistributionsFromGpu(engine, hp, verifyLen, seenCounts, sampling)
+  else:
+    hippoStreamSynchronize(stream)
+    rawVerifyRow = newSeq[float32](hp.nVocab)
+
+  var nAcc = 0
+  var rejected = false
+  for j in 0 ..< kDraft:
+    let pDist = if not hasPenalties:
+      targetDists[j]
+    else:
+      let rowPtr = cast[pointer](cast[uint](engine.ws.act0.devPtr) + uint(j * hp.nVocab * sizeof(float32)))
+      hippoMemcpy(addr rawVerifyRow[0], rowPtr, hp.nVocab * sizeof(float32), HippoMemcpyDeviceToHost)
+      buildSampleDistribution(rawVerifyRow, seenCounts, sampling)
+
+    let (acc, tok) = speculativeSampleStep(drafts[j], draftDists[j], pDist, rng)
+    emittedOut.add(tok)
+    seenCounts[tok] = seenCounts.getOrDefault(tok) + 1
+    if acc:
+      inc nAcc
+    else:
+      rejected = true
+      break
+
+  if not rejected:
+    let bonusDist = if not hasPenalties:
+      targetDists[kDraft]
+    else:
+      let rowPtr = cast[pointer](cast[uint](engine.ws.act0.devPtr) + uint(kDraft * hp.nVocab * sizeof(float32)))
+      hippoMemcpy(addr rawVerifyRow[0], rowPtr, hp.nVocab * sizeof(float32), HippoMemcpyDeviceToHost)
+      buildSampleDistribution(rawVerifyRow, seenCounts, sampling)
+    let bonusTok = sampleFromDistribution(bonusDist, rng)
+    emittedOut.add(bonusTok)
+    seenCounts[bonusTok] = seenCounts.getOrDefault(bonusTok) + 1
+
+  acceptedOut = nAcc
+  if hp.arch == "qwen4exp":
+    for j in 0 .. nAcc:
+      engine.prevTokens.add(verifyToks[j])
+  for j in 0 .. nAcc:
+    engine.cachedTokens.add(verifyToks[j])
+  engine.kv.curLen = startPos + nAcc + 1
+  if nAcc < kDraft:
+    rollbackSsmState(engine, hp, nAcc)
+
+  # Phase D: Save true trunk hidden state at accepted tip and refresh MTP KV for accepted drafts.
+  let accHcPtr = cast[pointer](cast[uint](engine.ws.hcState.devPtr) + uint(nAcc * rowBytes))
+  hippoMemcpyAsync(engine.ws.mtpPendingH.devPtr, accHcPtr, rowBytes,
+                   HippoMemcpyDeviceToDevice, stream)
+  if nAcc > 0:
+    hippoMemcpyAsync(engine.ws.mtpHIn.devPtr, engine.ws.hcState.devPtr, nAcc * rowBytes,
+                     HippoMemcpyDeviceToDevice, stream)
+    runMtpForward(engine, hp, engine.ws.mtpHIn.devPtr, drafts[0 ..< nAcc],
+                  startPos = startPos + 1, wantLogits = false)
+  engine.mtpValidLen = engine.kv.curLen
+
+  hippoEventRecord(engine.ws.benchEndEvt, stream)
+  hippoStreamSynchronize(stream)
+  gpuMs = hippoEventElapsedTime(engine.ws.benchStartEvt, engine.ws.benchEndEvt)

@@ -648,3 +648,45 @@ proc gpuArgmaxBatch*(resultBuf, logits: pointer, nElems, seqLen: int, stream: Hi
   var rPtr = resultBuf; var lPtr = logits; var n = nElems.cint
   hippoLaunchKernel(argmaxBatchKernel, gridDim = grid, blockDim = blk,
                     stream = stream, args = hippoArgs(rPtr, lPtr, n))
+
+proc extractLogitCandidatesBatchKernel(
+  countsOut, idsOut: ptr int32, valsOut: ptr cfloat,
+  logits: ptr cfloat, argmaxIds: ptr cint,
+  nVocab, maxOut: cint, deltaCutoff: cfloat
+) {.hippoGlobal.} =
+  ## Extract all (id, logit) pairs within deltaCutoff of logits[argmaxIds[tok]] per token.
+  let tok = cint(blockIdx.y)
+  let tid = cint(blockIdx.x) * GpuBlockSize.cint + cint(threadIdx.x)
+  let stride = cint(gridDim.x) * GpuBlockSize.cint
+  let lArr = cast[ptr UncheckedArray[cfloat]](logits)
+  let base = int64(tok) * int64(nVocab)
+  let bestId = cast[ptr UncheckedArray[cint]](argmaxIds)[tok]
+  let cutoff = lArr[base + int64(bestId)] - deltaCutoff
+  let counts = cast[ptr UncheckedArray[int32]](countsOut)
+  let outIds = cast[ptr UncheckedArray[int32]](idsOut)
+  let outVals = cast[ptr UncheckedArray[cfloat]](valsOut)
+  let outBase = tok * maxOut
+
+  var i = tid
+  while i < nVocab:
+    let v = lArr[base + int64(i)]
+    if v >= cutoff:
+      let slot = hippoAtomicAdd(addr counts[tok], 1'i32)
+      if slot < maxOut:
+        outIds[outBase + slot] = int32(i)
+        outVals[outBase + slot] = v
+    i = i + stride
+
+proc gpuExtractLogitCandidatesBatch*(countsOut, idsOut, valsOut, logits, argmaxIds: pointer,
+                                     nVocab, seqLen, maxOut: int, deltaCutoff: float32,
+                                     stream: HippoStream) =
+  ## Compact all logits within deltaCutoff of per-token max into [seqLen, maxOut] buffers on GPU.
+  hippoMemsetAsync(countsOut, 0, seqLen * sizeof(int32), stream)
+  const FilterBlocks = 64
+  let grid = newDim3(FilterBlocks.uint32, seqLen.uint32)
+  let blk = newDim3(GpuBlockSize.uint32)
+  var cPtr = countsOut; var iPtr = idsOut; var vPtr = valsOut
+  var lPtr = logits; var aPtr = argmaxIds
+  var nv = nVocab.cint; var mo = maxOut.cint; var dc = deltaCutoff.cfloat
+  hippoLaunchKernel(extractLogitCandidatesBatchKernel, gridDim = grid, blockDim = blk,
+                    stream = stream, args = hippoArgs(cPtr, iPtr, vPtr, lPtr, aPtr, nv, mo, dc))

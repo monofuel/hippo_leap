@@ -210,6 +210,9 @@ type
     tokenIdBuf*: GpuBuf
     posBuf*: GpuBuf
     argmaxResult*: GpuBuf
+    candCounts*: GpuBuf
+    candIds*: GpuBuf
+    candVals*: GpuBuf
     benchStartEvt*: HippoEvent
     benchEndEvt*: HippoEvent
     eventsReady*: bool

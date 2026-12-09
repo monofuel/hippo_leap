@@ -91,6 +91,45 @@ proc testLargeVocabSamplingSpeed() =
   doAssert tok in [100'i32, 200'i32, 300'i32]
   doAssert elapsedMs < 20.0, "expected fast 248k sampling, took " & $elapsedMs & "ms"
 
+proc testLosslessSpeculativeSampling() =
+  ## Verify Leviathan et al. speculative rejection sampling reproduces exact target distribution p.
+  let targetDist = @[
+    LogitCandidate(id: 0'i32, logit: 2.0'f32, prob: 0.45'f32),
+    LogitCandidate(id: 1'i32, logit: 1.5'f32, prob: 0.25'f32),
+    LogitCandidate(id: 2'i32, logit: 1.0'f32, prob: 0.20'f32),
+    LogitCandidate(id: 3'i32, logit: 0.5'f32, prob: 0.10'f32),
+  ]
+  # Deliberately mismatched draft distribution q (overweights id=1 and id=4, underweights id=0 and id=3).
+  let draftDist = @[
+    LogitCandidate(id: 1'i32, logit: 2.2'f32, prob: 0.50'f32),
+    LogitCandidate(id: 0'i32, logit: 1.0'f32, prob: 0.20'f32),
+    LogitCandidate(id: 2'i32, logit: 1.0'f32, prob: 0.20'f32),
+    LogitCandidate(id: 4'i32, logit: 0.2'f32, prob: 0.10'f32),
+  ]
+
+  const Trials = 200_000
+  var rng = initRand(98765)
+  var counts: array[5, int]
+  var acceptedCount = 0
+  for _ in 0 ..< Trials:
+    let draftTok = sampleFromDistribution(draftDist, rng)
+    let (acc, tok) = speculativeSampleStep(draftTok, draftDist, targetDist, rng)
+    if acc:
+      inc acceptedCount
+    doAssert tok >= 0'i32 and tok < 5'i32
+    inc counts[int(tok)]
+
+  # id=4 has p(4)=0 so it must NEVER be emitted!
+  doAssert counts[4] == 0
+  let expected = [0.45, 0.25, 0.20, 0.10]
+  for i in 0 ..< 4:
+    let emp = float64(counts[i]) / float64(Trials)
+    doAssert abs(emp - expected[i]) < 0.006,
+      "speculative distribution drift on id=" & $i & ": got=" & $emp & " exp=" & $expected[i]
+  # Theoretical acceptance rate = sum_x min(p(x), q(x)) = 0.20 + 0.25 + 0.20 + 0 = 0.65.
+  let empAcc = float64(acceptedCount) / float64(Trials)
+  doAssert abs(empAcc - 0.65) < 0.01
+
 when isMainModule:
   testArgmaxLastRowMajor()
   testArgmaxLastColMajor()
@@ -98,3 +137,4 @@ when isMainModule:
   testPresenceAndRepeatPenalties()
   testTopKMinPTopPAndDeterminism()
   testLargeVocabSamplingSpeed()
+  testLosslessSpeculativeSampling()

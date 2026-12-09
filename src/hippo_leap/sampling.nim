@@ -14,10 +14,10 @@ type
     repeatPenalty*: float32
     seed*: Option[int64]
 
-  LogitCandidate = object
-    id: int32
-    logit: float32
-    prob: float32
+  LogitCandidate* = object
+    id*: int32
+    logit*: float32
+    prob*: float32
 
 const
   MinNegLogProbWindow = 20.0'f32
@@ -85,9 +85,71 @@ proc extractLastLogits*(logits: Tensor, nVocab: int, dst: var seq[float32]) =
     return
   raise newException(ValueError, "logits shape mismatch for vocab")
 
-proc sampleFromLogits*(logits: var openArray[float32], seenCounts: Table[int32, int],
-                       params: SamplingParams, rng: var Rand): int32 =
-  ## Apply penalties, top-k, min-p, top-p, and temperature sampling to a logits vector in place.
+proc computeLogitDeltaCutoff*(params: SamplingParams): float32 =
+  ## Return the maximum distance below maxLogit that can survive min-p / log-prob truncation.
+  if params.temperature <= 0.0'f32:
+    return 0.0'f32
+  var delta = MinNegLogProbWindow * params.temperature
+  if params.minP > 0.0'f32 and params.minP < 1.0'f32:
+    let minPDelta = -params.temperature * ln(params.minP)
+    if minPDelta < delta:
+      delta = minPDelta
+  delta
+
+proc buildSampleDistributionFromCands*(cands: var seq[LogitCandidate],
+                                       params: SamplingParams): seq[LogitCandidate] =
+  ## Sort, apply top-k, temperature softmax, and top-p filtering to pre-filtered candidates,
+  ## returning normalized probabilities summing to 1.0.
+  if cands.len == 0:
+    return @[]
+  cands.sort(proc(a, b: LogitCandidate): int =
+    if a.logit > b.logit: -1
+    elif a.logit < b.logit: 1
+    else: cmp(a.id, b.id)
+  )
+  if params.temperature <= 0.0'f32 or cands.len == 1:
+    cands[0].prob = 1.0'f32
+    return @[cands[0]]
+
+  if params.topK > 0 and cands.len > params.topK:
+    cands.setLen(params.topK)
+
+  let maxVal = cands[0].logit
+  let invTemp = 1.0'f32 / params.temperature
+  var sumProb = 0.0'f64
+  for i in 0 ..< cands.len:
+    let p = exp(float64((cands[i].logit - maxVal) * invTemp))
+    cands[i].prob = float32(p)
+    sumProb += p
+
+  if sumProb <= 0.0:
+    cands[0].prob = 1.0'f32
+    return @[cands[0]]
+
+  let invSum = 1.0 / sumProb
+  if params.topP > 0.0'f32 and params.topP < 1.0'f32:
+    var cumProb = 0.0
+    var keepCount = cands.len
+    for i in 0 ..< cands.len:
+      cumProb += float64(cands[i].prob) * invSum
+      if cumProb >= float64(params.topP):
+        keepCount = i + 1
+        break
+    if keepCount < 1:
+      keepCount = 1
+    cands.setLen(keepCount)
+
+  var finalSum = 0.0
+  for i in 0 ..< cands.len:
+    finalSum += float64(cands[i].prob)
+  let invFinal = if finalSum > 0.0: 1.0 / finalSum else: 1.0
+  for i in 0 ..< cands.len:
+    cands[i].prob = float32(float64(cands[i].prob) * invFinal)
+  cands
+
+proc buildSampleDistribution*(logits: var openArray[float32], seenCounts: Table[int32, int],
+                              params: SamplingParams): seq[LogitCandidate] =
+  ## Apply penalties, min-p, top-k, top-p, and temperature to logits in place and return a normalized distribution.
   let nVocab = logits.len
   if nVocab == 0:
     raise newException(ValueError, "empty logits vector")
@@ -117,68 +179,68 @@ proc sampleFromLogits*(logits: var openArray[float32], seenCounts: Table[int32, 
       maxIdx = i
 
   if params.temperature <= 0.0'f32:
-    return int32(maxIdx)
+    return @[LogitCandidate(id: int32(maxIdx), logit: maxVal, prob: 1.0'f32)]
 
-  let temp = params.temperature
-  let invTemp = 1.0'f32 / temp
-  var cutoff = maxVal - MinNegLogProbWindow * temp
-  if params.minP > 0.0'f32 and params.minP < 1.0'f32:
-    let minPCutoff = maxVal + temp * ln(params.minP)
-    if minPCutoff > cutoff:
-      cutoff = minPCutoff
-
+  let cutoff = maxVal - computeLogitDeltaCutoff(params)
   var cands = newSeqOfCap[LogitCandidate](256)
   for i in 0 ..< nVocab:
     let v = logits[i]
     if v >= cutoff:
       cands.add(LogitCandidate(id: int32(i), logit: v, prob: 0.0'f32))
+  buildSampleDistributionFromCands(cands, params)
 
-  if cands.len <= 1:
-    return int32(maxIdx)
-
-  cands.sort(proc(a, b: LogitCandidate): int =
-    if a.logit > b.logit: -1
-    elif a.logit < b.logit: 1
-    else: cmp(a.id, b.id)
-  )
-
-  if params.topK > 0 and cands.len > params.topK:
-    cands.setLen(params.topK)
-
-  var sumProb = 0.0'f64
-  for i in 0 ..< cands.len:
-    let p = exp(float64((cands[i].logit - maxVal) * invTemp))
-    cands[i].prob = float32(p)
-    sumProb += p
-
-  if sumProb <= 0.0:
-    return cands[0].id
-
-  let invSum = 1.0 / sumProb
-  var keepCount = cands.len
-  if params.topP > 0.0'f32 and params.topP < 1.0'f32:
-    var cumProb = 0.0
-    for i in 0 ..< cands.len:
-      cumProb += float64(cands[i].prob) * invSum
-      if cumProb >= float64(params.topP):
-        keepCount = i + 1
-        break
-    if keepCount < 1:
-      keepCount = 1
-    cands.setLen(keepCount)
-
-  var finalSum = 0.0
-  for i in 0 ..< cands.len:
-    finalSum += float64(cands[i].prob)
-
-  let target = rng.rand(finalSum)
-  var acc = 0.0
-  for i in 0 ..< cands.len:
-    acc += float64(cands[i].prob)
+proc sampleFromDistribution*(dist: openArray[LogitCandidate], rng: var Rand): int32 =
+  ## Draw one token ID from a normalized candidate distribution.
+  if dist.len == 0:
+    raise newException(ValueError, "empty candidate distribution")
+  if dist.len == 1:
+    return dist[0].id
+  var total = 0.0'f64
+  for c in dist:
+    total += float64(c.prob)
+  let target = rng.rand(total)
+  var acc = 0.0'f64
+  for c in dist:
+    acc += float64(c.prob)
     if acc >= target:
-      return cands[i].id
+      return c.id
+  dist[^1].id
 
-  cands[^1].id
+proc lookupDistProb(dist: openArray[LogitCandidate], id: int32): float64 =
+  ## Return probability of token id in a sparse candidate distribution (0 if absent).
+  for c in dist:
+    if c.id == id:
+      return float64(c.prob)
+  0.0'f64
+
+proc speculativeSampleStep*(draftTok: int32, draftDist, targetDist: openArray[LogitCandidate],
+                            rng: var Rand): tuple[accepted: bool, token: int32] =
+  ## Lossless speculative rejection sampling (Leviathan et al. 2023):
+  ## accepts draftTok with prob min(1, p/q); otherwise resamples from norm(max(0, p - q)).
+  let pDraft = lookupDistProb(targetDist, draftTok)
+  let qDraft = lookupDistProb(draftDist, draftTok)
+  if qDraft > 0.0'f64 and pDraft > 0.0'f64:
+    if pDraft >= qDraft or rng.rand(1.0) * qDraft < pDraft:
+      return (true, draftTok)
+
+  # Rejected: build residual distribution r(v) = max(0, p(v) - q(v)) over target support.
+  var resSum = 0.0'f64
+  var residual = newSeqOfCap[LogitCandidate](targetDist.len)
+  for tc in targetDist:
+    let diff = float64(tc.prob) - lookupDistProb(draftDist, tc.id)
+    if diff > 0.0'f64:
+      residual.add(LogitCandidate(id: tc.id, logit: tc.logit, prob: float32(diff)))
+      resSum += diff
+
+  if resSum > 0.0'f64 and residual.len > 0:
+    return (false, sampleFromDistribution(residual, rng))
+  (false, sampleFromDistribution(targetDist, rng))
+
+proc sampleFromLogits*(logits: var openArray[float32], seenCounts: Table[int32, int],
+                       params: SamplingParams, rng: var Rand): int32 =
+  ## Apply penalties, top-k, min-p, top-p, and temperature sampling to a logits vector in place.
+  let dist = buildSampleDistribution(logits, seenCounts, params)
+  sampleFromDistribution(dist, rng)
 
 proc encodeChatTokens*(vocab: Vocab, turns: seq[ChatTurn],
                        opts: ChatFormatOptions = ChatFormatOptions()): seq[int32] =

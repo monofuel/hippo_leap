@@ -1,8 +1,8 @@
 ## Structured benchmark runner CLI command.
 
 import
-  std/[os, strutils, strformat, math, times],
-  ./[inference, safetensors, tokenizer]
+  std/[os, options, strutils, strformat, math, times],
+  ./[inference, safetensors, sampling, tokenizer]
 
 const
   BenchUsage = """Usage: hippo_leap bench [options]
@@ -15,6 +15,8 @@ Options:
   --runs, -r <int>           Number of benchmark runs (default: 5)
   --warmup <int>             Warmup runs before timing (default: 3)
   --mtp <int>                MTP speculative draft tokens per step (default: 0, off)
+  --temperature <float>      Sampling temperature (default: 0.0, greedy)
+  --seed <int>               Optional RNG seed for deterministic sampling
   --lora <path[:scale]>      Runtime LoRA adapter (repeatable; use "base" for no LoRA)
   --reasoning-effort <lvl>   Qwen4 reasoning effort (off/none, low, high, xhigh)
   --prefix-cache             Enable KV/SSM prefix caching across runs (default: off)
@@ -29,6 +31,7 @@ proc cmdBench*(args: seq[string]) =
   var runs = 5
   var warmup = 3
   var mtpDrafts = 0
+  var sampling = defaultSamplingParams()
   var rawPrompt = false
   var prefixCache = false
   var reasoningEffort = ""
@@ -79,6 +82,18 @@ proc cmdBench*(args: seq[string]) =
         echo "Error: --mtp requires a number"
         quit(1)
       mtpDrafts = parseInt(args[i])
+    of "--temperature":
+      inc i
+      if i >= args.len:
+        echo "Error: --temperature requires a float"
+        quit(1)
+      sampling.temperature = parseFloat(args[i]).float32
+    of "--seed":
+      inc i
+      if i >= args.len:
+        echo "Error: --seed requires an integer"
+        quit(1)
+      sampling.seed = some(parseBiggestInt(args[i]).int64)
     of "--lora":
       inc i
       if i >= args.len:
@@ -170,7 +185,7 @@ proc cmdBench*(args: seq[string]) =
       echo &"Warmup {w + 1}/{warmup}..."
       stdout.flushFile()
       discard generate(ctx, prompt, maxTokens, rawPrompt = rawPrompt,
-                       mtpDrafts = mtpDrafts, chatOpts = chatOpts)
+                       mtpDrafts = mtpDrafts, sampling = sampling, chatOpts = chatOpts)
 
     echo ""
     echo " Run  Prompt  PP(ms)  pp tok/s  Tokens  Time(ms)   tok/s   GPU(ms)  gpu tok/s"
@@ -186,7 +201,7 @@ proc cmdBench*(args: seq[string]) =
 
     for r in 0 ..< runs:
       let res = generate(ctx, prompt, maxTokens, rawPrompt = rawPrompt,
-                         mtpDrafts = mtpDrafts, chatOpts = chatOpts)
+                         mtpDrafts = mtpDrafts, sampling = sampling, chatOpts = chatOpts)
       lastText = res.text
       lastMtpSteps = res.mtpSteps
       lastMtpDrafts = res.mtpDrafts

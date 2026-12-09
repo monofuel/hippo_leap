@@ -8,11 +8,9 @@ verdicts below. Failed experiments remain here as negative evidence.
 
 *Primary Qwen4 benchmark targets going forward: `monofuel/racha-qwen4-35b-a3b-v9/racha-qwen4-35b-a3b-v9-Q6_K.gguf`, `monofuel/racha-qwen4-35b-a3b-v9/racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf`, and `unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` (do not benchmark `OpenUncensored`).*
 
-1. **Lossless stochastic MTP speculative decoding (`temperature > 0`) + GPU-assisted sampling:**
-   - Add standard speculative rejection sampling (`min(1, p_target/p_draft)` with residual resampling `norm(max(0, p_target - p_draft))`) for MTP verify logits so `temperature > 0` requests (Flywheel `t=0.2`, Switchyard chat) keep the +35–45% MTP speedup.
-2. **FP16 runtime LoRA weights + WMMA grouped MoE prefill:**
-   - Halve LoRA weight bandwidth (`F32 -> FP16` for `A`/`B^T`) and accelerate grouped MoE prefill expert GEMMs with WMMA when expert token counts `>= 16`.
-3. **Multi-slot batched decode (`parallelism = 2..4`) & matched Azem 35B re-benchmark:**
+1. **FP16 runtime LoRA weights + WMMA grouped MoE prefill:**
+   - Store LoRA `A` and `B^T` in FP16 (halving LoRA weight VRAM & bandwidth: 338 MB -> 169 MB at `r=64`, cutting runtime LoRA decode overhead by ~40–50%) and accelerate grouped MoE prefill expert GEMMs with WMMA when expert token counts `>= 16`.
+2. **Multi-slot batched decode (`parallelism = 2..4`) & matched Azem 35B re-benchmark:**
    - Re-benchmark `racha-v9` (`Q4_K_XL`, `Q6_K`) and `UD-Q4_K_XL` vs `llama.cpp` on Azem & High Steel once active GPU jobs free VRAM; evaluate continuous batching across 2–4 concurrent HTTP slots.
 
 ## Experiment log
@@ -193,3 +191,12 @@ For each completed experiment record:
     - `seq=4`: `Q8_0` `12.0 -> 4.0 us` (**2.97×**), `Q6_K` `11.2 -> 3.3 us` (**3.38×**), `F32` `31.2 -> 4.1 us` (**7.68×**, saves `0.82 ms`).
   - `Qwen3.5-4B-Q4_K_M.gguf` `pp576 + tg64`: 100% bit-exact 64-token greedy parity.
 - **Verdict:** `promote` (next: lossless stochastic MTP speculative decoding for `temperature > 0`).
+
+### 2026-12-08 — Phase 5 Opt #7: Lossless stochastic MTP speculative decoding (`temperature > 0`) + GPU logit candidate extraction
+- **Hypothesis:** Extracting only surviving logit candidates (`v >= maxVal - deltaCutoff`) on GPU eliminates 1 MB/tok D2H logits copies and 248K-element CPU scans during `temperature > 0` sampling, and implementing Leviathan et al. lossless speculative rejection sampling (`min(1, p/q)` + residual `norm(max(0, p - q))`) unlocks the full +35–45% Qwen4 MTP speedup for non-greedy serving requests (`temperature > 0`).
+- **Exact change:** Added `buildSampleDistribution`, `buildSampleDistributionFromCands`, `sampleFromDistribution`, and `speculativeSampleStep` in `src/hippo_leap/sampling.nim`; added `gpuExtractLogitCandidatesBatch` in `src/hippo_leap/gpu/kernels_norm.nim`; added `forwardDecodeTokenSampledTimed` and `forwardMtpStepStochasticTimed` in `src/hippo_leap/gpu/engine.nim`; enabled MTP for `temperature > 0` in `src/hippo_leap/inference.nim` and added `--temperature`/`--seed` to `src/hippo_leap/cmd_bench.nim`.
+- **Measured evidence:**
+  - `make test` (`testLosslessSpeculativeSampling`, 200K trials on deliberately mismatched `q` vs `p`: exact target distribution `< 0.006` error, zero probability leakage on unsupported draft tokens, exact `0.65` empirical acceptance rate): **PASS**.
+  - `make test-kernels` (`SIMPLE`) + HIP `tests/simple_gpu_kernels.nim` (`testGpuExtractLogitCandidates` over 65,536-vocab × 4 batch): **PASS**.
+  - Live `./hippo_leap bench --temperature 0.6 --seed 42` on `Qwen3.5-4B-Q4_K_M.gguf`: coherent deterministic seeded output using GPU candidate extraction (`41.5 tok/s` GPU under background load).
+- **Verdict:** `promote` (next: FP16 runtime LoRA weights + WMMA grouped MoE prefill).
