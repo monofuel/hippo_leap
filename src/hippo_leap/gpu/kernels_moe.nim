@@ -3834,7 +3834,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       let uw = cast[ptr UncheckedArray[uint8]](addr cast[ptr UncheckedArray[uint8]](upExps)[int64(eidx) * upSliceBytes])
       let wMat = if wIsUp == 0'i32: gw else: uw
       let x = cast[ptr UncheckedArray[cfloat]](xData)
-      let dst = cast[ptr UncheckedArray[cfloat]](interOut)
+      let dst = cast[ptr UncheckedArray[uint16]](interOut)
 
       if tid < tileBn.cint:
         if tid < pLen:
@@ -3982,7 +3982,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
             let outBase = (sTok[lt] * topK + sSlot[lt]) * expertRows
             let gv = hippoWmmaGetF32(cg, i)
             let uv = hippoWmmaGetF32(cu, i)
-            dst[outBase + r] = (gv / (1.0'f32 + hippoExpf(-gv))) * uv
+            dst[outBase + r] = hippoFloatToHalf((gv / (1.0'f32 + hippoExpf(-gv))) * uv)
         when tileBn == WmmaBn64:
           if activeWarp1:
             let tokBase1 = warpN * 16'i32 + 32'i32 + laneHi
@@ -3992,7 +3992,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
                 let outBase = (sTok[lt] * topK + sSlot[lt]) * expertRows
                 let gv = hippoWmmaGetF32(cg1, i)
                 let uv = hippoWmmaGetF32(cu1, i)
-                dst[outBase + r] = (gv / (1.0'f32 + hippoExpf(-gv))) * uv
+                dst[outBase + r] = hippoFloatToHalf((gv / (1.0'f32 + hippoExpf(-gv))) * uv)
 
   template defineMoeGateUpFlatQ5K(procName: untyped, tileBn: static int) =
     proc procName(interOut, xData: ptr cfloat, gateExps, upExps: ptr uint8,
@@ -4036,7 +4036,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       let uw = cast[ptr UncheckedArray[uint8]](addr cast[ptr UncheckedArray[uint8]](upExps)[int64(eidx) * upSliceBytes])
       let wMat = if wIsUp == 0'i32: gw else: uw
       let x = cast[ptr UncheckedArray[cfloat]](xData)
-      let dst = cast[ptr UncheckedArray[cfloat]](interOut)
+      let dst = cast[ptr UncheckedArray[uint16]](interOut)
 
       if tid < tileBn.cint:
         if tid < pLen:
@@ -4195,7 +4195,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
             let outBase = (sTok[lt] * topK + sSlot[lt]) * expertRows
             let gv = hippoWmmaGetF32(cg, i)
             let uv = hippoWmmaGetF32(cu, i)
-            dst[outBase + r] = (gv / (1.0'f32 + hippoExpf(-gv))) * uv
+            dst[outBase + r] = hippoFloatToHalf((gv / (1.0'f32 + hippoExpf(-gv))) * uv)
         when tileBn == WmmaBn64:
           if activeWarp1:
             let tokBase1 = warpN * 16'i32 + 32'i32 + laneHi
@@ -4205,7 +4205,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
                 let outBase = (sTok[lt] * topK + sSlot[lt]) * expertRows
                 let gv = hippoWmmaGetF32(cg1, i)
                 let uv = hippoWmmaGetF32(cu1, i)
-                dst[outBase + r] = (gv / (1.0'f32 + hippoExpf(-gv))) * uv
+                dst[outBase + r] = hippoFloatToHalf((gv / (1.0'f32 + hippoExpf(-gv))) * uv)
 
   template defineMoeGateUpFlatQ6K(procName: untyped, tileBn: static int) =
     proc procName(interOut, xData: ptr cfloat, gateExps, upExps: ptr uint8,
@@ -4251,7 +4251,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       let uw = cast[ptr UncheckedArray[uint8]](addr cast[ptr UncheckedArray[uint8]](upExps)[int64(eidx) * upSliceBytes])
       let wMat = if wIsUp == 0'i32: gw else: uw
       let x = cast[ptr UncheckedArray[cfloat]](xData)
-      let dst = cast[ptr UncheckedArray[cfloat]](interOut)
+      let dst = cast[ptr UncheckedArray[uint16]](interOut)
 
       if tid < tileBn.cint:
         if tid < pLen:
@@ -4435,7 +4435,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
             let outBase = (sTok[lt] * topK + sSlot[lt]) * expertRows
             let gv = hippoWmmaGetF32(cg, i)
             let uv = hippoWmmaGetF32(cu, i)
-            dst[outBase + r] = (gv / (1.0'f32 + hippoExpf(-gv))) * uv
+            dst[outBase + r] = hippoFloatToHalf((gv / (1.0'f32 + hippoExpf(-gv))) * uv)
         when tileBn == WmmaBn64:
           if activeWarp1:
             let tokBase1 = warpN * 16'i32 + 32'i32 + laneHi
@@ -4445,7 +4445,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
                 let outBase = (sTok[lt] * topK + sSlot[lt]) * expertRows
                 let gv = hippoWmmaGetF32(cg1, i)
                 let uv = hippoWmmaGetF32(cu1, i)
-                dst[outBase + r] = (gv / (1.0'f32 + hippoExpf(-gv))) * uv
+                dst[outBase + r] = hippoFloatToHalf((gv / (1.0'f32 + hippoExpf(-gv))) * uv)
 
   defineMoeGateUpFlatQ4K(moeGateUpFlat32ParSkipQ4KKernel, WmmaBn32)
   defineMoeGateUpFlatQ4K(moeGateUpFlat64ParSkipQ4KKernel, WmmaBn64)
@@ -4491,9 +4491,12 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       let baseOff = cast[ptr UncheckedArray[int32]](offsetsData)[eidx]
       let pairs = cast[ptr UncheckedArray[int32]](pairsData)
       let dw = cast[ptr UncheckedArray[uint8]](addr cast[ptr UncheckedArray[uint8]](downExps)[int64(eidx) * downSliceBytes])
-      let interArr = cast[ptr UncheckedArray[cfloat]](interData)
+      when declared(hippoLoadU64):
+        let interU8 = cast[ptr UncheckedArray[uint8]](interData)
+      else:
+        let interU16 = cast[ptr UncheckedArray[uint16]](interData)
       let weights = cast[ptr UncheckedArray[cfloat]](weightsData)
-      let dst = cast[ptr UncheckedArray[cfloat]](pairOut)
+      let dst = cast[ptr UncheckedArray[uint16]](pairOut)
 
       if tid < tileBn.cint:
         if tid < pLen:
@@ -4569,13 +4572,16 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
             let xDstBase = int(xLocalTok) * WmmaStride64 + int(xColOff)
             if myPair >= 0'i32:
               let xSrc = myPair * expertCols + kBase + cint(sp * 64) + xColOff
-              var x0, x1, x2, x3, x4, x5, x6, x7: cfloat
-              loadX4(interArr, xSrc, x0, x1, x2, x3)
-              loadX4(interArr, xSrc + 4'i32, x4, x5, x6, x7)
-              sX[xDstBase + 0] = hippoFloatToHalf(x0); sX[xDstBase + 1] = hippoFloatToHalf(x1)
-              sX[xDstBase + 2] = hippoFloatToHalf(x2); sX[xDstBase + 3] = hippoFloatToHalf(x3)
-              sX[xDstBase + 4] = hippoFloatToHalf(x4); sX[xDstBase + 5] = hippoFloatToHalf(x5)
-              sX[xDstBase + 6] = hippoFloatToHalf(x6); sX[xDstBase + 7] = hippoFloatToHalf(x7)
+              when declared(hippoLoadU64):
+                let bo = int64(xSrc) * 2'i64
+                let qa = hippoLoadU64(addr interU8[bo])
+                let qb = hippoLoadU64(addr interU8[bo + 8'i64])
+                sX[xDstBase + 0] = uint16(qa and 0xFFFF'u64); sX[xDstBase + 1] = uint16((qa shr 16'u64) and 0xFFFF'u64)
+                sX[xDstBase + 2] = uint16((qa shr 32'u64) and 0xFFFF'u64); sX[xDstBase + 3] = uint16(qa shr 48'u64)
+                sX[xDstBase + 4] = uint16(qb and 0xFFFF'u64); sX[xDstBase + 5] = uint16((qb shr 16'u64) and 0xFFFF'u64)
+                sX[xDstBase + 6] = uint16((qb shr 32'u64) and 0xFFFF'u64); sX[xDstBase + 7] = uint16(qb shr 48'u64)
+              else:
+                for j in 0 ..< 8: sX[xDstBase + j] = interU16[xSrc + cint(j)]
             elif xLocalTok < 16'i32 or pLen > 16'i32:
               for j in 0 ..< 8: sX[xDstBase + j] = 0'u16
             when tileBn == WmmaBn64:
@@ -4583,13 +4589,16 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
                 let xDstBase1 = int(xLocalTok + 32'i32) * WmmaStride64 + int(xColOff)
                 if myPair1 >= 0'i32:
                   let xSrc = myPair1 * expertCols + kBase + cint(sp * 64) + xColOff
-                  var x0, x1, x2, x3, x4, x5, x6, x7: cfloat
-                  loadX4(interArr, xSrc, x0, x1, x2, x3)
-                  loadX4(interArr, xSrc + 4'i32, x4, x5, x6, x7)
-                  sX[xDstBase1 + 0] = hippoFloatToHalf(x0); sX[xDstBase1 + 1] = hippoFloatToHalf(x1)
-                  sX[xDstBase1 + 2] = hippoFloatToHalf(x2); sX[xDstBase1 + 3] = hippoFloatToHalf(x3)
-                  sX[xDstBase1 + 4] = hippoFloatToHalf(x4); sX[xDstBase1 + 5] = hippoFloatToHalf(x5)
-                  sX[xDstBase1 + 6] = hippoFloatToHalf(x6); sX[xDstBase1 + 7] = hippoFloatToHalf(x7)
+                  when declared(hippoLoadU64):
+                    let bo = int64(xSrc) * 2'i64
+                    let qa = hippoLoadU64(addr interU8[bo])
+                    let qb = hippoLoadU64(addr interU8[bo + 8'i64])
+                    sX[xDstBase1 + 0] = uint16(qa and 0xFFFF'u64); sX[xDstBase1 + 1] = uint16((qa shr 16'u64) and 0xFFFF'u64)
+                    sX[xDstBase1 + 2] = uint16((qa shr 32'u64) and 0xFFFF'u64); sX[xDstBase1 + 3] = uint16(qa shr 48'u64)
+                    sX[xDstBase1 + 4] = uint16(qb and 0xFFFF'u64); sX[xDstBase1 + 5] = uint16((qb shr 16'u64) and 0xFFFF'u64)
+                    sX[xDstBase1 + 6] = uint16((qb shr 32'u64) and 0xFFFF'u64); sX[xDstBase1 + 7] = uint16(qb shr 48'u64)
+                  else:
+                    for j in 0 ..< 8: sX[xDstBase1 + j] = interU16[xSrc + cint(j)]
                 elif xLocalTok < 16'i32 or pLen > 48'i32:
                   for j in 0 ..< 8: sX[xDstBase1 + j] = 0'u16
             hippoSyncthreads()
@@ -4621,7 +4630,9 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
           let lt = tokBase + cint(i * 2)
           if lt < pLen:
             let outPair = sPair[lt]
-            dst[outPair * outRows + r] = sWeight[lt] * hippoWmmaGetF32(c0, i)
+            let v = sWeight[lt] * hippoWmmaGetF32(c0, i)
+            let u = cast[uint32](v)
+            dst[outPair * outRows + r] = uint16((u + 0x7FFF'u32 + ((u shr 16'u32) and 1'u32)) shr 16'u32)
         when tileBn == WmmaBn64:
           if activeWarp1:
             let tokBase1 = warpN * 16'i32 + 32'i32 + laneHi
@@ -4629,7 +4640,9 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
               let lt = tokBase1 + cint(i * 2)
               if lt < pLen:
                 let outPair = sPair[lt]
-                dst[outPair * outRows + r] = sWeight[lt] * hippoWmmaGetF32(c1, i)
+                let v = sWeight[lt] * hippoWmmaGetF32(c1, i)
+                let u = cast[uint32](v)
+                dst[outPair * outRows + r] = uint16((u + 0x7FFF'u32 + ((u shr 16'u32) and 1'u32)) shr 16'u32)
 
   template defineMoeDownFlatQ5K(procName: untyped, tileBn: static int) =
     proc procName(pairOut, interData: ptr cfloat, downExps: ptr uint8,
@@ -4668,9 +4681,12 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       let baseOff = cast[ptr UncheckedArray[int32]](offsetsData)[eidx]
       let pairs = cast[ptr UncheckedArray[int32]](pairsData)
       let dw = cast[ptr UncheckedArray[uint8]](addr cast[ptr UncheckedArray[uint8]](downExps)[int64(eidx) * downSliceBytes])
-      let interArr = cast[ptr UncheckedArray[cfloat]](interData)
+      when declared(hippoLoadU64):
+        let interU8 = cast[ptr UncheckedArray[uint8]](interData)
+      else:
+        let interU16 = cast[ptr UncheckedArray[uint16]](interData)
       let weights = cast[ptr UncheckedArray[cfloat]](weightsData)
-      let dst = cast[ptr UncheckedArray[cfloat]](pairOut)
+      let dst = cast[ptr UncheckedArray[uint16]](pairOut)
 
       if tid < tileBn.cint:
         if tid < pLen:
@@ -4750,13 +4766,16 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
             let xDstBase = int(xLocalTok) * WmmaStride64 + int(xColOff)
             if myPair >= 0'i32:
               let xSrc = myPair * expertCols + kBase + cint(sp * 64) + xColOff
-              var x0, x1, x2, x3, x4, x5, x6, x7: cfloat
-              loadX4(interArr, xSrc, x0, x1, x2, x3)
-              loadX4(interArr, xSrc + 4'i32, x4, x5, x6, x7)
-              sX[xDstBase + 0] = hippoFloatToHalf(x0); sX[xDstBase + 1] = hippoFloatToHalf(x1)
-              sX[xDstBase + 2] = hippoFloatToHalf(x2); sX[xDstBase + 3] = hippoFloatToHalf(x3)
-              sX[xDstBase + 4] = hippoFloatToHalf(x4); sX[xDstBase + 5] = hippoFloatToHalf(x5)
-              sX[xDstBase + 6] = hippoFloatToHalf(x6); sX[xDstBase + 7] = hippoFloatToHalf(x7)
+              when declared(hippoLoadU64):
+                let bo = int64(xSrc) * 2'i64
+                let qa = hippoLoadU64(addr interU8[bo])
+                let qb = hippoLoadU64(addr interU8[bo + 8'i64])
+                sX[xDstBase + 0] = uint16(qa and 0xFFFF'u64); sX[xDstBase + 1] = uint16((qa shr 16'u64) and 0xFFFF'u64)
+                sX[xDstBase + 2] = uint16((qa shr 32'u64) and 0xFFFF'u64); sX[xDstBase + 3] = uint16(qa shr 48'u64)
+                sX[xDstBase + 4] = uint16(qb and 0xFFFF'u64); sX[xDstBase + 5] = uint16((qb shr 16'u64) and 0xFFFF'u64)
+                sX[xDstBase + 6] = uint16((qb shr 32'u64) and 0xFFFF'u64); sX[xDstBase + 7] = uint16(qb shr 48'u64)
+              else:
+                for j in 0 ..< 8: sX[xDstBase + j] = interU16[xSrc + cint(j)]
             elif xLocalTok < 16'i32 or pLen > 16'i32:
               for j in 0 ..< 8: sX[xDstBase + j] = 0'u16
             when tileBn == WmmaBn64:
@@ -4764,13 +4783,16 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
                 let xDstBase1 = int(xLocalTok + 32'i32) * WmmaStride64 + int(xColOff)
                 if myPair1 >= 0'i32:
                   let xSrc = myPair1 * expertCols + kBase + cint(sp * 64) + xColOff
-                  var x0, x1, x2, x3, x4, x5, x6, x7: cfloat
-                  loadX4(interArr, xSrc, x0, x1, x2, x3)
-                  loadX4(interArr, xSrc + 4'i32, x4, x5, x6, x7)
-                  sX[xDstBase1 + 0] = hippoFloatToHalf(x0); sX[xDstBase1 + 1] = hippoFloatToHalf(x1)
-                  sX[xDstBase1 + 2] = hippoFloatToHalf(x2); sX[xDstBase1 + 3] = hippoFloatToHalf(x3)
-                  sX[xDstBase1 + 4] = hippoFloatToHalf(x4); sX[xDstBase1 + 5] = hippoFloatToHalf(x5)
-                  sX[xDstBase1 + 6] = hippoFloatToHalf(x6); sX[xDstBase1 + 7] = hippoFloatToHalf(x7)
+                  when declared(hippoLoadU64):
+                    let bo = int64(xSrc) * 2'i64
+                    let qa = hippoLoadU64(addr interU8[bo])
+                    let qb = hippoLoadU64(addr interU8[bo + 8'i64])
+                    sX[xDstBase1 + 0] = uint16(qa and 0xFFFF'u64); sX[xDstBase1 + 1] = uint16((qa shr 16'u64) and 0xFFFF'u64)
+                    sX[xDstBase1 + 2] = uint16((qa shr 32'u64) and 0xFFFF'u64); sX[xDstBase1 + 3] = uint16(qa shr 48'u64)
+                    sX[xDstBase1 + 4] = uint16(qb and 0xFFFF'u64); sX[xDstBase1 + 5] = uint16((qb shr 16'u64) and 0xFFFF'u64)
+                    sX[xDstBase1 + 6] = uint16((qb shr 32'u64) and 0xFFFF'u64); sX[xDstBase1 + 7] = uint16(qb shr 48'u64)
+                  else:
+                    for j in 0 ..< 8: sX[xDstBase1 + j] = interU16[xSrc + cint(j)]
                 elif xLocalTok < 16'i32 or pLen > 48'i32:
                   for j in 0 ..< 8: sX[xDstBase1 + j] = 0'u16
             hippoSyncthreads()
@@ -4802,7 +4824,9 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
           let lt = tokBase + cint(i * 2)
           if lt < pLen:
             let outPair = sPair[lt]
-            dst[outPair * outRows + r] = sWeight[lt] * hippoWmmaGetF32(c0, i)
+            let v = sWeight[lt] * hippoWmmaGetF32(c0, i)
+            let u = cast[uint32](v)
+            dst[outPair * outRows + r] = uint16((u + 0x7FFF'u32 + ((u shr 16'u32) and 1'u32)) shr 16'u32)
         when tileBn == WmmaBn64:
           if activeWarp1:
             let tokBase1 = warpN * 16'i32 + 32'i32 + laneHi
@@ -4810,7 +4834,9 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
               let lt = tokBase1 + cint(i * 2)
               if lt < pLen:
                 let outPair = sPair[lt]
-                dst[outPair * outRows + r] = sWeight[lt] * hippoWmmaGetF32(c1, i)
+                let v = sWeight[lt] * hippoWmmaGetF32(c1, i)
+                let u = cast[uint32](v)
+                dst[outPair * outRows + r] = uint16((u + 0x7FFF'u32 + ((u shr 16'u32) and 1'u32)) shr 16'u32)
 
   template defineMoeDownFlatQ6K(procName: untyped, tileBn: static int) =
     proc procName(pairOut, interData: ptr cfloat, downExps: ptr uint8,
@@ -4850,9 +4876,12 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       let baseOff = cast[ptr UncheckedArray[int32]](offsetsData)[eidx]
       let pairs = cast[ptr UncheckedArray[int32]](pairsData)
       let dw = cast[ptr UncheckedArray[uint8]](addr cast[ptr UncheckedArray[uint8]](downExps)[int64(eidx) * downSliceBytes])
-      let interArr = cast[ptr UncheckedArray[cfloat]](interData)
+      when declared(hippoLoadU64):
+        let interU8 = cast[ptr UncheckedArray[uint8]](interData)
+      else:
+        let interU16 = cast[ptr UncheckedArray[uint16]](interData)
       let weights = cast[ptr UncheckedArray[cfloat]](weightsData)
-      let dst = cast[ptr UncheckedArray[cfloat]](pairOut)
+      let dst = cast[ptr UncheckedArray[uint16]](pairOut)
 
       if tid < tileBn.cint:
         if tid < pLen:
@@ -4938,13 +4967,16 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
             let xDstBase = int(xLocalTok) * WmmaStride64 + int(xColOff)
             if myPair >= 0'i32:
               let xSrc = myPair * expertCols + kOffIn + xColOff
-              var x0, x1, x2, x3, x4, x5, x6, x7: cfloat
-              loadX4(interArr, xSrc, x0, x1, x2, x3)
-              loadX4(interArr, xSrc + 4'i32, x4, x5, x6, x7)
-              sX[xDstBase + 0] = hippoFloatToHalf(x0); sX[xDstBase + 1] = hippoFloatToHalf(x1)
-              sX[xDstBase + 2] = hippoFloatToHalf(x2); sX[xDstBase + 3] = hippoFloatToHalf(x3)
-              sX[xDstBase + 4] = hippoFloatToHalf(x4); sX[xDstBase + 5] = hippoFloatToHalf(x5)
-              sX[xDstBase + 6] = hippoFloatToHalf(x6); sX[xDstBase + 7] = hippoFloatToHalf(x7)
+              when declared(hippoLoadU64):
+                let bo = int64(xSrc) * 2'i64
+                let qa = hippoLoadU64(addr interU8[bo])
+                let qb = hippoLoadU64(addr interU8[bo + 8'i64])
+                sX[xDstBase + 0] = uint16(qa and 0xFFFF'u64); sX[xDstBase + 1] = uint16((qa shr 16'u64) and 0xFFFF'u64)
+                sX[xDstBase + 2] = uint16((qa shr 32'u64) and 0xFFFF'u64); sX[xDstBase + 3] = uint16(qa shr 48'u64)
+                sX[xDstBase + 4] = uint16(qb and 0xFFFF'u64); sX[xDstBase + 5] = uint16((qb shr 16'u64) and 0xFFFF'u64)
+                sX[xDstBase + 6] = uint16((qb shr 32'u64) and 0xFFFF'u64); sX[xDstBase + 7] = uint16(qb shr 48'u64)
+              else:
+                for j in 0 ..< 8: sX[xDstBase + j] = interU16[xSrc + cint(j)]
             elif xLocalTok < 16'i32 or pLen > 16'i32:
               for j in 0 ..< 8: sX[xDstBase + j] = 0'u16
             when tileBn == WmmaBn64:
@@ -4952,13 +4984,16 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
                 let xDstBase1 = int(xLocalTok + 32'i32) * WmmaStride64 + int(xColOff)
                 if myPair1 >= 0'i32:
                   let xSrc = myPair1 * expertCols + kOffIn + xColOff
-                  var x0, x1, x2, x3, x4, x5, x6, x7: cfloat
-                  loadX4(interArr, xSrc, x0, x1, x2, x3)
-                  loadX4(interArr, xSrc + 4'i32, x4, x5, x6, x7)
-                  sX[xDstBase1 + 0] = hippoFloatToHalf(x0); sX[xDstBase1 + 1] = hippoFloatToHalf(x1)
-                  sX[xDstBase1 + 2] = hippoFloatToHalf(x2); sX[xDstBase1 + 3] = hippoFloatToHalf(x3)
-                  sX[xDstBase1 + 4] = hippoFloatToHalf(x4); sX[xDstBase1 + 5] = hippoFloatToHalf(x5)
-                  sX[xDstBase1 + 6] = hippoFloatToHalf(x6); sX[xDstBase1 + 7] = hippoFloatToHalf(x7)
+                  when declared(hippoLoadU64):
+                    let bo = int64(xSrc) * 2'i64
+                    let qa = hippoLoadU64(addr interU8[bo])
+                    let qb = hippoLoadU64(addr interU8[bo + 8'i64])
+                    sX[xDstBase1 + 0] = uint16(qa and 0xFFFF'u64); sX[xDstBase1 + 1] = uint16((qa shr 16'u64) and 0xFFFF'u64)
+                    sX[xDstBase1 + 2] = uint16((qa shr 32'u64) and 0xFFFF'u64); sX[xDstBase1 + 3] = uint16(qa shr 48'u64)
+                    sX[xDstBase1 + 4] = uint16(qb and 0xFFFF'u64); sX[xDstBase1 + 5] = uint16((qb shr 16'u64) and 0xFFFF'u64)
+                    sX[xDstBase1 + 6] = uint16((qb shr 32'u64) and 0xFFFF'u64); sX[xDstBase1 + 7] = uint16(qb shr 48'u64)
+                  else:
+                    for j in 0 ..< 8: sX[xDstBase1 + j] = interU16[xSrc + cint(j)]
                 elif xLocalTok < 16'i32 or pLen > 48'i32:
                   for j in 0 ..< 8: sX[xDstBase1 + j] = 0'u16
             hippoSyncthreads()
@@ -4991,7 +5026,9 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
           let lt = tokBase + cint(i * 2)
           if lt < pLen:
             let outPair = sPair[lt]
-            dst[outPair * outRows + r] = sWeight[lt] * hippoWmmaGetF32(c0, i)
+            let v = sWeight[lt] * hippoWmmaGetF32(c0, i)
+            let u = cast[uint32](v)
+            dst[outPair * outRows + r] = uint16((u + 0x7FFF'u32 + ((u shr 16'u32) and 1'u32)) shr 16'u32)
         when tileBn == WmmaBn64:
           if activeWarp1:
             let tokBase1 = warpN * 16'i32 + 32'i32 + laneHi
@@ -4999,7 +5036,9 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
               let lt = tokBase1 + cint(i * 2)
               if lt < pLen:
                 let outPair = sPair[lt]
-                dst[outPair * outRows + r] = sWeight[lt] * hippoWmmaGetF32(c1, i)
+                let v = sWeight[lt] * hippoWmmaGetF32(c1, i)
+                let u = cast[uint32](v)
+                dst[outPair * outRows + r] = uint16((u + 0x7FFF'u32 + ((u shr 16'u32) and 1'u32)) shr 16'u32)
 
   defineMoeDownFlatQ4K(moeDownFlat32PairQ4KKernel, WmmaBn32)
   defineMoeDownFlatQ4K(moeDownFlat64PairQ4KKernel, WmmaBn64)
@@ -5008,23 +5047,36 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
   defineMoeDownFlatQ6K(moeDownFlat32PairQ6KKernel, WmmaBn32)
   defineMoeDownFlatQ6K(moeDownFlat64PairQ6KKernel, WmmaBn64)
 
-  proc moeReduceTopKF32Vec4Kernel(dstOut, pairOut: ptr cfloat,
-                                  outRows, topK, seqLen: cint) {.hippoGlobal.} =
-    ## Vectorized float4 reduction of [seqLen, topK, outRows] -> [seqLen, outRows].
-    let vecIdx = cint(blockIdx.x) * 256'i32 + cint(threadIdx.x)
-    let rows4 = outRows shr 2'i32
-    if vecIdx >= seqLen * rows4:
+  proc moeReduceTopKBF16Vec4Kernel(dstOut, pairOut: ptr cfloat,
+                                    outRows, topK: cint) {.hippoGlobal.} =
+    ## Zero-div block-per-token vectorized BF16 reduction of [seqLen, topK, outRows] -> FP32 [seqLen, outRows].
+    let tok = cint(blockIdx.y)
+    let r = (cint(blockIdx.x) * 256'i32 + cint(threadIdx.x)) * 4'i32
+    if r >= outRows:
       return
-    let tok = vecIdx div rows4
-    let r = (vecIdx mod rows4) * 4'i32
-    let p = cast[ptr UncheckedArray[cfloat]](pairOut)
     var s0 = 0.0'f32; var s1 = 0.0'f32; var s2 = 0.0'f32; var s3 = 0.0'f32
-    var k = 0'i32
-    while k < topK:
-      var a0, a1, a2, a3: cfloat
-      loadX4(p, (tok * topK + k) * outRows + r, a0, a1, a2, a3)
-      s0 = s0 + a0; s1 = s1 + a1; s2 = s2 + a2; s3 = s3 + a3
-      k = k + 1'i32
+    when declared(hippoLoadU64):
+      let pU8 = cast[ptr UncheckedArray[uint8]](pairOut)
+      var k = 0'i32
+      while k < topK:
+        let q = hippoLoadU64(addr pU8[int64((tok * topK + k) * outRows + r) * 2'i64])
+        let u0 = uint32(q and 0xFFFFFFFF'u64)
+        let u1 = uint32(q shr 32'u64)
+        s0 = s0 + cast[cfloat](u0 shl 16'u32)
+        s1 = s1 + cast[cfloat](u0 and 0xFFFF0000'u32)
+        s2 = s2 + cast[cfloat](u1 shl 16'u32)
+        s3 = s3 + cast[cfloat](u1 and 0xFFFF0000'u32)
+        k = k + 1'i32
+    else:
+      let pU16 = cast[ptr UncheckedArray[uint16]](pairOut)
+      var k = 0'i32
+      while k < topK:
+        let b = (tok * topK + k) * outRows + r
+        s0 = s0 + cast[cfloat](uint32(pU16[b + 0]) shl 16'u32)
+        s1 = s1 + cast[cfloat](uint32(pU16[b + 1]) shl 16'u32)
+        s2 = s2 + cast[cfloat](uint32(pU16[b + 2]) shl 16'u32)
+        s3 = s3 + cast[cfloat](uint32(pU16[b + 3]) shl 16'u32)
+        k = k + 1'i32
     let d = cast[ptr UncheckedArray[cfloat]](dstOut)
     let ob = tok * outRows + r
     d[ob + 0] = s0; d[ob + 1] = s1; d[ob + 2] = s2; d[ob + 3] = s3
@@ -5062,7 +5114,7 @@ proc gpuMoePrefillGrouped*(dstOut, interBuf, x, indices, weights: pointer,
       let maxTilesF = totalPairs div tileBn + nExperts
       if totalPairs >= minWmmaAvg * nExperts and totalPairs < 65536 and
          (gateExps.nCols and 255) == 0 and (downExps.nCols and 255) == 0 and
-         pairOutBuf != nil and pairOutBytes >= totalPairs * downExps.nRows * sizeof(float32) and
+         pairOutBuf != nil and pairOutBytes >= totalPairs * downExps.nRows * sizeof(uint16) and
          activeBufBytes >= maxTilesF * sizeof(int32) and (downExps.nRows and 3) == 0:
         var bnF = tileBn.cint; var mtF = maxTilesF.cint
         hippoLaunchKernel(moeBuildTilesKernel, gridDim = newDim3(1),
@@ -5136,9 +5188,10 @@ proc gpuMoePrefillGrouped*(dstOut, interBuf, x, indices, weights: pointer,
                                                dnc, dnr, tk, dsb))
           else:
             return false
-        let redBlks = ((seqLen * (downExps.nRows div 4) + 255) div 256).uint32
-        hippoLaunchKernel(moeReduceTopKF32Vec4Kernel, gridDim = newDim3(redBlks), blockDim = blk256, stream = stream,
-                          args = hippoArgs(dOutPtr, pairPtr, dnr, tk, sl))
+        let redBlksX = (((downExps.nRows div 4) + 255) div 256).uint32
+        hippoLaunchKernel(moeReduceTopKBF16Vec4Kernel, gridDim = newDim3(redBlksX, seqLen.uint32),
+                          blockDim = blk256, stream = stream,
+                          args = hippoArgs(dOutPtr, pairPtr, dnr, tk))
         return true
 
     let maxActive = min(seqLen * topK, nExperts)

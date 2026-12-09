@@ -1555,9 +1555,41 @@ proc pleLookupAndUploadBatch(engine: var HippoEngine, hp: HParams,
   hippoMemcpyAsync(engine.ws.pleEmb.devPtr, addr engine.hostPleBuf[0],
                    totalElems * sizeof(float32), HippoMemcpyHostToDevice, engine.ws.stream)
 
+proc canUseFp16HcXn(hp: HParams, wDownInject, wDown, wInject, wUp: GpuQuantMatrix,
+                    seqLen: int, wantInject: bool, partBufBytes: int): bool =
+  ## Return true when HC prefill can keep xn in FP16 across GroupedRmsNorm -> DownInject -> UpGatedMean.
+  when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+    let hc = hp.hcMult
+    let lr = hp.hcLowRank
+    let hcDim = hc * hp.nEmb
+    if seqLen < 128 or hp.nEmb != 2048 or hc <= 0 or hc > 4 or lr != 256 or (hcDim and 255) != 0:
+      return false
+    if wUp.qType notin [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeQ8_0]:
+      return false
+    let hasFused = wDownInject.buf.devPtr != nil
+    let qDown = if hasFused: wDownInject.qType else: wDown.qType
+    let sepInj = not hasFused
+    let effWantInj = wantInject and (hasFused or wInject.buf.devPtr != nil)
+    let qInj = if effWantInj and sepInj: wInject.qType else: qDown
+    let downOk =
+      (qDown == GgmlTypeQ4K and qInj == GgmlTypeQ4K) or
+      (qDown == GgmlTypeQ5K and qInj == GgmlTypeQ5K) or
+      (qDown == GgmlTypeQ6K and qInj in [GgmlTypeQ4K, GgmlTypeQ6K]) or
+      (qDown == GgmlTypeQ8_0 and qInj == GgmlTypeQ8_0)
+    if not downOk:
+      return false
+    let outCols = if effWantInj: lr + hc else: lr
+    let sliceBytes = seqLen * outCols * sizeof(float32)
+    sliceBytes > 0 and sliceBytes <= partBufBytes
+  else:
+    discard hp; discard wDownInject; discard wDown; discard wInject; discard wUp
+    discard seqLen; discard wantInject; discard partBufBytes
+    false
+
 proc runHcMix(engine: var HippoEngine, hcStatePtr: pointer,
               wNorm: GpuBuf, wDownInject, wDown, wInject, wUp: GpuQuantMatrix,
-              hp: HParams, seqLen: int, wantInject: bool, xnPrecomputed = false) =
+              hp: HParams, seqLen: int, wantInject: bool,
+              xnPrecomputed = false, xnIsFp16 = false) =
   ## Run Hyper-Connections pre-mixer from hcStatePtr into act1 (and optional hcInject).
   let stream = engine.ws.stream
   let hc = hp.hcMult
@@ -1568,49 +1600,54 @@ proc runHcMix(engine: var HippoEngine, hcStatePtr: pointer,
   let s2 = engine.ws.scratch2.devPtr
   let injPtr = if wantInject: engine.ws.hcInject.devPtr else: nil
 
+  let useFp16Xn = if xnPrecomputed: xnIsFp16
+                  else: canUseFp16HcXn(hp, wDownInject, wDown, wInject, wUp, seqLen,
+                                       wantInject, engine.ws.scratch1.sizeBytes)
   if not xnPrecomputed:
-    gpuHcGroupedRmsNorm(xn, hcStatePtr, wNorm.devPtr, hc, hp.nEmb, seqLen, hp.rmsEps, stream)
+    gpuHcGroupedRmsNorm(xn, hcStatePtr, wNorm.devPtr, hc, hp.nEmb, seqLen, hp.rmsEps, stream,
+                        outFp16 = useFp16Xn)
   if wDownInject.buf.devPtr != nil:
-    if wDownInject.qType == GgmlTypeBF16:
+    if wDownInject.qType == GgmlTypeBF16 and not useFp16Xn:
       gpuHcDownInjectSiluBf16(s2, injPtr, xn, wDownInject.buf.devPtr,
                               hcDim, lr, hc, wDownInject.nRows, seqLen, stream)
-    elif not gpuHcDownInjectSiluQuant(s2, injPtr, xn, wDownInject.buf.devPtr, nil,
-                                      wDownInject.qType, wDownInject.qType,
-                                      hcDim, lr, hc, seqLen, wantInject, false, stream) and
+    elif (useFp16Xn or not gpuHcDownInjectSiluQuant(s2, injPtr, xn, wDownInject.buf.devPtr, nil,
+                                                    wDownInject.qType, wDownInject.qType,
+                                                    hcDim, lr, hc, seqLen, wantInject, false, stream)) and
          not gpuHcDownInjectSiluPrefillWmma(s2, injPtr, s1, xn, wDownInject.buf.devPtr, nil,
                                             wDownInject.qType, wDownInject.qType,
                                             hcDim, lr, hc, seqLen, engine.ws.scratch1.sizeBytes,
-                                            wantInject, false, stream):
+                                            wantInject, false, stream, xnIsFp16 = useFp16Xn):
       gpuLinear(s1, xn, wDownInject, seqLen, stream)
       gpuHcScaleSiluSplit(s2, injPtr, s1, lr, hc, seqLen, stream)
   else:
-    if wDown.qType == GgmlTypeBF16:
+    if wDown.qType == GgmlTypeBF16 and not useFp16Xn:
       gpuHcDownInjectSiluBf16(s2, nil, xn, wDown.buf.devPtr,
                               hcDim, lr, hc, wDown.nRows, seqLen, stream)
       if wantInject and wInject.buf.devPtr != nil:
         gpuLinear(s1, xn, wInject, seqLen, stream)
         gpuHcScaleSiluSplit(s1, injPtr, s1, 0, hc, seqLen, stream)
-    elif not gpuHcDownInjectSiluQuant(s2, injPtr, xn, wDown.buf.devPtr, wInject.buf.devPtr,
-                                      wDown.qType, wInject.qType,
-                                      hcDim, lr, hc, seqLen,
-                                      wantInject and wInject.buf.devPtr != nil,
-                                      true, stream) and
+    elif (useFp16Xn or not gpuHcDownInjectSiluQuant(s2, injPtr, xn, wDown.buf.devPtr, wInject.buf.devPtr,
+                                                    wDown.qType, wInject.qType,
+                                                    hcDim, lr, hc, seqLen,
+                                                    wantInject and wInject.buf.devPtr != nil,
+                                                    true, stream)) and
          not gpuHcDownInjectSiluPrefillWmma(s2, injPtr, s1, xn, wDown.buf.devPtr, wInject.buf.devPtr,
                                             wDown.qType, wInject.qType,
                                             hcDim, lr, hc, seqLen, engine.ws.scratch1.sizeBytes,
                                             wantInject and wInject.buf.devPtr != nil,
-                                            true, stream):
+                                            true, stream, xnIsFp16 = useFp16Xn):
       gpuLinear(s1, xn, wDown, seqLen, stream)
       gpuHcScaleSiluSplit(s2, nil, s1, lr, hc, seqLen, stream)
       if wantInject and wInject.buf.devPtr != nil:
         gpuLinear(s1, xn, wInject, seqLen, stream)
         gpuHcScaleSiluSplit(s1, injPtr, s1, 0, hc, seqLen, stream)
 
-  if wUp.qType == GgmlTypeBF16:
+  if wUp.qType == GgmlTypeBF16 and not useFp16Xn:
     gpuHcUpGatedMeanBf16(engine.ws.act1.devPtr, xn, s2, wUp.buf.devPtr,
                          hc, hp.nEmb, lr, seqLen, stream)
   elif not gpuHcUpGatedMeanQuant(engine.ws.act1.devPtr, xn, s2, wUp.buf.devPtr,
-                                 wUp.qType, hc, hp.nEmb, lr, seqLen, stream):
+                                 wUp.qType, hc, hp.nEmb, lr, seqLen, stream,
+                                 xnIsFp16 = useFp16Xn):
     gpuLinear(s1, s2, wUp, seqLen, stream)
     gpuHcGatedMean(engine.ws.act1.devPtr, xn, s1, hc, hp.nEmb, seqLen, stream)
 
@@ -1631,10 +1668,9 @@ proc runPleLayer(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
   else: nil
 
   gpuLinearDual(s0, s1, engine.ws.pleEmb.devPtr, lw.pleKey, lw.pleValue, seqLen, stream)
-  gpuHcGroupedRmsNorm(s2, s0, lw.pleNormKey.devPtr, hc, hp.nEmb, seqLen, hp.rmsEps, stream)
-  gpuHcGroupedRmsNorm(qNorm, engine.ws.hcState.devPtr, lw.pleNormQuery.devPtr, hc, hp.nEmb, seqLen, hp.rmsEps, stream)
-  gpuPleGate(s0, s2, qNorm, s1, hc, hp.nEmb, seqLen, stream)
-  gpuHcGroupedRmsNorm(s2, s0, lw.pleNormConv.devPtr, hc, hp.nEmb, seqLen, hp.rmsEps, stream)
+  gpuPleNormGateNorm(s0, s2, qNorm, s0, engine.ws.hcState.devPtr, s1,
+                     lw.pleNormKey.devPtr, lw.pleNormQuery.devPtr, lw.pleNormConv.devPtr,
+                     hc, hp.nEmb, seqLen, hp.rmsEps, stream)
   if isBatch:
     let pleSlotElems = int64(engine.ssm.pleConvSlotBytes div sizeof(float32))
     gpuPleDilatedConvSiluAddBatched(engine.ssm.pleConvState[pleSlot].devPtr,
@@ -2573,6 +2609,7 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
       gpuHcInit(engine.ws.hcState.devPtr, engine.ws.act0.devPtr, hp.hcMult, hp.nEmb, seqLen, stream)
 
     var attnXnPrecomputed = false
+    var attnXnIsFp16 = false
     var finalXnPrecomputed = false
     for l in 0 ..< hp.nLayer:
       let lw = engine.weights.layers[l]
@@ -2581,11 +2618,12 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
           runPleLayer(engine, lw, l, hp, seqLen, saveSnap = saveSsmSnap,
                       slotIdx = slotIdx, isBatch = isBatch)
         attnXnPrecomputed = false
+        attnXnIsFp16 = false
 
       timeOp(hcMs, stream):
         runHcMix(engine, engine.ws.hcState.devPtr, lw.hcAttnNorm, lw.hcAttnDownInject,
                  lw.hcAttnDown, lw.hcAttnInject, lw.hcAttnUp, hp, seqLen,
-                 wantInject = true, xnPrecomputed = attnXnPrecomputed)
+                 wantInject = true, xnPrecomputed = attnXnPrecomputed, xnIsFp16 = attnXnIsFp16)
       if lw.kind == alkQwen4Ssm:
         timeOp(deltaNetMs, stream):
           runDeltaNet(engine, lw, l, hp, seqLen, isQwen4 = true, saveSnap = saveSsmSnap,
@@ -2595,15 +2633,19 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
           runGatedAttention(engine, lw, l, hp, startPos, seqLen, hasQGate = true,
                             isQwen4 = true, useDevPos = useDevPos, useSparse = useSparse,
                             slotIdx = slotIdx, isBatch = isBatch)
+      let ffnXnIsFp16 = canUseFp16HcXn(hp, lw.hcFfnDownInject, lw.hcFfnDown, lw.hcFfnInject,
+                                       lw.hcFfnUp, seqLen, wantInject = true,
+                                       engine.ws.scratch1.sizeBytes)
       timeOp(hcMs, stream):
         gpuHcCombineGroupedRmsNorm(engine.ws.hcScratch.devPtr, engine.ws.hcState.devPtr,
                                    engine.ws.scratch0.devPtr, engine.ws.hcInject.devPtr,
-                                   lw.hcFfnNorm.devPtr, hp.hcMult, hp.nEmb, seqLen, hp.rmsEps, stream)
+                                   lw.hcFfnNorm.devPtr, hp.hcMult, hp.nEmb, seqLen, hp.rmsEps, stream,
+                                   outFp16 = ffnXnIsFp16)
 
       timeOp(hcMs, stream):
         runHcMix(engine, engine.ws.hcState.devPtr, lw.hcFfnNorm, lw.hcFfnDownInject,
                  lw.hcFfnDown, lw.hcFfnInject, lw.hcFfnUp, hp, seqLen,
-                 wantInject = true, xnPrecomputed = true)
+                 wantInject = true, xnPrecomputed = true, xnIsFp16 = ffnXnIsFp16)
       if lw.moeRouterW.buf.devPtr != nil:
         timeOp(moeRoutedMs, stream):
           runMoeFfn(engine, lw, l, hp, seqLen)
@@ -2612,10 +2654,15 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
           runDenseFfn(engine, lw, l, seqLen)
       timeOp(hcMs, stream):
         if l < hp.nLayer - 1 and not engine.weights.layers[l + 1].hasPle:
+          let nextLw = engine.weights.layers[l + 1]
+          attnXnIsFp16 = canUseFp16HcXn(hp, nextLw.hcAttnDownInject, nextLw.hcAttnDown,
+                                        nextLw.hcAttnInject, nextLw.hcAttnUp, seqLen,
+                                        wantInject = true, engine.ws.scratch1.sizeBytes)
           gpuHcCombineGroupedRmsNorm(engine.ws.hcScratch.devPtr, engine.ws.hcState.devPtr,
                                      engine.ws.scratch0.devPtr, engine.ws.hcInject.devPtr,
-                                     engine.weights.layers[l + 1].hcAttnNorm.devPtr,
-                                     hp.hcMult, hp.nEmb, seqLen, hp.rmsEps, stream)
+                                     nextLw.hcAttnNorm.devPtr,
+                                     hp.hcMult, hp.nEmb, seqLen, hp.rmsEps, stream,
+                                     outFp16 = attnXnIsFp16)
           attnXnPrecomputed = true
         elif l == hp.nLayer - 1 and not skipLmHead and (seqLen == 1 or allTokenLogits):
           gpuHcCombineGroupedRmsNorm(engine.ws.hcScratch.devPtr, engine.ws.hcState.devPtr,
@@ -2623,10 +2670,12 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
                                      engine.weights.outputHcNorm.devPtr,
                                      hp.hcMult, hp.nEmb, seqLen, hp.rmsEps, stream)
           finalXnPrecomputed = true
+          attnXnIsFp16 = false
         else:
           gpuHcCombine(engine.ws.hcState.devPtr, engine.ws.scratch0.devPtr,
                        engine.ws.hcInject.devPtr, hp.hcMult, hp.nEmb, seqLen, stream)
           attnXnPrecomputed = false
+          attnXnIsFp16 = false
 
     # Final HC collapse -> LM head logits in act0 (skipped on intermediate prefill chunks).
     if not skipLmHead:
@@ -2973,12 +3022,16 @@ proc runMtpForwardBody(engine: var HippoEngine, hp: HParams, hInPtr: pointer,
            wantInject = true, xnPrecomputed = false)
   runGatedAttention(engine, lw, hp.nLayer, hp, startPos, seqLen, hasQGate = true,
                     isQwen4 = true, useDevPos = useDevPos, useSparse = useSparse)
+  let mtpFfnXnFp16 = canUseFp16HcXn(hp, lw.hcFfnDownInject, lw.hcFfnDown, lw.hcFfnInject,
+                                    lw.hcFfnUp, seqLen, wantInject = true,
+                                    engine.ws.scratch1.sizeBytes)
   gpuHcCombineGroupedRmsNorm(engine.ws.hcScratch.devPtr, engine.ws.hcState.devPtr,
                              engine.ws.scratch0.devPtr, engine.ws.hcInject.devPtr,
-                             lw.hcFfnNorm.devPtr, hc, hp.nEmb, seqLen, hp.rmsEps, stream)
+                             lw.hcFfnNorm.devPtr, hc, hp.nEmb, seqLen, hp.rmsEps, stream,
+                             outFp16 = mtpFfnXnFp16)
   runHcMix(engine, engine.ws.hcState.devPtr, lw.hcFfnNorm, lw.hcFfnDownInject,
            lw.hcFfnDown, lw.hcFfnInject, lw.hcFfnUp, hp, seqLen,
-           wantInject = true, xnPrecomputed = true)
+           wantInject = true, xnPrecomputed = true, xnIsFp16 = mtpFfnXnFp16)
   if lw.moeRouterW.buf.devPtr != nil:
     runMoeFfn(engine, lw, hp.nLayer, hp, seqLen)
   else:

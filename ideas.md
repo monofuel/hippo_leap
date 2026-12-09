@@ -1692,3 +1692,25 @@ For each completed experiment record:
   - **`Qwen4-35B-A3B-UD-Q4_K_XL` (35 GB 2-shard):**
     - **`pp3200 QSA`**: `1,575.1` -> **`1,660.9 ± 0.8 tok/s` (peak `1,661.7 tok/s`, `+85.8 tok/s` / `+5.4%`!!)**
     - **`BST B=1`**: **`56.26 tok/s` GPU**; **`BST MTP=3`**: **`74.10 tok/s` GPU (`75.7` peak!)**; **`BST B=4`**: **`167.39 tok/s` GPU** (`172.2` peak).
+
+---
+
+### Opt #80 — FP16 `moeInter` + BF16 `pairOut`, FP16 `hcScratch` Prefill, 4-in-1 Fused PLE, & Small-iGPU (`cu < 16`) Split-K Wave Fix (`cieldalaes` `pp512` **`+6.1%`**, `pp2000` **`+5.1%`**, `pp3200 QSA` **`+4.9%`**!)
+
+- **Hypothesis:** Eliminating redundant FP32 intermediate DRAM traffic during prefill (`S >= 128`) and fixing Split-K oversplitting on low-CU iGPUs (`cieldalaes` `gfx1103`, `cuCount = 6` WGPs / 12 CUs, only 2 MB L2, zero MALL) yields large prefill speedups across all three GPUs:
+  1. **FP16 `moeInter` + BF16 `pairOut` (`kernels_moe.nim`):** `moeGateUpFlat{32,64}` now stores FP16 `interOut` (bit-exact with WMMA `sX`), `moeDownFlat{32,64}` loads FP16 `interData` via `2 × hippoLoadU64` (zero `hippoFloatToHalf`) and stores round-to-nearest-even BF16 `pairOut` (full FP32 exponent range, zero overflow, halves `pairOutBuf` requirement), reduced by zero-div `moeReduceTopKBF16Vec4Kernel`.
+  2. **FP16 `hcScratch` Prefill (`kernels_qwen4.nim`, `engine.nim`):** `hcGroupedRmsNorm2048F16Kernel` and `hcCombineGroupedRmsNorm2048F16Kernel` pack 4× FP16 into `uint64` stores (`outFp16 = true`), consumed directly by `hcDownInj1MBlk32*F16Kernel` (`2 × hippoLoadU64`) and `hcUpGatedMeanWmma64{,x128}*F16Kernel`.
+  3. **4-in-1 Fused PLE (`kernels_qwen4.nim`, `engine.nim`):** `pleFusedNormGateNorm2048Kernel` fuses `kNorm + qNorm + pleGate + convNorm` into 1 race-free in-place kernel (`2.69×` on `gfx1103`).
+  4. **Small-iGPU (`cu < 16`) Split-K Fix (`kernels_qwen4.nim`):** Changed `else: 192` / `else: 128` in `gpuHcDownInjectSiluPrefillWmma` and `gpuDeltaNetBetaAlphaGateQuant` to `else: max(1, cu * 2)` (1 full wave = 12 blocks on 6-WGP `gfx1103`, cutting 40L `HC Down+Inject` `49.5 -> 33.8 ms` = `1.47×` at `S=512` and `86.2 -> 78.8 ms` at `S=1024` while leaving `azem` and `high-steel` untouched).
+- **Changes (`src/hippo_leap/gpu/kernels_moe.nim`, `src/hippo_leap/gpu/kernels_qwen4.nim`, `src/hippo_leap/gpu/engine.nim`, `tests/simple_gpu_kernels.nim`):**
+  - Implemented all 4 items above + `testOpt80Fp16InterBf16PairHcXnAndPleFusion` verifying PLE fusion, FP16 `hcScratch` across all 5 quant configs (`sl=128, 193`), and half-size `uint16` `pairOutBuf` on `SIMPLE` and `HIP`.
+- **Measurements (`cieldalaes` native `gfx1103`, `HSA_OVERRIDE_GFX_VERSION` unset, `racha-qwen4-35b-a3b-v10-Q4_K_XL.gguf`, 1.8 s NVMe load, `56 °C`):**
+  - Microbenchmarks (`gfx1103`): `MoE 40L S=1024`: `563.4 -> 534.6 ms` (`-28.8 ms`, reduce `1.81×`); `hcCombine 80L S=1024`: `118.8 -> 101.8 ms` (`1.17×`); `PLE 1L S=1024`: `5.49 -> 2.04 ms` (`2.69×`); `HC Down+Inj 40L S=512`: `49.5 -> 33.8 ms` (`1.47×`).
+  - Real end-to-end 35B `v10-Q4_K_XL` (`master 4a14631` -> Opt #80, 2,438-tok 3-chunk needle `CIELDALAES-V10-1103` verified exact):
+    - **`pp512`**: `221.67` (`2,350 ms`) -> **`235.27 ± 0.15 tok/s` (`2,214 ms`, `+13.6 tok/s` / `+6.1%`!)**
+    - **`pp2000`**: `281.33` (`7,113 ms`) -> **`295.71 ± 0.06 tok/s` (`6,767 ms`, `+14.4 tok/s` / `-346 ms` / `+5.1%`!)**
+    - **`pp3200 QSA`**: `274.17` (`11,675 ms`) -> **`287.67 ± 0.02 tok/s` (`11,127 ms`, `+13.5 tok/s` / `-548 ms` / `+4.9%`!)**
+    - **`pp3200 MTP=3`**: `pp 264.62 -> 278.54 tok/s` (`+5.3%`), `tg 39.11 tok/s` (`100.0%` accept).
+    - **`-d:profileHippo -d:profilePrefill` (`seqLen=977`)**: `3,562.67 -> 3,383.04 ms` (`-179.6 ms/chunk`: `HC 815.39 -> 695.63 ms (-119.8 ms)`, `MoE+Sh 1,164.14 -> 1,112.11 ms (-52.0 ms)`, `PLE 28.02 -> 25.61 ms`).
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` on ALL THREE GPUs (`gfx1100`, `gfx1151`, `gfx1103`), `make build-hippo` — all PASS.
+- **Verdict:** **PROMOTE**
