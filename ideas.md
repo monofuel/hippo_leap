@@ -1087,3 +1087,17 @@ For each completed experiment record:
   - `Triple Q6_K wq+wk+wv (10L) B=4`: **`0.540 -> 0.320 ms` (`1.69x`**)
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`HIP_KERNELS_OK`), `make build-hippo` — all PASS.
 - **Verdict:** **PROMOTE**
+
+---
+
+### Opt #59 — 2-Stream Half-Warp `hcUpGatedMeanQ8_0Tile4Lds2StrKernel` (`UD-Q4_K_XL` `B=2..4`, `1.60x`)
+
+- **Hypothesis:** While `Q4_K`/`Q5_K`/`Q6_K` `HC Up` `Tile4` kernels already processed 2 HC streams per warp in parallel (`Tile4Lds2StrKernel`), `hcUpGatedMeanQ8_0Tile4LdsKernel` (called 80x/step on `Qwen4-35B-A3B-UD-Q4_K_XL`) still ran 1 stream per warp across 4 serial iterations (16 full-warp reductions and 4 serial sigmoid passes). Upgrading `Q8_0` to the 2-stream half-warp layout (`strPar = lane shr 4`, `blkPar = (lane shr 1) and 7`, 16 elements/lane from bank-conflict-free `sLo`, unbranched `nTok == 4`, 4 half-warp reductions per pair) halves both reductions and sigmoid passes.
+- **Changes (`src/hippo_leap/gpu/kernels_qwen4.nim`):**
+  - Added `hcUpGatedMeanQ8_0Tile4Lds2StrKernel` and dispatched it for `hcLowRank == 256` and even `hc` in `gpuHcUpGatedMeanQuant` (retaining `hcUpGatedMeanQ8_0Tile4LdsKernel` for odd `hc`).
+- **Measurements (`high-steel` `gfx1100`, 80-layer HBM-cold `hc=4, nEmb=2048, lr=256, B=4`):**
+  - `HC Up Q8_0 Tile4 (80L) B=4`: **`1.008 -> 0.629 ms` (`1.60x`**, `maxDiff = 1.19e-7`)
+- **Rejected side-experiment (`high-steel` `gfx1100`, 30-layer `B=4`):**
+  - `DeltaNet BetaAlpha Q8_0 Tile4` (32 blocks x 4 tokens in registers): `0.099 -> 0.113 ms` (`0.87x`, `diff = 0.0`) — 32 blocks underfills high-steel's 96 CUs vs 128 blocks `(32, 4)`. **Verdict: REJECT.**
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt41HcUp` covers `Q8_0, sl=1..5, even & odd hc`), `make build-hippo` — all PASS.
+- **Verdict:** **PROMOTE** (`HC Up Q8_0 Tile4 2Str`)
