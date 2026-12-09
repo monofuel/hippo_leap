@@ -160,8 +160,9 @@ type
   GpuKvCache* = object
     k*: seq[GpuBuf]
     v*: seq[GpuBuf]
-    # Indexer K cache for Qwen4 QSA attention layers
+    # Indexer K cache + persistent pooled/normed/RoPE K cache for Qwen4 QSA attention layers
     idxK*: seq[GpuBuf]
+    idxKPool*: seq[GpuBuf]
     attnLayerMap*: seq[int]
     curLen*: int
     maxLen*: int
@@ -171,6 +172,7 @@ type
     slotCurLen*: seq[int]
     kvSlotBytes*: int
     idxKSlotBytes*: int
+    idxKPoolSlotBytes*: seq[int]
 
   GpuSsmState* = object
     convState*: seq[GpuBuf]

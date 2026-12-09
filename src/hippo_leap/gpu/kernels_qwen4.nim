@@ -1895,22 +1895,13 @@ proc gpuStoreIdxKRaw*(idxKCache, kRaw: pointer, idxDim, startPos, seqLen: int,
   hippoLaunchKernel(storeIdxKRawKernel, gridDim = grid, blockDim = blk,
                     stream = stream, args = hippoArgs(cp, kp, id, sp, sl))
 
-proc qsaPoolKeysKernel(pooledOut, idxKRaw, kNormW: ptr cfloat,
-                       idxDim, kpool, ropeDim, nPools: cint,
-                       eps, freqBase: cfloat) {.hippoGlobal.} =
-  ## Mean-pool raw indexer keys in blocks of kpool, RMSNorm, and apply NeoX RoPE at block start.
-  var sdata {.hippoShared.}: array[GpuBlockSize, cfloat]
-  var sMean {.hippoShared.}: array[256, cfloat] # supports idxDim <= 256
-  let p = cint(blockIdx.x)
-  let tid = int(threadIdx.x)
-  if p >= nPools:
-    return
-  let raw = cast[ptr UncheckedArray[cfloat]](idxKRaw)
-  let nw = cast[ptr UncheckedArray[cfloat]](kNormW)
-  let outp = cast[ptr UncheckedArray[cfloat]](pooledOut)
+template qsaPoolOnePoolBody(outp, raw, nw: ptr UncheckedArray[cfloat],
+                            sdata: var array[GpuBlockSize, cfloat],
+                            sMean: var array[256, cfloat],
+                            p, idxDim, kpool, ropeDim: cint,
+                            outBase: int64, eps, freqBase: cfloat, tid: int) =
   let firstPos = p * kpool
   let invKpool = 1.0'f32 / cfloat(kpool)
-
   var sumSq = 0.0'f32
   var d = cint(tid)
   while d < idxDim:
@@ -1948,8 +1939,125 @@ proc qsaPoolKeysKernel(pooledOut, idxKRaw, kNormW: ptr cfloat,
       let invFreq = hippoPow(freqBase, -2.0'f32 * cfloat(pair) / cfloat(ropeDim))
       let angle = posF * invFreq
       val = sMean[pair] * hippoSin(angle) + sMean[d] * hippoCos(angle)
-    outp[p * idxDim + d] = val
+    outp[outBase + int64(d)] = val
     d = d + GpuBlockSize.cint
+
+proc qsaPoolKeysKernel(pooledOut, idxKRaw, kNormW: ptr cfloat,
+                       idxDim, kpool, ropeDim, nPools: cint,
+                       eps, freqBase: cfloat) {.hippoGlobal.} =
+  ## Mean-pool raw indexer keys in blocks of kpool, RMSNorm, and apply NeoX RoPE at block start.
+  var sdata {.hippoShared.}: array[GpuBlockSize, cfloat]
+  var sMean {.hippoShared.}: array[256, cfloat] # supports idxDim <= 256
+  let p = cint(blockIdx.x)
+  let tid = int(threadIdx.x)
+  if p >= nPools:
+    return
+  let raw = cast[ptr UncheckedArray[cfloat]](idxKRaw)
+  let nw = cast[ptr UncheckedArray[cfloat]](kNormW)
+  let outp = cast[ptr UncheckedArray[cfloat]](pooledOut)
+  qsaPoolOnePoolBody(outp, raw, nw, sdata, sMean, p, idxDim, kpool, ropeDim,
+                     int64(p) * int64(idxDim), eps, freqBase, tid)
+
+proc qsaPoolKeysRangeKernel(pooledOut, idxKRaw, kNormW: ptr cfloat,
+                            idxDim, kpool, ropeDim, startPool, nPools: cint,
+                            eps, freqBase: cfloat) {.hippoGlobal.} =
+  ## Mean-pool, RMSNorm, and RoPE-rotate only pools [startPool ..< startPool + nPools].
+  var sdata {.hippoShared.}: array[GpuBlockSize, cfloat]
+  var sMean {.hippoShared.}: array[256, cfloat]
+  let rel = cint(blockIdx.x)
+  if rel >= nPools:
+    return
+  let p = startPool + rel
+  let tid = int(threadIdx.x)
+  let raw = cast[ptr UncheckedArray[cfloat]](idxKRaw)
+  let nw = cast[ptr UncheckedArray[cfloat]](kNormW)
+  let outp = cast[ptr UncheckedArray[cfloat]](pooledOut)
+  qsaPoolOnePoolBody(outp, raw, nw, sdata, sMean, p, idxDim, kpool, ropeDim,
+                     int64(p) * int64(idxDim), eps, freqBase, tid)
+
+proc storeIdxKRawAndPool1DevPosKernel(idxKCache, pooledOut, kRaw, kNormW: ptr cfloat,
+                                      posPtr: ptr cint,
+                                      idxDim, kpool, ropeDim: cint,
+                                      eps, freqBase: cfloat) {.hippoGlobal.} =
+  ## Fused single-token raw indexer key store + O(1) incremental pool update at pool boundary.
+  var sdata {.hippoShared.}: array[GpuBlockSize, cfloat]
+  var sMean {.hippoShared.}: array[256, cfloat]
+  let pos = posPtr[]
+  let tid = int(threadIdx.x)
+  let raw = cast[ptr UncheckedArray[cfloat]](idxKCache)
+  let src = cast[ptr UncheckedArray[cfloat]](kRaw)
+  var d = cint(tid)
+  while d < idxDim:
+    raw[pos * idxDim + d] = src[d]
+    d = d + GpuBlockSize.cint
+  if ((pos + 1'i32) mod kpool) != 0'i32:
+    return
+  let p = (pos + 1'i32) div kpool - 1'i32
+  let nw = cast[ptr UncheckedArray[cfloat]](kNormW)
+  let outp = cast[ptr UncheckedArray[cfloat]](pooledOut)
+  qsaPoolOnePoolBody(outp, raw, nw, sdata, sMean, p, idxDim, kpool, ropeDim,
+                     int64(p) * int64(idxDim), eps, freqBase, tid)
+
+proc qsaPoolKeysIncDevPosKernel(pooledOut, idxKRaw, kNormW: ptr cfloat, posBuf: ptr cint,
+                                idxDim, kpool, ropeDim, seqLen: cint,
+                                eps, freqBase: cfloat) {.hippoGlobal.} =
+  ## Graph-captureable O(seqLen/kpool) incremental pool update for [posBuf[0] ..< posBuf[0]+seqLen].
+  var sdata {.hippoShared.}: array[GpuBlockSize, cfloat]
+  var sMean {.hippoShared.}: array[256, cfloat]
+  let startPos = cast[ptr UncheckedArray[cint]](posBuf)[0]
+  let firstPool = startPos div kpool
+  let lastPoolExcl = (startPos + seqLen) div kpool
+  let p = firstPool + cint(blockIdx.x)
+  if p >= lastPoolExcl:
+    return
+  let tid = int(threadIdx.x)
+  let raw = cast[ptr UncheckedArray[cfloat]](idxKRaw)
+  let nw = cast[ptr UncheckedArray[cfloat]](kNormW)
+  let outp = cast[ptr UncheckedArray[cfloat]](pooledOut)
+  qsaPoolOnePoolBody(outp, raw, nw, sdata, sMean, p, idxDim, kpool, ropeDim,
+                     int64(p) * int64(idxDim), eps, freqBase, tid)
+
+proc gpuQsaPoolKeysRange*(pooledOut, idxKRaw, kNormW: pointer,
+                          idxDim, kpool, ropeDim, startPool, nPools: int,
+                          eps, freqBase: float32, stream: HippoStream) =
+  ## Incrementally build pooled/normed/RoPE indexer keys for pools [startPool ..< startPool+nPools].
+  if nPools <= 0:
+    return
+  let grid = newDim3(nPools.uint32)
+  let blk = newDim3(GpuBlockSize.uint32)
+  var po = pooledOut; var raw = idxKRaw; var nw = kNormW
+  var id = idxDim.cint; var kp = kpool.cint; var rd = ropeDim.cint
+  var sp = startPool.cint; var np = nPools.cint
+  var e = eps.cfloat; var fb = freqBase.cfloat
+  hippoLaunchKernel(qsaPoolKeysRangeKernel, gridDim = grid, blockDim = blk,
+                    stream = stream, args = hippoArgs(po, raw, nw, id, kp, rd, sp, np, e, fb))
+
+proc gpuStoreIdxKRawAndPool1DevPos*(idxKCache, pooledOut, kRaw, kNormW, posBuf: pointer,
+                                    idxDim, kpool, ropeDim: int,
+                                    eps, freqBase: float32, stream: HippoStream) =
+  ## Fused single-token raw indexer key store + O(1) incremental pool update (HIP Graph safe).
+  let grid = newDim3(1'u32)
+  let blk = newDim3(GpuBlockSize.uint32)
+  var cp = idxKCache; var po = pooledOut; var kp = kRaw; var nw = kNormW; var pb = posBuf
+  var id = idxDim.cint; var kpl = kpool.cint; var rd = ropeDim.cint
+  var e = eps.cfloat; var fb = freqBase.cfloat
+  hippoLaunchKernel(storeIdxKRawAndPool1DevPosKernel, gridDim = grid, blockDim = blk,
+                    stream = stream, args = hippoArgs(cp, po, kp, nw, pb, id, kpl, rd, e, fb))
+
+proc gpuQsaPoolKeysIncDevPos*(pooledOut, idxKRaw, kNormW, posBuf: pointer,
+                              idxDim, kpool, ropeDim, seqLen: int,
+                              eps, freqBase: float32, stream: HippoStream) =
+  ## Graph-captureable incremental QSA key pooling for seqLen newly stored tokens.
+  if seqLen <= 0 or kpool <= 0:
+    return
+  let maxNewPools = (seqLen + kpool - 1) div kpool + 1
+  let grid = newDim3(maxNewPools.uint32)
+  let blk = newDim3(GpuBlockSize.uint32)
+  var po = pooledOut; var raw = idxKRaw; var nw = kNormW; var pb = posBuf
+  var id = idxDim.cint; var kp = kpool.cint; var rd = ropeDim.cint; var sl = seqLen.cint
+  var e = eps.cfloat; var fb = freqBase.cfloat
+  hippoLaunchKernel(qsaPoolKeysIncDevPosKernel, gridDim = grid, blockDim = blk,
+                    stream = stream, args = hippoArgs(po, raw, nw, pb, id, kp, rd, sl, e, fb))
 
 proc gpuQsaPoolKeys*(pooledOut, idxKRaw, kNormW: pointer,
                      idxDim, kpool, ropeDim, nPools: int,
@@ -3075,6 +3183,50 @@ proc storeIdxKRawBatchedKernel(idxKCache, idxKSrc: ptr cfloat, posArr, slotArr: 
   cast[ptr UncheckedArray[cfloat]](idxKCache)[dstOff] =
     cast[ptr UncheckedArray[cfloat]](idxKSrc)[t * idxDim + d]
 
+proc storeIdxKRawAndPoolBatchedKernel(idxKCache, pooledOut, idxKSrc, kNormW: ptr cfloat,
+                                      posArr, slotArr: ptr cint,
+                                      idxDim, kpool, ropeDim, maxContextLen, maxPools: cint,
+                                      eps, freqBase: cfloat) {.hippoGlobal.} =
+  ## Fused batched raw QSA indexer key store + O(1) incremental pool update per slot.
+  var sdata {.hippoShared.}: array[GpuBlockSize, cfloat]
+  var sMean {.hippoShared.}: array[256, cfloat]
+  let t = cint(blockIdx.y)
+  let tid = int(threadIdx.x)
+  let pos = cast[ptr UncheckedArray[cint]](posArr)[t]
+  let slot = cast[ptr UncheckedArray[cint]](slotArr)[t]
+  let rawBase = int64(slot) * int64(maxContextLen) * int64(idxDim)
+  let raw = cast[ptr UncheckedArray[cfloat]](addr cast[ptr UncheckedArray[cfloat]](idxKCache)[rawBase])
+  let src = cast[ptr UncheckedArray[cfloat]](idxKSrc)
+  var d = cint(tid)
+  while d < idxDim:
+    raw[pos * idxDim + d] = src[t * idxDim + d]
+    d = d + GpuBlockSize.cint
+  if ((pos + 1'i32) mod kpool) != 0'i32:
+    return
+  let p = (pos + 1'i32) div kpool - 1'i32
+  let nw = cast[ptr UncheckedArray[cfloat]](kNormW)
+  let outp = cast[ptr UncheckedArray[cfloat]](pooledOut)
+  let outBase = (int64(slot) * int64(maxPools) + int64(p)) * int64(idxDim)
+  qsaPoolOnePoolBody(outp, raw, nw, sdata, sMean, p, idxDim, kpool, ropeDim,
+                     outBase, eps, freqBase, tid)
+
+proc gpuStoreIdxKRawAndPoolBatched*(idxKCache, pooledOut, idxKSrc, kNormW, posBuf, slotBuf: pointer,
+                                    idxDim, kpool, ropeDim, maxContextLen, maxPools, batchSize: int,
+                                    eps, freqBase: float32, stream: HippoStream) =
+  ## Fused batched raw indexer key store + O(1) incremental pool update per slot (HIP Graph safe).
+  if batchSize <= 0:
+    return
+  let grid = newDim3(1'u32, batchSize.uint32)
+  let blk = newDim3(GpuBlockSize.uint32)
+  var cp = idxKCache; var po = pooledOut; var sp = idxKSrc; var nw = kNormW
+  var pp = posBuf; var slp = slotBuf
+  var id = idxDim.cint; var kpl = kpool.cint; var rd = ropeDim.cint
+  var mcl = maxContextLen.cint; var mp = maxPools.cint
+  var e = eps.cfloat; var fb = freqBase.cfloat
+  hippoLaunchKernel(storeIdxKRawAndPoolBatchedKernel, gridDim = grid, blockDim = blk,
+                    stream = stream,
+                    args = hippoArgs(cp, po, sp, nw, pp, slp, id, kpl, rd, mcl, mp, e, fb))
+
 proc gpuStoreIdxKRawBatched*(idxKCache, idxKSrc, posBuf, slotBuf: pointer,
                              idxDim, maxContextLen, batchSize: int,
                              stream: HippoStream) =
@@ -3156,8 +3308,8 @@ proc qsaPoolKeysBatchedKernel(pooledOut, idxKCache, kNormW: ptr cfloat,
     outp[outBase + int64(d)] = val
     d = d + GpuBlockSize.cint
 
-proc qsaScorePoolsBatchedKernel(scoresOut, idxQ, pooledK: ptr cfloat, posArr: ptr cint,
-                                nIdxHead, idxDim, kpool, maxPools, topK: cint,
+proc qsaScorePoolsBatchedKernel(scoresOut, idxQ, pooledK: ptr cfloat, posArr, slotArr: ptr cint,
+                                nIdxHead, idxDim, kpool, maxPools, topK, pooledBySlot: cint,
                                 scale: cfloat) {.hippoGlobal.} =
   ## Score candidate pools per sparse slot in a multi-slot batch.
   let t = cint(blockIdx.y)
@@ -3176,7 +3328,8 @@ proc qsaScorePoolsBatchedKernel(scoresOut, idxQ, pooledK: ptr cfloat, posArr: pt
     return
   let qArr = cast[ptr UncheckedArray[cfloat]](idxQ)
   let kArr = cast[ptr UncheckedArray[cfloat]](pooledK)
-  let kBase = (int64(t) * int64(maxPools) + int64(p)) * int64(idxDim)
+  let poolSlot = if pooledBySlot != 0'i32: cast[ptr UncheckedArray[cint]](slotArr)[t] else: t
+  let kBase = (int64(poolSlot) * int64(maxPools) + int64(p)) * int64(idxDim)
   var total = 0.0'f32
   var h = 0'i32
   while h < nIdxHead:
@@ -3192,8 +3345,8 @@ proc qsaScorePoolsBatchedKernel(scoresOut, idxQ, pooledK: ptr cfloat, posArr: pt
   scores[t * maxPools + p] = total
 
 when HippoWarpSize >= 32:
-  proc qsaScorePoolsBatchedWarpKernel(scoresOut, idxQ, pooledK: ptr cfloat, posArr: ptr cint,
-                                      nIdxHead, idxDim, kpool, maxPools, topK: cint,
+  proc qsaScorePoolsBatchedWarpKernel(scoresOut, idxQ, pooledK: ptr cfloat, posArr, slotArr: ptr cint,
+                                      nIdxHead, idxDim, kpool, maxPools, topK, pooledBySlot: cint,
                                       scale: cfloat) {.hippoGlobal.} =
     ## Warp-coalesced float4 batched QSA pool scorer per sparse slot (HIP Graph safe).
     let t = cint(blockIdx.y)
@@ -3216,7 +3369,8 @@ when HippoWarpSize >= 32:
       return
     let qArr = cast[ptr UncheckedArray[cfloat]](idxQ)
     let kArr = cast[ptr UncheckedArray[cfloat]](pooledK)
-    let kBase = (int64(t) * int64(maxPools) + int64(p)) * int64(idxDim)
+    let poolSlot = if pooledBySlot != 0'i32: cast[ptr UncheckedArray[cint]](slotArr)[t] else: t
+    let kBase = (int64(poolSlot) * int64(maxPools) + int64(p)) * int64(idxDim)
     qsaScoreOnePoolWarp(scores, qArr, kArr, t * maxPools + p, t * nIdxHead,
                         kBase, nIdxHead, idxDim, lane, scale)
 
@@ -3533,30 +3687,32 @@ proc gpuQsaSparseAttentionBatched*(dst, q, kCache, vCache, idxQ, pooledK, scores
                                    maxContextLen, kpool, maxPools, maxTopPools, topK, batchSize: int,
                                    stream: HippoStream,
                                    partAcc: pointer = nil, partMax: pointer = nil,
-                                   partSum: pointer = nil, gate: pointer = nil) =
+                                   partSum: pointer = nil, gate: pointer = nil,
+                                   pooledBySlot: bool = false) =
   ## Graph-captureable batched mixed dense/sparse QSA scoring, radix Top-K, and FP16 KV attention.
   let blk = newDim3(GpuBlockSize.uint32)
   var scOut = scoresBuf; var iq = idxQ; var pk = pooledK
   var pb = posBuf; var sb = slotBuf
   var nih = nIdxHead.cint; var id = idxDim.cint; var kp = kpool.cint
   var mp = maxPools.cint; var mtp = maxTopPools.cint; var tk = topK.cint
+  var pbs = if pooledBySlot: 1'i32 else: 0'i32
   var idxScale = cfloat(1.0 / math.sqrt(float(idxDim)))
   when HippoWarpSize >= 32:
     if (idxDim and 3) == 0:
       let warpGrid = newDim3(((maxPools + GpuWarpsPerBlock - 1) div GpuWarpsPerBlock).uint32, batchSize.uint32)
       hippoLaunchKernel(qsaScorePoolsBatchedWarpKernel, gridDim = warpGrid, blockDim = blk,
                         stream = stream,
-                        args = hippoArgs(scOut, iq, pk, pb, nih, id, kp, mp, tk, idxScale))
+                        args = hippoArgs(scOut, iq, pk, pb, sb, nih, id, kp, mp, tk, pbs, idxScale))
     else:
       let scoreGrid = newDim3(((maxPools + GpuBlockSize - 1) div GpuBlockSize).uint32, batchSize.uint32)
       hippoLaunchKernel(qsaScorePoolsBatchedKernel, gridDim = scoreGrid, blockDim = blk,
                         stream = stream,
-                        args = hippoArgs(scOut, iq, pk, pb, nih, id, kp, mp, tk, idxScale))
+                        args = hippoArgs(scOut, iq, pk, pb, sb, nih, id, kp, mp, tk, pbs, idxScale))
   else:
     let scoreGrid = newDim3(((maxPools + GpuBlockSize - 1) div GpuBlockSize).uint32, batchSize.uint32)
     hippoLaunchKernel(qsaScorePoolsBatchedKernel, gridDim = scoreGrid, blockDim = blk,
                       stream = stream,
-                      args = hippoArgs(scOut, iq, pk, pb, nih, id, kp, mp, tk, idxScale))
+                      args = hippoArgs(scOut, iq, pk, pb, sb, nih, id, kp, mp, tk, pbs, idxScale))
 
   let topGrid = newDim3(batchSize.uint32)
   var selPtr = selPoolsBuf

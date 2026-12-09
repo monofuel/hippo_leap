@@ -540,3 +540,35 @@ For each completed experiment record:
     - `B=4 --mtp 0`: **`320.42 -> 321.72 tok/s` GPU (`318.97 -> 320.55` wall)**.
   - `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make build-hippo`, `make test`: **PASS**.
 - **Verdict:** `promote` (next: Opt #35 — Incremental cached `idxKPool` for `O(1)` QSA key pooling at any context length, plus submit queued post-Phase-5 `azem` benchmark job via `~/queue/queue`).
+
+### 2026-12-08 — Azem (`gfx1151`, Framework Desktop / Strix Halo) Post-Phase-5 Benchmark Checkpoint (`bbfe5c2`)
+- **Setup:** Submitted via `~/queue/queue` job `hippo-leap-phase5-bench-bbfe5c2` (`--memory-gib 44`, `--restart-safe true`, `286s` total, `succeeded`), built against `~/src/hippo` (`9c07994`, zero-copy `hippoHostRegister` + `hippoLoadF32x4` + WMMA), all HIP kernel parity tests `HIP_KERNELS_OK` on `gfx1151`.
+- **Measured evidence (`azem`, `gfx1151`, 40 CU, 256 GB/s LPDDR5X, zero-copy `mmap`, warm load ~`0.6s`):**
+  - **`racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf` (32 GB):**
+    - `B=1 --mtp 0`: **`61.06 ± 0.03 tok/s` GPU** (`57.93` wall) — up from `44.1 tok/s` pre-Phase-5 (**`+38.5%`**).
+    - `B=1 --mtp 3` (`81.1%` accept, `3.43 tok/step`): **`89.00 ± 0.02 tok/s` GPU** (`82.11` wall).
+    - `B=4 --mtp 0`: **`139.63 ± 0.32 tok/s` combined GPU** (`139.54` wall).
+    - `pp2000`: **`542.26 tok/s`** (`58.80 tok/s` GPU decode); `pp3200` sparse QSA: **`514.10 tok/s`** (`55.39 tok/s` GPU decode).
+  - **`racha-qwen4-35b-a3b-v9-Q6_K.gguf` (39 GB):**
+    - `B=1 --mtp 0`: **`60.90 ± 0.02 tok/s` GPU** (`57.62` wall) — virtually tied with `Q4_K_XL`!
+    - `B=1 --mtp 3` (`74.4%` accept, `3.23 tok/step`): **`84.31 ± 0.01 tok/s` GPU** (`77.86` wall).
+    - `B=4 --mtp 0`: **`141.32 ± 0.57 tok/s` combined GPU** (`141.21` wall — slightly faster than `Q4_K_XL`, exposing `Q4_K` MoE/linear kernel headroom vs `Q6_K` on `gfx1151`!).
+    - `pp2000`: **`435.34 tok/s`** (`58.90 tok/s` GPU decode); `pp3200` sparse QSA: **`419.92 tok/s`** (`56.32 tok/s` GPU decode).
+  - **`Qwen4-35B-A3B-UD-Q4_K_XL` (Unsloth 2-shard, 35 GB):**
+    - `B=1 --mtp 0`: **`53.48 ± 0.01 tok/s` GPU** (`51.53` wall); `B=4`: **`110.48 ± 0.31 tok/s` GPU**.
+    - `B=1 --mtp 3` (`52.4%` accept, `2.57 tok/step`): **`50.3 tok/s` GPU** warm (`48.6` wall) — diagnostic showed non-routed weights are `Q8_0` and `blk.40` (MTP) uses `Q5_K` HC tensors that currently miss fused quantized HC kernels!
+
+### 2026-12-08 — Phase 5 Opt #35: Persistent Incremental `kv.idxKPool` + Fused `storeIdxKRawAndPool` (`O(1)` QSA Key Pooling at Any Context Length)
+- **Hypothesis:** Previously, every QSA sparse attention decode step (`ctx > 2048`) re-ran `qsaPoolKeysDevPos` / `qsaPoolKeysBatched` across ALL `nPools = totalCtx div kpool` blocks (`800` blocks/layer at `ctx=3201`, `4,096` blocks/layer at `ctx=16K`, `4×` in `B=4`), doing `kpool×` raw reads + RMSNorm + `pow/cos/sin` RoPE every single token even though completed pools are immutable once `(pos + 1) mod kpool == 0`. Caching `idxKPool` persistently in `GpuKvCache` and fusing incremental pool updates into `storeIdxKRawAndPool{1DevPos,Batched}` (plus `qsaPoolKeysRange` for chunked prefill/prefix-restore and `qsaPoolKeysIncDevPos` for MTP verify) makes QSA key pooling strictly `O(1)` at any context length and eliminates `10` full-context kernel launches per sparse decode step.
+- **Exact change:**
+  - `src/hippo_leap/gpu/types.nim`: Added `idxKPool*: seq[GpuBuf]` and `idxKPoolSlotBytes*: seq[int]` to `GpuKvCache`.
+  - `src/hippo_leap/gpu/kernels_qwen4.nim`: Factored `qsaPoolOnePoolBody`, added `qsaPoolKeysRangeKernel`/`gpuQsaPoolKeysRange`, fused 1-block `storeIdxKRawAndPool1DevPosKernel`/`gpuStoreIdxKRawAndPool1DevPos`, HIP-Graph-safe `qsaPoolKeysIncDevPosKernel`/`gpuQsaPoolKeysIncDevPos`, fused `(1, batchSize)` `storeIdxKRawAndPoolBatchedKernel`/`gpuStoreIdxKRawAndPoolBatched`, and `pooledBySlot: bool = false` indexing in `qsaScorePoolsBatched{,Warp}Kernel`/`gpuQsaSparseAttentionBatched`.
+  - `src/hippo_leap/gpu/engine.nim`: Allocated `kv.idxKPool` in `initCaches`, rebuilt pooled keys via `gpuQsaPoolKeysRange` in `restorePrefixCheckpoint`, and wired incremental pooling across all 3 paths (`isBatch`, `useDevPos`, prefill) in `runGatedAttention`.
+  - `tests/simple_gpu_kernels.nim`: Added `testQsaIncrementalPoolKeys` verifying bit-exact (`< 1e-6`) parity across chunked range, 1-tok fused DevPos, 4-tok IncDevPos, and batched non-identity-slot `pooledBySlot` sparse attention on both `SIMPLE` and `HIP`.
+- **Measured evidence (`high-steel` `gfx1100`, live `racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf`, `--context 4096`):**
+  - `pp3200` (`ctx=3201`, `B=1 --mtp 0`): **`128.32 -> 136.11 ± 0.10 tok/s` GPU (`+6.1%`, `-446 us/tok`!)**, `pp3201` **`1,695 -> 1,708 tok/s`** (`1,715` peak).
+  - `pp3200` (`ctx=3201`, `B=1 --mtp 3`): **`215.67 ± 0.18 tok/s` GPU** (`93.9%` accept, `3.71 tok/step`, exact verbatim output match vs `--mtp 0`).
+  - `pp3200` (`ctx=3201`, `B=4 --mtp 0`): **`282.5 -> 285.8 tok/s` peak GPU** (Run 2 saw dynamic clock droop to `246.7`).
+  - Short-ctx BST (`B=1 --mtp 0`): **`149.78 ± 0.63 tok/s` (peak `150.6` GPU, `146.2` wall)** — zero regression on dense context.
+  - `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make test`, `make build-hippo`: **PASS**.
+- **Verdict:** `promote` (next: Opt #36 — Attack `Q4_K` MoE Gate+Up+SiLU throughput (`451 GB/s` vs `670 GB/s` on `Q6_K` Down, explaining why `v9-Q6_K` matched `v9-Q4_K_XL` on `azem`!) AND add `Q5_K` fused HC kernels for `UD-Q4_K_XL` MTP).

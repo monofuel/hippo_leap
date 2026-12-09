@@ -411,8 +411,19 @@ proc initCaches(engine: var HippoEngine, hp: HParams, maxContextLen: int, nSlots
       engine.kv.v.add(allocGpuBuf(slots * kvBytes))
       if kind == alkQwen4Attn and idxKBytes > 0:
         engine.kv.idxK.add(allocGpuBuf(slots * idxKBytes))
+        let cr = engine.weights.layers[layer].compressRatio
+        let maxPools = if cr > 0: maxContextLen div cr else: 0
+        let poolSlotBytes = maxPools * hp.indexerHeadSize * sizeof(float32)
+        if poolSlotBytes > 0 and hp.indexerHeadSize <= 256:
+          engine.kv.idxKPool.add(allocGpuBuf(slots * poolSlotBytes))
+          engine.kv.idxKPoolSlotBytes.add(poolSlotBytes)
+        else:
+          engine.kv.idxKPool.add(GpuBuf())
+          engine.kv.idxKPoolSlotBytes.add(0)
       else:
         engine.kv.idxK.add(GpuBuf())
+        engine.kv.idxKPool.add(GpuBuf())
+        engine.kv.idxKPoolSlotBytes.add(0)
     of alkQwen35DenseSsm, alkQwen35MoeSsm, alkQwen4Ssm:
       engine.ssm.ssmLayerMap[layer] = engine.ssm.convState.len
       engine.ssm.convState.add(allocGpuBuf(slots * convBytes))
@@ -427,8 +438,19 @@ proc initCaches(engine: var HippoEngine, hp: HParams, maxContextLen: int, nSlots
     engine.kv.v.add(allocGpuBuf(kvBytes))
     if idxKBytes > 0:
       engine.kv.idxK.add(allocGpuBuf(idxKBytes))
+      let cr = engine.weights.mtp.layer.compressRatio
+      let maxPools = if cr > 0: maxContextLen div cr else: 0
+      let poolSlotBytes = maxPools * hp.indexerHeadSize * sizeof(float32)
+      if poolSlotBytes > 0 and hp.indexerHeadSize <= 256:
+        engine.kv.idxKPool.add(allocGpuBuf(poolSlotBytes))
+        engine.kv.idxKPoolSlotBytes.add(poolSlotBytes)
+      else:
+        engine.kv.idxKPool.add(GpuBuf())
+        engine.kv.idxKPoolSlotBytes.add(0)
     else:
       engine.kv.idxK.add(GpuBuf())
+      engine.kv.idxKPool.add(GpuBuf())
+      engine.kv.idxKPoolSlotBytes.add(0)
 
 proc ensureMtpSnapshots(engine: var HippoEngine, hp: HParams, maxDrafts: int) =
   ## Lazily allocate per-step SSM/conv/PLE rollback snapshot buffers for up to maxDrafts draft tokens.
@@ -696,6 +718,26 @@ proc restorePrefixCheckpoint(engine: var HippoEngine, hp: HParams, ckptIdx: int,
         hippoMemcpyAsync(idxDst, unsafeAddr engine.prefixCheckpoints[ckptIdx].idxK[s][0],
                          engine.prefixCheckpoints[ckptIdx].idxK[s].len * sizeof(float32),
                          HippoMemcpyHostToDevice, stream)
+        if s < engine.kv.idxKPool.len and engine.kv.idxKPool[s].devPtr != nil:
+          var cr = 0
+          var kNormPtr: pointer = nil
+          if s == mtpSlot:
+            cr = engine.weights.mtp.layer.compressRatio
+            kNormPtr = engine.weights.mtp.layer.indexerKNorm.devPtr
+          else:
+            for l in 0 ..< hp.nLayer:
+              if engine.kv.attnLayerMap[l] == s:
+                cr = engine.weights.layers[l].compressRatio
+                kNormPtr = engine.weights.layers[l].indexerKNorm.devPtr
+                break
+          if cr > 0 and kNormPtr != nil:
+            let nPools = tokCount div cr
+            if nPools > 0:
+              let poolDst = if s == mtpSlot: engine.kv.idxKPool[s].devPtr
+                            else: slotDevPtr(engine.kv.idxKPool[s], slot, engine.kv.idxKPoolSlotBytes[s])
+              let ropeDim = if hp.ropeDim > 0: hp.ropeDim else: hp.headDim
+              gpuQsaPoolKeysRange(poolDst, idxDst, kNormPtr, hp.indexerHeadSize, cr, ropeDim,
+                                  0, nPools, hp.rmsEps, hp.ropeFreqBase, stream)
 
   let cBytes = engine.ssm.convSlotBytes
   let rBytes = engine.ssm.recSlotBytes
@@ -1488,6 +1530,12 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                else: slotDevPtr(engine.kv.v[kvSlot], slotIdx, engine.kv.kvSlotBytes)
   let idxKPtr = if isBatch: engine.kv.idxK[kvSlot].devPtr
                 else: slotDevPtr(engine.kv.idxK[kvSlot], slotIdx, engine.kv.idxKSlotBytes)
+  let idxKPoolPtr = if kvSlot < engine.kv.idxKPool.len:
+                      (if isBatch: engine.kv.idxKPool[kvSlot].devPtr
+                       else: slotDevPtr(engine.kv.idxKPool[kvSlot], slotIdx, engine.kv.idxKPoolSlotBytes[kvSlot]))
+                    else: nil
+  let canPoolCache = idxKPoolPtr != nil and lw.compressRatio > 0 and
+                     lw.indexerKNorm.devPtr != nil and hp.indexerHeadSize <= 256
 
   if isBatch:
     if hasQGate:
@@ -1521,23 +1569,32 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
     var usedSparse = false
     if isQwen4 and lw.indexerKProj.buf.devPtr != nil and idxKPtr != nil:
       gpuLinear(s3, xNorm, lw.indexerKProj, seqLen, stream)
-      gpuStoreIdxKRawBatched(idxKPtr, s3, engine.ws.batchPosBuf.devPtr, engine.ws.batchSlotBuf.devPtr,
-                             hp.indexerHeadSize, engine.maxContextLen, seqLen, stream)
+      let maxPools = if lw.compressRatio > 0: engine.maxContextLen div lw.compressRatio else: 0
+      if canPoolCache and maxPools > 0:
+        gpuStoreIdxKRawAndPoolBatched(idxKPtr, idxKPoolPtr, s3, lw.indexerKNorm.devPtr,
+                                      engine.ws.batchPosBuf.devPtr, engine.ws.batchSlotBuf.devPtr,
+                                      hp.indexerHeadSize, lw.compressRatio, ropeDim,
+                                      engine.maxContextLen, maxPools, seqLen,
+                                      hp.rmsEps, hp.ropeFreqBase, stream)
+      else:
+        gpuStoreIdxKRawBatched(idxKPtr, s3, engine.ws.batchPosBuf.devPtr, engine.ws.batchSlotBuf.devPtr,
+                               hp.indexerHeadSize, engine.maxContextLen, seqLen, stream)
       if useSparse and lw.compressRatio > 0 and hp.indexerTopK > 0:
-        let maxPools = engine.maxContextLen div lw.compressRatio
         let maxTopPools = hp.indexerTopK div lw.compressRatio
         if maxPools > maxTopPools and maxTopPools > 0:
-          gpuQsaPoolKeysBatched(engine.ws.qsaPoolK.devPtr, idxKPtr, lw.indexerKNorm.devPtr,
-                                engine.ws.batchPosBuf.devPtr, engine.ws.batchSlotBuf.devPtr,
-                                hp.indexerHeadSize, lw.compressRatio, ropeDim,
-                                engine.maxContextLen, maxPools, hp.indexerTopK, seqLen,
-                                hp.rmsEps, hp.ropeFreqBase, stream)
+          let pooledPtr = if canPoolCache: idxKPoolPtr else: engine.ws.qsaPoolK.devPtr
+          if not canPoolCache:
+            gpuQsaPoolKeysBatched(engine.ws.qsaPoolK.devPtr, idxKPtr, lw.indexerKNorm.devPtr,
+                                  engine.ws.batchPosBuf.devPtr, engine.ws.batchSlotBuf.devPtr,
+                                  hp.indexerHeadSize, lw.compressRatio, ropeDim,
+                                  engine.maxContextLen, maxPools, hp.indexerTopK, seqLen,
+                                  hp.rmsEps, hp.ropeFreqBase, stream)
           gpuLinear(s3, xNorm, lw.indexerQProj, seqLen, stream)
           gpuPrepQGateRmsRopeBatched(s3, nil, s3, lw.indexerQNorm.devPtr, engine.ws.batchPosBuf.devPtr,
                                      hp.indexerNHead, hp.indexerHeadSize, ropeDim, seqLen,
                                      hasQGate = false, hp.rmsEps, hp.ropeFreqBase, neox, stream)
           gpuQsaSparseAttentionBatched(s1, s0, kvKPtr, kvVPtr, s3,
-                                       engine.ws.qsaPoolK.devPtr, engine.ws.qsaScores.devPtr,
+                                       pooledPtr, engine.ws.qsaScores.devPtr,
                                        engine.ws.qsaSelPools.devPtr,
                                        engine.ws.batchPosBuf.devPtr, engine.ws.batchSlotBuf.devPtr,
                                        hp.nHead, hp.nHeadKv, hp.headDim,
@@ -1545,7 +1602,8 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                                        engine.maxContextLen, lw.compressRatio,
                                        maxPools, maxTopPools, hp.indexerTopK, seqLen, stream,
                                        engine.ws.attnSplitAcc.devPtr, engine.ws.attnSplitMax.devPtr,
-                                       engine.ws.attnSplitSum.devPtr, gate = gatePtr)
+                                       engine.ws.attnSplitSum.devPtr, gate = gatePtr,
+                                       pooledBySlot = canPoolCache)
           usedSparse = true
 
     if not usedSparse:
@@ -1645,16 +1703,27 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
   if isQwen4 and lw.indexerKProj.buf.devPtr != nil and idxKPtr != nil:
     gpuLinear(s3, xNorm, lw.indexerKProj, seqLen, stream)
     if useDevPos:
-      gpuStoreIdxKRawDevPos(idxKPtr, s3, posPtr,
-                            hp.indexerHeadSize, seqLen, stream)
+      if canPoolCache and seqLen == 1:
+        gpuStoreIdxKRawAndPool1DevPos(idxKPtr, idxKPoolPtr, s3, lw.indexerKNorm.devPtr, posPtr,
+                                      hp.indexerHeadSize, lw.compressRatio, ropeDim,
+                                      hp.rmsEps, hp.ropeFreqBase, stream)
+      else:
+        gpuStoreIdxKRawDevPos(idxKPtr, s3, posPtr,
+                              hp.indexerHeadSize, seqLen, stream)
+        if canPoolCache:
+          gpuQsaPoolKeysIncDevPos(idxKPoolPtr, idxKPtr, lw.indexerKNorm.devPtr, posPtr,
+                                  hp.indexerHeadSize, lw.compressRatio, ropeDim, seqLen,
+                                  hp.rmsEps, hp.ropeFreqBase, stream)
       if useSparse and lw.compressRatio > 0 and hp.indexerTopK > 0:
         let maxPools = engine.maxContextLen div lw.compressRatio
         let maxTopPools = hp.indexerTopK div lw.compressRatio
         if maxPools > maxTopPools and maxTopPools > 0:
-          gpuQsaPoolKeysDevPos(engine.ws.qsaPoolK.devPtr, idxKPtr,
-                               lw.indexerKNorm.devPtr, posPtr, hp.indexerHeadSize,
-                               lw.compressRatio, ropeDim, maxPools, seqLen,
-                               hp.rmsEps, hp.ropeFreqBase, stream)
+          let pooledPtr = if canPoolCache: idxKPoolPtr else: engine.ws.qsaPoolK.devPtr
+          if not canPoolCache:
+            gpuQsaPoolKeysDevPos(engine.ws.qsaPoolK.devPtr, idxKPtr,
+                                 lw.indexerKNorm.devPtr, posPtr, hp.indexerHeadSize,
+                                 lw.compressRatio, ropeDim, maxPools, seqLen,
+                                 hp.rmsEps, hp.ropeFreqBase, stream)
           gpuLinear(s3, xNorm, lw.indexerQProj, seqLen, stream)
           if hp.indexerHeadSize <= GpuBlockSize:
             gpuPrepQGateRmsRopeDevPos(s3, nil, s3, lw.indexerQNorm.devPtr, posPtr,
@@ -1666,7 +1735,7 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
             gpuRopeDevPos(s3, posPtr, hp.indexerNHead, hp.indexerHeadSize, ropeDim,
                           seqLen, hp.ropeFreqBase, neox, stream)
           gpuQsaSparseAttentionDevPos(s1, s0, kvKPtr, kvVPtr,
-                                      s3, engine.ws.qsaPoolK.devPtr, engine.ws.qsaScores.devPtr,
+                                      s3, pooledPtr, engine.ws.qsaScores.devPtr,
                                       engine.ws.qsaSelPools.devPtr, posPtr,
                                       hp.nHead, hp.nHeadKv, hp.headDim,
                                       hp.indexerNHead, hp.indexerHeadSize,
@@ -1677,13 +1746,22 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
     else:
       gpuStoreIdxKRaw(idxKPtr, s3, hp.indexerHeadSize, startPos, seqLen, stream)
       let totalCtx = startPos + seqLen
+      if canPoolCache:
+        let firstPool = startPos div lw.compressRatio
+        let newPools = (totalCtx div lw.compressRatio) - firstPool
+        if newPools > 0:
+          gpuQsaPoolKeysRange(idxKPoolPtr, idxKPtr, lw.indexerKNorm.devPtr,
+                              hp.indexerHeadSize, lw.compressRatio, ropeDim,
+                              firstPool, newPools, hp.rmsEps, hp.ropeFreqBase, stream)
       if lw.compressRatio > 0 and hp.indexerTopK > 0 and totalCtx > hp.indexerTopK:
         let nPools = totalCtx div lw.compressRatio
         let nTopPools = min(nPools, hp.indexerTopK div lw.compressRatio)
         if nPools > nTopPools and nTopPools > 0:
-          gpuQsaPoolKeys(engine.ws.qsaPoolK.devPtr, idxKPtr,
-                         lw.indexerKNorm.devPtr, hp.indexerHeadSize, lw.compressRatio,
-                         ropeDim, nPools, hp.rmsEps, hp.ropeFreqBase, stream)
+          let pooledPtr = if canPoolCache: idxKPoolPtr else: engine.ws.qsaPoolK.devPtr
+          if not canPoolCache:
+            gpuQsaPoolKeys(engine.ws.qsaPoolK.devPtr, idxKPtr,
+                           lw.indexerKNorm.devPtr, hp.indexerHeadSize, lw.compressRatio,
+                           ropeDim, nPools, hp.rmsEps, hp.ropeFreqBase, stream)
           gpuLinear(s3, xNorm, lw.indexerQProj, seqLen, stream)
           if hp.indexerHeadSize <= GpuBlockSize:
             gpuPrepQGateRmsRope(s3, nil, s3, lw.indexerQNorm.devPtr,
@@ -1695,7 +1773,7 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
             gpuRope(s3, hp.indexerNHead, hp.indexerHeadSize, ropeDim, startPos, seqLen,
                     hp.ropeFreqBase, neox, stream)
           gpuQsaSparseAttention(s1, s0, kvKPtr, kvVPtr,
-                                s3, engine.ws.qsaPoolK.devPtr, engine.ws.qsaScores.devPtr,
+                                s3, pooledPtr, engine.ws.qsaScores.devPtr,
                                 engine.ws.qsaSelPools.devPtr,
                                 hp.nHead, hp.nHeadKv, hp.headDim,
                                 hp.indexerNHead, hp.indexerHeadSize,

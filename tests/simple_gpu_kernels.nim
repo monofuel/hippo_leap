@@ -2258,6 +2258,153 @@ proc testLinearDualAndFusedAttnGate(stream: HippoStream) =
     doAssert approxEq(hFused[i], hRef[i], 1e-6'f32),
       "Fused AttnGate mismatch at " & $i & " got=" & $hFused[i] & " exp=" & $hRef[i]
 
+proc testQsaIncrementalPoolKeys(stream: HippoStream) =
+  ## Verify O(1) incremental QSA key pooling (range, 1-tok fused DevPos, multi-tok IncDevPos, and batched).
+  const
+    IdxDim = 128
+    KPool = 4
+    RopeDim = 64
+    MaxCtx = 64
+    MaxPools = MaxCtx div KPool
+    TotalToks = 37
+    Eps = 1e-6'f32
+    FreqBase = 10000.0'f32
+
+  var kRawH = newSeq[float32](TotalToks * IdxDim)
+  var kNormH = newSeq[float32](IdxDim)
+  for i in 0 ..< kRawH.len:
+    kRawH[i] = float32(((i * 19 + 7) mod 37) - 18) * 0.04'f32
+  for d in 0 ..< IdxDim:
+    kNormH[d] = 0.8'f32 + float32((d * 7) mod 13) * 0.03'f32
+
+  let rawAll = uploadGpuBuf(addr kRawH[0], kRawH.len * 4, stream)
+  let nwB = uploadGpuBuf(addr kNormH[0], kNormH.len * 4, stream)
+  let nPoolsRef = TotalToks div KPool
+  let refPoolB = allocGpuBuf(MaxPools * IdxDim * 4)
+  gpuQsaPoolKeys(refPoolB.devPtr, rawAll.devPtr, nwB.devPtr, IdxDim, KPool, RopeDim,
+                 nPoolsRef, Eps, FreqBase, stream)
+  hippoStreamSynchronize(stream)
+  var refPool = newSeq[float32](nPoolsRef * IdxDim)
+  hippoMemcpy(addr refPool[0], refPoolB.devPtr, refPool.len * 4, HippoMemcpyDeviceToHost)
+
+  # 1) Chunked prefill via gpuQsaPoolKeysRange (0..13, 13..25, 25..37).
+  let rawRange = allocGpuBuf(MaxCtx * IdxDim * 4)
+  let poolRange = allocGpuBuf(MaxPools * IdxDim * 4)
+  for rng in [(0, 13), (13, 25), (25, TotalToks)]:
+    let sPos = rng[0]
+    let sl = rng[1] - rng[0]
+    let chunkB = uploadGpuBuf(addr kRawH[sPos * IdxDim], sl * IdxDim * 4, stream)
+    gpuStoreIdxKRaw(rawRange.devPtr, chunkB.devPtr, IdxDim, sPos, sl, stream)
+    let fp = sPos div KPool
+    let np = ((sPos + sl) div KPool) - fp
+    if np > 0:
+      gpuQsaPoolKeysRange(poolRange.devPtr, rawRange.devPtr, nwB.devPtr,
+                          IdxDim, KPool, RopeDim, fp, np, Eps, FreqBase, stream)
+  hippoStreamSynchronize(stream)
+  var gotRange = newSeq[float32](nPoolsRef * IdxDim)
+  hippoMemcpy(addr gotRange[0], poolRange.devPtr, gotRange.len * 4, HippoMemcpyDeviceToHost)
+  for i in 0 ..< refPool.len:
+    doAssert approxEq(gotRange[i], refPool[i], 1e-6'f32),
+      "Range pool mismatch at " & $i & ": " & $gotRange[i] & " vs " & $refPool[i]
+
+  # 2) Step-by-step fused 1-token DevPos (0..21) + 4-token IncDevPos chunks (21..37).
+  let rawInc = allocGpuBuf(MaxCtx * IdxDim * 4)
+  let poolInc = allocGpuBuf(MaxPools * IdxDim * 4)
+  let posB = allocGpuBuf(sizeof(cint))
+  for p in 0 ..< 21:
+    var pv = p.cint
+    hippoMemcpyAsync(posB.devPtr, addr pv, sizeof(cint), HippoMemcpyHostToDevice, stream)
+    let k1 = uploadGpuBuf(addr kRawH[p * IdxDim], IdxDim * 4, stream)
+    gpuStoreIdxKRawAndPool1DevPos(rawInc.devPtr, poolInc.devPtr, k1.devPtr, nwB.devPtr,
+                                  posB.devPtr, IdxDim, KPool, RopeDim, Eps, FreqBase, stream)
+  for sPos in [21, 25, 29, 33]:
+    var pv = sPos.cint
+    hippoMemcpyAsync(posB.devPtr, addr pv, sizeof(cint), HippoMemcpyHostToDevice, stream)
+    let k4 = uploadGpuBuf(addr kRawH[sPos * IdxDim], 4 * IdxDim * 4, stream)
+    gpuStoreIdxKRawDevPos(rawInc.devPtr, k4.devPtr, posB.devPtr, IdxDim, 4, stream)
+    gpuQsaPoolKeysIncDevPos(poolInc.devPtr, rawInc.devPtr, nwB.devPtr, posB.devPtr,
+                            IdxDim, KPool, RopeDim, 4, Eps, FreqBase, stream)
+  hippoStreamSynchronize(stream)
+  var gotInc = newSeq[float32](nPoolsRef * IdxDim)
+  hippoMemcpy(addr gotInc[0], poolInc.devPtr, gotInc.len * 4, HippoMemcpyDeviceToHost)
+  for i in 0 ..< refPool.len:
+    doAssert approxEq(gotInc[i], refPool[i], 1e-6'f32),
+      "Incremental DevPos pool mismatch at " & $i & ": " & $gotInc[i] & " vs " & $refPool[i]
+
+  # 3) Batched fused store+pool with non-identity slot mapping (slot 2 & slot 0) + pooledBySlot sparse attention.
+  const
+    NSlots = 3
+    B = 2
+    NHead = 4
+    NHeadKv = 2
+    HeadDim = 64
+    NIdxHead = 4
+    TopK = 16
+    MaxTopPools = TopK div KPool
+  let rawBatch = allocGpuBuf(NSlots * MaxCtx * IdxDim * 4)
+  let poolBatch = allocGpuBuf(NSlots * MaxPools * IdxDim * 4)
+  var slotsArr = [2.cint, 0.cint]
+  let slotB = uploadGpuBuf(addr slotsArr[0], B * sizeof(cint), stream)
+  let bPosB = allocGpuBuf(B * sizeof(cint))
+  let kBatchIn = allocGpuBuf(B * IdxDim * 4)
+  for step in 0 ..< TotalToks:
+    var pArr = [step.cint, min(step, 10).cint]
+    hippoMemcpyAsync(bPosB.devPtr, addr pArr[0], B * sizeof(cint), HippoMemcpyHostToDevice, stream)
+    var k2H = newSeq[float32](B * IdxDim)
+    for d in 0 ..< IdxDim:
+      k2H[d] = kRawH[step * IdxDim + d]
+      k2H[IdxDim + d] = kRawH[min(step, 10) * IdxDim + d]
+    hippoMemcpyAsync(kBatchIn.devPtr, addr k2H[0], B * IdxDim * 4, HippoMemcpyHostToDevice, stream)
+    gpuStoreIdxKRawAndPoolBatched(rawBatch.devPtr, poolBatch.devPtr, kBatchIn.devPtr, nwB.devPtr,
+                                  bPosB.devPtr, slotB.devPtr, IdxDim, KPool, RopeDim,
+                                  MaxCtx, MaxPools, B, Eps, FreqBase, stream)
+  hippoStreamSynchronize(stream)
+  var gotSlot2 = newSeq[float32](nPoolsRef * IdxDim)
+  let slot2Ptr = cast[pointer](cast[uint](poolBatch.devPtr) + uint(2 * MaxPools * IdxDim * 4))
+  hippoMemcpy(addr gotSlot2[0], slot2Ptr, gotSlot2.len * 4, HippoMemcpyDeviceToHost)
+  for i in 0 ..< refPool.len:
+    doAssert approxEq(gotSlot2[i], refPool[i], 1e-6'f32),
+      "Batched slot pool mismatch at " & $i & ": " & $gotSlot2[i] & " vs " & $refPool[i]
+
+  # Verify pooledBySlot=true in gpuQsaSparseAttentionBatched matches pooledBySlot=false with gpuQsaPoolKeysBatched.
+  var qH = newSeq[float32](B * NHead * HeadDim)
+  var idxQH = newSeq[float32](B * NIdxHead * IdxDim)
+  var kvKH = newSeq[uint16](NSlots * MaxCtx * NHeadKv * HeadDim)
+  var kvVH = newSeq[uint16](NSlots * MaxCtx * NHeadKv * HeadDim)
+  for i in 0 ..< qH.len: qH[i] = float32(((i * 7 + 1) mod 17) - 8) * 0.08'f32
+  for i in 0 ..< idxQH.len: idxQH[i] = float32(((i * 11 + 3) mod 19) - 9) * 0.08'f32
+  for i in 0 ..< kvKH.len: kvKH[i] = quant.floatToHalf(float32(((i * 5 + 2) mod 15) - 7) * 0.07'f32)
+  for i in 0 ..< kvVH.len: kvVH[i] = quant.floatToHalf(float32(((i * 3 + 4) mod 13) - 6) * 0.07'f32)
+  let qB = uploadGpuBuf(addr qH[0], qH.len * 4, stream)
+  let iqB = uploadGpuBuf(addr idxQH[0], idxQH.len * 4, stream)
+  let kvKB = uploadGpuBuf(addr kvKH[0], kvKH.len * 2, stream)
+  let kvVB = uploadGpuBuf(addr kvVH[0], kvVH.len * 2, stream)
+  var finalPos = [(TotalToks - 1).cint, 10.cint]
+  hippoMemcpyAsync(bPosB.devPtr, addr finalPos[0], B * sizeof(cint), HippoMemcpyHostToDevice, stream)
+  let tmpPool = allocGpuBuf(B * MaxPools * IdxDim * 4)
+  let sc1 = allocGpuBuf(B * MaxPools * 4); let sel1 = allocGpuBuf(B * MaxTopPools * 4)
+  let sc2 = allocGpuBuf(B * MaxPools * 4); let sel2 = allocGpuBuf(B * MaxTopPools * 4)
+  let out1 = allocGpuBuf(B * NHead * HeadDim * 4)
+  let out2 = allocGpuBuf(B * NHead * HeadDim * 4)
+  gpuQsaPoolKeysBatched(tmpPool.devPtr, rawBatch.devPtr, nwB.devPtr, bPosB.devPtr, slotB.devPtr,
+                        IdxDim, KPool, RopeDim, MaxCtx, MaxPools, TopK, B, Eps, FreqBase, stream)
+  gpuQsaSparseAttentionBatched(out1.devPtr, qB.devPtr, kvKB.devPtr, kvVB.devPtr, iqB.devPtr,
+                               tmpPool.devPtr, sc1.devPtr, sel1.devPtr, bPosB.devPtr, slotB.devPtr,
+                               NHead, NHeadKv, HeadDim, NIdxHead, IdxDim, MaxCtx, KPool, MaxPools,
+                               MaxTopPools, TopK, B, stream, pooledBySlot = false)
+  gpuQsaSparseAttentionBatched(out2.devPtr, qB.devPtr, kvKB.devPtr, kvVB.devPtr, iqB.devPtr,
+                               poolBatch.devPtr, sc2.devPtr, sel2.devPtr, bPosB.devPtr, slotB.devPtr,
+                               NHead, NHeadKv, HeadDim, NIdxHead, IdxDim, MaxCtx, KPool, MaxPools,
+                               MaxTopPools, TopK, B, stream, pooledBySlot = true)
+  hippoStreamSynchronize(stream)
+  var h1 = newSeq[float32](B * NHead * HeadDim)
+  var h2 = newSeq[float32](B * NHead * HeadDim)
+  hippoMemcpy(addr h1[0], out1.devPtr, h1.len * 4, HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr h2[0], out2.devPtr, h2.len * 4, HippoMemcpyDeviceToHost)
+  for i in 0 ..< h1.len:
+    doAssert approxEq(h1[i], h2[i], 1e-6'f32),
+      "Batched pooledBySlot QSA mismatch at " & $i & ": " & $h1[i] & " vs " & $h2[i]
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -2283,6 +2430,7 @@ proc main() =
   testTile8LinearAndFusedGateUp(stream)
   testQsaRadixTopKAndScorePools(stream)
   testLinearDualAndFusedAttnGate(stream)
+  testQsaIncrementalPoolKeys(stream)
 
 when isMainModule:
   main()
