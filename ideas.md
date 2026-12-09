@@ -806,4 +806,41 @@ For each completed experiment record:
   - `Q8_0 Tile4 [8192×2048] ×10L B=4 (178.3 MB)`: **`1.194 -> 0.922 ms` (`1.29×`, `193 GB/s` — 97% of peak!)** on `azem`; **`0.394 -> 0.310 ms` (`1.27×`, `d=0.0e+00`)** on `high-steel`.
   - `BF16 Tile4 [8192×2048] ×4L B=4 (134.2 MB)`: **`4.128 -> 1.316 ms` (`3.14×`!!)** on `azem`; **`0.396 -> 0.240 ms` (`1.65×`, `d=0.0e+00`)** on `high-steel`.
   - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make test`, `make build-hippo`: **PASS**.
-- **Verdict:** `promote` (next: pull Opt #41 + #42 on `azem` and run queued 3-model live benchmark + `-d:profileHippo`, then target `FullAttn`, `pp2000` prefill, and `fusedGateUpSilu` `Tile4`!).
+- **Verdict:** `promote`.
+
+### 2026-12-09 — Azem (`gfx1151`, Framework Desktop) Queued 3-Model Verification for Opt #41 + #42 (`3bf10c5`)
+- **Queued GPU job:** `hippo-leap-phase5-bench-3bf10c5` (`234s`, `succeeded`, `HIP_KERNELS_OK` on `gfx1151`).
+- **3-model live results on `azem` (`5b32fad -> 3bf10c5`):**
+  - **`racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf` (32 GB):**
+    - `BST B=1 --mtp 0`: `66.90` -> **`67.45 ± 0.00 tok/s` GPU (`+52.9%` over `44.1` baseline; `63.52` wall)**.
+    - `BST B=1 --mtp 3`: `100.63` -> **`103.7 tok/s` GPU R2 (`101.65 ± 2.09` avg; `94.2` wall R2)**.
+    - `BST B=4 --mtp 0`: `161.17` -> **`170.02 ± 0.30 tok/s` combined GPU (peak `170.3`, `+5.5%` in 2 opts, `+21.0%` over `140.53` at `d63fd3f`!)**.
+    - `pp2000` tg: `64.47` -> **`64.90 tok/s`** (`539.6` pp); `pp3200 QSA` tg: `62.89` -> **`63.22 tok/s`** (`512.5` pp); `pp3200 --mtp 3`: `108.11` -> **`111.45 ± 0.01 tok/s` GPU (`100%` accept)**.
+    - `-d:profileHippo` `B=4` step sum: `30.24` (`d63fd3f`) -> `27.23` (`cbd2d2d`) -> `25.20` (`5b32fad`) -> **`23.99 ms` (`-6.25 ms / -20.7%`!)**: `MoE+Sh 8.99 ms (37.5%)`, `DeltaNet 7.03 ms (29.3%, was 7.60)`, `HC 3.44 ms (14.3%, was 4.20)`, `LM Head 2.37 ms (9.9%)`, `FullAttn 1.88 ms (7.8%, was 2.07)`, `PLE 0.28 ms`. `B=1` sum = `15.83 ms`: `MoE+Sh 5.02 ms (31.7%)`, `DeltaNet 4.53 ms (28.6%)`, `HC 2.81 ms (17.8%)`, `LM Head 1.82 ms (11.5%)`, `FullAttn 1.44 ms (9.1%)`, `PLE 0.21 ms`.
+  - **`racha-qwen4-35b-a3b-v9-Q6_K.gguf` (39 GB):**
+    - `BST B=1 --mtp 0`: **`61.81 tok/s`**; `--mtp 3`: `89.82` -> **`90.31 ± 0.29 tok/s` GPU (peak `90.6`)**; `B=4`: `154.47` -> **`157.05 tok/s` GPU (`157.1` peak)**; `pp3200 QSA` tg: **`58.43`**.
+    - `-d:profileHippo` `B=4` step sum: `26.36` -> **`25.95 ms`**: `HC 4.09 -> 3.62 ms (-0.47 ms)`, `MoE+Sh 10.58 ms (40.8%)`, `DeltaNet 7.24 ms`.
+  - **`Qwen4-35B-A3B-UD-Q4_K_XL` (35 GB 2-shard):**
+    - `BST B=1 --mtp 0`: **`56.09 ± 0.00 tok/s` GPU**; `B=4`: `141.31` -> **`149.21 ± 0.86 tok/s` GPU (peak `150.1`, `+5.6%` over `5b32fad`, `+33.4%` over `111.85` at `d63fd3f`!)**; `pp3200 QSA` tg: **`53.30`**.
+    - `-d:profileHippo` `B=4` step sum: `37.02` -> `31.53` -> `28.68` -> **`27.22 ms` (`-9.80 ms / -26.5%`!)**: `DeltaNet 9.02 -> 7.89 ms (-1.13 ms!)`, `HC 4.33 -> 4.10 ms`, `FullAttn 2.33 -> 2.11 ms`, `PLE 0.57 -> 0.46 ms` (was `0.97 ms`!), `MoE+Sh 10.48 ms (38.5%)`.
+
+### 2026-12-09 — Rejected Micro-Experiments (Logged Before Opt #43)
+- **A) `Q6_K` 64-bit `sc` load (`u64sc` on 2-byte aligned `bs + 192`, `bench_opt43_azem_moe.nim` on `azem` & `high-steel`):**
+  - Because Q6_K block size is 210 bytes (only 2-byte aligned), `hippoLoadU64` on `bs + 192` regressed `high-steel` (`0.91×` MoE GateUp Q6_K B=1, `0.95×` Lin Q6_K B=1) and was flat on `azem` (`0.99×–1.01×`). **Verdict:** `reject`; keep byte loads for Q6_K scales.
+- **B) LDS-cached `xRow`/`interData` inside `MoE GateUp Q4_K` and `MoE Down Q6_K` (`bench_opt43_azem_moe.nim` on `azem` & `high-steel`):**
+  - Pure `U64` without LDS beat `ldsU64` on `MoE GateUp Q4_K` on BOTH `azem` (`1.989 vs 2.010 ms` B=1, `6.931 vs 7.005 ms` B=4) and `high-steel` (`0.514 vs 0.538 ms` B=1, `2.086 vs 2.094 ms` B=4), and `1R_ldsU64` regressed `MoE Down Q6_K` (`0.91×–0.98×` on `azem`, `0.94×–0.95×` on `high-steel`) because 8–18 KB activation vectors are already 100% L1/L2 resident while LDS adds a barrier and halves CU occupancy. **Verdict:** `reject` LDS inside `MoE GateUp/Down`.
+
+### 2026-12-09 — Phase 5 Opt #43: 64-Bit Aligned `hippoLoadU64` Across `Q4_K`/`Q5_K` MoE/Linear/HC Kernels + 1-Row `moeDownSumWithShQ6KKernel`
+- **Hypothesis:** `MoE+Sh (40x)` is now the #1 remaining subsystem (`5.02 ms` / `31.7%` of `B=1`, `8.99–10.58 ms` / `37.5–40.8%` of `B=4` on `azem`). Profiling `MoE GateUp Q4_K/Q5_K`, `B=1` `Q4_K`/`Q5_K` GEMVs, and `HC Down/Up` showed all of them still issued `6–8` separate `hippoLoadU32` loads per 2-block iter even though `Q4_K` (`144 B`) and `Q5_K` (`176 B`) blocks are strictly 8-byte aligned (`hippoLoadU64` halves VMEM instructions with zero precision drift). Meanwhile, `moeDownSumWithShQ6K2RowKernel` launched only `128` blocks at `B=1` (`1.33` blocks/CU on 96-CU `high-steel`, `3.2` blocks/CU on 40-CU `azem`), suffering wave-tail under-occupancy and double VGPR pressure vs 1-row-per-warp `moeDownSumWithShQ6KKernel` (`256` blocks at `B=1`, `1024` blocks at `B=4`).
+- **Exact change:**
+  - `src/hippo_leap/gpu/kernels_quant.nim`: Upgraded `q4kRowDot`, `q4kDualRowDot`, `q5kRowDot`, `q5kDualRowDot`, and `linearQ4KSmallRowPrefillKernel` `2Blk` main loops to `hippoLoadU64` (guarded by `when declared(hippoLoadU64)`).
+  - `src/hippo_leap/gpu/kernels_qwen4.nim`: Upgraded `hcDownRowDot{Q4K,Q5K}{,Decode}` and `hcUpGatedMean{Q4K,Q5K}DecodeKernel` headers/quants to `hippoLoadU64`.
+  - `src/hippo_leap/gpu/kernels_moe.nim`: Replaced 2-row `moeDownSumWithShQ6K2RowKernel` with 1-row `moeDownSumWithShQ6KKernel` (`defineMoeDownSumWithShKernel(..., q6kRowDot)`), doubling block count to `256`/`1024` and halving VGPRs.
+- **Measured evidence (`bench_opt43_azem_moe.nim` queued `hippo-leap-opt43-moe-diag` on `azem` + `bench_opt43_u64_sweep.nim` on `high-steel`):**
+  - `MoE GateUp Q4_K (40L)`: `B=1` **`2.398 -> 1.989 ms` (`1.21×`!! `-0.41 ms/step`)** on `azem`, **`0.575 -> 0.514 ms` (`1.12×`)** on `high-steel`; `B=4` **`7.124 -> 6.931 ms` (`1.03×`)** on `azem`, **`2.200 -> 2.086 ms` (`1.05×`)** on `high-steel` (`maxDiff = 0.0e+00`).
+  - `Lin Q4_K B=1 [8192×2048] ×10L`: **`0.513 -> 0.453 ms` (`1.13×`!! `208 GB/s`)** on `azem`, **`0.134 -> 0.127 ms` (`1.05×`)** on `high-steel` (`maxDiff = 0.0e+00`).
+  - `MoE GateUp Q5_K (40L)` (`high-steel`): `B=1` **`0.746 -> 0.724 ms` (`1.03×`)**, `B=4` **`2.990 -> 2.583 ms` (`1.16×`!! `maxDiff = 0.0e+00`)**.
+  - `MoE Down Q6_K (40L)`: `B=1` **`1.218 -> 1.200 ms` (`1.01×`)** on `azem` & **`0.500 -> 0.482 ms` (`1.04×`, `1.43×` under contention)** on `high-steel`; `B=4` **`5.113 -> 4.996 ms` (`1.02×`)** on `azem` & **`1.520 -> 1.453 ms` (`1.05×`)** on `high-steel` (`maxDiff = 0.0e+00`).
+  - `HC Down Q4_K (40L)` (`high-steel`): `B=1` **`1.04×`**, `B=4` **`1.06×`**.
+  - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make test`, `make build-hippo`: **PASS**.
+- **Verdict:** `promote`.

@@ -1069,17 +1069,25 @@ when HippoWarpSize >= 32:
       if curBlk < nBlocks:
         let bs = rowBase + int64(curBlk) * 144'i64
         let xb = curBlk * 256'i32 + xOff2
-        let ddm = hippoLoadU32(addr wPtr[bs])
+        when declared(hippoLoadU64):
+          let hdr0 = hippoLoadU64(addr wPtr[bs]); let hdr1 = hippoLoadU64(addr wPtr[bs + 8'i64])
+          let q64 = hippoLoadU64(addr wPtr[bs + 16'i64 + int64(qOff2)])
+          let ddm = uint32(hdr0 and 0xFFFFFFFF'u64); let sw0 = uint32(hdr0 shr 32'u64)
+          let sw1 = uint32(hdr1 and 0xFFFFFFFF'u64); let sw2 = uint32(hdr1 shr 32'u64)
+          let qa = uint32(q64 and 0xFFFFFFFF'u64); let qb = uint32(q64 shr 32'u64)
+        else:
+          let ddm = hippoLoadU32(addr wPtr[bs])
+          let sw0 = hippoLoadU32(addr wPtr[bs + 4'i64])
+          let sw1 = hippoLoadU32(addr wPtr[bs + 8'i64])
+          let sw2 = hippoLoadU32(addr wPtr[bs + 12'i64])
+          let qa = hippoLoadU32(addr wPtr[bs + 16'i64 + int64(qOff2)])
+          let qb = hippoLoadU32(addr wPtr[bs + 20'i64 + int64(qOff2)])
         let dAll = hippoHalfToFloat(uint16(ddm and 0xFFFF'u32))
         let dMin = hippoHalfToFloat(uint16(ddm shr 16))
         var sc0, mn0, sc1, mn1: uint32
-        getScaleMinK4PairWords(sub2, hippoLoadU32(addr wPtr[bs + 4'i64]),
-                               hippoLoadU32(addr wPtr[bs + 8'i64]),
-                               hippoLoadU32(addr wPtr[bs + 12'i64]), sc0, mn0, sc1, mn1)
+        getScaleMinK4PairWords(sub2, sw0, sw1, sw2, sc0, mn0, sc1, mn1)
         let d0 = dAll * cfloat(sc0); let m0 = dMin * cfloat(mn0)
         let d1 = dAll * cfloat(sc1); let m1 = dMin * cfloat(mn1)
-        let qa = hippoLoadU32(addr wPtr[bs + 16'i64 + int64(qOff2)])
-        let qb = hippoLoadU32(addr wPtr[bs + 20'i64 + int64(qOff2)])
         forHcTile4(nTok, a0, a1, a2, a3):
           let tb = (tokBase + t) * hcDim + xb
           var x0, x1, x2, x3, x4, x5, x6, x7: cfloat
@@ -1277,19 +1285,29 @@ when HippoWarpSize >= 32:
       if curBlk < nBlocks:
         let bs = rowBase + int64(curBlk) * 176'i64
         let xb = curBlk * 256'i32 + xOff2
-        let ddm = hippoLoadU32(addr wPtr[bs])
+        when declared(hippoLoadU64):
+          let hdr0 = hippoLoadU64(addr wPtr[bs]); let hdr1 = hippoLoadU64(addr wPtr[bs + 8'i64])
+          let qh64 = hippoLoadU64(addr wPtr[bs + 16'i64 + int64(hOff2)])
+          let q64 = hippoLoadU64(addr wPtr[bs + 48'i64 + int64(qOff2)])
+          let ddm = uint32(hdr0 and 0xFFFFFFFF'u64); let sw0 = uint32(hdr0 shr 32'u64)
+          let sw1 = uint32(hdr1 and 0xFFFFFFFF'u64); let sw2 = uint32(hdr1 shr 32'u64)
+          let qha = uint32(qh64 and 0xFFFFFFFF'u64); let qhb = uint32(qh64 shr 32'u64)
+          let qa = uint32(q64 and 0xFFFFFFFF'u64); let qb = uint32(q64 shr 32'u64)
+        else:
+          let ddm = hippoLoadU32(addr wPtr[bs])
+          let sw0 = hippoLoadU32(addr wPtr[bs + 4'i64])
+          let sw1 = hippoLoadU32(addr wPtr[bs + 8'i64])
+          let sw2 = hippoLoadU32(addr wPtr[bs + 12'i64])
+          let qha = hippoLoadU32(addr wPtr[bs + 16'i64 + int64(hOff2)])
+          let qhb = hippoLoadU32(addr wPtr[bs + 20'i64 + int64(hOff2)])
+          let qa = hippoLoadU32(addr wPtr[bs + 48'i64 + int64(qOff2)])
+          let qb = hippoLoadU32(addr wPtr[bs + 52'i64 + int64(qOff2)])
         let dAll = hippoHalfToFloat(uint16(ddm and 0xFFFF'u32))
         let dMin = hippoHalfToFloat(uint16(ddm shr 16))
         var sc0, mn0, sc1, mn1: uint32
-        getScaleMinK4PairWords(sub2, hippoLoadU32(addr wPtr[bs + 4'i64]),
-                               hippoLoadU32(addr wPtr[bs + 8'i64]),
-                               hippoLoadU32(addr wPtr[bs + 12'i64]), sc0, mn0, sc1, mn1)
+        getScaleMinK4PairWords(sub2, sw0, sw1, sw2, sc0, mn0, sc1, mn1)
         let d0 = dAll * cfloat(sc0); let m0 = dMin * cfloat(mn0)
         let d1 = dAll * cfloat(sc1); let m1 = dMin * cfloat(mn1)
-        let qha = hippoLoadU32(addr wPtr[bs + 16'i64 + int64(hOff2)])
-        let qhb = hippoLoadU32(addr wPtr[bs + 20'i64 + int64(hOff2)])
-        let qa = hippoLoadU32(addr wPtr[bs + 48'i64 + int64(qOff2)])
-        let qb = hippoLoadU32(addr wPtr[bs + 52'i64 + int64(qOff2)])
         forHcTile4(nTok, a0, a1, a2, a3):
           let tb = (tokBase + t) * hcDim + xb
           var x0, x1, x2, x3, x4, x5, x6, x7: cfloat
@@ -1347,15 +1365,23 @@ when HippoWarpSize >= 32:
       if curBlk < nBlocks:
         let bs = rowBase + int64(curBlk) * 144'i64
         let xb = curBlk * 256'i32 + xOff2
-        let ddm = hippoLoadU32(addr wPtr[bs])
+        when declared(hippoLoadU64):
+          let hdr0 = hippoLoadU64(addr wPtr[bs]); let hdr1 = hippoLoadU64(addr wPtr[bs + 8'i64])
+          let q64 = hippoLoadU64(addr wPtr[bs + 16'i64 + int64(qOff2)])
+          let ddm = uint32(hdr0 and 0xFFFFFFFF'u64); let sw0 = uint32(hdr0 shr 32'u64)
+          let sw1 = uint32(hdr1 and 0xFFFFFFFF'u64); let sw2 = uint32(hdr1 shr 32'u64)
+          let qa = uint32(q64 and 0xFFFFFFFF'u64); let qb = uint32(q64 shr 32'u64)
+        else:
+          let ddm = hippoLoadU32(addr wPtr[bs])
+          let sw0 = hippoLoadU32(addr wPtr[bs + 4'i64])
+          let sw1 = hippoLoadU32(addr wPtr[bs + 8'i64])
+          let sw2 = hippoLoadU32(addr wPtr[bs + 12'i64])
+          let qa = hippoLoadU32(addr wPtr[bs + 16'i64 + int64(qOff2)])
+          let qb = hippoLoadU32(addr wPtr[bs + 20'i64 + int64(qOff2)])
         let dAll = hippoHalfToFloat(uint16(ddm and 0xFFFF'u32))
         let dMin = hippoHalfToFloat(uint16(ddm shr 16))
         var sc0, mn0, sc1, mn1: uint32
-        getScaleMinK4PairWords(sub2, hippoLoadU32(addr wPtr[bs + 4'i64]),
-                               hippoLoadU32(addr wPtr[bs + 8'i64]),
-                               hippoLoadU32(addr wPtr[bs + 12'i64]), sc0, mn0, sc1, mn1)
-        let qa = hippoLoadU32(addr wPtr[bs + 16'i64 + int64(qOff2)])
-        let qb = hippoLoadU32(addr wPtr[bs + 20'i64 + int64(qOff2)])
+        getScaleMinK4PairWords(sub2, sw0, sw1, sw2, sc0, mn0, sc1, mn1)
         var x0, x1, x2, x3, x4, x5, x6, x7: cfloat
         when declared(hippoLoadF32x4):
           hippoLoadF32x4(addr xPtr[xb], x0, x1, x2, x3)
@@ -1523,17 +1549,27 @@ when HippoWarpSize >= 32:
       if curBlk < nBlocks:
         let bs = rowBase + int64(curBlk) * 176'i64
         let xb = curBlk * 256'i32 + xOff2
-        let ddm = hippoLoadU32(addr wPtr[bs])
+        when declared(hippoLoadU64):
+          let hdr0 = hippoLoadU64(addr wPtr[bs]); let hdr1 = hippoLoadU64(addr wPtr[bs + 8'i64])
+          let qh64 = hippoLoadU64(addr wPtr[bs + 16'i64 + int64(hOff2)])
+          let q64 = hippoLoadU64(addr wPtr[bs + 48'i64 + int64(qOff2)])
+          let ddm = uint32(hdr0 and 0xFFFFFFFF'u64); let sw0 = uint32(hdr0 shr 32'u64)
+          let sw1 = uint32(hdr1 and 0xFFFFFFFF'u64); let sw2 = uint32(hdr1 shr 32'u64)
+          let qha = uint32(qh64 and 0xFFFFFFFF'u64); let qhb = uint32(qh64 shr 32'u64)
+          let qa = uint32(q64 and 0xFFFFFFFF'u64); let qb = uint32(q64 shr 32'u64)
+        else:
+          let ddm = hippoLoadU32(addr wPtr[bs])
+          let sw0 = hippoLoadU32(addr wPtr[bs + 4'i64])
+          let sw1 = hippoLoadU32(addr wPtr[bs + 8'i64])
+          let sw2 = hippoLoadU32(addr wPtr[bs + 12'i64])
+          let qha = hippoLoadU32(addr wPtr[bs + 16'i64 + int64(hOff2)])
+          let qhb = hippoLoadU32(addr wPtr[bs + 20'i64 + int64(hOff2)])
+          let qa = hippoLoadU32(addr wPtr[bs + 48'i64 + int64(qOff2)])
+          let qb = hippoLoadU32(addr wPtr[bs + 52'i64 + int64(qOff2)])
         let dAll = hippoHalfToFloat(uint16(ddm and 0xFFFF'u32))
         let dMin = hippoHalfToFloat(uint16(ddm shr 16))
         var sc0, mn0, sc1, mn1: uint32
-        getScaleMinK4PairWords(sub2, hippoLoadU32(addr wPtr[bs + 4'i64]),
-                               hippoLoadU32(addr wPtr[bs + 8'i64]),
-                               hippoLoadU32(addr wPtr[bs + 12'i64]), sc0, mn0, sc1, mn1)
-        let qha = hippoLoadU32(addr wPtr[bs + 16'i64 + int64(hOff2)])
-        let qhb = hippoLoadU32(addr wPtr[bs + 20'i64 + int64(hOff2)])
-        let qa = hippoLoadU32(addr wPtr[bs + 48'i64 + int64(qOff2)])
-        let qb = hippoLoadU32(addr wPtr[bs + 52'i64 + int64(qOff2)])
+        getScaleMinK4PairWords(sub2, sw0, sw1, sw2, sc0, mn0, sc1, mn1)
         var x0, x1, x2, x3, x4, x5, x6, x7: cfloat
         when declared(hippoLoadF32x4):
           hippoLoadF32x4(addr xPtr[xb], x0, x1, x2, x3)
@@ -1605,13 +1641,19 @@ when HippoWarpSize >= 32:
 
     template evalQ4KStream(sIdx: cint): cfloat =
       let bs = int64(sIdx * nEmb + d) * 144'i64
-      let ddm = hippoLoadU32(addr w[bs])
+      when declared(hippoLoadU64):
+        let hdr0 = hippoLoadU64(addr w[bs]); let hdr1 = hippoLoadU64(addr w[bs + 8'i64])
+        let ddm = uint32(hdr0 and 0xFFFFFFFF'u64); let sw0 = uint32(hdr0 shr 32'u64)
+        let sw1 = uint32(hdr1 and 0xFFFFFFFF'u64); let sw2 = uint32(hdr1 shr 32'u64)
+      else:
+        let ddm = hippoLoadU32(addr w[bs])
+        let sw0 = hippoLoadU32(addr w[bs + 4'i64])
+        let sw1 = hippoLoadU32(addr w[bs + 8'i64])
+        let sw2 = hippoLoadU32(addr w[bs + 12'i64])
       let dAll = hippoHalfToFloat(uint16(ddm and 0xFFFF'u32))
       let dMin = hippoHalfToFloat(uint16(ddm shr 16))
       var sc0, mn0, sc1, mn1: uint32
-      getScaleMinK4PairWords(sub, hippoLoadU32(addr w[bs + 4'i64]),
-                             hippoLoadU32(addr w[bs + 8'i64]),
-                             hippoLoadU32(addr w[bs + 12'i64]), sc0, mn0, sc1, mn1)
+      getScaleMinK4PairWords(sub, sw0, sw1, sw2, sc0, mn0, sc1, mn1)
       let q4 = hippoLoadU32(addr w[bs + 16'i64 + int64(qOff)])
       let dot0 = hippoFmaf(cfloat(q4 and 0x0F'u32), l0,
                  hippoFmaf(cfloat((q4 shr 8'u32) and 0x0F'u32), l1,
@@ -1681,13 +1723,19 @@ when HippoWarpSize >= 32:
 
     template evalQ5KStream(sIdx: cint): cfloat =
       let bs = int64(sIdx * nEmb + d) * 176'i64
-      let ddm = hippoLoadU32(addr w[bs])
+      when declared(hippoLoadU64):
+        let hdr0 = hippoLoadU64(addr w[bs]); let hdr1 = hippoLoadU64(addr w[bs + 8'i64])
+        let ddm = uint32(hdr0 and 0xFFFFFFFF'u64); let sw0 = uint32(hdr0 shr 32'u64)
+        let sw1 = uint32(hdr1 and 0xFFFFFFFF'u64); let sw2 = uint32(hdr1 shr 32'u64)
+      else:
+        let ddm = hippoLoadU32(addr w[bs])
+        let sw0 = hippoLoadU32(addr w[bs + 4'i64])
+        let sw1 = hippoLoadU32(addr w[bs + 8'i64])
+        let sw2 = hippoLoadU32(addr w[bs + 12'i64])
       let dAll = hippoHalfToFloat(uint16(ddm and 0xFFFF'u32))
       let dMin = hippoHalfToFloat(uint16(ddm shr 16))
       var sc0, mn0, sc1, mn1: uint32
-      getScaleMinK4PairWords(sub, hippoLoadU32(addr w[bs + 4'i64]),
-                             hippoLoadU32(addr w[bs + 8'i64]),
-                             hippoLoadU32(addr w[bs + 12'i64]), sc0, mn0, sc1, mn1)
+      getScaleMinK4PairWords(sub, sw0, sw1, sw2, sc0, mn0, sc1, mn1)
       let qh4 = hippoLoadU32(addr w[bs + 16'i64 + int64(hOff)])
       let q4 = hippoLoadU32(addr w[bs + 48'i64 + int64(qOff)])
       let b0 = q4 and 0xFF'u32; let h0 = qh4 and 0xFF'u32
