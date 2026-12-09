@@ -29,7 +29,11 @@ when defined(profileHippo):
   var gProfileStats*: ProfileStats
 
   template timeOp(field: untyped, streamExpr: HippoStream, body: untyped) =
-    let doProfile = when declared(allTokenLogits): (seqLen == 1 or allTokenLogits) else: (seqLen == 1)
+    let doProfile =
+      when declared(allTokenLogits) and declared(seqLen): (seqLen == 1 or allTokenLogits)
+      elif declared(seqLen): (seqLen == 1)
+      elif declared(batchSize): true
+      else: false
     if doProfile:
       let e0 = hippoEventCreate()
       let e1 = hippoEventCreate()

@@ -384,3 +384,15 @@ For each completed experiment record:
   - End-to-end `tests/integration_chunked_prefill.nim` (`Qwen3.5-4B`, 1,280 tok): full prefill dropped **`521.6 -> 492.4 ms` (`2,599 tok/s`)**, **0.00e+00 max logit diff**, **16/16 greedy tokens bit-exact**.
   - `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make build-hippo`, `make test`: **PASS**.
 - **Verdict:** `promote` (next: profile `Qwen3.5-4B` `B=1` & `B=4` decode + check `Q5_K` 2-row GEMV, `Q8_0` `WmmaBk64`, and batched FlashAttention / DeltaNet decode hotspots).
+
+### 2026-12-08 — Phase 5 Opt #26: `WmmaBk64 = 64` for `Q8_0` Dense WMMA (`UD-Q4_K_XL` Prefill) + `-d:profileHippo` Batch Fix
+- **Hypothesis:** `Qwen4-35B-A3B-UD-Q4_K_XL` executes 110 `Q8_0` Dense WMMA prefill projections per chunk (`attn_qkv_gate` x30 `[12288×2048]`, `ssm_out` x30 `[2048×4096]`, `attn_{q,k,v,o}` x10, `shexp_down` x40). Extending `WmmaBk64 = 64` to `Q8_0` (loading two adjacent 32-elem blocks per barrier when `(nCols and 63) == 0`) halves `hippoSyncthreads()` barriers across all 110 `Q8_0` projections.
+  - *Also tested & rejected (`bench_deltanet_decode_and_q5_q8.nim`):*
+    - Zero-barrier 256-block DeltaNet at `seq = 1..8`: `0.66–0.86×` slower than fused 1-launch `deltaNetGated128RegKernel` (`7.5–9.2 us` vs `11.4–12.0 us`) due to the extra `deltaNetGatedRmsNorm128Kernel` launch. Kept `seqLen >= 16` threshold.
+    - 2-row `Q5_K` decode GEMV (`linearQ5K2RowKernel`): `0.82–1.03×` vs existing branchless 1-row `linearQ5KKernel`, which already saturates HBM bandwidth at `176 B`/block. Kept 1-row `linearQ5KKernel`.
+- **Exact change:** Added `wmmaLoadTile64Q8_0*` and `linearQ8_0Wmma{32,64}Bk64Kernel` dispatched for `(w.nCols and 63) == 0` in `src/hippo_leap/gpu/kernels_quant.nim`; fixed `timeOp` macro in `src/hippo_leap/gpu/engine.nim` so `-d:profileHippo` compiles cleanly with chunked prefill and batched decode.
+- **Measured evidence (`high-steel` `gfx1100`, exact `UD-Q4_K_XL` shapes, `bench_deltanet_decode_and_q5_q8.nim`, best of 5 × 2 runs, `0.00e+00` bit-exact):**
+  - `QKVGate [12288×2048]` (30L): `seq=128` `358.3 -> 336.5 us` (**1.06×**); `seq=512` `1345.3 -> 1282.6 us` (**1.05×**, `-1.88 ms/30L`).
+  - `SSMOut [2048×4096]` (30L): `seq=128` `191.8 -> 177.9 us` (**1.08×**); `seq=512` `530.0 -> 498.4 us` (**1.06×**, `-0.95 ms/30L`).
+  - Parity: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim` (`testWmmaQuantPrefill` exercises `Q8_0` `Bk64`), `make build-hippo`, `make test`: **PASS**.
+- **Verdict:** `promote` (next: investigate `Fused RmsNorm + Linear` / `Fused QKV+Gate` or `Q4_K/Q6_K` `TileT=8` for `B=8` & `B=4` decode + check QSA sparse batched HIP Graph for long-context `--parallel`).
