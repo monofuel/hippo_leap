@@ -1976,6 +1976,135 @@ proc testTile8LinearAndFusedGateUp(stream: HippoStream) =
           "Tile8 fusedGateUp mismatch qType=" & $qType & " sl=" & $seqLen & " i=" & $i &
           " got=" & $hGot[i] & " exp=" & $hRef[i]
 
+proc testQsaRadixTopKAndScorePools(stream: HippoStream) =
+  ## Verify 4-pass 8-bit radix Top-K tie-breaking, ascending emit, and warp-coalesced QSA scoring vs CPU.
+  proc cpuRefTopK(scores: seq[float32], nPools, nTopPools: int): seq[int32] =
+    var candidates: seq[tuple[val: float32, idx: int32]] = @[]
+    for p in 0 ..< nPools:
+      if scores[p] > -1e30'f32:
+        candidates.add((scores[p], int32(p)))
+    # Sort descending by value, ties broken by ascending pool index.
+    for i in 1 ..< candidates.len:
+      let cur = candidates[i]
+      var j = i - 1
+      while j >= 0 and (candidates[j].val < cur.val or
+                        (candidates[j].val == cur.val and candidates[j].idx > cur.idx)):
+        candidates[j + 1] = candidates[j]
+        dec j
+      candidates[j + 1] = cur
+    let take = min(candidates.len, nTopPools)
+    result = newSeq[int32](nTopPools)
+    for k in 0 ..< take:
+      result[k] = candidates[k].idx
+    # Sort selected indices ascending to match radix Top-K deterministic ascending emit.
+    for i in 1 ..< take:
+      let cur = result[i]
+      var j = i - 1
+      while j >= 0 and result[j] > cur:
+        result[j + 1] = result[j]
+        dec j
+      result[j + 1] = cur
+    for k in take ..< nTopPools:
+      result[k] = -1'i32
+
+  let cases = [
+    (nPools: 720, nTop: 512, mode: 0),   # Real Qwen4 ctx=2881, distinct + mixed signs
+    (nPools: 2048, nTop: 512, mode: 1),  # Qwen4 ctx=8192, heavy ties at threshold + -0.0/+0.0
+    (nPools: 600, nTop: 512, mode: 2),   # Fewer than nTop valid pools (causal -1e30 masking)
+    (nPools: 100, nTop: 128, mode: 0),   # nPools < nTopPools
+    (nPools: 512, nTop: 512, mode: 3),   # All sentinels (-1e30)
+  ]
+  for c in cases:
+    var scores = newSeq[float32](c.nPools)
+    for p in 0 ..< c.nPools:
+      case c.mode
+      of 0:
+        scores[p] = float32(((p * 37 + 13) mod 199) - 99) * 0.125'f32 + float32(p mod 7) * 1e-4'f32
+      of 1:
+        # 50% of elements tied at 1.5'f32, others at -0.0, +0.0, 2.0, -5.0, -1e30.
+        let m = p mod 8
+        if m == 0: scores[p] = 2.0'f32
+        elif m in [1, 2, 3, 4]: scores[p] = 1.5'f32
+        elif m == 5: scores[p] = -0.0'f32
+        elif m == 6: scores[p] = 0.0'f32
+        else: scores[p] = -5.0'f32
+      of 2:
+        scores[p] = if p < 217: float32((p * 19 + 5) mod 71) * 0.25'f32 else: -1e30'f32
+      else:
+        scores[p] = -1e30'f32
+    let expSel = cpuRefTopK(scores, c.nPools, c.nTop)
+    let scB = uploadGpuBuf(addr scores[0], c.nPools * 4, stream)
+    let selB = allocGpuBuf(c.nTop * 4)
+    gpuQsaTopKPools(selB.devPtr, scB.devPtr, 1, c.nPools, c.nTop, stream)
+    hippoStreamSynchronize(stream)
+    var gotSel = newSeq[int32](c.nTop)
+    hippoMemcpy(addr gotSel[0], selB.devPtr, c.nTop * 4, HippoMemcpyDeviceToHost)
+    for k in 0 ..< c.nTop:
+      doAssert gotSel[k] == expSel[k],
+        "Radix TopK mismatch mode=" & $c.mode & " nPools=" & $c.nPools &
+        " k=" & $k & " got=" & $gotSel[k] & " exp=" & $expSel[k]
+
+  # End-to-end parity check on Qwen4 real idxDim=128, kpool=4, nIdxHead=4 against CPU FP64 sparse attention.
+  const
+    NHead = 8
+    NHeadKv = 2
+    HeadDim = 128
+    NIdxHead = 4
+    IdxDim = 128
+    KPool = 4
+    StartPos = 319
+    QSeq = 1
+    NPools = (StartPos + QSeq) div KPool
+    NTopPools = 32
+    KvDim = NHeadKv * HeadDim
+  var kH = newSeq[uint16]((StartPos + 1) * KvDim)
+  var vH = newSeq[uint16]((StartPos + 1) * KvDim)
+  var qH = newSeq[float32](NHead * HeadDim)
+  var idxQH = newSeq[float32](NIdxHead * IdxDim)
+  var poolKH = newSeq[float32](NPools * IdxDim)
+  for i in 0 ..< kH.len: kH[i] = quant.floatToHalf(float32(((i * 7 + 3) mod 23) - 11) * 0.05'f32)
+  for i in 0 ..< vH.len: vH[i] = quant.floatToHalf(float32(((i * 5 + 1) mod 19) - 9) * 0.05'f32)
+  for i in 0 ..< qH.len: qH[i] = float32(((i * 11 + 5) mod 21) - 10) * 0.06'f32
+  for i in 0 ..< idxQH.len: idxQH[i] = float32(((i * 13 + 7) mod 29) - 14) * 0.05'f32
+  for i in 0 ..< poolKH.len: poolKH[i] = float32(((i * 17 + 9) mod 31) - 15) * 0.04'f32
+
+  let idxScale = 1.0'f64 / math.sqrt(float64(IdxDim))
+  var cpuScores = newSeq[float32](NPools)
+  for p in 0 ..< NPools:
+    var tot = 0.0'f64
+    for h in 0 ..< NIdxHead:
+      var dot = 0.0'f64
+      for d in 0 ..< IdxDim:
+        dot += float64(idxQH[h * IdxDim + d]) * float64(poolKH[p * IdxDim + d])
+      if dot > 0.0'f64:
+        tot += dot * idxScale
+    cpuScores[p] = float32(tot)
+  let cpuSel = cpuRefTopK(cpuScores, NPools, NTopPools)
+
+  let kB = uploadGpuBuf(addr kH[0], kH.len * 2, stream)
+  let vB = uploadGpuBuf(addr vH[0], vH.len * 2, stream)
+  let qB = uploadGpuBuf(addr qH[0], qH.len * 4, stream)
+  let idxQB = uploadGpuBuf(addr idxQH[0], idxQH.len * 4, stream)
+  let poolKB = uploadGpuBuf(addr poolKH[0], poolKH.len * 4, stream)
+  let scB = allocGpuBuf(NPools * 4)
+  let selB = allocGpuBuf(NTopPools * 4)
+  let outB = allocGpuBuf(NHead * HeadDim * 4)
+  gpuQsaSparseAttention(outB.devPtr, qB.devPtr, kB.devPtr, vB.devPtr, idxQB.devPtr, poolKB.devPtr,
+                        scB.devPtr, selB.devPtr, NHead, NHeadKv, HeadDim, NIdxHead, IdxDim,
+                        StartPos, QSeq, KPool, NPools, NTopPools, stream)
+  hippoStreamSynchronize(stream)
+
+  var gotSc = newSeq[float32](NPools)
+  var gotSel = newSeq[int32](NTopPools)
+  hippoMemcpy(addr gotSc[0], scB.devPtr, NPools * 4, HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr gotSel[0], selB.devPtr, NTopPools * 4, HippoMemcpyDeviceToHost)
+  for p in 0 ..< NPools:
+    doAssert approxEq(gotSc[p], cpuScores[p], 1e-5'f32),
+      "Warp ScorePools mismatch p=" & $p & " got=" & $gotSc[p] & " exp=" & $cpuScores[p]
+  for k in 0 ..< NTopPools:
+    doAssert gotSel[k] == cpuSel[k],
+      "Warp+Radix selPools mismatch k=" & $k & " got=" & $gotSel[k] & " exp=" & $cpuSel[k]
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -1999,6 +2128,7 @@ proc main() =
   testBatchedMixedQsaSparse(stream)
   testFlashWmmaPrefillAttention(stream)
   testTile8LinearAndFusedGateUp(stream)
+  testQsaRadixTopKAndScorePools(stream)
 
 when isMainModule:
   main()

@@ -8,10 +8,14 @@ verdicts below. Failed experiments remain here as negative evidence.
 
 *Primary Qwen4 benchmark targets going forward: `monofuel/racha-qwen4-35b-a3b-v9/racha-qwen4-35b-a3b-v9-Q6_K.gguf`, `monofuel/racha-qwen4-35b-a3b-v9/racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf`, and `unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` (do not benchmark `OpenUncensored`).*
 
-1. **Decode & Prefill Quantized Kernel Fusions (`FusedGateUpSilu` for `Q5_K`/`Q6_K`/`Q8_0`, `Q8_0` WMMA prefill, & `racha-v9` tensor-quant audit):**
-   - Inspect exact tensor quantization distribution across `racha-v9-Q4_K_XL.gguf`, `racha-v9-Q6_K.gguf`, and `Qwen4-35B-A3B-UD-Q4_K_XL`; add any missing WMMA prefill / fused `GateUpSilu` / fused MoE kernels for the exact quant types present in our primary Qwen4 targets.
-2. **Matched Azem & High Steel 35B Re-Benchmark (waiting on active host GPU jobs):**
-   - Once Azem `v10-qwen4` training (`PID 3008860`) and/or High Steel ComfyUI (`PID 3977642`) complete, run matched full benchmarks on `racha-v9` (`Q4_K_XL`, `Q6_K`) and `UD-Q4_K_XL` (`pp128`/`pp512`/`pp2048` + `tg128`, `MTP=0`/`MTP=3` greedy & stochastic, `--batch 4`, sparse QSA HIP Graph at `ctx=4096`, runtime FP16 LoRA) vs `llama.cpp`.
+1. **Eliminate `B=1` Host Overhead Gap (`0.64 ms/tok`, `132.8 -> ~142+ tok/s` wall on live Qwen4):**
+   - Move `hippoMemcpyAsync` of `argmaxResult` BEFORE `hippoStreamSynchronize` in `forwardDecodeTokenTimed` and `forwardMtpStepTimed` (`engine.nim`), remove per-token heap allocation in `pleLookupAndUpload`, and check pinned host staging for PLE.
+2. **Incremental Cached `idxKPool` + Qwen4 Decode Kernel Fusion (`AttnSplitCombine+Gate`, Dual `wk+wv` / `wqkv+ssmGate`, Fast `seqLen=1` HC `Q4_K`/`Q6_K`, Vectorized `F32` Router+TopK):**
+   - Cache pooled indexer keys per layer so decode/batched-decode only pools 1 new block every `kpool=4` tokens instead of recomputing all `nPools`; fuse high-frequency adjacent decode kernels to cut the ~700 kernel-drain latency floor (~2.45 ms on High Steel).
+3. **Long-Context Prefill & `WmmaBk64` Fused `Gate+Up+SiLU`:**
+   - Test `WmmaBk64` for fused WMMA `Gate+Up+SiLU` (`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`), and GQA-grouped WMMA QSA sparse prefill (`ctx > 2048`).
+4. **Matched Azem & High Steel 35B Re-Benchmark (Azem training PID `3008860` still active):**
+   - Once Azem `v10-qwen4` training (`PID 3008860`) finishes, pull `master` on Azem and run full matched benchmarks on `racha-v9` (`Q4_K_XL`, `Q6_K`) and `UD-Q4_K_XL` vs `llama.cpp`.
 
 ## Experiment log
 
@@ -459,3 +463,22 @@ For each completed experiment record:
   - `--mtp 0` vs `--mtp 3` greedy output now matches verbatim from token 0 (`~105+` tokens character-for-character identical before a single FP32 associativity tie-break).
   - `--mtp 3` acceptance jumped `35.5% -> 52.4%` (`2.57 tok/step`), peaking at **`164.5 tok/s` GPU (`150.0 tok/s` wall)** vs `--mtp 0` **`144.2 tok/s` GPU (`132.8 tok/s` wall)**.
 - **Verdict:** `promote` (next: profile live `racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf` with `-d:profileHippo` and `-d:profileMtp` plus `pp512`/`pp2048` and `--batch 4` on High Steel!).
+
+### 2026-12-08 — Phase 5 Opt #30: Exact 4-Pass 8-Bit Radix Top-K & Warp-Coalesced `float4` QSA Pool Scoring (Fixes `ctx > 2048` Sparse QSA Cliff)
+- **Hypothesis:** Live `-d:profileHippo` on `racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf` at `ctx > 2048` revealed a massive `5.85 ms` (`43.4%` of entire decode!) FullAttn regression (`137.8 -> 82.8 tok/s`). Inspection of all 3 Qwen4 GGUF targets (`v9-Q4_K_XL`, `v9-Q6_K`, `UD-Q4_K_XL`) showed `compress_ratios = 4` and `indexer.top_k = 2048`, meaning `maxTopPools = 512` (not `128`). The sequential argmax loop in `qsaTopKPools*Kernel` executed `512` iterations × `10` barriers = `5,120` `__syncthreads()` per layer (`51,200` barriers/tok!) and `qsaScorePools*Kernel` ran 1 thread/pool with 512-byte uncoalesced strides. Replacing Top-K with an exact 4-pass 8-bit descending radix Top-K (order-preserving IEEE-754 `float32 -> uint32`, 256-bin LDS histogram + 8-warp prefix scan, zero-atomic ascending-`poolId` emit with exact smallest-`poolId` tie-breaking) and scoring 1 warp/pool with `hippoLoadF32x4` will eliminate the long-context QSA cliff.
+- **Exact change:**
+  - `src/hippo_leap/gpu/kernels_qwen4.nim`: Added `qsaFloatToOrderedU32`, `qsaBlockInclusiveScan256` (2-barrier 8-warp `hippoShfl` scan on HIP + `SIMPLE` fallback), `qsaTopKSelectBody`, `gpuQsaTopKPools`, and warp-coalesced `qsaScoreOnePoolWarp` (`idxDim == 128` register-resident `k0..k3` fast path + general `float4` path) across `qsa{Score,TopK}Pools{,DevPos,Batched}Kernel`.
+  - `tests/simple_gpu_kernels.nim`: Added `testQsaRadixTopKAndScorePools` testing exact CPU set+order parity across `nPools=720/2048/600/100/512` (heavy threshold ties, `-0.0`/`+0.0`, causal `-1e30` masking, all sentinels, `nPools < nTop`) plus warp-coalesced `idxDim=128, kpool=4` end-to-end scoring parity on both `SIMPLE` and `HIP`.
+- **Measured evidence (`high-steel` `gfx1100`):**
+  - Isolated Qwen4 `kpool=4, top=512` `Score+TopK+Attn` (`bench_qsa_real.nim`, 10 full-attn layers):
+    - `ctx=2881 (nPools=720)`: `8.389 -> 1.341 ms/10L` (**6.26×**, `-7.05 ms/tok`).
+    - `ctx=4096 (nPools=1024)`: `6.256 -> 1.143 ms/10L` (**5.47×**, `-5.11 ms/tok`).
+    - `ctx=8192 (nPools=2048)`: `7.561 -> 0.975 ms/10L` (**7.75×**, `-6.59 ms/tok`).
+    - `ctx=16384 (nPools=4096)`: `10.143 -> 0.973 ms/10L` (**10.42×**, `-9.17 ms/tok`).
+  - Live `racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf` (`--context 4096`, `ctx = 3201` sparse QSA):
+    - `-d:profileHippo` `FullAttn (10x)`: **`5.85 ms (43.4%) -> 1.70 ms (18.2%)`** (**3.44× faster FullAttn**, `-4.15 ms/tok`!).
+    - `B=1 --mtp 0`: **`82.8 -> 128.32 ± 0.10 tok/s` GPU** (**+55.0%, `1.55×` live end-to-end speedup!**), `pp = 1,695.25 tok/s`.
+    - `B=1 --mtp 3`: **`222.53 ± 0.02 tok/s` GPU** (verbatim token-for-token output match vs `--mtp 0`).
+    - `B=4 --mtp 0` (4 × 3201 = 12,804 prompt tokens, all 4 slots sparse): **`282.54 ± 0.46 tok/s` GPU (`281.61` wall)**.
+  - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make build-hippo`, `make test`: **PASS**.
+- **Verdict:** `promote` (next: Opt #31 — eliminate the `0.64 ms/tok` `B=1` wall-vs-GPU host overhead gap in `forwardDecodeTokenTimed` / `forwardMtpStepTimed` / `pleLookupAndUpload`).
