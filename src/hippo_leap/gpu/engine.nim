@@ -30,10 +30,14 @@ when defined(profileHippo):
 
   template timeOp(field: untyped, streamExpr: HippoStream, body: untyped) =
     let doProfile =
-      when declared(allTokenLogits) and declared(seqLen): (seqLen == 1 or allTokenLogits)
-      elif declared(seqLen): (seqLen == 1)
-      elif declared(batchSize): true
-      else: false
+      when defined(profilePrefill):
+        when declared(seqLen): (seqLen >= 64)
+        else: false
+      else:
+        when declared(allTokenLogits) and declared(seqLen): (seqLen == 1 or allTokenLogits)
+        elif declared(seqLen): (seqLen == 1)
+        elif declared(batchSize): true
+        else: false
     if doProfile:
       let e0 = hippoEventCreate()
       let e1 = hippoEventCreate()
@@ -2226,12 +2230,14 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
         fusedBaDone = gpuDeltaNetBetaAlphaGateQuant(
           gatePtr, betaPtr, xNorm, lw.ssmBetaAlpha.buf.devPtr, nil,
           lw.ssmDtBias.devPtr, lw.ssmA.devPtr, lw.ssmBetaAlpha.qType,
-          hp.nEmb, nVHeads, seqLen, isSplit = false, stream)
+          hp.nEmb, nVHeads, seqLen, isSplit = false, stream,
+          partBuf = s1, partBufBytes = engine.ws.scratch1.sizeBytes)
     elif lw.ssmAlpha.qType == lw.ssmBeta.qType:
       fusedBaDone = gpuDeltaNetBetaAlphaGateQuant(
         gatePtr, betaPtr, xNorm, lw.ssmBeta.buf.devPtr, lw.ssmAlpha.buf.devPtr,
         lw.ssmDtBias.devPtr, lw.ssmA.devPtr, lw.ssmBeta.qType,
-        hp.nEmb, nVHeads, seqLen, isSplit = true, stream)
+        hp.nEmb, nVHeads, seqLen, isSplit = true, stream,
+        partBuf = s1, partBufBytes = engine.ws.scratch1.sizeBytes)
 
   if not fusedBaDone:
     var alphaPtr = s1
@@ -2517,9 +2523,15 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
         gpuLinear(engine.ws.act0.devPtr, engine.ws.act1.devPtr, engine.weights.outputWeight, logitsSeq, stream)
 
     when defined(profileHippo):
-      if seqLen == 1 or allTokenLogits:
+      let isProfTarget =
+        when defined(profilePrefill): (seqLen >= 64)
+        else: (seqLen == 1 or allTokenLogits)
+      let profReportAt =
+        when defined(profilePrefill): 4
+        else: 10
+      if isProfTarget:
         inc gProfileStats.decodeSteps
-        if gProfileStats.decodeSteps == 10:
+        if gProfileStats.decodeSteps == profReportAt:
           let n = float64(gProfileStats.decodeSteps)
           let tot = (gProfileStats.hcMs + gProfileStats.pleMs + gProfileStats.deltaNetMs +
                      gProfileStats.fullAttnMs + gProfileStats.moeRoutedMs + gProfileStats.lmHeadMs) / n

@@ -1465,3 +1465,34 @@ For each completed experiment record:
   - `MoE GateUp Q4_K Coal4 Hoist256` (2 rows/thread = 12 VGPRs live): `27.93 ms` vs `Coal2 Hoist256` (1 row/thread = 6 VGPRs live) `25.23 ms`. **Verdict: REJECT Coal4 for GateUp Q4_K; keep Coal2 Hoist256.**
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt73DenseWmma64x128AndMoeHoist`), `make build-hippo` — all PASS.
 - **Verdict:** **PROMOTE**
+
+---
+
+### Opt #74 — Token-Parallel PLE Dilated Conv1D (`35.8×`), Split-K WMMA `DeltaNet Beta+Alpha+Gate` (`5.1×`), & WMMA QSA Sparse Attention Prefill (`8.6×` MaskedFlashWmma64 + `2.6×` SparseGatherWmma128, `pp3200 QSA` -> **`4,986 tok/s`**, `pp2000` -> **`5,179 tok/s`**!)
+
+- **Hypothesis:** Adding `-d:profilePrefill` under `when defined(profileHippo):` in `engine.nim` and profiling real 35B `racha-qwen4-35b-a3b-v9-Q4_K_XL` prefill (`pp2000` and `pp3200 QSA`) exposed three high-leverage bottlenecks:
+  1. **`PLE Dilated Conv1D+SiLU+Add` (`1x/chunk`, `1.39 ms` hot / `~2 ms` in 35B):** `pleDilatedConvSiluAddKernel` launched only 32 blocks (`hcDim/256`), looped sequentially over all 512 tokens, and shifted `hist = 12` floats in `convState` on every token (`402 MB` of global shifts). Splitting prefill (`seqLen >= 16 and snapOut == nil`) into token-parallel `pleDilatedConvSiluAddPrefillKernel` (`4 tok/blk`, read-only `convState` for `srcPos < 0`) + 1 final `pleDilatedConvUpdateStateKernel` is `0.000e+00` bit-exact and `35.8×` faster (`1.389 -> 0.039 ms`).
+  2. **`DeltaNet Beta+Alpha+Gate` (`30x/chunk`, `2.60 ms` Q8_0 split / `2.26 ms` Q6_K split):** `gpuDeltaNetBetaAlphaGateQuant` returned `false` for `seqLen > 8`, falling back to tiny `[32×2048]` `gpuLinear` calls (only 16 WMMA blocks on a 96-CU GPU, half the rows wasted) + `gpuSplitCols` + `gpuDeltaNetGate`. A fused `128T 64×16 Bk64` Split-K (`kSplits = 4`, `128` blocks) WMMA kernel packing `[beta, alpha]` (supporting both split and packed weights for `Q8_0`/`Q6_K`/`Q4_K`/`Q5_K`) + fused sigmoid/softplus reduce eliminates 60 launches/chunk and runs `4.5×–5.1×` faster (`2.60 -> 0.51 ms`).
+  3. **`QSA Sparse Attention` prefill (`10x/chunk`, `+63 ms/chunk` slowdown on `pp3200 QSA`):** `gpuQsaSparseAttention` fell back to scalar `attentionQsaSparse8WarpKernel` (`55.0 ms` for 10 layers at `S=512, P=768, TopP=512`). Upgrading QSA prefill (`headDim=256, kpool=4`) to two RDNA3/3.5 WMMA kernels with fused `gate`:
+     - **`attentionQsaMaskedFlashWmma64Kernel` (`Br=64, Bc=16 = 4 pools, 256T`, `nPools <= 3 * nTopPools`):** builds a `[seqLen, maskWords]` pool bitmask in-place inside the dead `scoresBuf` (zero extra VRAM), skips inactive 4-pool tiles at block level (`sAnyActive`), and shares `sK`/`sV` across 64 queries using register-packed `qsaPackFragP` (`55.01 -> 6.41 ms`, **`8.58×`**, `maxDiff = 2.6e-6`).
+     - **`attentionQsaSparseGqa8Wmma128Kernel` (`128T = 4 warps × 64 dims`, `nPools > 3 * nTopPools` or `seqLen in 9..31`):** `O(nTopPools)` constant-time sparse gather WMMA for ultra-long contexts (`55.01 -> 21.28 ms`, **`2.59×`**, `maxDiff = 2.6e-6`).
+- **Changes (`src/hippo_leap/gpu/kernels_qwen4.nim`, `src/hippo_leap/gpu/engine.nim`, `tests/simple_gpu_kernels.nim`):**
+  - Added `pleDilatedConvSiluAddPrefillKernel` + `pleDilatedConvUpdateStateKernel` (dispatched in `gpuPleDilatedConvSiluAdd` for `seqLen >= 16 and snapOut == nil`, works on HIP and SIMPLE).
+  - Added `defineDeltaNetBaWmma64x16Kernel`, `defineDeltaNetBaWmma64x16SplitKernel`, and `deltaNetBaSplitReduceKernel` (`Q8_0`/`Q6_K`/`Q4_K`/`Q5_K`), dispatched in `gpuDeltaNetBetaAlphaGateQuant` for `seqLen >= 9 and nVHeads <= 32` using `scratch1` as `partBuf` from `engine.nim`.
+  - Added `qsaBuildPoolMaskKernel`, `attentionQsaMaskedFlashWmma64Kernel`, and `attentionQsaSparseGqa8Wmma128Kernel`, dispatched in `gpuQsaSparseAttention` for `seqLen > AttnSplitMaxSeq, headDim == 256, kpool == 4`.
+  - Added `-d:profilePrefill` flag nested under `when defined(profileHippo):` in `engine.nim` (zero production overhead).
+  - Added `testOpt74PleConvBetaAlphaAndQsaPrefill` verifying PLE conv1d (`seqLen >= hist` and `seqLen < hist`), DeltaNet BA WMMA (`Q8_0`/`Q6_K`, split/packed, Split-K/single-launch), and QSA WMMA prefill (both MaskedFlashWmma64 and SparseGatherWmma128 paths, with/without gate) on `SIMPLE` and `HIP`.
+- **Measurements (`high-steel` `gfx1100`, warm clocks):**
+  - Microbenchmarks (`S = 512`):
+    - `PLE DilatedConv1D (1x)`: **`1.389 -> 0.039 ms` (`35.84×`, `0.000e+00` bit-exact)**
+    - `DeltaNet BA (30L)`: `Q8_0 split` **`2.60 -> 0.51 ms` (`5.11×`)**; `Q6_K split` **`2.26 -> 0.51 ms` (`4.46×`)**; `Q8_0 packed` **`1.28 -> 0.51 ms` (`2.51×`)**
+    - `QSA Sparse Attention (10L, P=768, TopP=512)`: `fullBase 55.01 ms` -> `MaskedFlashWmma64` **`6.41 ms` (`8.58×`)**; `SparseGatherWmma128` **`21.28 ms` (`2.59×`)**
+  - Real end-to-end 35B `racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf` (`--context 4096 --raw -n 16`, 100% bit-exact greedy parity + 2,815-tok QSA needle-in-haystack `AZEM-74-ROCKET` verified exact):
+    - **`pp3200 QSA` (`3201` toks)**: `~755 ms (~4,240 tok/s)` -> **`642.0–643.5 ms` (`4,981.3 ± 4.8 tok/s`, peak `4,986.0 tok/s`, `+740 tok/s` / `+17.5%`!!)**
+    - **`pp2000` (`2001` toks)**: `390.9–392.1 ms` (`5,111.4 tok/s`) -> **`386.4–387.2 ms` (`5,173.8 ± 4.4 tok/s`, peak `5,179.0 tok/s`, `+62.4 tok/s`!)** (`+50.3%` / `+1,733 tok/s` cumulative Opt #70–#74!)
+- **Rejected side-experiments (`high-steel` `gfx1100`):**
+  - `MoE Down GroupedTile4` (`B=4` / `MTP=3` single-launch `1R`/`2R` and 2-launch `GrpPair + Vec4Reduce`): L3 Infinity Cache (`96 MB`) / MALL (`32 MB`) already deduplicates within-layer `MoE Down` reads; `GrpPair2R` only won `1.22×` at `10` unique experts and lost `0.83×–0.95×` at `14–32` unique experts. **Verdict: REJECT.**
+  - `Q6_K [2048×4096]` `B=2..4` zero-LDS `2R_64T`/`128T`/`256T`: trailed `Prod` (`64T KW2` `0.630` vs `0.648–0.669 ms` at `B=4`; `64T 1R PreDeq` `0.575/0.546` vs `0.596–0.659 ms` at `B=2/3`). **Verdict: REJECT.**
+  - `QSA Sparse GQA8 Scalar LDS Prefill` (`31.90 ms` vs `21.28 ms` `SparseGatherWmma128` / `6.41 ms` `MaskedFlashWmma64`) and `sV`-transposed 10-barrier `QSA WMMA` (`63.78 ms`, LDS-bound on `ds_write_b16`/`ds_read_u16`). **Verdict: REJECT.**
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt74PleConvBetaAlphaAndQsaPrefill`), `make build-hippo` — all PASS.
+- **Verdict:** **PROMOTE**

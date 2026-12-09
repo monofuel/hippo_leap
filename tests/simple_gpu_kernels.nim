@@ -5431,6 +5431,227 @@ proc testOpt73DenseWmma64x128AndMoeHoist(stream: HippoStream) =
       doAssert approxEq(hG[i], hR[i], max(0.05'f32, maxAbsR * 0.03'f32)),
         "opt73 moeHoist mismatch qt=" & $qt & " i=" & $i & " got=" & $hG[i] & " exp=" & $hR[i]
 
+proc testOpt74PleConvBetaAlphaAndQsaPrefill(stream: HippoStream) =
+  ## Verify Opt #74 token-parallel PLE dilated conv1d, fused DeltaNet BA WMMA prefill, and WMMA QSA sparse prefill.
+  # 1. Token-parallel PLE dilated conv1d + SiLU + Add (both seqLen >= hist and seqLen < hist).
+  for cfg in [(hcDim: 512, kern: 4, dil: 4, sl: 37), (hcDim: 512, kern: 4, dil: 6, sl: 16)]:
+    let hist = (cfg.kern - 1) * cfg.dil
+    var stInit = newSeq[float32](hist * cfg.hcDim)
+    var resInit = newSeq[float32](cfg.sl * cfg.hcDim)
+    var gatedH = newSeq[float32](cfg.sl * cfg.hcDim)
+    var inH = newSeq[float32](cfg.sl * cfg.hcDim)
+    var wH = newSeq[float32](cfg.hcDim * cfg.kern)
+    for i in 0 ..< stInit.len: stInit[i] = float32(((i * 7 + 3) mod 23) - 11) * 0.04'f32
+    for i in 0 ..< resInit.len:
+      resInit[i] = float32(((i * 5 + 1) mod 19) - 9) * 0.03'f32
+      gatedH[i] = float32(((i * 11 + 2) mod 17) - 8) * 0.04'f32
+      inH[i] = float32(((i * 13 + 5) mod 29) - 14) * 0.05'f32
+    for i in 0 ..< wH.len: wH[i] = float32(((i * 3 + 1) mod 13) - 6) * 0.1'f32
+
+    var stRef = stInit
+    var resRef = resInit
+    for t in 0 ..< cfg.sl:
+      for ch in 0 ..< cfg.hcDim:
+        let xNew = inH[t * cfg.hcDim + ch]
+        var sum = 0.0'f32
+        for k in 0 ..< cfg.kern - 1:
+          sum += stRef[(k * cfg.dil) * cfg.hcDim + ch] * wH[ch * cfg.kern + k]
+        sum += xNew * wH[ch * cfg.kern + cfg.kern - 1]
+        let convOut = sum / (1.0'f32 + math.exp(-sum))
+        let pos = t * cfg.hcDim + ch
+        resRef[pos] += gatedH[pos] + convOut
+        for h in 0 ..< hist - 1:
+          stRef[h * cfg.hcDim + ch] = stRef[(h + 1) * cfg.hcDim + ch]
+        if hist > 0:
+          stRef[(hist - 1) * cfg.hcDim + ch] = xNew
+
+    var stB = uploadGpuBuf(addr stInit[0], stInit.len * 4, stream); defer: freeGpuBuf(stB)
+    var resB = uploadGpuBuf(addr resInit[0], resInit.len * 4, stream); defer: freeGpuBuf(resB)
+    var gB = uploadGpuBuf(addr gatedH[0], gatedH.len * 4, stream); defer: freeGpuBuf(gB)
+    var inB = uploadGpuBuf(addr inH[0], inH.len * 4, stream); defer: freeGpuBuf(inB)
+    var wB = uploadGpuBuf(addr wH[0], wH.len * 4, stream); defer: freeGpuBuf(wB)
+    gpuPleDilatedConvSiluAdd(stB.devPtr, resB.devPtr, gB.devPtr, inB.devPtr, wB.devPtr,
+                             cfg.hcDim, cfg.kern, cfg.dil, cfg.sl, stream)
+    hippoStreamSynchronize(stream)
+    var resGot = newSeq[float32](resInit.len)
+    var stGot = newSeq[float32](stInit.len)
+    hippoMemcpy(addr resGot[0], resB.devPtr, resGot.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr stGot[0], stB.devPtr, stGot.len * 4, HippoMemcpyDeviceToHost)
+    for i in 0 ..< resGot.len:
+      doAssert approxEq(resGot[i], resRef[i], 1e-5'f32),
+        "opt74 ple conv res mismatch sl=" & $cfg.sl & " i=" & $i
+    for i in 0 ..< stGot.len:
+      doAssert approxEq(stGot[i], stRef[i], 1e-6'f32),
+        "opt74 ple conv state mismatch sl=" & $cfg.sl & " i=" & $i
+
+  # 2. Fused DeltaNet Beta+Alpha+Gate WMMA prefill (Q8_0 split & packed, Q6_K split, Split-K & single-launch).
+  const
+    BaCols = 512
+    BaVHeads = 32
+    BaSl = 37
+  var dtH = newSeq[float32](BaVHeads)
+  var aH = newSeq[float32](BaVHeads)
+  for h in 0 ..< BaVHeads:
+    dtH[h] = float32(h - 16) * 0.05'f32
+    aH[h] = -0.3'f32 - float32(h mod 7) * 0.05'f32
+  var xH = newSeq[float32](BaSl * BaCols)
+  for i in 0 ..< xH.len: xH[i] = float32(((i * 11 + 7) mod 23) - 11) * 0.025'f32
+  var xB = uploadGpuBuf(addr xH[0], xH.len * 4, stream); defer: freeGpuBuf(xB)
+  var dtB = uploadGpuBuf(addr dtH[0], dtH.len * 4, stream); defer: freeGpuBuf(dtB)
+  var aB = uploadGpuBuf(addr aH[0], aH.len * 4, stream); defer: freeGpuBuf(aB)
+  var partB = allocGpuBuf(4 * BaSl * 2 * BaVHeads * 4); defer: freeGpuBuf(partB)
+  var gF = allocGpuBuf(BaSl * BaVHeads * 4); defer: freeGpuBuf(gF)
+  var bF = allocGpuBuf(BaSl * BaVHeads * 4); defer: freeGpuBuf(bF)
+  var aR = allocGpuBuf(BaSl * BaVHeads * 4); defer: freeGpuBuf(aR)
+  var bRaw = allocGpuBuf(BaSl * BaVHeads * 4); defer: freeGpuBuf(bRaw)
+  var gR = allocGpuBuf(BaSl * BaVHeads * 4); defer: freeGpuBuf(gR)
+  var bR = allocGpuBuf(BaSl * BaVHeads * 4); defer: freeGpuBuf(bR)
+
+  for qt in [GgmlTypeQ8_0, GgmlTypeQ6K]:
+    let (be, bb) = if qt == GgmlTypeQ8_0: (32, 34) else: (256, 210)
+    let rowBytes = (BaCols div be) * bb
+    var wPacked = newSeq[uint8](2 * BaVHeads * rowBytes)
+    for b in 0 ..< (wPacked.len div bb):
+      let o = b * bb
+      if qt == GgmlTypeQ8_0:
+        wPacked[o] = 0x1E'u8; wPacked[o + 1] = 0x25'u8
+        for i in 2 ..< 34: wPacked[o + i] = uint8(((b * 5 + i * 3 + 1) and 0x3F) - 32)
+      else:
+        for i in 0 ..< 192: wPacked[o + i] = uint8((b * 13 + i * 7) and 0xFF)
+        for i in 192 ..< 208: wPacked[o + i] = uint8(((b + i) mod 9) - 4)
+        wPacked[o + 208] = 0x1E'u8; wPacked[o + 209] = 0x25'u8
+    let halfBytes = BaVHeads * rowBytes
+    var dPack = uploadGpuBuf(addr wPacked[0], wPacked.len, stream); defer: freeGpuBuf(dPack)
+    var dBeta = uploadGpuBuf(addr wPacked[0], halfBytes, stream); defer: freeGpuBuf(dBeta)
+    var dAlpha = uploadGpuBuf(addr wPacked[halfBytes], halfBytes, stream); defer: freeGpuBuf(dAlpha)
+    let mBeta = GpuQuantMatrix(buf: dBeta, qType: int32(qt), nCols: BaCols, nRows: BaVHeads)
+    let mAlpha = GpuQuantMatrix(buf: dAlpha, qType: int32(qt), nCols: BaCols, nRows: BaVHeads)
+
+    gpuLinear(aR.devPtr, xB.devPtr, mAlpha, BaSl, stream)
+    gpuLinear(bRaw.devPtr, xB.devPtr, mBeta, BaSl, stream)
+    gpuDeltaNetGate(gR.devPtr, bR.devPtr, aR.devPtr, dtB.devPtr, aB.devPtr, bRaw.devPtr, BaVHeads, BaSl, stream)
+    hippoStreamSynchronize(stream)
+    var hGR = newSeq[float32](BaSl * BaVHeads); var hBR = newSeq[float32](BaSl * BaVHeads)
+    hippoMemcpy(addr hGR[0], gR.devPtr, hGR.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr hBR[0], bR.devPtr, hBR.len * 4, HippoMemcpyDeviceToHost)
+
+    for mode in 0 ..< 3:
+      let isSplit = mode != 2
+      let usePart = mode != 1
+      let wbPtr = if isSplit: dBeta.devPtr else: dPack.devPtr
+      let waPtr = if isSplit: dAlpha.devPtr else: nil
+      let ok = gpuDeltaNetBetaAlphaGateQuant(
+        gF.devPtr, bF.devPtr, xB.devPtr, wbPtr, waPtr, dtB.devPtr, aB.devPtr,
+        int32(qt), BaCols, BaVHeads, BaSl, isSplit, stream,
+        partBuf = (if usePart: partB.devPtr else: nil),
+        partBufBytes = (if usePart: partB.sizeBytes else: 0))
+      when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+        doAssert ok
+      if not ok: continue
+      hippoStreamSynchronize(stream)
+      var hGF = newSeq[float32](BaSl * BaVHeads); var hBF = newSeq[float32](BaSl * BaVHeads)
+      hippoMemcpy(addr hGF[0], gF.devPtr, hGF.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hBF[0], bF.devPtr, hBF.len * 4, HippoMemcpyDeviceToHost)
+      for i in 0 ..< hGF.len:
+        doAssert approxEq(hGF[i], hGR[i], max(5e-3'f32, abs(hGR[i]) * 5e-3'f32)),
+          "opt74 dnBa gate mismatch qt=" & $qt & " mode=" & $mode & " i=" & $i
+        doAssert approxEq(hBF[i], hBR[i], 5e-3'f32),
+          "opt74 dnBa beta mismatch qt=" & $qt & " mode=" & $mode & " i=" & $i
+
+  # 3. WMMA QSA Sparse Attention prefill (both MaskedFlashWmma64 and SparseGatherWmma128 paths).
+  const
+    QNH = 16
+    QNHK = 2
+    QHD = 256
+    QNIH = 4
+    QID = 128
+    QKP = 4
+  for qCfg in [(sp: 96, sl: 69, topP: 20, useGate: true),
+               (sp: 128, sl: 20, topP: 8, useGate: true),
+               (sp: 64, sl: 35, topP: 12, useGate: false)]:
+    let totalPos = qCfg.sp + qCfg.sl
+    let nPools = totalPos div QKP
+    let kvDim = QNHK * QHD
+    let qDim = QNH * QHD
+    var hQ = newSeq[float32](qCfg.sl * qDim)
+    var hGate = newSeq[float32](qCfg.sl * qDim)
+    var hK = newSeq[uint16](totalPos * kvDim)
+    var hV = newSeq[uint16](totalPos * kvDim)
+    var hIdxQ = newSeq[float32](qCfg.sl * QNIH * QID)
+    var hPoolK = newSeq[float32](nPools * QID)
+    for i in 0 ..< hQ.len:
+      hQ[i] = float32(((i * 7 + 3) mod 23) - 11) * 0.05'f32
+      hGate[i] = float32(((i * 5 + 1) mod 19) - 9) * 0.1'f32
+    for i in 0 ..< hK.len:
+      hK[i] = quant.floatToHalf(float32(((i * 11 + 2) mod 29) - 14) * 0.04'f32)
+      hV[i] = quant.floatToHalf(float32(((i * 13 + 5) mod 31) - 15) * 0.04'f32)
+    for i in 0 ..< hIdxQ.len: hIdxQ[i] = float32(((i * 3 + 7) mod 17) - 8) * 0.05'f32
+    for i in 0 ..< hPoolK.len: hPoolK[i] = float32(((i * 9 + 1) mod 23) - 11) * 0.05'f32
+
+    var dQ = uploadGpuBuf(addr hQ[0], hQ.len * 4, stream); defer: freeGpuBuf(dQ)
+    var dGate = uploadGpuBuf(addr hGate[0], hGate.len * 4, stream); defer: freeGpuBuf(dGate)
+    var dK = uploadGpuBuf(addr hK[0], hK.len * 2, stream); defer: freeGpuBuf(dK)
+    var dV = uploadGpuBuf(addr hV[0], hV.len * 2, stream); defer: freeGpuBuf(dV)
+    var dIdxQ = uploadGpuBuf(addr hIdxQ[0], hIdxQ.len * 4, stream); defer: freeGpuBuf(dIdxQ)
+    var dPoolK = uploadGpuBuf(addr hPoolK[0], hPoolK.len * 4, stream); defer: freeGpuBuf(dPoolK)
+    var dScores = allocGpuBuf(qCfg.sl * nPools * 4); defer: freeGpuBuf(dScores)
+    var dSel = allocGpuBuf(qCfg.sl * qCfg.topP * 4); defer: freeGpuBuf(dSel)
+    var dOut = allocGpuBuf(qCfg.sl * qDim * 4); defer: freeGpuBuf(dOut)
+
+    gpuQsaSparseAttention(dOut.devPtr, dQ.devPtr, dK.devPtr, dV.devPtr,
+                          dIdxQ.devPtr, dPoolK.devPtr, dScores.devPtr, dSel.devPtr,
+                          QNH, QNHK, QHD, QNIH, QID,
+                          qCfg.sp, qCfg.sl, QKP, nPools, qCfg.topP, stream,
+                          gate = (if qCfg.useGate: dGate.devPtr else: nil))
+    hippoStreamSynchronize(stream)
+
+    var outGot = newSeq[float32](qCfg.sl * qDim)
+    var selGot = newSeq[int32](qCfg.sl * qCfg.topP)
+    hippoMemcpy(addr outGot[0], dOut.devPtr, outGot.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr selGot[0], dSel.devPtr, selGot.len * 4, HippoMemcpyDeviceToHost)
+
+    # Verify against CPU reference using the selected pools.
+    let attnScale = float32(1.0 / math.sqrt(float(QHD)))
+    for t in [0, 1, qCfg.sl div 2, qCfg.sl - 1]:
+      let maxKp = qCfg.sp + t
+      let tailStart = ((maxKp + 1) div QKP) * QKP
+      var keys: seq[int]
+      for p in 0 ..< qCfg.topP:
+        let pid = int(selGot[t * qCfg.topP + p])
+        if pid >= 0:
+          for j in 0 ..< QKP:
+            let kp = pid * QKP + j
+            if kp <= maxKp: keys.add(kp)
+      for kp in tailStart .. maxKp:
+        keys.add(kp)
+      for h in [0, 7, 8, 15]:
+        let kvh = h div 8
+        let qBase = (t * QNH + h) * QHD
+        var scs = newSeq[float32](keys.len)
+        var mx = -1e30'f32
+        for ki, kp in keys:
+          var dot = 0.0'f32
+          let kb = kp * kvDim + kvh * QHD
+          for d in 0 ..< QHD:
+            dot += hQ[qBase + d] * quant.halfToFloat(hK[kb + d])
+          scs[ki] = dot * attnScale
+          if scs[ki] > mx: mx = scs[ki]
+        var denom = 0.0'f32
+        for ki in 0 ..< keys.len:
+          scs[ki] = math.exp(scs[ki] - mx)
+          denom += scs[ki]
+        for d in 0 ..< QHD:
+          var acc = 0.0'f32
+          for ki, kp in keys:
+            let kb = kp * kvDim + kvh * QHD
+            acc += scs[ki] * quant.halfToFloat(hV[kb + d])
+          var expVal = if denom > 0.0'f32: acc / denom else: 0.0'f32
+          if qCfg.useGate:
+            expVal = expVal / (1.0'f32 + math.exp(-hGate[qBase + d]))
+          doAssert approxEq(outGot[qBase + d], expVal, 2e-3'f32),
+            "opt74 qsa prefill mismatch sp=" & $qCfg.sp & " sl=" & $qCfg.sl &
+            " t=" & $t & " h=" & $h & " d=" & $d & " got=" & $outGot[qBase + d] & " exp=" & $expVal
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -5484,6 +5705,7 @@ proc main() =
   testOpt71HcUpWmmaAndMoeFlat32(stream)
   testOpt72WyDeltaNetAndFusedGuBk64(stream)
   testOpt73DenseWmma64x128AndMoeHoist(stream)
+  testOpt74PleConvBetaAlphaAndQsaPrefill(stream)
 
 when isMainModule:
   main()
