@@ -188,10 +188,13 @@ proc conv1dSiluSplitL2NormKernel(convState, qOut, kOut, vOut, zOut, input, convW
     h0 = st[ch]
     h1 = st[convDim + ch]
     h2 = st[2'i32 * convDim + ch]
-    w0 = w[wBase]
-    w1 = w[wBase + 1'i32]
-    w2 = w[wBase + 2'i32]
-    w3 = w[wBase + 3'i32]
+    when declared(hippoLoadF32x4):
+      hippoLoadF32x4(addr w[wBase], w0, w1, w2, w3)
+    else:
+      w0 = w[wBase]
+      w1 = w[wBase + 1'i32]
+      w2 = w[wBase + 2'i32]
+      w3 = w[wBase + 3'i32]
 
   var t = 0'i32
   while t < seqLen:
@@ -467,6 +470,16 @@ proc deltaNetRecurrentGatedKernel(
     hippoSyncthreads()
     t = t + 1'i32
 
+when HippoRuntime == "HIP":
+  {.emit: """
+static __device__ __forceinline__ void dnHippoStoreF32x4(float* p, float x, float y, float z, float w) {
+  float4 v;
+  v.x = x; v.y = y; v.z = z; v.w = w;
+  *reinterpret_cast<float4*>(p) = v;
+}
+""".}
+  proc dnHippoStoreF32x4(p: ptr cfloat, x, y, z, w: cfloat) {.importcpp: "dnHippoStoreF32x4(@)", nodecl.}
+
 when HippoWarpSize >= 32:
   template dnLoad4(arr: ptr UncheckedArray[cfloat], idx: int64,
                    v0, v1, v2, v3: var cfloat) =
@@ -482,19 +495,33 @@ when HippoWarpSize >= 32:
     else:
       v0 = arr[idx]; v1 = arr[idx + 1'i32]; v2 = arr[idx + 2'i32]; v3 = arr[idx + 3'i32]
 
-  template dnSum16(arr: untyped, off: int): cfloat =
-    (((arr[off] + arr[128 + off]) + (arr[256 + off] + arr[384 + off])) +
-     ((arr[512 + off] + arr[640 + off]) + (arr[768 + off] + arr[896 + off]))) +
-    (((arr[1024 + off] + arr[1152 + off]) + (arr[1280 + off] + arr[1408 + off])) +
-     ((arr[1536 + off] + arr[1664 + off]) + (arr[1792 + off] + arr[1920 + off])))
+  template dnStore4(arr: ptr UncheckedArray[cfloat], idx: int64,
+                    v0, v1, v2, v3: cfloat) =
+    when HippoRuntime == "HIP":
+      dnHippoStoreF32x4(addr arr[idx], v0, v1, v2, v3)
+    else:
+      arr[idx] = v0; arr[idx + 1'i64] = v1; arr[idx + 2'i64] = v2; arr[idx + 3'i64] = v3
 
-  template dn128F4Step(sKv, sOut: untyped,
+  template dnStore4i(arr: ptr UncheckedArray[cfloat], idx: cint,
+                     v0, v1, v2, v3: cfloat) =
+    when HippoRuntime == "HIP":
+      dnHippoStoreF32x4(addr arr[idx], v0, v1, v2, v3)
+    else:
+      arr[idx] = v0; arr[idx + 1'i32] = v1; arr[idx + 2'i32] = v2; arr[idx + 3'i32] = v3
+
+  template dnSum16Planar(arr: untyped, lane: cint): cfloat =
+    (((arr[lane] + arr[32'i32 + lane]) + (arr[64'i32 + lane] + arr[96'i32 + lane])) +
+     ((arr[128'i32 + lane] + arr[160'i32 + lane]) + (arr[192'i32 + lane] + arr[224'i32 + lane]))) +
+    (((arr[256'i32 + lane] + arr[288'i32 + lane]) + (arr[320'i32 + lane] + arr[352'i32 + lane])) +
+     ((arr[384'i32 + lane] + arr[416'i32 + lane]) + (arr[448'i32 + lane] + arr[480'i32 + lane])))
+
+  template dn128F4Step(sK0, sK1, sK2, sK3, sO0, sO1, sO2, sO3: untyped,
                        S, q, k, v, gate, beta, z, nw, o: ptr UncheckedArray[cfloat],
                        r00, r01, r02, r03, r10, r11, r12, r13,
                        r20, r21, r22, r23, r30, r31, r32, r33,
                        r40, r41, r42, r43, r50, r51, r52, r53,
                        r60, r61, r62, r63, r70, r71, r72, r73: var cfloat,
-                       colBase: int64, qkBase, vBase, gIdx, warpId, vOff: cint,
+                       colBase: int64, qkBase, vBase, gIdx, warpId, lane, vOff: cint,
                        qScale, eps: cfloat, useSigmoidFlag: cint,
                        storeSInline: static bool,
                        snapPtr: ptr UncheckedArray[cfloat], doSnap: bool, snapBase: int64) =
@@ -513,17 +540,16 @@ when HippoWarpSize >= 32:
                 hippoFmaf(r42, k4, hippoFmaf(r52, k5, hippoFmaf(r62, k6, r72 * k7)))))))
       let kv3 = hippoFmaf(r03, k0, hippoFmaf(r13, k1, hippoFmaf(r23, k2, hippoFmaf(r33, k3,
                 hippoFmaf(r43, k4, hippoFmaf(r53, k5, hippoFmaf(r63, k6, r73 * k7)))))))
-      let wBase = int(warpId * 128'i32 + vOff)
-      sKv[wBase + 0] = kv0; sKv[wBase + 1] = kv1; sKv[wBase + 2] = kv2; sKv[wBase + 3] = kv3
+      let wSlot = warpId * 32'i32 + lane
+      sK0[wSlot] = kv0; sK1[wSlot] = kv1; sK2[wSlot] = kv2; sK3[wSlot] = kv3
       hippoSyncthreads()
 
       let decay = hippoExpf(gate[gIdx])
       let b = beta[gIdx]
-      let vb = int(vOff)
-      let d0 = b * (v0 - dnSum16(sKv, vb + 0) * decay)
-      let d1 = b * (v1 - dnSum16(sKv, vb + 1) * decay)
-      let d2 = b * (v2 - dnSum16(sKv, vb + 2) * decay)
-      let d3 = b * (v3 - dnSum16(sKv, vb + 3) * decay)
+      let d0 = b * (v0 - dnSum16Planar(sK0, lane) * decay)
+      let d1 = b * (v1 - dnSum16Planar(sK1, lane) * decay)
+      let d2 = b * (v2 - dnSum16Planar(sK2, lane) * decay)
+      let d3 = b * (v3 - dnSum16Planar(sK3, lane) * decay)
 
       var q0, q1, q2, q3, q4, q5, q6, q7: cfloat
       dnLoad4i(q, qkBase, q0, q1, q2, q3)
@@ -535,8 +561,7 @@ when HippoWarpSize >= 32:
         a2 = hippoFmaf(kv, d2, decay * a2); o2 = hippoFmaf(qv, a2, o2)
         a3 = hippoFmaf(kv, d3, decay * a3); o3 = hippoFmaf(qv, a3, o3)
         when storeSInline:
-          S[colBase + rowOff + 0'i64] = a0; S[colBase + rowOff + 1'i64] = a1
-          S[colBase + rowOff + 2'i64] = a2; S[colBase + rowOff + 3'i64] = a3
+          dnStore4(S, colBase + rowOff, a0, a1, a2, a3)
       updRow(r00, r01, r02, r03, k0, q0, 0'i64)
       updRow(r10, r11, r12, r13, k1, q1, 128'i64)
       updRow(r20, r21, r22, r23, k2, q2, 256'i64)
@@ -548,21 +573,20 @@ when HippoWarpSize >= 32:
 
       if doSnap:
         template wrSnap(a0, a1, a2, a3: cfloat, rowOff: static[int64]) =
-          snapPtr[snapBase + rowOff + 0'i64] = a0; snapPtr[snapBase + rowOff + 1'i64] = a1
-          snapPtr[snapBase + rowOff + 2'i64] = a2; snapPtr[snapBase + rowOff + 3'i64] = a3
+          dnStore4(snapPtr, snapBase + rowOff, a0, a1, a2, a3)
         wrSnap(r00, r01, r02, r03, 0'i64);   wrSnap(r10, r11, r12, r13, 128'i64)
         wrSnap(r20, r21, r22, r23, 256'i64); wrSnap(r30, r31, r32, r33, 384'i64)
         wrSnap(r40, r41, r42, r43, 512'i64); wrSnap(r50, r51, r52, r53, 640'i64)
         wrSnap(r60, r61, r62, r63, 768'i64); wrSnap(r70, r71, r72, r73, 896'i64)
 
-      sOut[wBase + 0] = o0; sOut[wBase + 1] = o1; sOut[wBase + 2] = o2; sOut[wBase + 3] = o3
+      sO0[wSlot] = o0; sO1[wSlot] = o1; sO2[wSlot] = o2; sO3[wSlot] = o3
       hippoSyncthreads()
 
       if warpId == 0'i32:
-        let y0 = qScale * dnSum16(sOut, vb + 0)
-        let y1 = qScale * dnSum16(sOut, vb + 1)
-        let y2 = qScale * dnSum16(sOut, vb + 2)
-        let y3 = qScale * dnSum16(sOut, vb + 3)
+        let y0 = qScale * dnSum16Planar(sO0, lane)
+        let y1 = qScale * dnSum16Planar(sO1, lane)
+        let y2 = qScale * dnSum16Planar(sO2, lane)
+        let y3 = qScale * dnSum16Planar(sO3, lane)
         var sq = hippoFmaf(y0, y0, hippoFmaf(y1, y1, hippoFmaf(y2, y2, y3 * y3)))
         sq = sq + shflXor(sq, 16'i32)
         sq = sq + shflXor(sq, 8'i32)
@@ -577,10 +601,8 @@ when HippoWarpSize >= 32:
           let gv = if useSigmoidFlag != 0'i32: 1.0'f32 / (1.0'f32 + hippoExpf(-zz))
                    else: zz / (1.0'f32 + hippoExpf(-zz))
           yy * invRms * ww * gv
-        o[vBase + 0'i32] = gateApp(y0, z0, w0)
-        o[vBase + 1'i32] = gateApp(y1, z1, w1)
-        o[vBase + 2'i32] = gateApp(y2, z2, w2)
-        o[vBase + 3'i32] = gateApp(y3, z3, w3)
+        dnStore4i(o, vBase, gateApp(y0, z0, w0), gateApp(y1, z1, w1),
+                  gateApp(y2, z2, w2), gateApp(y3, z3, w3))
 
   proc deltaNetGated128F4SingleKernel(
     stateData, qData, kData, vData, gateData, betaData, zData, normW, outData: ptr cfloat,
@@ -588,8 +610,14 @@ when HippoWarpSize >= 32:
     qScale, eps: cfloat, useSigmoidFlag: cint
   ) {.hippoGlobal.} =
     ## Single-step (seqLen==1) 16-warp float4 Gated DeltaNet + fused in-warp RMSNorm (8x b128 load/store, 2 barriers).
-    var sKv {.hippoShared.}: array[16 * 128, cfloat]
-    var sOut {.hippoShared.}: array[16 * 128, cfloat]
+    var sK0 {.hippoShared.}: array[512, cfloat]
+    var sK1 {.hippoShared.}: array[512, cfloat]
+    var sK2 {.hippoShared.}: array[512, cfloat]
+    var sK3 {.hippoShared.}: array[512, cfloat]
+    var sO0 {.hippoShared.}: array[512, cfloat]
+    var sO1 {.hippoShared.}: array[512, cfloat]
+    var sO2 {.hippoShared.}: array[512, cfloat]
+    var sO3 {.hippoShared.}: array[512, cfloat]
     let h = cint(blockIdx.x)
     if h >= nVHeads:
       return
@@ -627,12 +655,12 @@ when HippoWarpSize >= 32:
     dnLoad4(S, colBase + 768'i64, r60, r61, r62, r63)
     dnLoad4(S, colBase + 896'i64, r70, r71, r72, r73)
 
-    dn128F4Step(sKv, sOut, S, q, k, v, gate, beta, z, nw, o,
+    dn128F4Step(sK0, sK1, sK2, sK3, sO0, sO1, sO2, sO3, S, q, k, v, gate, beta, z, nw, o,
                 r00, r01, r02, r03, r10, r11, r12, r13,
                 r20, r21, r22, r23, r30, r31, r32, r33,
                 r40, r41, r42, r43, r50, r51, r52, r53,
                 r60, r61, r62, r63, r70, r71, r72, r73,
-                colBase, qkBase, vBase, h, warpId, vOff,
+                colBase, qkBase, vBase, h, warpId, lane, vOff,
                 qScale, eps, useSigmoidFlag, storeSInline = true,
                 cast[ptr UncheckedArray[cfloat]](nil), false, 0'i64)
 
@@ -642,8 +670,14 @@ when HippoWarpSize >= 32:
     qScale, eps: cfloat, useSigmoidFlag: cint
   ) {.hippoGlobal.} =
     ## Multi-token (seqLen=2..15 / MTP snapshots) 16-warp float4 Gated DeltaNet + fused in-warp RMSNorm.
-    var sKv {.hippoShared.}: array[16 * 128, cfloat]
-    var sOut {.hippoShared.}: array[16 * 128, cfloat]
+    var sK0 {.hippoShared.}: array[512, cfloat]
+    var sK1 {.hippoShared.}: array[512, cfloat]
+    var sK2 {.hippoShared.}: array[512, cfloat]
+    var sK3 {.hippoShared.}: array[512, cfloat]
+    var sO0 {.hippoShared.}: array[512, cfloat]
+    var sO1 {.hippoShared.}: array[512, cfloat]
+    var sO2 {.hippoShared.}: array[512, cfloat]
+    var sO3 {.hippoShared.}: array[512, cfloat]
     let h = cint(blockIdx.x)
     if h >= nVHeads:
       return
@@ -690,19 +724,18 @@ when HippoWarpSize >= 32:
       let gIdx = t * nVHeads + h
       let doSnap = snapOut != nil and t < seqLen - 1'i32
       let snapBase = int64(t) * stateTotalElems + colBase
-      dn128F4Step(sKv, sOut, S, q, k, v, gate, beta, z, nw, o,
+      dn128F4Step(sK0, sK1, sK2, sK3, sO0, sO1, sO2, sO3, S, q, k, v, gate, beta, z, nw, o,
                   r00, r01, r02, r03, r10, r11, r12, r13,
                   r20, r21, r22, r23, r30, r31, r32, r33,
                   r40, r41, r42, r43, r50, r51, r52, r53,
                   r60, r61, r62, r63, r70, r71, r72, r73,
-                  colBase, qkBase, vBase, gIdx, warpId, vOff,
+                  colBase, qkBase, vBase, gIdx, warpId, lane, vOff,
                   qScale, eps, useSigmoidFlag, storeSInline = false,
                   snap, doSnap, snapBase)
       t = t + 1'i32
 
     template wrFinal(a0, a1, a2, a3: cfloat, rowOff: static[int64]) =
-      S[colBase + rowOff + 0'i64] = a0; S[colBase + rowOff + 1'i64] = a1
-      S[colBase + rowOff + 2'i64] = a2; S[colBase + rowOff + 3'i64] = a3
+      dnStore4(S, colBase + rowOff, a0, a1, a2, a3)
     wrFinal(r00, r01, r02, r03, 0'i64);   wrFinal(r10, r11, r12, r13, 128'i64)
     wrFinal(r20, r21, r22, r23, 256'i64); wrFinal(r30, r31, r32, r33, 384'i64)
     wrFinal(r40, r41, r42, r43, 512'i64); wrFinal(r50, r51, r52, r53, 640'i64)
@@ -972,34 +1005,51 @@ proc conv1dSiluSplitL2NormBatchedKernel(convState, qOut, kOut, vOut, zOut, input
   let xNew = inp[t * inStride + ch]
 
   var sum = 0.0'f32
-  var k = 0'i32
-  while k < histLen:
-    sum = hippoFmaf(st[k * convDim + ch], w[wBase + k], sum)
-    k = k + 1'i32
-  sum = hippoFmaf(xNew, w[wBase + histLen], sum)
+  if convK == 4'i32:
+    let h0 = st[ch]
+    let h1 = st[convDim + ch]
+    let h2 = st[2'i32 * convDim + ch]
+    var w0, w1, w2, w3: cfloat
+    when declared(hippoLoadF32x4):
+      hippoLoadF32x4(addr w[wBase], w0, w1, w2, w3)
+    else:
+      w0 = w[wBase]; w1 = w[wBase + 1'i32]; w2 = w[wBase + 2'i32]; w3 = w[wBase + 3'i32]
+    sum = hippoFmaf(h0, w0, hippoFmaf(h1, w1, hippoFmaf(h2, w2, xNew * w3)))
+    st[ch] = h1
+    st[convDim + ch] = h2
+    st[2'i32 * convDim + ch] = xNew
+  else:
+    var k = 0'i32
+    while k < histLen:
+      sum = hippoFmaf(st[k * convDim + ch], w[wBase + k], sum)
+      k = k + 1'i32
+    sum = hippoFmaf(xNew, w[wBase + histLen], sum)
 
-  k = 0'i32
-  while k < histLen - 1'i32:
-    st[k * convDim + ch] = st[(k + 1'i32) * convDim + ch]
-    k = k + 1'i32
-  if histLen > 0'i32:
-    st[(histLen - 1'i32) * convDim + ch] = xNew
+    k = 0'i32
+    while k < histLen - 1'i32:
+      st[k * convDim + ch] = st[(k + 1'i32) * convDim + ch]
+      k = k + 1'i32
+    if histLen > 0'i32:
+      st[(histLen - 1'i32) * convDim + ch] = xNew
 
   let val = sum / (1.0'f32 + hippoExpf(-sum))
   if isQK:
     var totalSq = 0.0'f32
     when HippoWarpSize >= 32:
-      let nWarps = int(headDim) shr 5
       let warpId = tid shr 5
       let lane = tid and 31
       let wSum = warpReduceSum(val * val)
       if lane == 0:
         sSq[warpId] = wSum
       hippoSyncthreads()
-      var wi = 0
-      while wi < nWarps:
-        totalSq = totalSq + sSq[wi]
-        wi += 1
+      if headDim == 128'i32:
+        totalSq = (sSq[0] + sSq[1]) + (sSq[2] + sSq[3])
+      else:
+        let nWarps = int(headDim) shr 5
+        var wi = 0
+        while wi < nWarps:
+          totalSq = totalSq + sSq[wi]
+          wi += 1
     else:
       sSq[tid] = val * val
       hippoSyncthreads()
@@ -1123,8 +1173,14 @@ when HippoWarpSize >= 32:
     qScale, eps: cfloat, useSigmoidFlag: cint
   ) {.hippoGlobal.} =
     ## Batched 16-warp float4 Gated DeltaNet + fused in-warp RMSNorm (8x b128 load/store, 2 barriers).
-    var sKv {.hippoShared.}: array[16 * 128, cfloat]
-    var sOut {.hippoShared.}: array[16 * 128, cfloat]
+    var sK0 {.hippoShared.}: array[512, cfloat]
+    var sK1 {.hippoShared.}: array[512, cfloat]
+    var sK2 {.hippoShared.}: array[512, cfloat]
+    var sK3 {.hippoShared.}: array[512, cfloat]
+    var sO0 {.hippoShared.}: array[512, cfloat]
+    var sO1 {.hippoShared.}: array[512, cfloat]
+    var sO2 {.hippoShared.}: array[512, cfloat]
+    var sO3 {.hippoShared.}: array[512, cfloat]
 
     let h = cint(blockIdx.x)
     let t = cint(blockIdx.y)
@@ -1168,12 +1224,12 @@ when HippoWarpSize >= 32:
     dnLoad4(S, colBase + 768'i64, r60, r61, r62, r63)
     dnLoad4(S, colBase + 896'i64, r70, r71, r72, r73)
 
-    dn128F4Step(sKv, sOut, S, q, k, v, gate, beta, z, nw, o,
+    dn128F4Step(sK0, sK1, sK2, sK3, sO0, sO1, sO2, sO3, S, q, k, v, gate, beta, z, nw, o,
                 r00, r01, r02, r03, r10, r11, r12, r13,
                 r20, r21, r22, r23, r30, r31, r32, r33,
                 r40, r41, r42, r43, r50, r51, r52, r53,
                 r60, r61, r62, r63, r70, r71, r72, r73,
-                colBase, qkBase, vBase, gIdx, warpId, vOff,
+                colBase, qkBase, vBase, gIdx, warpId, lane, vOff,
                 qScale, eps, useSigmoidFlag, storeSInline = true,
                 cast[ptr UncheckedArray[cfloat]](nil), false, 0'i64)
 

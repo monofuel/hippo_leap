@@ -1197,3 +1197,24 @@ For each completed experiment record:
   - `GQA8 MTP4 2Tok/Blk` and `4Tok/Blk` (multi-token register packing per warp): `ctx=2048 sl=4 0.429–0.649 ms` vs `LDS-V2 1Tok/Blk 0.336 ms` (VGPR pressure outweighed shared-KV reuse). **Verdict: REJECT.**
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt63Gqa8FlashDecode`), `make build-hippo` — all PASS.
 - **Verdict:** **PROMOTE**
+
+---
+
+### Opt #64 — Hoisted `2Row512 U64` `Q4_K` MoE Down (`1.81x` B=1, `1.12x` B=4) + Planar Zero-Bank-Conflict DeltaNet LDS & `float4` Store (`1.25x` B=1) + Unrolled `convK=4` Batched Conv1d (`1.12x` B=4)
+
+- **Hypothesis:** Auditing the exact tensor quant map of `racha-qwen4-35b-a3b-v9-Q4_K_XL` revealed that 20 of 40 MoE Down layers use `Q4_K + Q4_K` (`nCols = 512`), which still ran generic 1-row `q4kRowDot` (`moeDownSumWithShQ4KKernel`) without the hoisted 2-block half-warp `U64` + 2-row-per-warp path already used by `Q6_K` and `Q5_K`. Meanwhile, `dn128F4Step` stored `sKv`/`sOut` in interleaved `[16 * 128]` (`lane * 4` -> 4-way LDS bank conflicts on every access) and `conv1dSiluSplitL2NormBatchedKernel` re-loaded `convState` history in a runtime `while` loop instead of using `convK == 4` VGPR history + `hippoLoadF32x4` weights.
+- **Changes (`src/hippo_leap/gpu/kernels_moe.nim`, `src/hippo_leap/gpu/kernels_deltanet.nim`, `tests/simple_gpu_kernels.nim`):**
+  - Added `q4k512RowEval` and `defineMoeDownQ4K_2Row512Kernel` (`90 VGPR`, 0 spills, 100% occupancy) for `Q4_K + Q4_K` and `Q4_K + Q8_0` (`nCols == 512`, all `seqLen >= 1`).
+  - Upgraded `dn128F4Step` (and `deltaNetGated128{F4Single,Reg,RegBatched}Kernel`) to 4 planar bank-conflict-free LDS arrays (`sK0..3`, `sO0..3` of `array[512, cfloat]`) + explicit 128-bit `float4` stores (`dnStore4` on HIP).
+  - Upgraded `conv1dSiluSplitL2NormBatchedKernel` to unrolled `convK == 4` VGPR history + `hippoLoadF32x4` weights + unrolled 4-warp `headDim == 128` L2 norm (and `hippoLoadF32x4` weights in `conv1dSiluSplitL2NormKernel`).
+  - Added `testOpt64MoeDownQ4K512` verifying `Q4_K + Q4_K` and `Q4_K + Q8_0` (`nCols = 512`, odd `outRows = 515`, `seqLen in [1, 4]`) against unfused `gpuMoeDownSum + gpuLinear`.
+- **Measurements (`high-steel` `gfx1100`, HBM-cold pools):**
+  - `MoE Down Q4_K (20L, 2048×512) B=1`: **`0.370 -> 0.204 ms` (`1.81x`**, vs `1Row512 0.255 ms`)
+  - `MoE Down Q4_K (20L, 2048×512) B=4`: **`0.542 -> 0.486 ms` (`1.12x`)**
+  - `DeltaNet 128×128 (30L) B=1`: **`0.268 -> 0.214 ms` (`1.25x`)** (`B=4`: `0.719 -> 0.714 ms`)
+  - `Conv1d Batched (30L, convK=4) B=4`: **`0.118 -> 0.105 ms` (`1.12x`)**
+- **Rejected side-experiments (`high-steel` `gfx1100`):**
+  - `WmmaBk64` `FusedGateUp64` (`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`): regressed `8192×2048 seq=512` (`0.77x–0.93x` vs `WmmaBk32`) because 8 accumulator tiles + doubled `18 KiB` LDS halves occupancy. **Verdict: REJECT.**
+  - `MoE GateUp Q5_K + Q8_0 2Row` (`17L` `UD-Q4_K_XL`): `B=1` regressed `0.338 -> 0.407 ms` (`0.83x`) and `B=4` was noise (`1.106 -> 1.093 ms`, `1.01x`) due to `144 VGPR` vs `119 VGPR` occupancy drop. **Verdict: REJECT.**
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt64MoeDownQ4K512`), `make build-hippo` — all PASS.
+- **Verdict:** **PROMOTE**

@@ -4297,6 +4297,96 @@ proc testOpt63Gqa8FlashDecode(stream: HippoStream) =
                                pooledBySlot = true)
   checkClose(4, "opt63 gpuQsaSparseAttentionBatched")
 
+proc testOpt64MoeDownQ4K512(stream: HippoStream) =
+  ## Verify hoisted 2-row Q4_K+Q4_K and Q4_K+Q8_0 MoE Down nCols==512 (even & odd outRows, seqLen 1..4).
+  const
+    NExperts = 12
+    TopK = 4
+    ExpCols = 512
+    OutRows = 515 # odd row count exercises hasR1=false tail
+
+  proc makeMat(qType, nRows, nCols, nSlices, seed: int): GpuQuantMatrix =
+    let rb = case qType
+      of GgmlTypeQ4K: (nCols div 256) * 144
+      else: (nCols div 32) * 34
+    let sb = nRows * rb
+    var raw = newSeq[uint8](sb * nSlices)
+    for i in 0 ..< raw.len:
+      raw[i] = uint8(((i * 37 + seed * 19) xor (i shr 3)) and 0x7F)
+    let hs = quant.floatToHalf(0.02'f32)
+    let hm = quant.floatToHalf(0.01'f32)
+    if qType == GgmlTypeQ4K:
+      for s in 0 ..< nSlices:
+        for r in 0 ..< nRows:
+          for b in 0 ..< (nCols div 256):
+            let off = s * sb + r * rb + b * 144
+            raw[off] = uint8(hs and 0xFF); raw[off + 1] = uint8(hs shr 8)
+            raw[off + 2] = uint8(hm and 0xFF); raw[off + 3] = uint8(hm shr 8)
+    else:
+      for s in 0 ..< nSlices:
+        for r in 0 ..< nRows:
+          for b in 0 ..< (nCols div 32):
+            let off = s * sb + r * rb + b * 34
+            raw[off] = uint8(hs and 0xFF); raw[off + 1] = uint8(hs shr 8)
+    GpuQuantMatrix(buf: uploadGpuBuf(addr raw[0], raw.len, stream), qType: int32(qType),
+                   nRows: nRows, nCols: nCols, nSlices: nSlices, sliceBytes: sb)
+
+  var hInter = newSeq[float32](4 * (TopK + 1) * ExpCols)
+  var hIdx = newSeq[int32](4 * TopK)
+  var hWgt = newSeq[float32](4 * (TopK + 1))
+  for i in 0 ..< hInter.len:
+    hInter[i] = float32(int((uint32(i) * 2654435761'u32) shr 24) - 128) * 0.01'f32
+  for t in 0 ..< 4:
+    for k in 0 ..< TopK:
+      hIdx[t * TopK + k] = int32((t * 3 + k * 2) mod NExperts)
+      hWgt[t * (TopK + 1) + k] = 0.25'f32
+    hWgt[t * (TopK + 1) + TopK] = 0.6'f32
+  let dInter = uploadGpuBuf(addr hInter[0], hInter.len * 4, stream)
+  let dIdx = uploadGpuBuf(addr hIdx[0], hIdx.len * 4, stream)
+  let dWgt = uploadGpuBuf(addr hWgt[0], hWgt.len * 4, stream)
+  let dOut = allocGpuBuf(4 * OutRows * 4)
+  let dRef = allocGpuBuf(4 * OutRows * 4)
+  let dShOut = allocGpuBuf(4 * OutRows * 4)
+  let dShIn = allocGpuBuf(4 * ExpCols * 4)
+
+  let dnQ4 = makeMat(GgmlTypeQ4K, OutRows, ExpCols, NExperts, 1)
+  for sType in [GgmlTypeQ4K, GgmlTypeQ8_0]:
+    let shDn = makeMat(sType, OutRows, ExpCols, 1, 7)
+    for sl in [1, 4]:
+      gpuMoeDownSumWithSh(dOut.devPtr, dInter.devPtr, dIdx.devPtr, dWgt.devPtr,
+                          dnQ4, shDn, TopK, sl, stream)
+      # Reference: unfused routed gpuMoeDownSum + shared gpuLinear + weighted add on CPU
+      var hWgtRouted = newSeq[float32](sl * TopK)
+      var hInterRouted = newSeq[float32](sl * TopK * ExpCols)
+      var hShIn = newSeq[float32](sl * ExpCols)
+      for t in 0 ..< sl:
+        for k in 0 ..< TopK:
+          hWgtRouted[t * TopK + k] = hWgt[t * (TopK + 1) + k]
+          for c in 0 ..< ExpCols:
+            hInterRouted[(t * TopK + k) * ExpCols + c] = hInter[(t * (TopK + 1) + k) * ExpCols + c]
+        for c in 0 ..< ExpCols:
+          hShIn[t * ExpCols + c] = hInter[(t * (TopK + 1) + TopK) * ExpCols + c]
+      let dWgtR = uploadGpuBuf(addr hWgtRouted[0], hWgtRouted.len * 4, stream)
+      let dInterR = uploadGpuBuf(addr hInterRouted[0], hInterRouted.len * 4, stream)
+      hippoMemcpy(dShIn.devPtr, addr hShIn[0], hShIn.len * 4, HippoMemcpyHostToDevice)
+      gpuMoeDownSum(dRef.devPtr, dInterR.devPtr, dIdx.devPtr, dWgtR.devPtr, dnQ4, TopK, sl, stream)
+      gpuLinear(dShOut.devPtr, dShIn.devPtr, shDn, sl, stream)
+      hippoStreamSynchronize(stream)
+
+      var hGot = newSeq[float32](sl * OutRows)
+      var hRef = newSeq[float32](sl * OutRows)
+      var hSh = newSeq[float32](sl * OutRows)
+      hippoMemcpy(addr hGot[0], dOut.devPtr, hGot.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hRef[0], dRef.devPtr, hRef.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hSh[0], dShOut.devPtr, hSh.len * 4, HippoMemcpyDeviceToHost)
+      var md = 0.0'f32
+      for t in 0 ..< sl:
+        let sw = hWgt[t * (TopK + 1) + TopK]
+        for r in 0 ..< OutRows:
+          let expV = hRef[t * OutRows + r] + sw * hSh[t * OutRows + r]
+          md = max(md, abs(hGot[t * OutRows + r] - expV))
+      doAssert md <= 1e-4'f32, "opt64 moeDownQ4K512 mismatch sType=" & $sType & " sl=" & $sl & " diff=" & $md
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -4341,6 +4431,7 @@ proc main() =
   testOpt60FusedRouterTopK(stream)
   testOpt61HcDown2Row(stream)
   testOpt63Gqa8FlashDecode(stream)
+  testOpt64MoeDownQ4K512(stream)
 
 when isMainModule:
   main()
