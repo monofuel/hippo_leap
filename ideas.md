@@ -925,3 +925,20 @@ For each completed experiment record:
   - `Q6_K [2048×2048] ×40L` (`v9-Q6_K` `wo`): `B=2` **`1.12×`**, `B=3` **`1.04×`**, `B=4` **`0.438 -> 0.376 ms` (`1.16×`)**.
   - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim` (`testOpt48Q6KTile4_2Row`), `make test`, `make build-hippo`: **PASS**.
 - **Verdict:** `promote`.
+
+
+### 2026-12-09 — Rejected Micro-Experiments (Logged Before Opt #49)
+- **A) Split-V `deltaNet128ZeroBarrier` / `4Blk-128T-F4` + separate `norm128SigKernel` (`bench_opt49_deltanet.nim` on `high-steel`):**
+  - Splitting DeltaNet 128×128 across `grid=(32, 8)` or `(32, 4)` + launching a separate `deltaNetGatedRmsNorm128Kernel` paid 30 extra kernel dispatches + extra global `o` round-trip and lost to fused `512T float4` (`B=1`: `zb+norm 0.334 ms`, `4blkF4+norm 0.285 ms` vs `dn512F4 0.226 ms`; `B=4`: `zb+norm 0.882 ms`, `4blkF4+norm 0.798 ms` vs `dn512F4 0.721 ms`). **Verdict:** `reject` 2-launch split-V for decode; keep `ZeroBarrier` for `seqLen >= 16` prefill.
+- **B) `1Blk-256T-F4` (8 warps × 16 rows × `float4` = `64` floats/thread in `sR`, `bench_opt49_deltanet.nim`):**
+  - Holding 64 state floats per thread regressed `B=4` (`0.817 -> 0.953 ms`, `0.86×`) due to VGPR pressure vs 16-warp `512T` (32 floats/thread = `8 × float4`). **Verdict:** `reject`.
+
+### 2026-12-09 — Phase 5 Opt #49: 16-Warp `float4` (`8× b128`) Gated DeltaNet 128×128 with 2 Barriers + In-Warp RMSNorm (`1.42×` B=1, `1.13×` B=4!)
+- **Hypothesis:** `DeltaNet (30×)` is #2 overall subsystem (`4.53 ms` / `28.6%` B=1, `7.03–7.89 ms` / `29.3%` B=4 on `azem`), moving `120 MB` (`B=1`), `300 MB` (`MTP=3`), and `480 MB` (`B=4`) of FP32 recurrence state per step. The previous `deltaNetGated128Reg{,Batched}Kernel` used 4-way K-split (`v = 0..127`) with 32 scalar `global_load_b32` + 32 scalar `global_store_b32` per thread, 5 `hippoSyncthreads()` barriers, 4 LDS staging arrays (`sQ/sK/sV/sZ`), and at `B=1` kept all 32 state floats live across a `while t < seqLen` loop + `snapOut` branch (`0.322 ms` vs `0.259 ms` for single-step). Switching to **16-warp `float4` (`warpId = 0..15` -> 8 K-rows/warp, `lane = 0..31` -> all 128 V-cols via `float4`)** cuts VMEM load/store instructions by `4×` (`8× global_load_b128` + `8× global_store_b128`), eliminates `sQ/sK/sV/sZ` and `sWarp` LDS, slashes barriers from `5` to `2` per token via in-warp `shflXor` RMSNorm on `warpId == 0`, and adds a specialized `seqLen == 1` inline-store kernel `deltaNetGated128F4SingleKernel`.
+- **Exact change:**
+  - `src/hippo_leap/gpu/kernels_deltanet.nim`: Added shared `dn128F4Step` template, new `deltaNetGated128F4SingleKernel` (dispatched for `seqLen == 1 and snapOut == nil`), and upgraded `deltaNetGated128RegKernel` (`seqLen = 2..15` / MTP snapshots) and `deltaNetGated128RegBatchedKernel` (`B >= 1` batched) to 16-warp `float4` (`8× b128` load/store, 2 barriers/step, in-warp RMSNorm).
+- **Measured evidence (`bench_opt49b_dn.nim` on `high-steel` `gfx1100`, 30L HBM-cold):**
+  - `DeltaNet 30L B=1 (120 MB R+W)`: **`0.322 -> 0.226 ms` (`1.42×`!! `390.8 -> 557.5 GB/s`, `outDiff = 7.15e-7`, `stateDiff = 1.49e-8`)**.
+  - `DeltaNet 30L B=4 (480 MB R+W)`: **`0.817 -> 0.721 ms` (`1.13×`!! `615.9 -> 697.8 GB/s`, `outDiff = 7.15e-7`, `stateDiff = 1.49e-8`)**.
+  - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim` (`testDeltaNet128Reg` decode + MTP snapshots + sigmoid/SiLU + batched), `make test`, `make build-hippo`: **PASS**.
+- **Verdict:** `promote`.
