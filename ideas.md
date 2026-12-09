@@ -1315,4 +1315,36 @@ For each completed experiment record:
   - Grouped `GateUp 1Row LDS sX`: slower than `1Row NoLDS` on `MTP=3` (`1.596` vs `1.519 ms`), Prefix (`1.227` vs `1.119 ms`), and Identical (`1.041` vs `1.000 ms`). **Verdict: REJECT.**
   - Scalar `tid == 0` `O(N^2)` grouping + unbarriered `154 VGPR` Q4_K kernel: regressed `MTP=3` (`204.7 -> 202.7 tok/s`) until upgraded to `O(1)` 256T parallel grouping + `sched_barrier` (`112 VGPR`), which flipped `MTP=3` to `+4.1 tok/s` (`208.9 tok/s`) and lifted `B=4` from `474.8 -> 486.7 tok/s`. **Verdict: SUPERSEDED.**
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt68MoeGroupedTile4`), `make build-hippo` — all PASS.
+- **Azem (`gfx1151`, Strix Halo 40 CU, ~256 GB/s UMA) Full 3-Model Verified Checkpoint (`39994c4`, queued job `hippo-leap-phase5-bench-c695b9b`, `HIP_KERNELS_OK`):**
+  - **`racha-qwen4-35b-a3b-v9-Q4_K_XL`**: `B=1` **`71.78 tok/s` GPU** (`68.90` wall) | `MTP=3` **`116.36 tok/s` GPU** (`117.9` peak, `84.3%` accept; `pp3200 MTP=3` **`126.21 tok/s`**) | `B=4` **`198.35 tok/s` GPU** (`198.4` peak, `198.18` wall) | `pp2000` **`1078.6 tok/s`** (`70.5` decode) | `pp3200 QSA` **`982.7 tok/s`** (`69.0` decode)
+  - **`racha-qwen4-35b-a3b-v9-Q6_K`**: `B=1` **`62.57 tok/s` GPU** (`59.94` wall) | `MTP=3` **`97.40 tok/s` GPU** (`74.4%` accept) | `B=4` **`182.67 tok/s` GPU** (`183.0` peak, `182.53` wall) | `pp2000` **`974.9 tok/s`** (`61.6` decode) | `pp3200 QSA` **`876.0 tok/s`** (`60.4` decode)
+  - **`Qwen4-35B-A3B-UD-Q4_K_XL`**: `B=1` **`56.88 tok/s` GPU** (`55.27` wall) | `MTP=3` **`74.50 tok/s` GPU** (`76.2` peak, `52.7%` accept) | `B=4` **`173.89 tok/s` GPU** (`174.1` peak, `173.76` wall) | `pp3200 QSA` **`813.1 tok/s`** (`924.3` peak, `55.1` decode)
+  - `B=4` `-d:profileHippo` on `azem` (`v9-Q4_K_XL`, `sum=20.55 ms`): `MoE+Sh 6.82 ms (33.2%)`, `DeltaNet 6.51 ms (31.7%)`, `HC 3.31 ms (16.1%)`, `LM Head 2.10 ms (10.2%)`, `FullAttn 1.60 ms (7.8%)`, `PLE 0.20 ms (1.0%)`.
+- **Verdict:** **PROMOTE**
+
+---
+
+### Opt #69 — Horizontal Block-Append `FullAttn Triple + BF16 idxK/idxQ` & `64T` Mid-Row `Q6_K Tile4` (`490.5` B=4, `210.3` MTP=3!)
+
+- **Hypothesis:** Two clean bottlenecks remained in FullAttn and DeltaNet/FullAttn output projections across all 3 Qwen4 models:
+  1. Every FullAttn layer (`10x/step`) ran `gpuLinearTriple(wq, wk, wv)` followed by a separate tiny `BF16` launch (`gpuLinear(indexerKProj)` `[128×2048]` in dense mode, or `gpuLinearDual(indexerQProj, indexerKProj)` `[512+128 × 2048]` in QSA sparse mode) reading the exact same `xNorm`. Appending zero-LDS 2-row/warp `BF16` blocks onto `gpuLinearTriple` eliminates 10 launches/step (`B=1` HIP Graph + `B=2..4`) and removes tiny 16–80 block tail waves.
+  2. `ssmOut` (`30x/step`) and `wo` (`10x/step`) are `Q6_K [2048×4096]` (`275 MB/step` on `v9-Q4_K_XL` and `v9-Q6_K`). At `seqLen in 2..4`, `linearQ6KPrefill2RowKernel` (`256T`, `16` rows/block) launched only `128` blocks (`96 + 32` wave-2 tail on 96-CU `high-steel`, `3*40 + 8` on 40-CU `azem`). Switching mid-row `Q6_K` (`nRows in 1024..3072, nCols >= 2048`) to `64T` (`1024` blocks = zero tail on both GPUs): `linearQ6KTile4_2RKw2_64TKernel` (2-warp K-split × 2 rows/block, 64B LDS, halves `x` loads) at `seqLen == 4` and `linearQ6KTile4_1RPreDeq64TKernel` (zero-LDS, zero-barrier, unbranched `nTok`) at `seqLen in 2..3` eliminates the tail wave.
+- **Changes (`src/hippo_leap/gpu/kernels_quant.nim`, `src/hippo_leap/gpu/engine.nim`, `tests/simple_gpu_kernels.nim`):**
+  - Added `bf16Row2DecodeBody`, `bf16Row2Tile4Body`, and 6 horizontal block-append `linearTriple{Q4K_Q6K_Q6K,Q6K,Q8_0}PlusIdx{Decode,Tile4}Kernel` kernels exported via `canLinearTriplePlusIdx` / `gpuLinearTriplePlusIdx` (dense `+idxK` and sparse `+idxQ+idxK`, `B=1..4`, covering all 3 Qwen4 models).
+  - Added `linearQ6KTile4_2RKw2_64TKernel` (`seqLen == 4`) and `linearQ6KTile4_1RPreDeq64TKernel` (`seqLen in 2..3`), dispatched in `gpuLinear` for `GgmlTypeQ6K` when `w.nRows in 1024..3072`, `w.nCols >= 2048`, and `(w.nCols and 511) == 0`.
+  - Wired `gpuLinearTriplePlusIdx` into `engine.nim` (`runGatedAttention`) for both `isBatch` and `useDevPos` paths.
+  - Added `testOpt69FaTriplePlusIdxAndQ6K` covering all 3 Triple+Idx combos (dense + sparse, odd rows, `sl=1..4`) and mid-row `Q6_K [2051×2048]` (`sl=2..4`) on `SIMPLE` and `HIP`.
+- **Measurements (`high-steel` `gfx1100`, warm clocks):**
+  - Microbenchmarks (HBM-cold pools):
+    - `FA Triple + idxK Dense (10L)`: `B=1` (HIP Graph) **`0.211 -> 0.189 ms` (`1.116x`, `-0.022 ms`)**; `B=4` **`0.310 -> 0.301 ms` (`1.031x`)**
+    - `FA Triple + idxQ+idxK Sparse (10L)`: `B=1` (HIP Graph) **`0.232 -> 0.227 ms` (`1.023x`)**; `B=4` **`0.352 -> 0.318 ms` (`1.106x`, `-0.034 ms`)**
+    - `Q6_K [2048×4096] ×40L (ssmOut+wo)`: `B=4` (`2R KW2 64T`) **`0.693 -> 0.629 ms` (`1.102x`, `-0.064 ms`, `397 -> 438 GB/s`)**; `B=2` (`1R 64T PreDeq`) **`0.647 -> 0.504 ms` (`1.283x`, `-0.143 ms`, `426 -> 546 GB/s`)**
+  - Real end-to-end 35B `racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf` (`--context 2048`, `-n 64`, 100% bit-exact greedy parity):
+    - **`B=4`**: `486.67 ± 0.61` -> **`489.59 ± 0.77 tok/s` combined GPU (`490.5` peak, `+2.9 tok/s`, `487.30` wall)**
+    - **`MTP=3`** (`50.7%` accept): `208.85` -> **`210.2–210.3 tok/s` GPU (`183.2` wall, `+1.4 tok/s`)**
+- **Rejected side-experiments (`high-steel` `gfx1100`):**
+  - `Q6_K Tile4 sX LDS` (`2R 256/128 LDS`, `1R 256 LDS`) on `[2048×4096]`, `LM Head`, `wqkv`: regressed `B=4` (`0.705 -> 0.748/0.694/0.929 ms`, `LM Head 0.596 -> 0.669 ms`). **Verdict: REJECT.**
+  - `Q6_K 1R` on large-`nRows` `LM Head` (`248320×2048`) and `wqkv` (`6144×2048`): `0.84x–0.87x` vs existing `2R 256T`; kept `2R 256T` for `nRows > 3072`. **Verdict: REJECT.**
+  - `sched_barrier` inside `Q6_K 2R` (`256T`/`128T`/`64T`): regressed `0.725 -> 0.826–0.835 ms` (`0.87x`) because `q6kTile4_2RowBody` is already `97 VGPR`. **Verdict: REJECT.**
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt69FaTriplePlusIdxAndQ6K`), `make build-hippo` — all PASS.
 - **Verdict:** **PROMOTE**

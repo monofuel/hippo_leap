@@ -1549,16 +1549,6 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
   if isBatch:
     let qSrcPtr = if hasQGate: s3 else: s0
     if canFuseQkv:
-      if not hasLora:
-        gpuLinearTriple(qSrcPtr, s1, vTmpPtr, xNorm, lw.wq, lw.wk, lw.wv, seqLen, stream)
-      else:
-        gpuLinear(qSrcPtr, xNorm, lw.wq, seqLen, stream)
-        maybeLoraAdd(engine, qSrcPtr, xNorm, engine.lora.layers[layerIdx].wq, seqLen)
-        gpuLinear(s1, xNorm, lw.wk, seqLen, stream)
-        maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].wk, seqLen)
-        gpuLinear(vTmpPtr, xNorm, lw.wv, seqLen, stream)
-        maybeLoraAdd(engine, vTmpPtr, xNorm, engine.lora.layers[layerIdx].wv, seqLen)
-
       let gatePtr = if hasQGate: s2 else: nil
       var usedSparse = false
       let maxPools = if hasIdxK and lw.compressRatio > 0: engine.maxContextLen div lw.compressRatio else: 0
@@ -1572,11 +1562,26 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                         engine.ws.hcScratch.devPtr != nil and
                         (seqLen * hp.indexerNHead * hp.indexerHeadSize * sizeof(float32)) <= engine.ws.hcScratch.sizeBytes
       let idxQPtr = if canFuseIdxQ: engine.ws.hcScratch.devPtr else: s3
-      if hasIdxK:
-        if canFuseIdxQ:
-          gpuLinearDual(idxQPtr, idxKTmpPtr, xNorm, lw.indexerQProj, lw.indexerKProj, seqLen, stream)
+      if not hasLora and hasIdxK and
+         canLinearTriplePlusIdx(lw.wq, lw.wk, lw.wv, lw.indexerKProj, lw.indexerQProj, canFuseIdxQ, seqLen):
+        gpuLinearTriplePlusIdx(qSrcPtr, s1, vTmpPtr, idxKTmpPtr, idxQPtr, xNorm,
+                               lw.wq, lw.wk, lw.wv, lw.indexerKProj, lw.indexerQProj,
+                               canFuseIdxQ, seqLen, stream)
+      else:
+        if not hasLora:
+          gpuLinearTriple(qSrcPtr, s1, vTmpPtr, xNorm, lw.wq, lw.wk, lw.wv, seqLen, stream)
         else:
-          gpuLinear(idxKTmpPtr, xNorm, lw.indexerKProj, seqLen, stream)
+          gpuLinear(qSrcPtr, xNorm, lw.wq, seqLen, stream)
+          maybeLoraAdd(engine, qSrcPtr, xNorm, engine.lora.layers[layerIdx].wq, seqLen)
+          gpuLinear(s1, xNorm, lw.wk, seqLen, stream)
+          maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].wk, seqLen)
+          gpuLinear(vTmpPtr, xNorm, lw.wv, seqLen, stream)
+          maybeLoraAdd(engine, vTmpPtr, xNorm, engine.lora.layers[layerIdx].wv, seqLen)
+        if hasIdxK:
+          if canFuseIdxQ:
+            gpuLinearDual(idxQPtr, idxKTmpPtr, xNorm, lw.indexerQProj, lw.indexerKProj, seqLen, stream)
+          else:
+            gpuLinear(idxKTmpPtr, xNorm, lw.indexerKProj, seqLen, stream)
 
       gpuPrepAttnQkvIdxBatched(s0, gatePtr, qSrcPtr, lw.attnQNorm.devPtr,
                                kvKPtr, kvVPtr, s1, vTmpPtr, lw.attnKNorm.devPtr,
@@ -1713,16 +1718,6 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
 
   if useDevPos and canFuseQkv:
     let qSrcPtr = if hasQGate: s3 else: s0
-    if not hasLora:
-      gpuLinearTriple(qSrcPtr, s1, vTmpPtr, xNorm, lw.wq, lw.wk, lw.wv, seqLen, stream)
-    else:
-      gpuLinear(qSrcPtr, xNorm, lw.wq, seqLen, stream)
-      maybeLoraAdd(engine, qSrcPtr, xNorm, engine.lora.layers[layerIdx].wq, seqLen)
-      gpuLinear(s1, xNorm, lw.wk, seqLen, stream)
-      maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].wk, seqLen)
-      gpuLinear(vTmpPtr, xNorm, lw.wv, seqLen, stream)
-      maybeLoraAdd(engine, vTmpPtr, xNorm, engine.lora.layers[layerIdx].wv, seqLen)
-
     let gatePtr = if hasQGate: s2 else: nil
     var usedSparse = false
     let maxPools = if hasIdxK and lw.compressRatio > 0: engine.maxContextLen div lw.compressRatio else: 0
@@ -1736,11 +1731,26 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                       engine.ws.hcScratch.devPtr != nil and
                       (seqLen * hp.indexerNHead * hp.indexerHeadSize * sizeof(float32)) <= engine.ws.hcScratch.sizeBytes
     let idxQPtr = if canFuseIdxQ: engine.ws.hcScratch.devPtr else: s3
-    if hasIdxK:
-      if canFuseIdxQ:
-        gpuLinearDual(idxQPtr, idxKTmpPtr, xNorm, lw.indexerQProj, lw.indexerKProj, seqLen, stream)
+    if not hasLora and hasIdxK and
+       canLinearTriplePlusIdx(lw.wq, lw.wk, lw.wv, lw.indexerKProj, lw.indexerQProj, canFuseIdxQ, seqLen):
+      gpuLinearTriplePlusIdx(qSrcPtr, s1, vTmpPtr, idxKTmpPtr, idxQPtr, xNorm,
+                             lw.wq, lw.wk, lw.wv, lw.indexerKProj, lw.indexerQProj,
+                             canFuseIdxQ, seqLen, stream)
+    else:
+      if not hasLora:
+        gpuLinearTriple(qSrcPtr, s1, vTmpPtr, xNorm, lw.wq, lw.wk, lw.wv, seqLen, stream)
       else:
-        gpuLinear(idxKTmpPtr, xNorm, lw.indexerKProj, seqLen, stream)
+        gpuLinear(qSrcPtr, xNorm, lw.wq, seqLen, stream)
+        maybeLoraAdd(engine, qSrcPtr, xNorm, engine.lora.layers[layerIdx].wq, seqLen)
+        gpuLinear(s1, xNorm, lw.wk, seqLen, stream)
+        maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].wk, seqLen)
+        gpuLinear(vTmpPtr, xNorm, lw.wv, seqLen, stream)
+        maybeLoraAdd(engine, vTmpPtr, xNorm, engine.lora.layers[layerIdx].wv, seqLen)
+      if hasIdxK:
+        if canFuseIdxQ:
+          gpuLinearDual(idxQPtr, idxKTmpPtr, xNorm, lw.indexerQProj, lw.indexerKProj, seqLen, stream)
+        else:
+          gpuLinear(idxKTmpPtr, xNorm, lw.indexerKProj, seqLen, stream)
 
     let doSinglePool = canPoolCache and seqLen == 1
     gpuPrepAttnQkvIdxDevPos(s0, gatePtr, qSrcPtr, lw.attnQNorm.devPtr,

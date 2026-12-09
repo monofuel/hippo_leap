@@ -4765,6 +4765,121 @@ proc testOpt68MoeGroupedTile4(stream: HippoStream) =
         doAssert approxEq(hN[i], hR[i], max(5e-4'f32, abs(hR[i]) * 5e-4'f32)),
           "opt68 grouped MoE GateUp mismatch rQt=" & $rQt & " sQt=" & $sQt & " sl=" & $sl
 
+proc testOpt69FaTriplePlusIdxAndQ6K(stream: HippoStream) =
+  ## Verify Opt #69 FullAttn Triple+BF16 idxK/idxQ fusion and Q6_K mid-row 64T Tile4 kernels.
+  proc mkMat(qt, nRows, nCols, seed: int): GpuQuantMatrix =
+    if qt == GgmlTypeBF16:
+      var raw = newSeq[uint16](nRows * nCols)
+      for i in 0 ..< raw.len:
+        let f = float32(((i * 13 + seed) mod 31) - 15) * 0.03'f32
+        raw[i] = uint16(cast[uint32](f) shr 16)
+      result = GpuQuantMatrix(buf: uploadGpuBuf(addr raw[0], raw.len * 2, stream),
+                              nRows: nRows, nCols: nCols, qType: int32(qt))
+      return
+    let (be, bb) =
+      case qt
+      of GgmlTypeQ4K: (256, 144)
+      of GgmlTypeQ6K: (256, 210)
+      else: (32, 34)
+    let rb = (nCols div be) * bb
+    var data = newSeq[uint8](nRows * rb)
+    for b in 0 ..< (data.len div bb):
+      let o = b * bb
+      case qt
+      of GgmlTypeQ4K:
+        data[o] = 0x00'u8; data[o + 1] = 0x28'u8
+        data[o + 2] = 0x00'u8; data[o + 3] = 0x24'u8
+        for i in 4 ..< 16: data[o + i] = uint8((b * 3 + i + seed) and 0x1F)
+        for i in 16 ..< 144: data[o + i] = uint8((b * 7 + i * 5 + seed) and 0xFF)
+      of GgmlTypeQ6K:
+        data[o + 208] = 0x00'u8; data[o + 209] = 0x28'u8
+        for i in 0 ..< 192: data[o + i] = uint8((b * 13 + i * 3 + seed) and 0xFF)
+        for i in 192 ..< 208: data[o + i] = uint8(((b + i + seed) mod 15) - 7)
+      else:
+        data[o] = 0x00'u8; data[o + 1] = 0x28'u8
+        for i in 2 ..< 34: data[o + i] = uint8(((b * 5 + i + seed) mod 25) - 12)
+    result = GpuQuantMatrix(buf: uploadGpuBuf(addr data[0], data.len, stream),
+                            nRows: nRows, nCols: nCols, qType: int32(qt))
+
+  # 1. FullAttn Triple + BF16 idxK [+ idxQ] across all 3 quant combos, dense & sparse, B=1..4.
+  const
+    NCols = 512
+    NrA = 2051 # odd row counts exercise tail guards
+    NrB = 265
+    NrC = 267
+    NrK = 67
+    NrQ = 131
+  var xH = newSeq[float32](4 * NCols)
+  for i in 0 ..< xH.len: xH[i] = float32(((i * 17 + 3) mod 29) - 14) * 0.02'f32
+  let xB = uploadGpuBuf(addr xH[0], xH.len * 4, stream)
+  let mQ4A = mkMat(GgmlTypeQ4K, NrA, NCols, 11)
+  let mQ6A = mkMat(GgmlTypeQ6K, NrA, NCols, 12)
+  let mQ6B = mkMat(GgmlTypeQ6K, NrB, NCols, 13)
+  let mQ6C = mkMat(GgmlTypeQ6K, NrC, NCols, 14)
+  let mQ8A = mkMat(GgmlTypeQ8_0, NrA, NCols, 15)
+  let mQ8B = mkMat(GgmlTypeQ8_0, NrB, NCols, 16)
+  let mQ8C = mkMat(GgmlTypeQ8_0, NrC, NCols, 17)
+  let mK = mkMat(GgmlTypeBF16, NrK, NCols, 18)
+  let mQ = mkMat(GgmlTypeBF16, NrQ, NCols, 19)
+  let dAF = allocGpuBuf(4 * NrA * 4); let dAR = allocGpuBuf(4 * NrA * 4)
+  let dBF = allocGpuBuf(4 * NrB * 4); let dBR = allocGpuBuf(4 * NrB * 4)
+  let dCF = allocGpuBuf(4 * NrC * 4); let dCR = allocGpuBuf(4 * NrC * 4)
+  let dKF = allocGpuBuf(4 * NrK * 4); let dKR = allocGpuBuf(4 * NrK * 4)
+  let dQF = allocGpuBuf(4 * NrQ * 4); let dQR = allocGpuBuf(4 * NrQ * 4)
+
+  for (lbl, mA, mB, mC) in [
+    ("Q4+Q6+Q6", mQ4A, mQ6B, mQ6C),
+    ("Q6+Q6+Q6", mQ6A, mQ6B, mQ6C),
+    ("Q8+Q8+Q8", mQ8A, mQ8B, mQ8C)
+  ]:
+    for withQ in [false, true]:
+      for sl in [1, 2, 3, 4]:
+        let ok = canLinearTriplePlusIdx(mA, mB, mC, mK, mQ, withQ, sl)
+        when HippoWarpSize >= 32: doAssert ok
+        gpuLinearTriplePlusIdx(dAF.devPtr, dBF.devPtr, dCF.devPtr, dKF.devPtr, dQF.devPtr,
+                               xB.devPtr, mA, mB, mC, mK, mQ, withQ, sl, stream)
+        gpuLinearTriple(dAR.devPtr, dBR.devPtr, dCR.devPtr, xB.devPtr, mA, mB, mC, sl, stream)
+        if withQ:
+          gpuLinearDual(dQR.devPtr, dKR.devPtr, xB.devPtr, mQ, mK, sl, stream)
+        else:
+          gpuLinear(dKR.devPtr, xB.devPtr, mK, sl, stream)
+        hippoStreamSynchronize(stream)
+        template chkBuf(fBuf, rBuf: GpuBuf, nElem: int, tag: string) =
+          var hF = newSeq[float32](nElem); var hR = newSeq[float32](nElem)
+          hippoMemcpy(addr hF[0], fBuf.devPtr, nElem * 4, HippoMemcpyDeviceToHost)
+          hippoMemcpy(addr hR[0], rBuf.devPtr, nElem * 4, HippoMemcpyDeviceToHost)
+          for i in 0 ..< nElem:
+            doAssert approxEq(hF[i], hR[i], max(5e-4'f32, abs(hR[i]) * 5e-4'f32)),
+              "opt69 triple+idx mismatch " & lbl & " " & tag & " sl=" & $sl
+        chkBuf(dAF, dAR, sl * NrA, "A")
+        chkBuf(dBF, dBR, sl * NrB, "B")
+        chkBuf(dCF, dCR, sl * NrC, "C")
+        chkBuf(dKF, dKR, sl * NrK, "K")
+        if withQ: chkBuf(dQF, dQR, sl * NrQ, "Q")
+
+  # 2. Mid-row Q6_K [2051 x 2048] Tile4 (64T 1RPreDeq for sl=2..3, 64T 2RKw2 for sl=4).
+  const
+    QNR = 2051
+    QNC = 2048
+  let mQ6Mid = mkMat(GgmlTypeQ6K, QNR, QNC, 31)
+  var xQH = newSeq[float32](4 * QNC)
+  for i in 0 ..< xQH.len: xQH[i] = float32(((i * 11 + 5) mod 23) - 11) * 0.02'f32
+  let xQB = uploadGpuBuf(addr xQH[0], xQH.len * 4, stream)
+  let qOutF = allocGpuBuf(4 * QNR * 4); let qOutR = allocGpuBuf(4 * QNR * 4)
+  for t in 0 ..< 4:
+    let xp = cast[pointer](cast[uint](xQB.devPtr) + uint(t * QNC * 4))
+    let dp = cast[pointer](cast[uint](qOutR.devPtr) + uint(t * QNR * 4))
+    gpuLinear(dp, xp, mQ6Mid, 1, stream)
+  for sl in [2, 3, 4]:
+    gpuLinear(qOutF.devPtr, xQB.devPtr, mQ6Mid, sl, stream)
+    hippoStreamSynchronize(stream)
+    var hF = newSeq[float32](sl * QNR); var hR = newSeq[float32](sl * QNR)
+    hippoMemcpy(addr hF[0], qOutF.devPtr, hF.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr hR[0], qOutR.devPtr, hR.len * 4, HippoMemcpyDeviceToHost)
+    for i in 0 ..< hF.len:
+      doAssert approxEq(hF[i], hR[i], max(1e-3'f32, abs(hR[i]) * 5e-4'f32)),
+        "opt69 Q6K mid-row mismatch sl=" & $sl
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -4813,6 +4928,7 @@ proc main() =
   testOpt66Tile4SharedXAndSplitHalf(stream)
   testOpt67HcAndDualPlusBa(stream)
   testOpt68MoeGroupedTile4(stream)
+  testOpt69FaTriplePlusIdxAndQ6K(stream)
 
 when isMainModule:
   main()
