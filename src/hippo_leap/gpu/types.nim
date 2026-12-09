@@ -217,6 +217,7 @@ type
     moeExpertOffsets*: GpuBuf
     moeActiveExperts*: GpuBuf
     moeSortedPairs*: GpuBuf
+    moeRouterDone*: GpuBuf
     loraTmp*: GpuBuf
     attnScores*: GpuBuf
     attnSplitAcc*: GpuBuf

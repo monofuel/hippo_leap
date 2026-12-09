@@ -1101,3 +1101,23 @@ For each completed experiment record:
   - `DeltaNet BetaAlpha Q8_0 Tile4` (32 blocks x 4 tokens in registers): `0.099 -> 0.113 ms` (`0.87x`, `diff = 0.0`) — 32 blocks underfills high-steel's 96 CUs vs 128 blocks `(32, 4)`. **Verdict: REJECT.**
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt41HcUp` covers `Q8_0, sl=1..5, even & odd hc`), `make build-hippo` — all PASS.
 - **Verdict:** **PROMOTE** (`HC Up Q8_0 Tile4 2Str`)
+
+---
+
+### Opt #60 — Single-Launch Fused F32 MoE Router + Shared Gate + Top-K via Atomic Last-Block Completion (`2.47x` B=1, `1.89x` B=4 + `4x` Less Router Weight Bandwidth!)
+
+- **Hypothesis:** Across all three Qwen4 models, every MoE layer (40x/step) executes `ffn_gate_inp` (`F32 [256×2048]`, `2.0 MiB/layer` = `80 MiB` total) followed by a separate `gpuMoeTopKWithShGate` launch (40 extra kernel dispatches + 40 cold 1-warp reads of `ffn_gate_inp_shexp`). At `B=1` and `B=4`, `MoE Router+ShGate+TopK (40L)` took `0.72–0.89 ms` (B=1) and `0.63–0.76 ms` (B=4) on `high-steel`, and at `B=4` read `80 MiB` of router weights `4×` (`320 MiB`) when separate launches ran. Fusing `routerW` (`256` blocks) + `shGateW` (`+1` block = `257` blocks of `256` threads) + `TopK` inside the last-finishing block via `hippoThreadfence()` + self-resetting `hippoAtomicAdd` completion counter + GL2-coherent `hippoAtomicAdd(addr logitsI[e], 0)` reads eliminates 40 launches/step, computes `shGateW` in parallel with `routerW`, and in `Tile4` (`seqLen in 2..4`) reads `routerW` once across all `<= 4` tokens while running `nTok` parallel TopK warps in the last block.
+- **Changes (`src/hippo_leap/gpu/types.nim`, `src/hippo_leap/gpu/kernels_moe.nim`, `src/hippo_leap/gpu/engine.nim`, `tests/simple_gpu_kernels.nim`):**
+  - Added `moeRouterDone*: GpuBuf` (`8 * sizeof(int32)`, zeroed once at allocation and self-resetting via `hippoAtomicAdd(addr ctrs[...], -(nExperts + 1))` so it is HIP-Graph safe) to `GpuWorkspace`.
+  - Extracted shared `moeTopKWarp256FromVals` template and added `moeRouterTopKWithShGateF32Kernel` (`1Row×256T`, grid `(nExperts + 1, seqLen)`), `moeRouterTopKWithShGateF32Tile4Kernel` (`1Row×256T`, grid `(nExperts + 1, 1)`, `seqLen in 2..4`), and `gpuMoeRouterTopKWithShGate` (with fallback to `gpuLinear + gpuMoeTopKWithShGate` on `SIMPLE` or unsupported types/shapes).
+  - Wired `gpuMoeRouterTopKWithShGate` in `engine.nim` (`runMoeFfn`) when `seqLen < 8 and canFuseShared`.
+  - Added `testOpt60FusedRouterTopK` covering `(256E, top8, 2048)` and `(19E, top4, 771)` across `seqLen in 1..5` with 8 back-to-back zero-sync launches reusing the same `logitsBuf` and `doneCounters` (verifying exact index parity, weight diff `<= 2e-5`, and `doneCounters == 0`).
+- **Measurements (`high-steel` `gfx1100`, 40-layer HBM-cold `256×2048` F32 router + `shGateW` + TopK-8, zero-sync 40L buffer-reuse coherence `mis = 0`):**
+  - `MoE Router+ShGate+TopK (40L) B=1`: **`0.887 -> 0.359 ms` (`2.47x`**, `mis = 0`, `wDiff = 9.5e-7`)
+  - `MoE Router+ShGate+TopK (40L) B=4`: **`0.763 -> 0.403 ms` (`1.89x`** on high-steel + `4x` router weight bandwidth reduction `320 -> 80 MiB` for Azem, `mis = 0`, `wDiff = 1.4e-6`)
+- **Rejected side-experiments (`high-steel` `gfx1100`, 40-layer `256×2048`):**
+  - `1W4W_64` (1 warp/row, 4 warps/block = 64 blocks): `0.889 ms` B=1 (`0.91x`), `0.911 ms` B=4 (`0.81x`) — 256 total warps under-saturates memory controllers vs 2056 warps in `1R256`. **Verdict: REJECT.**
+  - `2R4W_32` (2 rows/warp, 4 warps/block = 32 blocks): `0.969 ms` B=1 (`0.83x`), `0.975 ms` B=4 (`0.75x`). **Verdict: REJECT.**
+  - `2R256_129` (2 rows/block × 256T = 129 blocks): `0.380 ms` B=1 (`2.34x`) vs `1R256_257` `0.359 ms` (`2.47x`); `1R256` is faster AND half the code. **Verdict: REJECT.**
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt60FusedRouterTopK`), `make build-hippo` — all PASS.
+- **Verdict:** **PROMOTE**

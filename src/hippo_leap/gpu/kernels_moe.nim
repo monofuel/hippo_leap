@@ -109,10 +109,11 @@ proc moeTopKKernel(logitsData: ptr cfloat,
       k = k + 1'i32
 
 when HippoWarpSize >= 32:
-  template moeTopKWarp256Body(logits, indices, weights: untyped,
-                              baseExpr, idxBaseExpr, wBaseExpr, nExpertsExpr, topKExpr, laneExpr: cint,
-                              hasShGate: static bool, shScaleExpr: cfloat) =
-    ## Zero-barrier, zero-LDS 1-warp VGPR top-K selection + exact softmax renormalization (nExperts <= 256).
+  template moeTopKWarp256FromVals(v0, v1, v2, v3, v4, v5, v6, v7: var cfloat,
+                                  indices, weights: untyped,
+                                  idxBaseExpr, wBaseExpr, topKExpr, laneExpr: cint,
+                                  hasShGate: static bool, shScaleExpr: cfloat) =
+    ## Zero-barrier, zero-LDS 1-warp VGPR top-K selection + exact softmax renormalization from loaded v0..v7.
     let e0 = laneExpr
     let e1 = laneExpr + 32'i32
     let e2 = laneExpr + 64'i32
@@ -121,15 +122,6 @@ when HippoWarpSize >= 32:
     let e5 = laneExpr + 160'i32
     let e6 = laneExpr + 192'i32
     let e7 = laneExpr + 224'i32
-    var v0 = if e0 < nExpertsExpr: logits[baseExpr + e0] else: -1e30'f32
-    var v1 = if e1 < nExpertsExpr: logits[baseExpr + e1] else: -1e30'f32
-    var v2 = if e2 < nExpertsExpr: logits[baseExpr + e2] else: -1e30'f32
-    var v3 = if e3 < nExpertsExpr: logits[baseExpr + e3] else: -1e30'f32
-    var v4 = if e4 < nExpertsExpr: logits[baseExpr + e4] else: -1e30'f32
-    var v5 = if e5 < nExpertsExpr: logits[baseExpr + e5] else: -1e30'f32
-    var v6 = if e6 < nExpertsExpr: logits[baseExpr + e6] else: -1e30'f32
-    var v7 = if e7 < nExpertsExpr: logits[baseExpr + e7] else: -1e30'f32
-
     var myPickI = 0'i32
     var myPickV = -1e30'f32
     var topMax = -1e30'f32
@@ -179,6 +171,21 @@ when HippoWarpSize >= 32:
     when hasShGate:
       if laneExpr == 0'i32:
         weights[wBaseExpr + topKExpr] = shScaleExpr
+
+  template moeTopKWarp256Body(logits, indices, weights: untyped,
+                              baseExpr, idxBaseExpr, wBaseExpr, nExpertsExpr, topKExpr, laneExpr: cint,
+                              hasShGate: static bool, shScaleExpr: cfloat) =
+    ## Zero-barrier, zero-LDS 1-warp VGPR top-K selection + exact softmax renormalization (nExperts <= 256).
+    var v0 = if laneExpr < nExpertsExpr: logits[baseExpr + laneExpr] else: -1e30'f32
+    var v1 = if laneExpr + 32'i32 < nExpertsExpr: logits[baseExpr + laneExpr + 32'i32] else: -1e30'f32
+    var v2 = if laneExpr + 64'i32 < nExpertsExpr: logits[baseExpr + laneExpr + 64'i32] else: -1e30'f32
+    var v3 = if laneExpr + 96'i32 < nExpertsExpr: logits[baseExpr + laneExpr + 96'i32] else: -1e30'f32
+    var v4 = if laneExpr + 128'i32 < nExpertsExpr: logits[baseExpr + laneExpr + 128'i32] else: -1e30'f32
+    var v5 = if laneExpr + 160'i32 < nExpertsExpr: logits[baseExpr + laneExpr + 160'i32] else: -1e30'f32
+    var v6 = if laneExpr + 192'i32 < nExpertsExpr: logits[baseExpr + laneExpr + 192'i32] else: -1e30'f32
+    var v7 = if laneExpr + 224'i32 < nExpertsExpr: logits[baseExpr + laneExpr + 224'i32] else: -1e30'f32
+    moeTopKWarp256FromVals(v0, v1, v2, v3, v4, v5, v6, v7, indices, weights,
+                           idxBaseExpr, wBaseExpr, topKExpr, laneExpr, hasShGate, shScaleExpr)
 
   proc moeTopKWarp256Kernel(logitsData: ptr cfloat,
                             indicesOut: ptr int32,
@@ -372,6 +379,201 @@ proc gpuMoeTopKWithShGate*(indicesOut, weightsOut, logits, xData, shGateW: point
   let blk = newDim3(GpuBlockSize.uint32)
   hippoLaunchKernel(moeTopKWithShGateKernel, gridDim = grid, blockDim = blk,
                     stream = stream, args = hippoArgs(lPtr, xPtr, gPtr, iPtr, wPtr, ne, tk, emb))
+
+when HippoWarpSize >= 32:
+  proc moeRouterTopKWithShGateF32Kernel(
+    indicesOut: ptr int32, weightsOut, logitsBuf, xData, routerW, shGateW: ptr cfloat,
+    doneCounters: ptr int32, nExperts, topK, nEmb: cint
+  ) {.hippoGlobal.} =
+    ## Single-launch F32 MoE router + shared-expert sigmoid gate + top-K via atomic last-block completion.
+    var sWarp {.hippoShared.}: array[GpuWarpsPerBlock, cfloat]
+    var sIsLast {.hippoShared.}: cint
+    let row = cint(blockIdx.x)
+    let tok = cint(blockIdx.y)
+    let tid = cint(threadIdx.x)
+    let warpId = tid shr 5'i32
+    let lane = tid and 31'i32
+    let xArr = cast[ptr UncheckedArray[cfloat]](xData)
+    let xBase = tok * nEmb
+    let nVec = nEmb and (not 3'i32)
+    let wPtr = if row < nExperts:
+                 cast[ptr UncheckedArray[cfloat]](addr cast[ptr UncheckedArray[cfloat]](routerW)[int64(row) * int64(nEmb)])
+               else:
+                 cast[ptr UncheckedArray[cfloat]](shGateW)
+    var acc = 0.0'f32
+    var c = tid * 4'i32
+    while c < nVec:
+      var x0, x1, x2, x3, a0, a1, a2, a3: cfloat
+      loadX4(xArr, xBase + c, x0, x1, x2, x3)
+      loadX4(wPtr, c, a0, a1, a2, a3)
+      acc = hippoFmaf(a0, x0, hippoFmaf(a1, x1, hippoFmaf(a2, x2, hippoFmaf(a3, x3, acc))))
+      c = c + GpuBlockSize.cint * 4'i32
+    var sc = nVec + tid
+    while sc < nEmb:
+      acc = hippoFmaf(wPtr[sc], xArr[xBase + sc], acc)
+      sc = sc + GpuBlockSize.cint
+    let ws = warpReduceSum(acc)
+    if lane == 0'i32:
+      sWarp[warpId] = ws
+    hippoSyncthreads()
+    if tid == 0'i32:
+      let s = (sWarp[0] + sWarp[1] + sWarp[2] + sWarp[3]) +
+              (sWarp[4] + sWarp[5] + sWarp[6] + sWarp[7])
+      if row < nExperts:
+        cast[ptr UncheckedArray[cfloat]](logitsBuf)[tok * nExperts + row] = s
+      else:
+        cast[ptr UncheckedArray[cfloat]](weightsOut)[tok * (topK + 1'i32) + topK] =
+          1.0'f32 / (1.0'f32 + hippoExpf(-s))
+      hippoThreadfence()
+      let ctrs = cast[ptr UncheckedArray[int32]](doneCounters)
+      let prev = hippoAtomicAdd(addr ctrs[tok], 1'i32)
+      if prev == nExperts:
+        discard hippoAtomicAdd(addr ctrs[tok], -(nExperts + 1'i32))
+        sIsLast = 1'i32
+      else:
+        sIsLast = 0'i32
+    hippoSyncthreads()
+    if sIsLast != 0'i32 and warpId == 0'i32:
+      # Use GL2-coherent zero-add atomics so the last block bypasses stale GL0 cache lines on RDNA3.
+      let logitsI = cast[ptr UncheckedArray[int32]](logitsBuf)
+      let logBase = tok * nExperts
+      var v0 = if lane < nExperts: cast[cfloat](hippoAtomicAdd(addr logitsI[logBase + lane], 0'i32)) else: -1e30'f32
+      var v1 = if lane + 32'i32 < nExperts: cast[cfloat](hippoAtomicAdd(addr logitsI[logBase + lane + 32'i32], 0'i32)) else: -1e30'f32
+      var v2 = if lane + 64'i32 < nExperts: cast[cfloat](hippoAtomicAdd(addr logitsI[logBase + lane + 64'i32], 0'i32)) else: -1e30'f32
+      var v3 = if lane + 96'i32 < nExperts: cast[cfloat](hippoAtomicAdd(addr logitsI[logBase + lane + 96'i32], 0'i32)) else: -1e30'f32
+      var v4 = if lane + 128'i32 < nExperts: cast[cfloat](hippoAtomicAdd(addr logitsI[logBase + lane + 128'i32], 0'i32)) else: -1e30'f32
+      var v5 = if lane + 160'i32 < nExperts: cast[cfloat](hippoAtomicAdd(addr logitsI[logBase + lane + 160'i32], 0'i32)) else: -1e30'f32
+      var v6 = if lane + 192'i32 < nExperts: cast[cfloat](hippoAtomicAdd(addr logitsI[logBase + lane + 192'i32], 0'i32)) else: -1e30'f32
+      var v7 = if lane + 224'i32 < nExperts: cast[cfloat](hippoAtomicAdd(addr logitsI[logBase + lane + 224'i32], 0'i32)) else: -1e30'f32
+      let indices = cast[ptr UncheckedArray[int32]](indicesOut)
+      let weights = cast[ptr UncheckedArray[cfloat]](weightsOut)
+      moeTopKWarp256FromVals(v0, v1, v2, v3, v4, v5, v6, v7, indices, weights,
+                             tok * topK, tok * (topK + 1'i32), topK, lane,
+                             hasShGate = false, 0.0'f32)
+
+  proc moeRouterTopKWithShGateF32Tile4Kernel(
+    indicesOut: ptr int32, weightsOut, logitsBuf, xData, routerW, shGateW: ptr cfloat,
+    doneCounters: ptr int32, nExperts, topK, nEmb, nTok: cint
+  ) {.hippoGlobal.} =
+    ## Single-launch Tile4 F32 MoE router + shared gate + parallel-warp top-K (reads routerW once for <= 4 tokens).
+    var sWarp {.hippoShared.}: array[4 * GpuWarpsPerBlock, cfloat]
+    var sIsLast {.hippoShared.}: cint
+    let row = cint(blockIdx.x)
+    let tid = cint(threadIdx.x)
+    let warpId = tid shr 5'i32
+    let lane = tid and 31'i32
+    let xArr = cast[ptr UncheckedArray[cfloat]](xData)
+    let nVec = nEmb and (not 3'i32)
+    let t1 = if nTok > 1'i32: nEmb else: 0'i32
+    let t2 = if nTok > 2'i32: 2'i32 * nEmb else: 0'i32
+    let t3 = if nTok > 3'i32: 3'i32 * nEmb else: 0'i32
+    let wPtr = if row < nExperts:
+                 cast[ptr UncheckedArray[cfloat]](addr cast[ptr UncheckedArray[cfloat]](routerW)[int64(row) * int64(nEmb)])
+               else:
+                 cast[ptr UncheckedArray[cfloat]](shGateW)
+    var a0 = 0.0'f32; var a1 = 0.0'f32; var a2 = 0.0'f32; var a3 = 0.0'f32
+    var c = tid * 4'i32
+    while c < nVec:
+      var w0, w1, w2, w3, x0, x1, x2, x3: cfloat
+      loadX4(wPtr, c, w0, w1, w2, w3)
+      loadX4(xArr, c, x0, x1, x2, x3)
+      a0 = hippoFmaf(w0, x0, hippoFmaf(w1, x1, hippoFmaf(w2, x2, hippoFmaf(w3, x3, a0))))
+      if nTok > 1'i32:
+        loadX4(xArr, t1 + c, x0, x1, x2, x3)
+        a1 = hippoFmaf(w0, x0, hippoFmaf(w1, x1, hippoFmaf(w2, x2, hippoFmaf(w3, x3, a1))))
+      if nTok > 2'i32:
+        loadX4(xArr, t2 + c, x0, x1, x2, x3)
+        a2 = hippoFmaf(w0, x0, hippoFmaf(w1, x1, hippoFmaf(w2, x2, hippoFmaf(w3, x3, a2))))
+      if nTok > 3'i32:
+        loadX4(xArr, t3 + c, x0, x1, x2, x3)
+        a3 = hippoFmaf(w0, x0, hippoFmaf(w1, x1, hippoFmaf(w2, x2, hippoFmaf(w3, x3, a3))))
+      c = c + GpuBlockSize.cint * 4'i32
+    var sc = nVec + tid
+    while sc < nEmb:
+      let wv = wPtr[sc]
+      a0 = hippoFmaf(wv, xArr[sc], a0)
+      if nTok > 1'i32: a1 = hippoFmaf(wv, xArr[t1 + sc], a1)
+      if nTok > 2'i32: a2 = hippoFmaf(wv, xArr[t2 + sc], a2)
+      if nTok > 3'i32: a3 = hippoFmaf(wv, xArr[t3 + sc], a3)
+      sc = sc + GpuBlockSize.cint
+    let r0 = warpReduceSum(a0)
+    let r1 = if nTok > 1'i32: warpReduceSum(a1) else: 0.0'f32
+    let r2 = if nTok > 2'i32: warpReduceSum(a2) else: 0.0'f32
+    let r3 = if nTok > 3'i32: warpReduceSum(a3) else: 0.0'f32
+    if lane == 0'i32:
+      sWarp[0 * GpuWarpsPerBlock + warpId] = r0
+      sWarp[1 * GpuWarpsPerBlock + warpId] = r1
+      sWarp[2 * GpuWarpsPerBlock + warpId] = r2
+      sWarp[3 * GpuWarpsPerBlock + warpId] = r3
+    hippoSyncthreads()
+    if tid == 0'i32:
+      # Thread 0 stores all <= 4 tokens before threadfence so every store is ordered before the atomic.
+      let logits = cast[ptr UncheckedArray[cfloat]](logitsBuf)
+      let weights = cast[ptr UncheckedArray[cfloat]](weightsOut)
+      var tt = 0'i32
+      while tt < nTok:
+        let b = tt * GpuWarpsPerBlock.cint
+        let s = (sWarp[b + 0] + sWarp[b + 1] + sWarp[b + 2] + sWarp[b + 3]) +
+                (sWarp[b + 4] + sWarp[b + 5] + sWarp[b + 6] + sWarp[b + 7])
+        if row < nExperts:
+          logits[tt * nExperts + row] = s
+        else:
+          weights[tt * (topK + 1'i32) + topK] = 1.0'f32 / (1.0'f32 + hippoExpf(-s))
+        tt = tt + 1'i32
+      hippoThreadfence()
+      let ctrs = cast[ptr UncheckedArray[int32]](doneCounters)
+      let prev = hippoAtomicAdd(addr ctrs[0], 1'i32)
+      if prev == nExperts:
+        discard hippoAtomicAdd(addr ctrs[0], -(nExperts + 1'i32))
+        sIsLast = 1'i32
+      else:
+        sIsLast = 0'i32
+    hippoSyncthreads()
+    if sIsLast != 0'i32 and warpId < nTok:
+      let tok = warpId
+      let logitsI = cast[ptr UncheckedArray[int32]](logitsBuf)
+      let logBase = tok * nExperts
+      var v0 = if lane < nExperts: cast[cfloat](hippoAtomicAdd(addr logitsI[logBase + lane], 0'i32)) else: -1e30'f32
+      var v1 = if lane + 32'i32 < nExperts: cast[cfloat](hippoAtomicAdd(addr logitsI[logBase + lane + 32'i32], 0'i32)) else: -1e30'f32
+      var v2 = if lane + 64'i32 < nExperts: cast[cfloat](hippoAtomicAdd(addr logitsI[logBase + lane + 64'i32], 0'i32)) else: -1e30'f32
+      var v3 = if lane + 96'i32 < nExperts: cast[cfloat](hippoAtomicAdd(addr logitsI[logBase + lane + 96'i32], 0'i32)) else: -1e30'f32
+      var v4 = if lane + 128'i32 < nExperts: cast[cfloat](hippoAtomicAdd(addr logitsI[logBase + lane + 128'i32], 0'i32)) else: -1e30'f32
+      var v5 = if lane + 160'i32 < nExperts: cast[cfloat](hippoAtomicAdd(addr logitsI[logBase + lane + 160'i32], 0'i32)) else: -1e30'f32
+      var v6 = if lane + 192'i32 < nExperts: cast[cfloat](hippoAtomicAdd(addr logitsI[logBase + lane + 192'i32], 0'i32)) else: -1e30'f32
+      var v7 = if lane + 224'i32 < nExperts: cast[cfloat](hippoAtomicAdd(addr logitsI[logBase + lane + 224'i32], 0'i32)) else: -1e30'f32
+      let indices = cast[ptr UncheckedArray[int32]](indicesOut)
+      let weights = cast[ptr UncheckedArray[cfloat]](weightsOut)
+      moeTopKWarp256FromVals(v0, v1, v2, v3, v4, v5, v6, v7, indices, weights,
+                             tok * topK, tok * (topK + 1'i32), topK, lane,
+                             hasShGate = false, 0.0'f32)
+
+proc gpuMoeRouterTopKWithShGate*(indicesOut, weightsOut, logitsBuf, xData: pointer,
+                                 routerW: GpuQuantMatrix, shGateW, doneCounters: pointer,
+                                 nExperts, topK, nEmb, seqLen: int, stream: HippoStream) =
+  ## Fused single-launch MoE router + shared gate + top-K for F32 router weights, with safe fallback.
+  when HippoWarpSize >= 32:
+    if doneCounters != nil and routerW.qType == int32(GgmlTypeF32) and
+       nExperts > 0 and nExperts <= 256 and topK <= 32 and seqLen >= 1 and seqLen <= 8:
+      var iPtr = indicesOut; var wPtr = weightsOut; var lPtr = logitsBuf
+      var xPtr = xData; var rPtr = routerW.buf.devPtr; var gPtr = shGateW
+      var cPtr = doneCounters
+      var ne = nExperts.cint; var tk = topK.cint; var emb = nEmb.cint
+      let blk = newDim3(GpuBlockSize.uint32)
+      if seqLen >= 2 and seqLen <= 4:
+        var nt = seqLen.cint
+        hippoLaunchKernel(moeRouterTopKWithShGateF32Tile4Kernel,
+                          gridDim = newDim3(uint32(nExperts + 1), 1'u32), blockDim = blk,
+                          stream = stream,
+                          args = hippoArgs(iPtr, wPtr, lPtr, xPtr, rPtr, gPtr, cPtr, ne, tk, emb, nt))
+      else:
+        hippoLaunchKernel(moeRouterTopKWithShGateF32Kernel,
+                          gridDim = newDim3(uint32(nExperts + 1), seqLen.uint32), blockDim = blk,
+                          stream = stream,
+                          args = hippoArgs(iPtr, wPtr, lPtr, xPtr, rPtr, gPtr, cPtr, ne, tk, emb))
+      return
+  gpuLinear(logitsBuf, xData, routerW, seqLen, stream)
+  gpuMoeTopKWithShGate(indicesOut, weightsOut, logitsBuf, xData, shGateW,
+                       nExperts, topK, nEmb, seqLen, stream)
 
 # ---------------------------------------------------------------------------
 # Fused multi-expert Gate + Up + SiLU (reads expertIndices[tok, slot] on GPU!)

@@ -324,6 +324,9 @@ proc initWorkspace(ws: var GpuWorkspace, hp: HParams, maxSeqLen, maxContextLen: 
     ensureGpuBuf(ws.moeExpertOffsets, hp.nExperts * sizeof(int32))
     ensureGpuBuf(ws.moeActiveExperts, hp.nExperts * sizeof(int32))
     ensureGpuBuf(ws.moeSortedPairs, maxSeqLen * hp.nExpertsUsed * sizeof(int32))
+    if ws.moeRouterDone.devPtr == nil:
+      ensureGpuBuf(ws.moeRouterDone, 8 * sizeof(int32))
+      zeroGpuBuf(ws.moeRouterDone, ws.stream)
 
   if hp.hcMult > 0:
     ensureGpuBuf(ws.hcState, maxSeqLen * hcDim * sizeof(float32))
@@ -2245,6 +2248,24 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
   let hasShLora = engine.lora.active and layerIdx >= 0 and
     layerIdx < engine.lora.layers.len and engine.lora.layers[layerIdx].hasSharedLora
 
+  let canFuseShared = (not hasShLora) and
+    canFuseMoeWithSh(lw.moeGateExps, lw.moeUpExps, lw.moeDownExps,
+                     lw.moeShGate, lw.moeShUp, lw.moeShDown)
+
+  if seqLen < 8 and canFuseShared:
+    # Single-launch fused F32 router + shared gate + top-K, followed by fused Gate+Up+SiLU and Down+Reduce.
+    gpuMoeRouterTopKWithShGate(engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
+                               engine.ws.scratch1.devPtr, xNorm, lw.moeRouterW,
+                               lw.moeShGateScalar.devPtr, engine.ws.moeRouterDone.devPtr,
+                               hp.nExperts, hp.nExpertsUsed, hp.nEmb, seqLen, stream)
+    gpuMoeGateUpSiluWithSh(engine.ws.moeInter.devPtr, xNorm, engine.ws.moeIndices.devPtr,
+                           lw.moeGateExps, lw.moeUpExps, lw.moeShGate, lw.moeShUp,
+                           hp.nExpertsUsed, seqLen, stream)
+    gpuMoeDownSumWithSh(engine.ws.scratch0.devPtr, engine.ws.moeInter.devPtr,
+                        engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
+                        lw.moeDownExps, lw.moeShDown, hp.nExpertsUsed, seqLen, stream)
+    return
+
   gpuLinear(engine.ws.scratch1.devPtr, xNorm, lw.moeRouterW, seqLen, stream)
 
   # During multi-token prefill, group tokens by expert so each active expert's weights load once.
@@ -2275,10 +2296,6 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
         gpuSharedExpertGateAdd(engine.ws.scratch0.devPtr, engine.ws.moeDownBuf.devPtr,
                                xNorm, lw.moeShGateScalar.devPtr, hp.nEmb, seqLen, stream)
       return
-
-  let canFuseShared = (not hasShLora) and
-    canFuseMoeWithSh(lw.moeGateExps, lw.moeUpExps, lw.moeDownExps,
-                     lw.moeShGate, lw.moeShUp, lw.moeShDown)
 
   if canFuseShared:
     # Fuse shared expert as slot topK across TopK+ShGate, Gate+Up+SiLU, and Down+Reduce.

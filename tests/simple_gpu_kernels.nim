@@ -3979,6 +3979,91 @@ proc testOpt58LinearTriple(stream: HippoStream) =
       doAssert md <= 2e-3'f32,
         "opt58 linearTriple mismatch qA=" & $qA & " qB=" & $qB & " sl=" & $sl & " diff=" & $md
 
+proc testOpt60FusedRouterTopK(stream: HippoStream) =
+  ## Verify single-launch fused F32 MoE router + shared gate + top-K (1Tok & Tile4) with back-to-back buffer reuse.
+  for cfg in [(256, 8, 2048), (19, 4, 771)]:
+    let (nExp, topK, nEmb) = cfg
+    const NIter = 8
+    var wMats = newSeq[GpuQuantMatrix](NIter)
+    var shBufs = newSeq[GpuBuf](NIter)
+    for it in 0 ..< NIter:
+      var hW = newSeq[float32](nExp * nEmb)
+      for i in 0 ..< hW.len:
+        let h = (uint32(i) * 2654435761'u32) xor (uint32(it + 1) * 2246822519'u32)
+        hW[i] = float32(int32((h shr 16) and 0xFF'u32) - 128'i32) * 0.01'f32
+      wMats[it] = GpuQuantMatrix(buf: uploadGpuBuf(addr hW[0], hW.len * 4, stream),
+                                 qType: int32(GgmlTypeF32), nCols: nEmb, nRows: nExp,
+                                 sliceBytes: hW.len * 4)
+      var hS = newSeq[float32](nEmb)
+      for i in 0 ..< nEmb:
+        let h = (uint32(i) * 3266489917'u32) xor (uint32(it + 3) * 668265263'u32)
+        hS[i] = float32(int32((h shr 16) and 0xFF'u32) - 128'i32) * 0.01'f32
+      shBufs[it] = uploadGpuBuf(addr hS[0], nEmb * 4, stream)
+    defer:
+      for it in 0 ..< NIter:
+        freeGpuBuf(wMats[it].buf); freeGpuBuf(shBufs[it])
+
+    var zeros = newSeq[int32](8)
+    var doneB = uploadGpuBuf(addr zeros[0], zeros.len * 4, stream)
+    defer: freeGpuBuf(doneB)
+
+    for sl in [1, 2, 3, 4, 5]:
+      var hX = newSeq[float32](sl * nEmb)
+      for i in 0 ..< hX.len:
+        let h = (uint32(i) * 374761393'u32) xor (uint32(sl + 5) * 668265263'u32)
+        hX[i] = float32(int32((h shr 16) and 0xFF'u32) - 128'i32) * 0.01'f32
+      var xB = uploadGpuBuf(addr hX[0], hX.len * 4, stream)
+      var logRefB = allocGpuBuf(sl * nExp * 4)
+      var logFusedB = allocGpuBuf(sl * nExp * 4)
+      var idxRefB = allocGpuBuf(NIter * sl * topK * 4)
+      var wtRefB = allocGpuBuf(NIter * sl * (topK + 1) * 4)
+      var idxFusedB = allocGpuBuf(NIter * sl * topK * 4)
+      var wtFusedB = allocGpuBuf(NIter * sl * (topK + 1) * 4)
+      defer:
+        freeGpuBuf(xB); freeGpuBuf(logRefB); freeGpuBuf(logFusedB)
+        freeGpuBuf(idxRefB); freeGpuBuf(wtRefB); freeGpuBuf(idxFusedB); freeGpuBuf(wtFusedB)
+
+      # Run NIter back-to-back zero-sync launches reusing the SAME logFusedB and doneB!
+      for it in 0 ..< NIter:
+        let iOff = uint(it * sl * topK * 4)
+        let wOff = uint(it * sl * (topK + 1) * 4)
+        let iRefP = cast[pointer](cast[uint](idxRefB.devPtr) + iOff)
+        let wRefP = cast[pointer](cast[uint](wtRefB.devPtr) + wOff)
+        gpuLinear(logRefB.devPtr, xB.devPtr, wMats[it], sl, stream)
+        gpuMoeTopKWithShGate(iRefP, wRefP, logRefB.devPtr, xB.devPtr, shBufs[it].devPtr,
+                             nExp, topK, nEmb, sl, stream)
+      for it in 0 ..< NIter:
+        let iOff = uint(it * sl * topK * 4)
+        let wOff = uint(it * sl * (topK + 1) * 4)
+        let iFusedP = cast[pointer](cast[uint](idxFusedB.devPtr) + iOff)
+        let wFusedP = cast[pointer](cast[uint](wtFusedB.devPtr) + wOff)
+        gpuMoeRouterTopKWithShGate(iFusedP, wFusedP, logFusedB.devPtr, xB.devPtr,
+                                   wMats[it], shBufs[it].devPtr, doneB.devPtr,
+                                   nExp, topK, nEmb, sl, stream)
+      hippoStreamSynchronize(stream)
+
+      var hiR = newSeq[int32](NIter * sl * topK)
+      var hiF = newSeq[int32](NIter * sl * topK)
+      var hwR = newSeq[float32](NIter * sl * (topK + 1))
+      var hwF = newSeq[float32](NIter * sl * (topK + 1))
+      var hDone = newSeq[int32](8)
+      hippoMemcpy(addr hiR[0], idxRefB.devPtr, hiR.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hiF[0], idxFusedB.devPtr, hiF.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hwR[0], wtRefB.devPtr, hwR.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hwF[0], wtFusedB.devPtr, hwF.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hDone[0], doneB.devPtr, hDone.len * 4, HippoMemcpyDeviceToHost)
+      for c in hDone:
+        doAssert c == 0'i32, "opt60 doneCounters not self-reset to 0: got " & $c
+      for i in 0 ..< hiR.len:
+        doAssert hiF[i] == hiR[i],
+          "opt60 router idx mismatch nExp=" & $nExp & " nEmb=" & $nEmb & " sl=" & $sl &
+          " i=" & $i & " got=" & $hiF[i] & " exp=" & $hiR[i]
+      var md = 0.0'f32
+      for i in 0 ..< hwR.len:
+        md = max(md, abs(hwF[i] - hwR[i]))
+      doAssert md <= 2e-5'f32,
+        "opt60 router weight mismatch nExp=" & $nExp & " nEmb=" & $nEmb & " sl=" & $sl & " diff=" & $md
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -4020,6 +4105,7 @@ proc main() =
   testOpt54Dual2Row(stream)
   testOpt57Tile4_2RowLds(stream)
   testOpt58LinearTriple(stream)
+  testOpt60FusedRouterTopK(stream)
 
 when isMainModule:
   main()
