@@ -525,3 +525,18 @@ For each completed experiment record:
   - `B=1 --mtp 3`: **`214.84 tok/s` avg / `218.8 tok/s` peak GPU (`195.2` peak wall)**, `90/111 (81.1%)` accepted, **128/128 bit-exact (`EXACT_MATCH`)** vs `--mtp 0`.
   - `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make build-hippo`, `make test`: **PASS**.
 - **Verdict:** `promote` (next: Opt #34 — Fused `MoE Router (F32 [256×2048]) + MoeTopKWithShGate` (`-40` launches/tok!) and incremental cached `idxKPool`).
+
+### 2026-12-08 — Phase 5 Opt #34: Zero-Barrier, Zero-LDS 1-Warp VGPR MoE Top-K + Shared Gate (`32×` Fewer `expf`, `0` Barriers)
+- **Hypothesis:** Profiling the 4 MoE stages (`bench_moe_breakdown.nim`, 40 layers) revealed `MoeTopKWithShGate` took `0.872 ms/40L` at `seqLen=1` (`0.442 ms/40L` at `seqLen=4`) because the 256-thread block executed ~`90` `__syncthreads()` barriers per layer (`3,600` barriers/tok!) and `256` `expf` calls. Since `nExperts = 256` fits in `8` VGPRs per lane inside a single 32-thread warp and top-K renormalization cancels the softmax partition function (`softmax(topK(z)) == renorm(topK(softmax(z)))`), replacing the 256-thread LDS loop with a single-warp (`blockDim = 32`) VGPR kernel eliminates 100% of `__syncthreads()` barriers, 100% of LDS, and cuts `expf` calls `32×` (`256 -> 8`).
+- **Exact change:**
+  - `src/hippo_leap/gpu/kernels_moe.nim`: Added `moeTopKWarp256Body`, `moeTopKWarp256Kernel`, and `moeTopKWithShGateWarp256Kernel` (`blockDim = 32`, `8` VGPRs/lane, 5-step `hippoShflDown` argmax with exact lowest-index tie-breaking, coalesced `lane < topK` write), dispatched automatically when `HippoWarpSize >= 32 and nExperts <= 256 and topK <= 32`.
+- **Measured evidence (`high-steel` `gfx1100`):**
+  - Isolated 40L MoE microbenchmark (`bench_moe_breakdown.nim`):
+    - `seqLen=1 MoeTopKWithShGate`: `0.872 -> 0.635 ms/40L` (**1.37×**, `-237 us/tok`).
+    - `seqLen=4 MoeTopKWithShGate`: `0.442 -> 0.317 ms/40L` (**1.39×**, `-125 us/step`).
+  - Live `racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf` (`--context 4096`, Nim BST `--raw -n 128`):
+    - `B=1 --mtp 0`: **`149.89 -> 150.35 ± 0.18 tok/s` GPU (peak `150.5`, `139.1` wall)**.
+    - `B=1 --mtp 3`: **`214.84 -> 215.60 tok/s` avg / `219.8 tok/s` peak GPU (`196.0` peak wall)**, `90/111 (81.1%)` accepted, **128/128 bit-exact (`EXACT_MATCH`)**.
+    - `B=4 --mtp 0`: **`320.42 -> 321.72 tok/s` GPU (`318.97 -> 320.55` wall)**.
+  - `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make build-hippo`, `make test`: **PASS**.
+- **Verdict:** `promote` (next: Opt #35 — Incremental cached `idxKPool` for `O(1)` QSA key pooling at any context length, plus submit queued post-Phase-5 `azem` benchmark job via `~/queue/queue`).

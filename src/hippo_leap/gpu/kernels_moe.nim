@@ -108,13 +108,137 @@ proc moeTopKKernel(logitsData: ptr cfloat,
       weights[outBase + k] = weights[outBase + k] * invTop
       k = k + 1'i32
 
+when HippoWarpSize >= 32:
+  template moeTopKWarp256Body(logits, indices, weights: untyped,
+                              baseExpr, idxBaseExpr, wBaseExpr, nExpertsExpr, topKExpr, laneExpr: cint,
+                              hasShGate: static bool, shScaleExpr: cfloat) =
+    ## Zero-barrier, zero-LDS 1-warp VGPR top-K selection + exact softmax renormalization (nExperts <= 256).
+    let e0 = laneExpr
+    let e1 = laneExpr + 32'i32
+    let e2 = laneExpr + 64'i32
+    let e3 = laneExpr + 96'i32
+    let e4 = laneExpr + 128'i32
+    let e5 = laneExpr + 160'i32
+    let e6 = laneExpr + 192'i32
+    let e7 = laneExpr + 224'i32
+    var v0 = if e0 < nExpertsExpr: logits[baseExpr + e0] else: -1e30'f32
+    var v1 = if e1 < nExpertsExpr: logits[baseExpr + e1] else: -1e30'f32
+    var v2 = if e2 < nExpertsExpr: logits[baseExpr + e2] else: -1e30'f32
+    var v3 = if e3 < nExpertsExpr: logits[baseExpr + e3] else: -1e30'f32
+    var v4 = if e4 < nExpertsExpr: logits[baseExpr + e4] else: -1e30'f32
+    var v5 = if e5 < nExpertsExpr: logits[baseExpr + e5] else: -1e30'f32
+    var v6 = if e6 < nExpertsExpr: logits[baseExpr + e6] else: -1e30'f32
+    var v7 = if e7 < nExpertsExpr: logits[baseExpr + e7] else: -1e30'f32
+
+    var myPickI = 0'i32
+    var myPickV = -1e30'f32
+    var topMax = -1e30'f32
+    var k = 0'i32
+    while k < topKExpr:
+      var bv = v0; var bi = e0
+      if v1 > bv: bv = v1; bi = e1
+      if v2 > bv: bv = v2; bi = e2
+      if v3 > bv: bv = v3; bi = e3
+      if v4 > bv: bv = v4; bi = e4
+      if v5 > bv: bv = v5; bi = e5
+      if v6 > bv: bv = v6; bi = e6
+      if v7 > bv: bv = v7; bi = e7
+      var delta = 16
+      while delta > 0:
+        let ov = hippoShflDown(bv, delta, 32)
+        let oi = int32(hippoShflDown(cint(bi), delta, 32))
+        if ov > bv or (ov == bv and oi < bi):
+          bv = ov
+          bi = oi
+        delta = delta shr 1
+      let winV = hippoShfl(bv, 0)
+      let winI = int32(hippoShfl(cint(bi), 0))
+      if k == 0'i32:
+        topMax = winV
+      if laneExpr == k:
+        myPickI = winI
+        myPickV = winV
+      if (winI and 31'i32) == laneExpr:
+        let grp = winI shr 5'i32
+        if grp == 0'i32: v0 = -1e30'f32
+        elif grp == 1'i32: v1 = -1e30'f32
+        elif grp == 2'i32: v2 = -1e30'f32
+        elif grp == 3'i32: v3 = -1e30'f32
+        elif grp == 4'i32: v4 = -1e30'f32
+        elif grp == 5'i32: v5 = -1e30'f32
+        elif grp == 6'i32: v6 = -1e30'f32
+        else: v7 = -1e30'f32
+      k = k + 1'i32
+
+    let myExp = if laneExpr < topKExpr: hippoExpf(myPickV - topMax) else: 0.0'f32
+    let topSum = hippoShfl(warpReduceSum(myExp), 0)
+    let invTop = if topSum > 0.0'f32: 1.0'f32 / topSum else: 1.0'f32
+    if laneExpr < topKExpr:
+      indices[idxBaseExpr + laneExpr] = myPickI
+      weights[wBaseExpr + laneExpr] = myExp * invTop
+    when hasShGate:
+      if laneExpr == 0'i32:
+        weights[wBaseExpr + topKExpr] = shScaleExpr
+
+  proc moeTopKWarp256Kernel(logitsData: ptr cfloat,
+                            indicesOut: ptr int32,
+                            weightsOut: ptr cfloat,
+                            nExperts, topK: cint) {.hippoGlobal.} =
+    ## Zero-barrier 1-warp VGPR MoE top-K selection + softmax renormalization (nExperts <= 256, topK <= 32).
+    let tok = cint(blockIdx.x)
+    let lane = cint(threadIdx.x)
+    let logits = cast[ptr UncheckedArray[cfloat]](logitsData)
+    let indices = cast[ptr UncheckedArray[int32]](indicesOut)
+    let weights = cast[ptr UncheckedArray[cfloat]](weightsOut)
+    moeTopKWarp256Body(logits, indices, weights,
+                       tok * nExperts, tok * topK, tok * topK,
+                       nExperts, topK, lane, hasShGate = false, 0.0'f32)
+
+  proc moeTopKWithShGateWarp256Kernel(logitsData, xData, shGateW: ptr cfloat,
+                                      indicesOut: ptr int32,
+                                      weightsOut: ptr cfloat,
+                                      nExperts, topK, nEmb: cint) {.hippoGlobal.} =
+    ## Zero-barrier 1-warp VGPR MoE top-K + shared expert sigmoid gate (nExperts <= 256, topK <= 32).
+    let tok = cint(blockIdx.x)
+    let lane = cint(threadIdx.x)
+    let xArr = cast[ptr UncheckedArray[cfloat]](xData)
+    let gw = cast[ptr UncheckedArray[cfloat]](shGateW)
+    let xBase = tok * nEmb
+    var shDot = 0.0'f32
+    let nVec = nEmb and (not 3'i32)
+    var i = lane * 4'i32
+    while i < nVec:
+      var x0, x1, x2, x3, g0, g1, g2, g3: cfloat
+      loadX4(xArr, xBase + i, x0, x1, x2, x3)
+      loadX4(gw, i, g0, g1, g2, g3)
+      shDot = hippoFmaf(x0, g0, hippoFmaf(x1, g1, hippoFmaf(x2, g2, hippoFmaf(x3, g3, shDot))))
+      i = i + 128'i32
+    var rem = nVec + lane
+    while rem < nEmb:
+      shDot = hippoFmaf(xArr[xBase + rem], gw[rem], shDot)
+      rem = rem + 32'i32
+    let shSum = hippoShfl(warpReduceSum(shDot), 0)
+    let shScale = 1.0'f32 / (1.0'f32 + hippoExpf(-shSum))
+
+    let logits = cast[ptr UncheckedArray[cfloat]](logitsData)
+    let indices = cast[ptr UncheckedArray[int32]](indicesOut)
+    let weights = cast[ptr UncheckedArray[cfloat]](weightsOut)
+    moeTopKWarp256Body(logits, indices, weights,
+                       tok * nExperts, tok * topK, tok * (topK + 1'i32),
+                       nExperts, topK, lane, hasShGate = true, shScale)
+
 proc gpuMoeTopK*(indicesOut, weightsOut, logits: pointer,
                  nExperts, topK, seqLen: int, stream: HippoStream) =
   ## Compute softmax + top-K expert indices and normalized weights entirely on GPU.
   let grid = newDim3(seqLen.uint32)
-  let blk = newDim3(GpuBlockSize.uint32)
   var lPtr = logits; var iPtr = indicesOut; var wPtr = weightsOut
   var ne = nExperts.cint; var tk = topK.cint
+  when HippoWarpSize >= 32:
+    if nExperts <= 256 and topK <= 32:
+      hippoLaunchKernel(moeTopKWarp256Kernel, gridDim = grid, blockDim = newDim3(32'u32),
+                        stream = stream, args = hippoArgs(lPtr, iPtr, wPtr, ne, tk))
+      return
+  let blk = newDim3(GpuBlockSize.uint32)
   hippoLaunchKernel(moeTopKKernel, gridDim = grid, blockDim = blk,
                     stream = stream, args = hippoArgs(lPtr, iPtr, wPtr, ne, tk))
 
@@ -237,10 +361,15 @@ proc gpuMoeTopKWithShGate*(indicesOut, weightsOut, logits, xData, shGateW: point
                            nExperts, topK, nEmb, seqLen: int, stream: HippoStream) =
   ## Compute MoE top-K routing and shared expert sigmoid gate (stored at weight slot topK).
   let grid = newDim3(seqLen.uint32)
-  let blk = newDim3(GpuBlockSize.uint32)
   var lPtr = logits; var xPtr = xData; var gPtr = shGateW
   var iPtr = indicesOut; var wPtr = weightsOut
   var ne = nExperts.cint; var tk = topK.cint; var emb = nEmb.cint
+  when HippoWarpSize >= 32:
+    if nExperts <= 256 and topK <= 32:
+      hippoLaunchKernel(moeTopKWithShGateWarp256Kernel, gridDim = grid, blockDim = newDim3(32'u32),
+                        stream = stream, args = hippoArgs(lPtr, xPtr, gPtr, iPtr, wPtr, ne, tk, emb))
+      return
+  let blk = newDim3(GpuBlockSize.uint32)
   hippoLaunchKernel(moeTopKWithShGateKernel, gridDim = grid, blockDim = blk,
                     stream = stream, args = hippoArgs(lPtr, xPtr, gPtr, iPtr, wPtr, ne, tk, emb))
 
