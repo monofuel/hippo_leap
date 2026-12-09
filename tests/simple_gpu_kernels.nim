@@ -4064,6 +4064,99 @@ proc testOpt60FusedRouterTopK(stream: HippoStream) =
       doAssert md <= 2e-5'f32,
         "opt60 router weight mismatch nExp=" & $nExp & " nEmb=" & $nEmb & " sl=" & $sl & " diff=" & $md
 
+proc testOpt61HcDown2Row(stream: HippoStream) =
+  ## Verify 2-row-per-block quantized HC Down+Inject (B=1 all 5 combos & B=2..4 Q6K/Q8_0, fused/separate, odd hc).
+  const HcDim = 512
+  proc mkMat(qType: int32, nRows, nCols, seed: int): GpuQuantMatrix =
+    let rb = rowSizeForType(qType, nCols)
+    var bytes = newSeq[uint8](nRows * rb)
+    for i in 0 ..< bytes.len:
+      bytes[i] = uint8(((i * 37 + seed * 19 + 11) and 0xFF))
+    let h1 = quant.floatToHalf(0.015'f32)
+    let h2 = quant.floatToHalf(0.012'f32)
+    if qType == GgmlTypeQ4K or qType == GgmlTypeQ5K:
+      let bs = if qType == GgmlTypeQ4K: 144 else: 176
+      for r in 0 ..< nRows:
+        for b in 0 ..< (nCols div 256):
+          let o = r * rb + b * bs
+          bytes[o] = uint8(h1 and 0xFF'u16); bytes[o + 1] = uint8(h1 shr 8)
+          bytes[o + 2] = uint8(h2 and 0xFF'u16); bytes[o + 3] = uint8(h2 shr 8)
+    elif qType == GgmlTypeQ6K:
+      for r in 0 ..< nRows:
+        for b in 0 ..< (nCols div 256):
+          let o = r * rb + b * 210 + 208
+          bytes[o] = uint8(h1 and 0xFF'u16); bytes[o + 1] = uint8(h1 shr 8)
+    elif qType == GgmlTypeQ8_0:
+      for r in 0 ..< nRows:
+        for b in 0 ..< (nCols div 32):
+          let o = r * rb + b * 34
+          bytes[o] = uint8(h1 and 0xFF'u16); bytes[o + 1] = uint8(h1 shr 8)
+    GpuQuantMatrix(buf: uploadGpuBuf(addr bytes[0], bytes.len, stream),
+                   qType: qType, nCols: nCols, nRows: nRows, sliceBytes: bytes.len)
+
+  for cfg in [(GgmlTypeQ4K.int32, GgmlTypeQ4K.int32, false, 64, 4, true),
+              (GgmlTypeQ5K.int32, GgmlTypeQ5K.int32, false, 64, 3, true),
+              (GgmlTypeQ6K.int32, GgmlTypeQ4K.int32, true,  64, 4, true),
+              (GgmlTypeQ6K.int32, GgmlTypeQ6K.int32, false, 64, 3, true),
+              (GgmlTypeQ8_0.int32, GgmlTypeQ8_0.int32, false, 64, 4, true),
+              (GgmlTypeQ6K.int32, GgmlTypeQ6K.int32, false, 64, 4, false)]:
+    let (qD, qI, sepInj, lr, hc, wantInj) = cfg
+    let downRows = if sepInj or not wantInj: lr else: lr + hc
+    var mD = mkMat(qD, downRows, HcDim, int(qD) + (if sepInj: 100 else: 0))
+    var mI = if sepInj and wantInj: mkMat(qI, hc, HcDim, int(qI) + 200) else: mD
+    defer:
+      freeGpuBuf(mD.buf)
+      if sepInj and wantInj: freeGpuBuf(mI.buf)
+    for sl in [1, 2, 3, 4]:
+      var hX = newSeq[float32](sl * HcDim)
+      for i in 0 ..< hX.len:
+        hX[i] = float32(((i * 17 + sl * 13 + 7) mod 101) - 50) * 0.01'f32
+      var xB = uploadGpuBuf(addr hX[0], hX.len * 4, stream)
+      var loG = allocGpuBuf(sl * lr * 4)
+      var injG = allocGpuBuf(sl * hc * 4)
+      var rawD = allocGpuBuf(sl * downRows * 4)
+      var rawI = allocGpuBuf(sl * hc * 4)
+      var loR = allocGpuBuf(sl * lr * 4)
+      var injR = allocGpuBuf(sl * hc * 4)
+      defer:
+        freeGpuBuf(xB); freeGpuBuf(loG); freeGpuBuf(injG)
+        freeGpuBuf(rawD); freeGpuBuf(rawI); freeGpuBuf(loR); freeGpuBuf(injR)
+      let ok = gpuHcDownInjectSiluQuant(loG.devPtr, injG.devPtr, xB.devPtr,
+                                        mD.buf.devPtr, mI.buf.devPtr, qD, qI,
+                                        HcDim, lr, hc, sl, wantInj, sepInj, stream)
+      when HippoWarpSize >= 32:
+        doAssert ok
+        gpuLinear(rawD.devPtr, xB.devPtr, mD, sl, stream)
+        if sepInj and wantInj:
+          gpuLinear(rawI.devPtr, xB.devPtr, mI, sl, stream)
+        hippoStreamSynchronize(stream)
+        var hRawD = newSeq[float32](sl * downRows)
+        var hRawI = newSeq[float32](sl * hc)
+        var hLoG = newSeq[float32](sl * lr)
+        var hInjG = newSeq[float32](sl * hc)
+        hippoMemcpy(addr hRawD[0], rawD.devPtr, hRawD.len * 4, HippoMemcpyDeviceToHost)
+        if sepInj and wantInj:
+          hippoMemcpy(addr hRawI[0], rawI.devPtr, hRawI.len * 4, HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr hLoG[0], loG.devPtr, hLoG.len * 4, HippoMemcpyDeviceToHost)
+        if wantInj:
+          hippoMemcpy(addr hInjG[0], injG.devPtr, hInjG.len * 4, HippoMemcpyDeviceToHost)
+        let invHc = 1.0'f32 / float32(hc)
+        var md = 0.0'f32
+        for t in 0 ..< sl:
+          for r in 0 ..< lr:
+            let v = hRawD[t * downRows + r] * invHc
+            let expV = v / (1.0'f32 + math.exp(-v))
+            md = max(md, abs(hLoG[t * lr + r] - expV))
+          if wantInj:
+            for r in 0 ..< hc:
+              let rawV = if sepInj: hRawI[t * hc + r] else: hRawD[t * downRows + lr + r]
+              md = max(md, abs(hInjG[t * hc + r] - rawV * invHc))
+        doAssert md <= 1e-3'f32,
+          "opt61 hcDown2Row mismatch qD=" & $qD & " qI=" & $qI & " sep=" & $sepInj &
+          " hc=" & $hc & " sl=" & $sl & " diff=" & $md
+      else:
+        discard ok
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -4106,6 +4199,7 @@ proc main() =
   testOpt57Tile4_2RowLds(stream)
   testOpt58LinearTriple(stream)
   testOpt60FusedRouterTopK(stream)
+  testOpt61HcDown2Row(stream)
 
 when isMainModule:
   main()

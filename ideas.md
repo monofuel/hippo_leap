@@ -1121,3 +1121,27 @@ For each completed experiment record:
   - `2R256_129` (2 rows/block × 256T = 129 blocks): `0.380 ms` B=1 (`2.34x`) vs `1R256_257` `0.359 ms` (`2.47x`); `1R256` is faster AND half the code. **Verdict: REJECT.**
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt60FusedRouterTopK`), `make build-hippo` — all PASS.
 - **Verdict:** **PROMOTE**
+
+---
+
+### Opt #61 — 2-Row-Per-Block Quantized `HC Down + Inject` (`1.20x-1.27x` All Quants B=1, `1.07x-1.14x` Q6_K/Q8_0 B=2..4)
+
+- **Hypothesis:** `hcDownInject*` (`80L` per step, `[260×8192]`) previously launched 260 blocks of 256 threads (`1` row/block, `2080` warps), reading the `32 KiB` (`B=1`) or `128 KiB` (`B=4`) `xn` tensor `260×` from L2 (`8.3 MiB` / `33.3 MiB`) and paying 2.7 waves + 260 `sWarp` barriers per layer. Moving to **2 rows per 256-thread block** (`130` blocks = `1040` warps, dispatched when `(hcLowRank and 1) == 0` so no block ever straddles `hcLowRank`) halves `xn` L2 traffic, halves `xLo`/`xHi` sums, halves `hippoSyncthreads()` barriers, and upgrades `Q8_0` HC Down loads to `hippoLoadU64`.
+- **Changes (`src/hippo_leap/gpu/kernels_qwen4.nim`, `tests/simple_gpu_kernels.nim`):**
+  - Added `hcDown2RowDot{Q4K,Q5K,Q6K,Q8_0}Decode` and `defineHcDownInjectDecode2RowKernel` for all five combos (`Q4K_Q4K`, `Q5K_Q5K`, `Q6K_Q4K`, `Q6K_Q6K`, `Q8_0_Q8_0`) at `seqLen == 1`.
+  - Added `hcDown2RowDot{Q6K,Q8_0}Tile4` (with unbranched `nTok == 4` fast path + `hippoLoadU64` for `Q8_0`) and `defineHcDownInjectTile4_2RowKernel` for `Q6K_Q4K`, `Q6K_Q6K`, and `Q8_0_Q8_0` at `seqLen in 2..8` (keeping `1Row` for `Q4K_Q4K`/`Q5K_Q5K` at `B >= 2` where `2Row` regressed).
+  - Dispatched in `gpuHcDownInjectSiluQuant` when `(hcLowRank and 1) == 0 and nRows >= 2`, preserving `1Row` fallback for odd `hcLowRank`.
+  - Added `testOpt61HcDown2Row` verifying all 5 quant combos, fused and separate inject matrices, odd `hc = 3`, and `wantInject = false` across `seqLen in 1..4` on `SIMPLE` and `HIP`.
+- **Measurements (`high-steel` `gfx1100`, 80-layer HBM-cold `hcDim=8192, lr=256, hc=4`):**
+  - `HC Down Q4_K (80L) B=1`: **`0.586 -> 0.489 ms` (`1.20x`**, `164 -> 196 GB/s`, `d = 3.05e-5`)
+  - `HC Down Q5_K (80L) B=1`: **`0.669 -> 0.529 ms` (`1.26x`**, `175 -> 221 GB/s`, `d = 6.10e-5`)
+  - `HC Down Q6_K (80L) B=1`: **`0.618 -> 0.488 ms` (`1.27x`**, `226 -> 286 GB/s`, `d = 2.44e-4`)
+  - `HC Down Q8_0 (80L) B=1`: **`0.614 -> 0.509 ms` (`1.21x`**, `295 -> 355 GB/s`, `d = 3.81e-6`)
+  - `HC Down Q6_K (80L) B=4`: **`0.664 -> 0.581 ms` (`1.14x`**, `210 -> 241 GB/s`, `d = 1.22e-4`)
+  - `HC Down Q8_0 (80L) B=4`: **`0.697 -> 0.654 ms` (`1.07x`**, `260 -> 277 GB/s`, `d = 7.63e-6`)
+- **Rejected side-experiments (`high-steel` `gfx1100`, 80-layer `hcDim=8192, lr=256, hc=4`):**
+  - `1W/row (64T/128T)` & `sX LDS (1W4R_Lds / 2R2W_Lds)`: `0.29x-0.86x` across all quants (260 warps under-saturates HBM vs 1040 warps). **Verdict: REJECT.**
+  - `4Row x 256T (65 blocks)` at `B=1`: `Q4_K 0.99x`, `Q6_K 1.07x`, `Q8_0 0.96x` (65 blocks under-saturates 96 CUs vs 130 blocks). **Verdict: REJECT.**
+  - `Q4_K B=4` `1R_Predeq` (`0.99x`), `2R_Predeq` (`0.96x`), `2R_Packed` (`0.90x`): higher VGPR pressure hurts `Q4_K` at `B=4`; kept `1Row` for `Q4_K`/`Q5_K` at `B >= 2`. **Verdict: REJECT.**
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt61HcDown2Row`), `make build-hippo` — all PASS.
+- **Verdict:** **PROMOTE**
