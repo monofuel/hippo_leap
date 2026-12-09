@@ -1489,8 +1489,7 @@ proc runPleLayer(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
     engine.ssm.pleConvSnap[pleSlot].devPtr
   else: nil
 
-  gpuLinear(s0, engine.ws.pleEmb.devPtr, lw.pleKey, seqLen, stream)
-  gpuLinear(s1, engine.ws.pleEmb.devPtr, lw.pleValue, seqLen, stream)
+  gpuLinearDual(s0, s1, engine.ws.pleEmb.devPtr, lw.pleKey, lw.pleValue, seqLen, stream)
   gpuHcGroupedRmsNorm(s2, s0, lw.pleNormKey.devPtr, hc, hp.nEmb, seqLen, hp.rmsEps, stream)
   gpuHcGroupedRmsNorm(qNorm, engine.ws.hcState.devPtr, lw.pleNormQuery.devPtr, hc, hp.nEmb, seqLen, hp.rmsEps, stream)
   gpuPleGate(s0, s2, qNorm, s1, hc, hp.nEmb, seqLen, stream)
@@ -1857,7 +1856,7 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
   let vPtr = cast[pointer](cast[uint](s0) + uint(2 * qBytes))
   let hasFusedZ = lw.wqkvGate.buf.devPtr != nil
   let canFuseConv = headDim <= GpuBlockSize and (headDim and 31) == 0 and (vDim mod headDim) == 0
-  let canDualQkvZ = (not hasFusedZ) and (not hasLora) and seqLen == 1 and
+  let canDualQkvZ = (not hasFusedZ) and (not hasLora) and seqLen >= 1 and seqLen <= 8 and
                     engine.ws.hcScratch.devPtr != nil
   var zPtr: pointer
   if isBatch:

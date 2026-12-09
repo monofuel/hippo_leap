@@ -2664,6 +2664,127 @@ proc testBf16SmallRowDualAndNorm2048(stream: HippoStream) =
         doAssert approxEq(hResX[base1 + d], v2, 1e-5'f32), "residualRmsNorm2048 x mismatch sl=" & $sl
         doAssert approxEq(hResN[base1 + d], v2 * inv2 * wH[d], 1e-4'f32), "residualRmsNorm2048 out mismatch sl=" & $sl
 
+proc testTwoBlkQ4Q5EightBlkQ8AndMixedDual(stream: HippoStream) =
+  ## Verify 2-block Q4_K/Q5_K, 8-block Q8_0 (even & odd tails), and same/mixed gpuLinearDual for seqLen 1, 4, 7.
+  proc makeQuantAndRef(qType: int32, nRows, nCols, seed: int): (GpuQuantMatrix, seq[float32]) =
+    let (blkElems, blkBytes) = case qType
+      of GgmlTypeQ4K: (256, 144)
+      of GgmlTypeQ5K: (256, 176)
+      of GgmlTypeQ6K: (256, 210)
+      of GgmlTypeQ8_0: (32, 34)
+      else: (256, 144)
+    let rowBytes = (nCols div blkElems) * blkBytes
+    var data = newSeq[uint8](nRows * rowBytes)
+    for b in 0 ..< (data.len div blkBytes):
+      let o = b * blkBytes
+      case qType
+      of GgmlTypeQ4K:
+        data[o] = 0x00'u8; data[o + 1] = 0x28'u8
+        data[o + 2] = 0x00'u8; data[o + 3] = 0x24'u8
+        for i in 4 ..< 16: data[o + i] = uint8((b * 3 + i + seed) and 0x1F)
+        for i in 16 ..< 144: data[o + i] = uint8((b * 7 + i * 5 + seed) and 0xFF)
+      of GgmlTypeQ5K:
+        data[o] = 0x00'u8; data[o + 1] = 0x28'u8
+        data[o + 2] = 0x00'u8; data[o + 3] = 0x24'u8
+        for i in 4 ..< 16: data[o + i] = uint8((b * 3 + i + seed) and 0x1F)
+        for i in 16 ..< 176: data[o + i] = uint8((b * 11 + i * 5 + seed) and 0xFF)
+      of GgmlTypeQ6K:
+        for i in 0 ..< 192: data[o + i] = uint8((b * 5 + i * 3 + seed) and 0xFF)
+        for i in 192 ..< 208: data[o + i] = uint8(((b + i + seed) and 0x0F) - 8)
+        data[o + 208] = 0x00'u8; data[o + 209] = 0x24'u8
+      of GgmlTypeQ8_0:
+        data[o] = 0x00'u8; data[o + 1] = 0x28'u8
+        for i in 2 ..< 34: data[o + i] = uint8(((b * 5 + i * 7 + seed) and 0x3F) - 32)
+      else: discard
+    var refW = newSeq[float32](nRows * nCols)
+    for r in 0 ..< nRows:
+      let sp = cast[ptr UncheckedArray[byte]](addr data[r * rowBytes])
+      let dp = cast[ptr UncheckedArray[float32]](addr refW[r * nCols])
+      case qType
+      of GgmlTypeQ4K: quant.dequantRowQ4K(sp, dp, nCols)
+      of GgmlTypeQ5K: quant.dequantRowQ5K(sp, dp, nCols)
+      of GgmlTypeQ6K: quant.dequantRowQ6K(sp, dp, nCols)
+      of GgmlTypeQ8_0: quant.dequantRowQ8_0(sp, dp, nCols)
+      else: discard
+    (GpuQuantMatrix(buf: uploadGpuBuf(addr data[0], data.len, stream),
+                    qType: qType, nCols: nCols, nRows: nRows, sliceBytes: data.len), refW)
+
+  const
+    NRowsA = 277
+    NRowsB = 269
+
+  # 1. Verify Q4_K/Q5_K (even 1024 and odd 768 nBlocks) and Q8_0 (mult-of-8 512 and tail 352 nBlocks) for seqLen 1, 4, 7.
+  for spec in [(GgmlTypeQ4K, 1024), (GgmlTypeQ4K, 768),
+               (GgmlTypeQ5K, 1024), (GgmlTypeQ5K, 768),
+               (GgmlTypeQ8_0, 512), (GgmlTypeQ8_0, 352)]:
+    let (qt, nCols) = spec
+    let (mat, refW) = makeQuantAndRef(int32(qt), NRowsA, nCols, 13 + nCols)
+    for sl in [1, 4, 7]:
+      var xH = newSeq[float32](sl * nCols)
+      for i in 0 ..< xH.len: xH[i] = float32(((i * 17 + 5) mod 29) - 14) * 0.03'f32
+      let xB = uploadGpuBuf(addr xH[0], xH.len * 4, stream)
+      let dstB = allocGpuBuf(sl * NRowsA * 4)
+      gpuLinear(dstB.devPtr, xB.devPtr, mat, sl, stream)
+      hippoStreamSynchronize(stream)
+      var got = newSeq[float32](sl * NRowsA)
+      hippoMemcpy(addr got[0], dstB.devPtr, got.len * 4, HippoMemcpyDeviceToHost)
+      for t in 0 ..< sl:
+        for r in 0 ..< NRowsA:
+          var cpu = 0.0'f64
+          for c in 0 ..< nCols:
+            cpu += float64(refW[r * nCols + c]) * float64(xH[t * nCols + c])
+          let expV = float32(cpu)
+          let tol = max(5e-4'f32, abs(expV) * 5e-4'f32)
+          doAssert approxEq(got[t * NRowsA + r], expV, tol),
+            "2blk/8blk linear mismatch qt=" & $qt & " nCols=" & $nCols & " sl=" & $sl &
+            " t=" & $t & " r=" & $r & " got=" & $got[t * NRowsA + r] & " exp=" & $expV
+
+  # 2. Verify same-quant and mixed-quant gpuLinearDual at seqLen 1, 4, 7 (both even 1024 and odd 768 nCols).
+  let dualPairs = [
+    (GgmlTypeQ4K, GgmlTypeQ4K),
+    (GgmlTypeQ5K, GgmlTypeQ5K),
+    (GgmlTypeQ6K, GgmlTypeQ6K),
+    (GgmlTypeQ8_0, GgmlTypeQ8_0),
+    (GgmlTypeQ6K, GgmlTypeQ4K),
+    (GgmlTypeQ8_0, GgmlTypeQ4K),
+    (GgmlTypeQ5K, GgmlTypeQ4K),
+    (GgmlTypeQ4K, GgmlTypeQ6K),
+  ]
+  for nCols in [768, 1024]:
+    for pair in dualPairs:
+      let (qA, qB) = pair
+      let (matA, refA) = makeQuantAndRef(int32(qA), NRowsA, nCols, 31 + nCols)
+      let (matB, refB) = makeQuantAndRef(int32(qB), NRowsB, nCols, 59 + nCols)
+      for sl in [1, 4, 7]:
+        var xH = newSeq[float32](sl * nCols)
+        for i in 0 ..< xH.len: xH[i] = float32(((i * 19 + 3) mod 31) - 15) * 0.025'f32
+        let xB = uploadGpuBuf(addr xH[0], xH.len * 4, stream)
+        let dA = allocGpuBuf(sl * NRowsA * 4)
+        let dB = allocGpuBuf(sl * NRowsB * 4)
+        gpuLinearDual(dA.devPtr, dB.devPtr, xB.devPtr, matA, matB, sl, stream)
+        hippoStreamSynchronize(stream)
+        var gotA = newSeq[float32](sl * NRowsA)
+        var gotB = newSeq[float32](sl * NRowsB)
+        hippoMemcpy(addr gotA[0], dA.devPtr, gotA.len * 4, HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr gotB[0], dB.devPtr, gotB.len * 4, HippoMemcpyDeviceToHost)
+        for t in 0 ..< sl:
+          for r in 0 ..< NRowsA:
+            var cpu = 0.0'f64
+            for c in 0 ..< nCols:
+              cpu += float64(refA[r * nCols + c]) * float64(xH[t * nCols + c])
+            let expV = float32(cpu)
+            let tol = max(5e-4'f32, abs(expV) * 5e-4'f32)
+            doAssert approxEq(gotA[t * NRowsA + r], expV, tol),
+              "dual A mismatch qA=" & $qA & " qB=" & $qB & " nCols=" & $nCols & " sl=" & $sl
+          for r in 0 ..< NRowsB:
+            var cpu = 0.0'f64
+            for c in 0 ..< nCols:
+              cpu += float64(refB[r * nCols + c]) * float64(xH[t * nCols + c])
+            let expV = float32(cpu)
+            let tol = max(5e-4'f32, abs(expV) * 5e-4'f32)
+            doAssert approxEq(gotB[t * NRowsB + r], expV, tol),
+              "dual B mismatch qA=" & $qA & " qB=" & $qB & " nCols=" & $nCols & " sl=" & $sl
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -2692,6 +2813,7 @@ proc main() =
   testQsaIncrementalPoolKeys(stream)
   testHcCombine2048AndQ5KHc(stream)
   testBf16SmallRowDualAndNorm2048(stream)
+  testTwoBlkQ4Q5EightBlkQ8AndMixedDual(stream)
 
 when isMainModule:
   main()

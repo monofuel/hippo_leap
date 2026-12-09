@@ -630,3 +630,52 @@ For each completed experiment record:
   - `QSA Score+TopK+SparseAttn+Gate (10x, B=1, ctx=3201)`: **`1.761 -> 1.356 ms`** (`-405 us/tok`, now faster than dense `1.492 ms` at `ctx=3201`; full 4-kernel sparse pipeline `0.375–0.831 ms` vs old div/mod phase-1 alone `0.273–1.158 ms`).
   - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make test`, `make build-hippo`: **PASS**.
 - **Verdict:** `promote` (next: pull on `azem` and submit a `~/queue/queue` benchmark job covering Opt #35 + #36 + #37 across all 3 Qwen4 models `v9-Q4_K_XL`, `v9-Q6_K`, and `UD-Q4_K_XL`, while investigating Opt #38 — DeltaNet `128×128` `float4` coalesced state load/store, `2-rows/warp Q6_K` GEMV for LM Head/wqkv/ssmOut, and `B=4` MoE!).
+
+### 2026-12-09 — Azem (`gfx1151`, Framework Desktop) Queued 3-Model Verification & `-d:profileHippo` Breakdown (`d63fd3f`, Opt #35 + #36 + #37)
+- **Queued GPU jobs:** `hippo-leap-phase5-bench-d63fd3f` (`206s`, `HIP_KERNELS_OK` on `gfx1151`) and `hippo-leap-profile-azem-d63fd3f` (`15s`).
+- **3-model live results on `azem` (`gfx1151`, 128 GB UMA):**
+  - **`racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf` (32 GB, `0.5s` load):**
+    - `BST B=1 --mtp 0`: **`62.68 ± 0.04 tok/s`** GPU (`59.36` wall; up from `61.06`, `+42.1%` vs `44.1` baseline).
+    - `BST B=1 --mtp 3` (`81.1%` accept): **`89.57 ± 0.02 tok/s`** GPU.
+    - `BST B=4 --mtp 0`: **`140.53 ± 0.25 tok/s`** combined GPU.
+    - `pp2000` tg: **`60.46 ± 0.03 tok/s`** (`542.2` pp); `pp3200` QSA tg: **`59.11 ± 0.03 tok/s`** (**`+6.7%`** from `55.39`, `517.9` pp); `pp3200 --mtp 3`: **`95.78 ± 0.10 tok/s`** (`100%` accept, `3.94 tok/step`).
+  - **`racha-qwen4-35b-a3b-v9-Q6_K.gguf` (39 GB, `0.6s` load):**
+    - `BST B=1 --mtp 0`: **`61.79 ± 0.01 tok/s`** GPU (up from `60.90`); `--mtp 3`: **`84.79 ± 0.43 tok/s`** (peak `85.2`).
+    - `BST B=4 --mtp 0`: **`143.36 ± 0.04 tok/s`** combined GPU (up from `141.32`).
+    - `pp2000` tg: **`60.02 tok/s`**; `pp3200` QSA tg: **`58.65 ± 0.01 tok/s`** (**`+4.1%`** from `56.32`, `422.9` pp).
+  - **`Qwen4-35B-A3B-UD-Q4_K_XL` (35 GB 2-shard, `0.6s` load):**
+    - `BST B=1 --mtp 0`: **`54.06 ± 0.03 tok/s`** GPU; `--mtp 3`: **`56.4` R1 / `46.5` R2** (up from `50.3` via `Q5_K` HC).
+    - `BST B=4 --mtp 0`: **`111.85 ± 0.99 tok/s`** combined GPU (peak `112.8`); `pp3200` QSA tg: **`51.65 ± 0.02 tok/s`** (`475.0` pp).
+- **`-d:profileHippo` `B=4` subsystem breakdown on `azem` (the key diagnostic behind Opt #38):**
+  - `v9-Q4_K_XL` (`sum=30.24 ms`): `MoE+Sh (40x) 12.20 ms (40.3%)`, `DeltaNet (30x) 8.45 ms (27.9%)`, `HC (81x) 4.87 ms (16.1%)`, `FullAttn (10x) 2.24 ms (7.4%)`, `LM Head 2.20 ms (7.3%)`, `PLE 0.29 ms`.
+  - `v9-Q6_K` (`sum=29.20 ms`): `MoE+Sh (40x) 11.87 ms (40.6%)`, `DeltaNet (30x) 7.58 ms (25.9%)`, `HC (81x) 5.24 ms (18.0%)`, `FullAttn (10x) 1.94 ms (6.6%)`, `LM Head 2.35 ms (8.0%)`, `PLE 0.23 ms`.
+  - `UD-Q4_K_XL` (`sum=37.02 ms`): `MoE+Sh 13.11 ms (35.4%)`, `DeltaNet 11.85 ms (32.0%)`, `HC 5.75 ms (15.5%)`, `FullAttn 3.17 ms (8.6%)`, `LM Head 2.17 ms (5.9%)`, `PLE 0.97 ms (2.6%)` (`ple_key/value` are `BF16`!).
+  - **Root cause:** `Q4_K` (`1` super-block/iter = `8` iters for `2048`) and `Q8_0` (`4` blocks/iter = `16` iters for `2048`) executed `2×` more loop iterations and narrower `uint32` loads than `Q6_K` (`2` super-blocks/iter = `4` iters), explaining why `v9-Q6_K` beat `v9-Q4_K_XL` at `B=4` and why `Q8_0`-heavy `UD-Q4_K_XL` lagged!
+
+### 2026-12-09 — Rejected Micro-Experiments (Logged Before Opt #38)
+- **A) `linearQ6K2RowKernel` (`bench_opt38_explore.nim`):** Existing 1-row `linearQ6KKernel` already hits `882 GB/s` (92% of 960 GB/s peak) on LM Head `[248320×2048]`; 2-row regressed (`0.487 vs 0.473 ms`, `0.97×`) due to VGPR pressure (`x0..x15` + dual acc). **Verdict:** `reject`.
+- **B) DeltaNet `SplitV` variants (`SplitV4K`, `SplitV8K`, `SplitV16K`, `SplitV4x4F4` + `norm128K`, `bench_deltanet_splitv.nim`):** Under idle hot clocks on `high-steel`, existing 1-launch `deltaNetGated128RegKernel` (`0.172 ms` B=1, `0.357 ms` seqLen=4 snap, `0.762 ms` B=4) and `deltaNet128ZeroBarrierKernel` (`1.083 ms` seqLen=64) beat ALL 2-launch `SplitV` variants (`0.234–0.241 ms` B=1, `0.375–0.391 ms` seqLen=4, `1.586–1.703 ms` seqLen=64, `0.897 ms` B=4) because the extra `norm128K` launch adds `~60 us` and `32` blocks × `16` warps already saturates `~1,300 GB/s`. **Verdict:** `reject`.
+- **C) In-block deduplicated `Tile4` MoE (`moeGateUpSiluWithShQ4KDedupLowRegKernel` + `moeDownSumWithShQ6KDedupLowRegKernel`, `bench_moe_dedup_tile4.nim`):** Even at 50% routed overlap (`16` unique experts), `GateUp` only gained `1.05×–1.06×` while `Down` (`grid=(256,1)`, 55 VGPRs, 1-row/warp) regressed `0.30×–0.82×` (`2.48 -> 8.28 ms` hot) vs `OLD` 2-row `grid=(128,4)` (`512` blocks) because hardware L2 / 96 MB Infinity Cache / 32 MB MALL already deduplicates within-layer colliding expert reads. **Verdict:** `reject`.
+- **D) `linearQ4KTile4_2Row` (`1.03×` on `azem`) & `linearQ8_0Tile4_2Row` (`1.28×` on `azem`):** Decisively outperformed by `Q4_2Blk` (`1.24×` on `azem`, `1.40×–2.60×` on `high-steel`) and `Q8_8Blk` (`1.47×` on `azem`, `1.53×–2.46×` on `high-steel`). **Verdict:** `reject` 2Row Tile4 in favor of `2Blk`/`8Blk`.
+
+### 2026-12-09 — Phase 5 Opt #38: Half-Warp `2Blk` `Q4_K`/`Q5_K` & `8Blk` `Q8_0` Vectorized Kernels + Mixed-Quant `Tile4`/`Tile8` Dual Fusion
+- **Hypothesis:** Upgrading `Q4_K` and `Q5_K` from 1 to **2 super-blocks/iter** (`blkPar = lane shr 4`, `sub2 = (lane shr 2) and 3`, `subLane2 = lane and 3`, loading 2× `uint32` `qa/qb` + 4× `float4` `x` per iter with factored `d0*sLo - m0*xLo + d1*sHi - m1*xHi`) and `Q8_0` from 4 to **8 blocks/iter** (`blkPar = lane shr 2`, `subOff = (lane and 3) * 8`, loading 2× `uint32` + 2× `float4` `x`) halves loop overhead across `q4kRowDot`, `q4kDualRowDot` (all `Q4_K` MoE Gate+Up+SiLU!), `q5kRowDot`, `q5kDualRowDot` (all `Q5_K` MoE!), `q8_0RowDot`, `linearQ8_02RowKernel`, `defineLinear{Q4K,Q5K,Q8_0}TiledKernel`, and `dual{Decode,Tile}*`. Adding mixed-quant `Tile4`/`Tile8` dual kernels (`Q6K_Q4K`, `Q8_0_Q4K`, `Q5K_Q4K`) and enabling `canDualQkvZ` for `seqLen in 1..8` fuses `wqkv (Q6_K) + ssmGate (Q4_K)` across all 30 DeltaNet layers on `v9-Q4_K_XL` at `B=4` and `MTP=3` verify (`-30` launches/step), plus `pleKey + pleValue` in `runPleLayer`.
+- **Exact change:**
+  - `src/hippo_leap/gpu/kernels_quant.nim`:
+    - Upgraded `q4kRowDot`, `q4kDualRowDot`, `q5kRowDot`, `q5kDualRowDot`, `defineLinearQ4KTiledKernel`, `defineLinearQ5KTiledKernel`, `dualTileQ4K`, and `dualTileQ5K` to half-warp `2Blk` (with 1-block tail for odd `nBlocks`, and added odd-block tail to `dualTileQ6K`).
+    - Upgraded `q8_0RowDot`, `linearQ8_02RowKernel`, `defineLinearQ8_0TiledKernel`, `dualDecodeQ8_0`, and `dualTileQ8_0` to `8Blk` (with remainder tail loop).
+    - Added `defineLinearDualMixedTiledKernel` (`linearDual{Q6K_Q4K,Q8_0_Q4K,Q5K_Q4K}Tile{4,8}Kernel`) and removed the `<= 2048` combined-row cap in `gpuLinearDual`.
+  - `src/hippo_leap/gpu/engine.nim`:
+    - Extended `canDualQkvZ` in `runDeltaNet` from `seqLen == 1` to `seqLen >= 1 and seqLen <= 8` (`-30` launches/step on `B=4` & `MTP` verify for mixed-quant `wqkv + ssmGate`).
+    - Fused `pleKey + pleValue` in `runPleLayer` via `gpuLinearDual` (`-1` launch/step).
+  - `tests/simple_gpu_kernels.nim`: Added `testTwoBlkQ4Q5EightBlkQ8AndMixedDual` verifying `2Blk` `Q4_K`/`Q5_K` (even `1024` & odd `768` `nCols`), `8Blk` `Q8_0` (`512` & non-mult-of-8 `352` `nCols`), and all 8 same/mixed `gpuLinearDual` pairs at `seqLen = 1, 4, 7` against CPU FP64 dequant reference on both `SIMPLE` and `HIP`.
+- **Measured evidence:**
+  - **Azem (`gfx1151`, queued `bench_tile4_azem.nim`, `[8192×2048] × 10L` at `B=4`):**
+    - `Q4_K Tile4`: **`0.998 -> 0.805 ms` (`1.24×`, now faster than `Q6_K = 0.895 ms`!)**.
+    - `Q8_0 Tile4`: **`1.624 -> 1.103 ms` (`1.47×`!)**.
+  - **High Steel (`gfx1100`, `bench_2blk_moe_b1.nim` & `bench_tile4_azem.nim`):**
+    - `B=4 [8192×2048] × 10L`: `Q4_2Blk` **`1.28×–2.60×`** (`0.741 -> 0.285 ms`), `Q8_8Blk` **`1.53×–2.46×`** (`1.094 -> 0.444 ms`).
+    - `B=1 [8192×2048] × 10L`: `Q4_2Row2Blk` **`1.35×`** (`0.231 -> 0.167 ms`), `Q8_2Row8Blk` **`1.07×–1.14×`**.
+    - **`MoE GateUp Q4_K (40L)`:** `B=1` **`0.786 -> 0.595 ms` (`1.32×–1.38×`)**, `B=4` **`2.656 -> 1.955 ms` (`1.36×–1.39×`!)**.
+  - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make test`, `make build-hippo`: **PASS**.
+- **Verdict:** `promote` (next: pull on `azem` and submit queued 3-model full benchmark for Opt #38, then build Opt #39: `2Blk`/`8Blk` HC `Down`/`Up` kernels + large-row `BF16 Tile4/Tile8` for `UD-Q4_K_XL` `ple_key/value` + `Q6_K` `moeGateUp` VGPR trim!).
