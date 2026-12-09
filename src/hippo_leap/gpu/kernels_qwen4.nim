@@ -67,6 +67,51 @@ proc hcGroupedRmsNormKernel(dst, src, weight: ptr cfloat,
     d[base + i] = s[base + i] * invRms * w[wBase + i]
     i = i + GpuBlockSize.cint
 
+when HippoWarpSize >= 32:
+  proc hcGroupedRmsNorm2048Kernel(dst, src, weight: ptr cfloat,
+                                  hc: cint, eps: cfloat) {.hippoGlobal.} =
+    ## Single-pass VGPR + 1-barrier 8-warp grouped RMSNorm for nEmb == 2048.
+    var sWarp {.hippoShared.}: array[GpuWarpsPerBlock, cfloat]
+    let tok = cint(blockIdx.y)
+    let c = cint(blockIdx.x)
+    let tid = int(threadIdx.x)
+    let warpId = tid shr 5
+    let lane = tid and 31
+    let s = cast[ptr UncheckedArray[cfloat]](src)
+    let d = cast[ptr UncheckedArray[cfloat]](dst)
+    let w = cast[ptr UncheckedArray[cfloat]](weight)
+    let base = (tok * hc + c) * 2048'i32
+    let wBase = c * 2048'i32
+    let i0 = cint(tid) * 4'i32
+    let i1 = i0 + 1024'i32
+    var v0, v1, v2, v3, v4, v5, v6, v7: cfloat
+    when declared(hippoLoadF32x4):
+      hippoLoadF32x4(addr s[base + i0], v0, v1, v2, v3)
+      hippoLoadF32x4(addr s[base + i1], v4, v5, v6, v7)
+    else:
+      v0 = s[base + i0]; v1 = s[base + i0 + 1'i32]; v2 = s[base + i0 + 2'i32]; v3 = s[base + i0 + 3'i32]
+      v4 = s[base + i1]; v5 = s[base + i1 + 1'i32]; v6 = s[base + i1 + 2'i32]; v7 = s[base + i1 + 3'i32]
+    let sq = hippoFmaf(v0, v0, hippoFmaf(v1, v1, hippoFmaf(v2, v2, hippoFmaf(v3, v3,
+             hippoFmaf(v4, v4, hippoFmaf(v5, v5, hippoFmaf(v6, v6, v7 * v7)))))))
+    let wSum = warpReduceSum(sq)
+    if lane == 0:
+      sWarp[warpId] = wSum
+    hippoSyncthreads()
+    let total = ((sWarp[0] + sWarp[1]) + (sWarp[2] + sWarp[3])) +
+                ((sWarp[4] + sWarp[5]) + (sWarp[6] + sWarp[7]))
+    let invRms = hippoRsqrtf(total * (1.0'f32 / 2048.0'f32) + eps)
+    var w0, w1, w2, w3, w4, w5, w6, w7: cfloat
+    when declared(hippoLoadF32x4):
+      hippoLoadF32x4(addr w[wBase + i0], w0, w1, w2, w3)
+      hippoLoadF32x4(addr w[wBase + i1], w4, w5, w6, w7)
+    else:
+      w0 = w[wBase + i0]; w1 = w[wBase + i0 + 1'i32]; w2 = w[wBase + i0 + 2'i32]; w3 = w[wBase + i0 + 3'i32]
+      w4 = w[wBase + i1]; w5 = w[wBase + i1 + 1'i32]; w6 = w[wBase + i1 + 2'i32]; w7 = w[wBase + i1 + 3'i32]
+    d[base + i0] = v0 * invRms * w0; d[base + i0 + 1'i32] = v1 * invRms * w1
+    d[base + i0 + 2'i32] = v2 * invRms * w2; d[base + i0 + 3'i32] = v3 * invRms * w3
+    d[base + i1] = v4 * invRms * w4; d[base + i1 + 1'i32] = v5 * invRms * w5
+    d[base + i1 + 2'i32] = v6 * invRms * w6; d[base + i1 + 3'i32] = v7 * invRms * w7
+
 proc gpuHcGroupedRmsNorm*(dst, src, weight: pointer, hc, nEmb, seqLen: int,
                           eps: float32, stream: HippoStream) =
   ## Apply grouped RMSNorm over [seqLen, hc, nEmb] with weight [hc, nEmb].
@@ -74,6 +119,11 @@ proc gpuHcGroupedRmsNorm*(dst, src, weight: pointer, hc, nEmb, seqLen: int,
   let blk = newDim3(GpuBlockSize.uint32)
   var dPtr = dst; var sPtr = src; var wPtr = weight
   var c = hc.cint; var ne = nEmb.cint; var e = eps.cfloat
+  when HippoWarpSize >= 32:
+    if nEmb == 2048:
+      hippoLaunchKernel(hcGroupedRmsNorm2048Kernel, gridDim = grid, blockDim = blk,
+                        stream = stream, args = hippoArgs(dPtr, sPtr, wPtr, c, e))
+      return
   hippoLaunchKernel(hcGroupedRmsNormKernel, gridDim = grid, blockDim = blk,
                     stream = stream, args = hippoArgs(dPtr, sPtr, wPtr, c, ne, e))
 
@@ -2860,19 +2910,21 @@ when HippoWarpSize >= 32:
     var wMax = -1e30'f32
     var wSum = 0.0'f32
 
-    let totalPoolKeys = nTopPools * kpool
-    var flatIdx = cint(warpId)
-    while flatIdx < totalPoolKeys:
-      let spIdx = flatIdx div kpool
-      let j = flatIdx mod kpool
-      let poolId = sel[t * nTopPools + spIdx]
+    let selBase = t * nTopPools
+    var spIdx = cint(warpId)
+    while spIdx < nTopPools:
+      let poolId = sel[selBase + spIdx]
       if poolId >= 0'i32:
-        let kp = poolId * kpool + j
-        if kp <= maxKeyPos:
-          attnWarpStepFp16(kp, kvDim, kvHeadOff, b0, b1, has0, has1,
-                           q0, q1, q2, q3, q4, q5, q6, q7, kArr, vArr, scale,
-                           wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7)
-      flatIdx = flatIdx + GpuWarpsPerBlock.cint
+        let kpBase = poolId * kpool
+        var j = 0'i32
+        while j < kpool:
+          let kp = kpBase + j
+          if kp <= maxKeyPos:
+            attnWarpStepFp16(kp, kvDim, kvHeadOff, b0, b1, has0, has1,
+                             q0, q1, q2, q3, q4, q5, q6, q7, kArr, vArr, scale,
+                             wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7)
+          j = j + 1'i32
+      spIdx = spIdx + GpuWarpsPerBlock.cint
 
     var kp = tailStart + cint(warpId)
     while kp <= maxKeyPos:
@@ -2938,19 +2990,21 @@ when HippoWarpSize >= 32:
     var wSum = 0.0'f32
 
     let step = nSplits * GpuWarpsPerBlock.cint
-    let totalPoolKeys = nTopPools * kpool
-    var flatIdx = s * GpuWarpsPerBlock.cint + cint(warpId)
-    while flatIdx < totalPoolKeys:
-      let spIdx = flatIdx div kpool
-      let j = flatIdx mod kpool
-      let poolId = sel[t * nTopPools + spIdx]
+    let selBase = t * nTopPools
+    var spIdx = s * GpuWarpsPerBlock.cint + cint(warpId)
+    while spIdx < nTopPools:
+      let poolId = sel[selBase + spIdx]
       if poolId >= 0'i32:
-        let kp = poolId * kpool + j
-        if kp <= maxKeyPos:
-          attnWarpStepFp16(kp, kvDim, kvHeadOff, b0, b1, has0, has1,
-                           q0, q1, q2, q3, q4, q5, q6, q7, kArr, vArr, scale,
-                           wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7)
-      flatIdx = flatIdx + step
+        let kpBase = poolId * kpool
+        var j = 0'i32
+        while j < kpool:
+          let kp = kpBase + j
+          if kp <= maxKeyPos:
+            attnWarpStepFp16(kp, kvDim, kvHeadOff, b0, b1, has0, has1,
+                             q0, q1, q2, q3, q4, q5, q6, q7, kArr, vArr, scale,
+                             wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7)
+          j = j + 1'i32
+      spIdx = spIdx + step
 
     var kp = tailStart + s * GpuWarpsPerBlock.cint + cint(warpId)
     while kp <= maxKeyPos:
@@ -3319,19 +3373,21 @@ when HippoWarpSize >= 32:
     var wMax = -1e30'f32
     var wSum = 0.0'f32
 
-    let totalPoolKeys = nTopPools * kpool
-    var flatIdx = cint(warpId)
-    while flatIdx < totalPoolKeys:
-      let spIdx = flatIdx div kpool
-      let j = flatIdx mod kpool
-      let poolId = sel[t * nTopPools + spIdx]
+    let selBase = t * nTopPools
+    var spIdx = cint(warpId)
+    while spIdx < nTopPools:
+      let poolId = sel[selBase + spIdx]
       if poolId >= 0'i32:
-        let kp = poolId * kpool + j
-        if kp <= maxKeyPos:
-          attnWarpStepFp16(kp, kvDim, kvHeadOff, b0, b1, has0, has1,
-                           q0, q1, q2, q3, q4, q5, q6, q7, kArr, vArr, scale,
-                           wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7)
-      flatIdx = flatIdx + GpuWarpsPerBlock.cint
+        let kpBase = poolId * kpool
+        var j = 0'i32
+        while j < kpool:
+          let kp = kpBase + j
+          if kp <= maxKeyPos:
+            attnWarpStepFp16(kp, kvDim, kvHeadOff, b0, b1, has0, has1,
+                             q0, q1, q2, q3, q4, q5, q6, q7, kArr, vArr, scale,
+                             wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7)
+          j = j + 1'i32
+      spIdx = spIdx + GpuWarpsPerBlock.cint
 
     var kp = tailStart + cint(warpId)
     while kp <= maxKeyPos:
@@ -3400,19 +3456,21 @@ when HippoWarpSize >= 32:
     var wSum = 0.0'f32
 
     let step = nSplits * GpuWarpsPerBlock.cint
-    let totalPoolKeys = nTopPools * kpool
-    var flatIdx = s * GpuWarpsPerBlock.cint + cint(warpId)
-    while flatIdx < totalPoolKeys:
-      let spIdx = flatIdx div kpool
-      let j = flatIdx mod kpool
-      let poolId = sel[t * nTopPools + spIdx]
+    let selBase = t * nTopPools
+    var spIdx = s * GpuWarpsPerBlock.cint + cint(warpId)
+    while spIdx < nTopPools:
+      let poolId = sel[selBase + spIdx]
       if poolId >= 0'i32:
-        let kp = poolId * kpool + j
-        if kp <= maxKeyPos:
-          attnWarpStepFp16(kp, kvDim, kvHeadOff, b0, b1, has0, has1,
-                           q0, q1, q2, q3, q4, q5, q6, q7, kArr, vArr, scale,
-                           wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7)
-      flatIdx = flatIdx + step
+        let kpBase = poolId * kpool
+        var j = 0'i32
+        while j < kpool:
+          let kp = kpBase + j
+          if kp <= maxKeyPos:
+            attnWarpStepFp16(kp, kvDim, kvHeadOff, b0, b1, has0, has1,
+                             q0, q1, q2, q3, q4, q5, q6, q7, kArr, vArr, scale,
+                             wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7)
+          j = j + 1'i32
+      spIdx = spIdx + step
 
     var kp = tailStart + s * GpuWarpsPerBlock.cint + cint(warpId)
     while kp <= maxKeyPos:
@@ -3918,20 +3976,21 @@ when HippoWarpSize >= 32:
       let nPools = totalCtx div kpool
       let nTopPools = if nPools < maxTopPools: nPools else: maxTopPools
       let tailStart = nPools * kpool
-      let totalPoolKeys = nTopPools * kpool
       let selBase = t * maxTopPools
-      var flatIdx = cint(warpId)
-      while flatIdx < totalPoolKeys:
-        let spIdx = flatIdx div kpool
-        let j = flatIdx mod kpool
+      var spIdx = cint(warpId)
+      while spIdx < nTopPools:
         let poolId = sel[selBase + spIdx]
         if poolId >= 0'i32:
-          let kp = poolId * kpool + j
-          if kp <= maxKeyPos:
-            attnWarpStepFp16(kp, kvDim, kvHeadOff, b0, b1, has0, has1,
-                             q0, q1, q2, q3, q4, q5, q6, q7, kArr, vArr, scale,
-                             wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7)
-        flatIdx = flatIdx + GpuWarpsPerBlock.cint
+          let kpBase = poolId * kpool
+          var j = 0'i32
+          while j < kpool:
+            let kp = kpBase + j
+            if kp <= maxKeyPos:
+              attnWarpStepFp16(kp, kvDim, kvHeadOff, b0, b1, has0, has1,
+                               q0, q1, q2, q3, q4, q5, q6, q7, kArr, vArr, scale,
+                               wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7)
+            j = j + 1'i32
+        spIdx = spIdx + GpuWarpsPerBlock.cint
 
       var kp = tailStart + cint(warpId)
       while kp <= maxKeyPos:
@@ -4011,20 +4070,21 @@ when HippoWarpSize >= 32:
       let nPools = totalCtx div kpool
       let nTopPools = if nPools < maxTopPools: nPools else: maxTopPools
       let tailStart = nPools * kpool
-      let totalPoolKeys = nTopPools * kpool
       let selBase = t * maxTopPools
-      var flatIdx = s * GpuWarpsPerBlock.cint + cint(warpId)
-      while flatIdx < totalPoolKeys:
-        let spIdx = flatIdx div kpool
-        let j = flatIdx mod kpool
+      var spIdx = s * GpuWarpsPerBlock.cint + cint(warpId)
+      while spIdx < nTopPools:
         let poolId = sel[selBase + spIdx]
         if poolId >= 0'i32:
-          let kp = poolId * kpool + j
-          if kp <= maxKeyPos:
-            attnWarpStepFp16(kp, kvDim, kvHeadOff, b0, b1, has0, has1,
-                             q0, q1, q2, q3, q4, q5, q6, q7, kArr, vArr, scale,
-                             wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7)
-        flatIdx = flatIdx + step
+          let kpBase = poolId * kpool
+          var j = 0'i32
+          while j < kpool:
+            let kp = kpBase + j
+            if kp <= maxKeyPos:
+              attnWarpStepFp16(kp, kvDim, kvHeadOff, b0, b1, has0, has1,
+                               q0, q1, q2, q3, q4, q5, q6, q7, kArr, vArr, scale,
+                               wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7)
+            j = j + 1'i32
+        spIdx = spIdx + step
 
       var kp = tailStart + s * GpuWarpsPerBlock.cint + cint(warpId)
       while kp <= maxKeyPos:

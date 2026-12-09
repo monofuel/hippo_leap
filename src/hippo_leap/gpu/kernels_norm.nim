@@ -353,6 +353,102 @@ proc rmsNormKernel(dst, src, weight: ptr cfloat, dim: cint, eps: cfloat) {.hippo
     d[base + i] = s[base + i] * invRms * w[i]
     i = i + GpuBlockSize
 
+when HippoWarpSize >= 32:
+  proc rmsNorm2048Kernel(dst, src, weight: ptr cfloat, eps: cfloat) {.hippoGlobal.} =
+    ## Single-pass VGPR + 1-barrier 8-warp RMSNorm for dim == 2048.
+    var sWarp {.hippoShared.}: array[GpuWarpsPerBlock, cfloat]
+    let tok = cint(blockIdx.x)
+    let tid = int(threadIdx.x)
+    let warpId = tid shr 5
+    let lane = tid and 31
+    let s = cast[ptr UncheckedArray[cfloat]](src)
+    let d = cast[ptr UncheckedArray[cfloat]](dst)
+    let w = cast[ptr UncheckedArray[cfloat]](weight)
+    let base = tok * 2048'i32
+    let i0 = cint(tid) * 4'i32
+    let i1 = i0 + 1024'i32
+    var v0, v1, v2, v3, v4, v5, v6, v7: cfloat
+    when declared(hippoLoadF32x4):
+      hippoLoadF32x4(addr s[base + i0], v0, v1, v2, v3)
+      hippoLoadF32x4(addr s[base + i1], v4, v5, v6, v7)
+    else:
+      v0 = s[base + i0]; v1 = s[base + i0 + 1'i32]; v2 = s[base + i0 + 2'i32]; v3 = s[base + i0 + 3'i32]
+      v4 = s[base + i1]; v5 = s[base + i1 + 1'i32]; v6 = s[base + i1 + 2'i32]; v7 = s[base + i1 + 3'i32]
+    let sq = hippoFmaf(v0, v0, hippoFmaf(v1, v1, hippoFmaf(v2, v2, hippoFmaf(v3, v3,
+             hippoFmaf(v4, v4, hippoFmaf(v5, v5, hippoFmaf(v6, v6, v7 * v7)))))))
+    let wSum = warpReduceSum(sq)
+    if lane == 0:
+      sWarp[warpId] = wSum
+    hippoSyncthreads()
+    let total = ((sWarp[0] + sWarp[1]) + (sWarp[2] + sWarp[3])) +
+                ((sWarp[4] + sWarp[5]) + (sWarp[6] + sWarp[7]))
+    let invRms = hippoRsqrtf(total * (1.0'f32 / 2048.0'f32) + eps)
+    var w0, w1, w2, w3, w4, w5, w6, w7: cfloat
+    when declared(hippoLoadF32x4):
+      hippoLoadF32x4(addr w[i0], w0, w1, w2, w3)
+      hippoLoadF32x4(addr w[i1], w4, w5, w6, w7)
+    else:
+      w0 = w[i0]; w1 = w[i0 + 1'i32]; w2 = w[i0 + 2'i32]; w3 = w[i0 + 3'i32]
+      w4 = w[i1]; w5 = w[i1 + 1'i32]; w6 = w[i1 + 2'i32]; w7 = w[i1 + 3'i32]
+    d[base + i0] = v0 * invRms * w0; d[base + i0 + 1'i32] = v1 * invRms * w1
+    d[base + i0 + 2'i32] = v2 * invRms * w2; d[base + i0 + 3'i32] = v3 * invRms * w3
+    d[base + i1] = v4 * invRms * w4; d[base + i1 + 1'i32] = v5 * invRms * w5
+    d[base + i1 + 2'i32] = v6 * invRms * w6; d[base + i1 + 3'i32] = v7 * invRms * w7
+
+  proc residualRmsNorm2048Kernel(normOut, x, residual, weight: ptr cfloat,
+                                 eps: cfloat) {.hippoGlobal.} =
+    ## Single-pass VGPR + 1-barrier 8-warp residual add + RMSNorm for dim == 2048.
+    var sWarp {.hippoShared.}: array[GpuWarpsPerBlock, cfloat]
+    let tok = cint(blockIdx.x)
+    let tid = int(threadIdx.x)
+    let warpId = tid shr 5
+    let lane = tid and 31
+    let xArr = cast[ptr UncheckedArray[cfloat]](x)
+    let rArr = cast[ptr UncheckedArray[cfloat]](residual)
+    let oArr = cast[ptr UncheckedArray[cfloat]](normOut)
+    let wArr = cast[ptr UncheckedArray[cfloat]](weight)
+    let base = tok * 2048'i32
+    let i0 = cint(tid) * 4'i32
+    let i1 = i0 + 1024'i32
+    var x0, x1, x2, x3, r0, r1, r2, r3: cfloat
+    var x4, x5, x6, x7, r4, r5, r6, r7: cfloat
+    when declared(hippoLoadF32x4):
+      hippoLoadF32x4(addr xArr[base + i0], x0, x1, x2, x3)
+      hippoLoadF32x4(addr rArr[base + i0], r0, r1, r2, r3)
+      hippoLoadF32x4(addr xArr[base + i1], x4, x5, x6, x7)
+      hippoLoadF32x4(addr rArr[base + i1], r4, r5, r6, r7)
+    else:
+      x0 = xArr[base + i0]; x1 = xArr[base + i0 + 1'i32]; x2 = xArr[base + i0 + 2'i32]; x3 = xArr[base + i0 + 3'i32]
+      r0 = rArr[base + i0]; r1 = rArr[base + i0 + 1'i32]; r2 = rArr[base + i0 + 2'i32]; r3 = rArr[base + i0 + 3'i32]
+      x4 = xArr[base + i1]; x5 = xArr[base + i1 + 1'i32]; x6 = xArr[base + i1 + 2'i32]; x7 = xArr[base + i1 + 3'i32]
+      r4 = rArr[base + i1]; r5 = rArr[base + i1 + 1'i32]; r6 = rArr[base + i1 + 2'i32]; r7 = rArr[base + i1 + 3'i32]
+    let v0 = x0 + r0; let v1 = x1 + r1; let v2 = x2 + r2; let v3 = x3 + r3
+    let v4 = x4 + r4; let v5 = x5 + r5; let v6 = x6 + r6; let v7 = x7 + r7
+    xArr[base + i0] = v0; xArr[base + i0 + 1'i32] = v1
+    xArr[base + i0 + 2'i32] = v2; xArr[base + i0 + 3'i32] = v3
+    xArr[base + i1] = v4; xArr[base + i1 + 1'i32] = v5
+    xArr[base + i1 + 2'i32] = v6; xArr[base + i1 + 3'i32] = v7
+    let sq = hippoFmaf(v0, v0, hippoFmaf(v1, v1, hippoFmaf(v2, v2, hippoFmaf(v3, v3,
+             hippoFmaf(v4, v4, hippoFmaf(v5, v5, hippoFmaf(v6, v6, v7 * v7)))))))
+    let wSum = warpReduceSum(sq)
+    if lane == 0:
+      sWarp[warpId] = wSum
+    hippoSyncthreads()
+    let total = ((sWarp[0] + sWarp[1]) + (sWarp[2] + sWarp[3])) +
+                ((sWarp[4] + sWarp[5]) + (sWarp[6] + sWarp[7]))
+    let invRms = hippoRsqrtf(total * (1.0'f32 / 2048.0'f32) + eps)
+    var w0, w1, w2, w3, w4, w5, w6, w7: cfloat
+    when declared(hippoLoadF32x4):
+      hippoLoadF32x4(addr wArr[i0], w0, w1, w2, w3)
+      hippoLoadF32x4(addr wArr[i1], w4, w5, w6, w7)
+    else:
+      w0 = wArr[i0]; w1 = wArr[i0 + 1'i32]; w2 = wArr[i0 + 2'i32]; w3 = wArr[i0 + 3'i32]
+      w4 = wArr[i1]; w5 = wArr[i1 + 1'i32]; w6 = wArr[i1 + 2'i32]; w7 = wArr[i1 + 3'i32]
+    oArr[base + i0] = v0 * invRms * w0; oArr[base + i0 + 1'i32] = v1 * invRms * w1
+    oArr[base + i0 + 2'i32] = v2 * invRms * w2; oArr[base + i0 + 3'i32] = v3 * invRms * w3
+    oArr[base + i1] = v4 * invRms * w4; oArr[base + i1 + 1'i32] = v5 * invRms * w5
+    oArr[base + i1 + 2'i32] = v6 * invRms * w6; oArr[base + i1 + 3'i32] = v7 * invRms * w7
+
 proc gpuRmsNorm*(dst, src, weight: pointer, dim, seqLen: int,
                  eps: float32, stream: HippoStream) =
   ## Apply RMSNorm to each token row in [seqLen, dim].
@@ -360,6 +456,11 @@ proc gpuRmsNorm*(dst, src, weight: pointer, dim, seqLen: int,
   let blk = newDim3(GpuBlockSize.uint32)
   var dPtr = dst; var sPtr = src; var wPtr = weight
   var nDim = dim.cint; var e = eps.cfloat
+  when HippoWarpSize >= 32:
+    if dim == 2048:
+      hippoLaunchKernel(rmsNorm2048Kernel, gridDim = grid, blockDim = blk,
+                        stream = stream, args = hippoArgs(dPtr, sPtr, wPtr, e))
+      return
   hippoLaunchKernel(rmsNormKernel, gridDim = grid, blockDim = blk,
                     stream = stream, args = hippoArgs(dPtr, sPtr, wPtr, nDim, e))
 
@@ -396,6 +497,11 @@ proc gpuResidualRmsNorm*(normOut, x, residual, weight: pointer, dim, seqLen: int
   let blk = newDim3(GpuBlockSize.uint32)
   var oPtr = normOut; var xPtr = x; var rPtr = residual; var wPtr = weight
   var nDim = dim.cint; var e = eps.cfloat
+  when HippoWarpSize >= 32:
+    if dim == 2048:
+      hippoLaunchKernel(residualRmsNorm2048Kernel, gridDim = grid, blockDim = blk,
+                        stream = stream, args = hippoArgs(oPtr, xPtr, rPtr, wPtr, e))
+      return
   hippoLaunchKernel(residualRmsNormKernel, gridDim = grid, blockDim = blk,
                     stream = stream, args = hippoArgs(oPtr, xPtr, rPtr, wPtr, nDim, e))
 

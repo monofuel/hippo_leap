@@ -2535,6 +2535,135 @@ proc testHcCombine2048AndQ5KHc(stream: HippoStream) =
         for i in 0 ..< hMixF.len:
           doAssert approxEq(hMixF[i], hMixR[i], 1e-4'f32), "HC mix mismatch qType=" & $qType & " sl=" & $sl
 
+proc testBf16SmallRowDualAndNorm2048(stream: HippoStream) =
+  ## Verify BF16 small-row 8-warp decode/Tile4 GEMV, fused dual BF16 GEMV, and dim=2048 single-pass RMSNorm kernels.
+  const
+    NCols = 2048
+    NRowsA = 512
+    NRowsB = 128
+    Hc = 4
+    Eps = 1e-6'f32
+
+  proc f32ToBf16Bytes(v: float32): array[2, uint8] =
+    let bits = cast[uint32](v) shr 16
+    [uint8(bits and 0xFF'u32), uint8((bits shr 8) and 0xFF'u32)]
+
+  proc bf16BytesToF32(b0, b1: uint8): float32 =
+    let bits = (uint32(b0) or (uint32(b1) shl 8)) shl 16
+    cast[float32](bits)
+
+  var wABytes = newSeq[uint8](NRowsA * NCols * 2)
+  var wBBytes = newSeq[uint8](NRowsB * NCols * 2)
+  for r in 0 ..< NRowsA:
+    for c in 0 ..< NCols:
+      let v = float32(((r * 13 + c * 7 + 5) mod 29) - 14) * 0.02'f32
+      let b = f32ToBf16Bytes(v)
+      let o = (r * NCols + c) * 2
+      wABytes[o] = b[0]; wABytes[o + 1] = b[1]
+  for r in 0 ..< NRowsB:
+    for c in 0 ..< NCols:
+      let v = float32(((r * 17 + c * 11 + 3) mod 25) - 12) * 0.025'f32
+      let b = f32ToBf16Bytes(v)
+      let o = (r * NCols + c) * 2
+      wBBytes[o] = b[0]; wBBytes[o + 1] = b[1]
+  let matA = GpuQuantMatrix(buf: uploadGpuBuf(addr wABytes[0], wABytes.len, stream),
+                            nCols: NCols, nRows: NRowsA, qType: GgmlTypeBF16)
+  let matB = GpuQuantMatrix(buf: uploadGpuBuf(addr wBBytes[0], wBBytes.len, stream),
+                            nCols: NCols, nRows: NRowsB, qType: GgmlTypeBF16)
+
+  for sl in [1, 4, 7]:
+    var xH = newSeq[float32](sl * NCols)
+    for i in 0 ..< xH.len: xH[i] = float32(((i * 19 + 7) mod 31) - 15) * 0.03'f32
+    let xB = uploadGpuBuf(addr xH[0], xH.len * 4, stream)
+    let outA1 = allocGpuBuf(sl * NRowsA * 4)
+    let outB1 = allocGpuBuf(sl * NRowsB * 4)
+    let outA2 = allocGpuBuf(sl * NRowsA * 4)
+    let outB2 = allocGpuBuf(sl * NRowsB * 4)
+    gpuLinear(outA1.devPtr, xB.devPtr, matA, sl, stream)
+    gpuLinear(outB1.devPtr, xB.devPtr, matB, sl, stream)
+    gpuLinearDual(outA2.devPtr, outB2.devPtr, xB.devPtr, matA, matB, sl, stream)
+    hippoStreamSynchronize(stream)
+
+    var hA1 = newSeq[float32](sl * NRowsA); var hA2 = newSeq[float32](sl * NRowsA)
+    var hB1 = newSeq[float32](sl * NRowsB); var hB2 = newSeq[float32](sl * NRowsB)
+    hippoMemcpy(addr hA1[0], outA1.devPtr, hA1.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr hA2[0], outA2.devPtr, hA2.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr hB1[0], outB1.devPtr, hB1.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr hB2[0], outB2.devPtr, hB2.len * 4, HippoMemcpyDeviceToHost)
+
+    for t in 0 ..< sl:
+      for r in 0 ..< NRowsA:
+        var cpu = 0.0'f32
+        for c in 0 ..< NCols:
+          let o = (r * NCols + c) * 2
+          cpu += bf16BytesToF32(wABytes[o], wABytes[o + 1]) * xH[t * NCols + c]
+        doAssert approxEq(hA1[t * NRowsA + r], cpu, 5e-4'f32), "BF16 smallRow A mismatch sl=" & $sl
+        doAssert approxEq(hA2[t * NRowsA + r], cpu, 5e-4'f32), "BF16 dual A mismatch sl=" & $sl
+      for r in 0 ..< NRowsB:
+        var cpu = 0.0'f32
+        for c in 0 ..< NCols:
+          let o = (r * NCols + c) * 2
+          cpu += bf16BytesToF32(wBBytes[o], wBBytes[o + 1]) * xH[t * NCols + c]
+        doAssert approxEq(hB1[t * NRowsB + r], cpu, 5e-4'f32), "BF16 smallRow B mismatch sl=" & $sl
+        doAssert approxEq(hB2[t * NRowsB + r], cpu, 5e-4'f32), "BF16 dual B mismatch sl=" & $sl
+
+  # Verify dim=2048 single-pass VGPR RMSNorm, ResidualRmsNorm, and HcGroupedRmsNorm.
+  for sl in [1, 3]:
+    var srcH = newSeq[float32](sl * Hc * NCols)
+    var resH = newSeq[float32](sl * NCols)
+    var wH = newSeq[float32](Hc * NCols)
+    for i in 0 ..< srcH.len: srcH[i] = float32(((i * 23 + 11) mod 37) - 18) * 0.04'f32
+    for i in 0 ..< resH.len: resH[i] = float32(((i * 13 + 9) mod 29) - 14) * 0.03'f32
+    for i in 0 ..< wH.len: wH[i] = 0.7'f32 + float32(i mod 41) * 0.015'f32
+
+    let srcB = uploadGpuBuf(addr srcH[0], srcH.len * 4, stream)
+    let wB = uploadGpuBuf(addr wH[0], wH.len * 4, stream)
+    let dstHcB = allocGpuBuf(sl * Hc * NCols * 4)
+    gpuHcGroupedRmsNorm(dstHcB.devPtr, srcB.devPtr, wB.devPtr, Hc, NCols, sl, Eps, stream)
+
+    let xNormInB = uploadGpuBuf(addr srcH[0], sl * NCols * 4, stream)
+    let dstRmsB = allocGpuBuf(sl * NCols * 4)
+    gpuRmsNorm(dstRmsB.devPtr, xNormInB.devPtr, wB.devPtr, NCols, sl, Eps, stream)
+
+    let xResB = uploadGpuBuf(addr srcH[0], sl * NCols * 4, stream)
+    let resB = uploadGpuBuf(addr resH[0], sl * NCols * 4, stream)
+    let dstResNormB = allocGpuBuf(sl * NCols * 4)
+    gpuResidualRmsNorm(dstResNormB.devPtr, xResB.devPtr, resB.devPtr, wB.devPtr, NCols, sl, Eps, stream)
+    hippoStreamSynchronize(stream)
+
+    var hHc = newSeq[float32](sl * Hc * NCols)
+    var hRms = newSeq[float32](sl * NCols)
+    var hResX = newSeq[float32](sl * NCols)
+    var hResN = newSeq[float32](sl * NCols)
+    hippoMemcpy(addr hHc[0], dstHcB.devPtr, hHc.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr hRms[0], dstRmsB.devPtr, hRms.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr hResX[0], xResB.devPtr, hResX.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr hResN[0], dstResNormB.devPtr, hResN.len * 4, HippoMemcpyDeviceToHost)
+
+    for t in 0 ..< sl:
+      for c in 0 ..< Hc:
+        let base = (t * Hc + c) * NCols
+        var sq = 0.0'f64
+        for d in 0 ..< NCols: sq += float64(srcH[base + d]) * float64(srcH[base + d])
+        let inv = float32(1.0 / math.sqrt(sq / float64(NCols) + float64(Eps)))
+        for d in 0 ..< NCols:
+          let expV = srcH[base + d] * inv * wH[c * NCols + d]
+          doAssert approxEq(hHc[base + d], expV, 1e-4'f32), "hcGroupedRmsNorm2048 mismatch sl=" & $sl
+      let base1 = t * NCols
+      var sq1 = 0.0'f64; var sq2 = 0.0'f64
+      for d in 0 ..< NCols:
+        let v1 = srcH[base1 + d]
+        let v2 = v1 + resH[base1 + d]
+        sq1 += float64(v1) * float64(v1)
+        sq2 += float64(v2) * float64(v2)
+      let inv1 = float32(1.0 / math.sqrt(sq1 / float64(NCols) + float64(Eps)))
+      let inv2 = float32(1.0 / math.sqrt(sq2 / float64(NCols) + float64(Eps)))
+      for d in 0 ..< NCols:
+        let v2 = srcH[base1 + d] + resH[base1 + d]
+        doAssert approxEq(hRms[base1 + d], srcH[base1 + d] * inv1 * wH[d], 1e-4'f32), "rmsNorm2048 mismatch sl=" & $sl
+        doAssert approxEq(hResX[base1 + d], v2, 1e-5'f32), "residualRmsNorm2048 x mismatch sl=" & $sl
+        doAssert approxEq(hResN[base1 + d], v2 * inv2 * wH[d], 1e-4'f32), "residualRmsNorm2048 out mismatch sl=" & $sl
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -2562,6 +2691,7 @@ proc main() =
   testLinearDualAndFusedAttnGate(stream)
   testQsaIncrementalPoolKeys(stream)
   testHcCombine2048AndQ5KHc(stream)
+  testBf16SmallRowDualAndNorm2048(stream)
 
 when isMainModule:
   main()

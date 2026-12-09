@@ -596,3 +596,37 @@ For each completed experiment record:
   - `HcUp Q4K (80x, B=1)`: **`0.420 -> 0.346 ms` (`1.21×`, `-74 us/tok`)** (combined **`-123 us/tok`** on `HC (81x)` at `B=1`!).
   - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make test`, `make build-hippo`: **PASS** (full live 35B Qwen4 run on `high-steel` temporarily deferred because another user `python3` process holds 12.5 GB VRAM; will run live end-to-end on `azem` via `~/queue/queue` and on `high-steel` once VRAM is free).
 - **Verdict:** `promote` (next: Opt #37 — Attack remaining high-leverage kernels for both `high-steel` and `azem`: (1) fused dual BF16 `indexerKProj + indexerQProj` (`-10` sparse QSA launches/tok!), (2) 1-barrier 8-warp single-pass `rmsNormKernel` / `hcGroupedRmsNormKernel`, (3) `WmmaBk64` for Fused WMMA `Gate+Up+SiLU` & MoE Gate+Up prefill (`pp2000`/`pp3200`), and (4) queued `azem` re-benchmark covering Opt #35 + #36 + #37!).
+
+### 2026-12-09 — Rejected Micro-Experiments (Logged Before Opt #37)
+- **A) `WmmaBk64` for `moeGateUpGroupedWmma{16,32}` and `fusedGateUpWmma{32,64}` (`bench_wmma_opt37.nim`):**
+  - Interleaved A/B/A/B on `high-steel`: `OLD (Bk=32)` beat `NEW (Bk=64)` on both MoE Q4_K (`104.8 ms` vs `124.9 ms`) and Shared FusedGateUp (`8.65 ms` vs `12.24 ms`) because `Bk=32` keeps `fragB0/fragB1` in VGPRs reused across Gate+Up and uses half the LDS (`7 KB` vs `17.4 KB`). **Verdict:** `reject`.
+- **B) `moeGateUpGroupedWmma16` (`Bk=32`, `6.4 KB` LDS) for small-bucket MoE prefill:**
+  - Interleaved A/B/A/B on `high-steel`: `64×32` (`94.3 ms`) still beat `64×16` (`98.6 ms`, `-4.5%`) because experts with `17..32` tokens reload `2048`-col weights twice in `64×16` vs once in `64×32`. **Verdict:** `reject`.
+- **C) Zero-barrier 1-warp/row `linear{,Dual}Bf16Tile4WarpKernel` vs 8-warp/row 1-barrier `Tile4` at `B=4` (`bench_opt37_interleaved.nim`):**
+  - Interleaved hot-clock A/B/A/B on `high-steel`: 8-warp/row (`1` barrier, `640` blocks) beat 1-warp/row (`0` barriers, `80` blocks) decisively on BOTH `B=4 DualBF16` (`0.076 ms` vs `0.139 ms`, `1.83×`) and `B=4 idxQ[512]` (`0.071 ms` vs `0.136 ms`, `1.92×`). **Verdict:** `reject` 1-warp variant; keep 8-warp/row `Tile4`!
+
+### 2026-12-09 — Phase 5 Opt #37: Small-Row 8-Warp BF16 + Fused Dual BF16 `idxQ+idxK`, Zero-Division Contiguous-Pool Sparse QSA, & Single-Pass `dim=2048` Norms
+- **Hypothesis:** Sub-stage profiling of `FullAttn (10x)` (`bench_fullattn_deltanet.nim`) revealed three clean inefficiencies on both dense and sparse Qwen4 decode:
+  1. `linearBf16Kernel` (2 rows/warp = 16 rows/block) launched only **8 blocks** (`8%` GPU occupancy on 96-CU `high-steel`, `20%` on 40-CU `azem`) for `indexerKProj [128×2048]` on EVERY Qwen4 token, and did not reuse weights across tokens at `seqLen=2..8` (`B=4`, MTP verify). Furthermore, sparse QSA launched `indexerKProj` and `indexerQProj` as two separate kernels (`+10` launches/tok).
+  2. All 6 sparse QSA warp attention kernels (`attentionQsaSparse{,DevPos,Batched}{8Warp,Split}Kernel`) iterated over `flatIdx` and executed runtime 32-bit `flatIdx div kpool` / `flatIdx mod kpool` on every key (`327,680` software divisions/tok across 10 layers × 16 heads × 2048 keys), re-reading `sel[]` `4×` per pool and breaking contiguous 4-key KV prefetching.
+  3. `gpuHcGroupedRmsNorm` (used 3×/PLE + post-PLE) and `gpuRmsNorm` / `gpuResidualRmsNorm` still used the two-pass + 9-barrier `blockReduceSumShared` path for `dim=2048`.
+- **Exact change:**
+  - `src/hippo_leap/gpu/kernels_quant.nim`:
+    - Added 8-warp/row 1-barrier `linearBf16SmallRowDecodeKernel` (`seqLen == 1`) and `linearBf16SmallRowTile4Kernel` (`seqLen in 2..15`, parallel `warpId < nTok` final warp-shuffle reduction with 1 barrier), dispatched from `gpuLinear` for `GgmlTypeBF16` when `not accum and w.nRows <= 512 and w.nCols >= 1024 and (w.nCols and 3) == 0`.
+    - Added fused dual BF16 kernels `linearDualBf16SmallRowDecodeKernel` and `linearDualBf16SmallRowTile4Kernel`, dispatched from `gpuLinearDual` for `GgmlTypeBF16 + GgmlTypeBF16` (`seqLen in 1..15`, `nCols >= 1024`, `nRows <= 1024`).
+  - `src/hippo_leap/gpu/engine.nim`:
+    - In `runGatedAttention` across all 3 QSA paths (`isBatch`, `useDevPos`, and non-devPos), fused `indexerQProj` (`s3`) + `indexerKProj` (`s1`, free after `gpuPrepKvRmsRopeStore*`) into a single `gpuLinearDual(s3, s1, xNorm, lw.indexerQProj, lw.indexerKProj, seqLen, stream)` launch whenever sparse QSA is active (`-10` launches/tok).
+  - `src/hippo_leap/gpu/kernels_qwen4.nim`:
+    - Replaced `flatIdx div kpool` / `flatIdx mod kpool` with contiguous-pool `spIdx` + inner `0 ..< kpool` loop in all 6 `attentionQsaSparse{,DevPos,Batched}{8Warp,Split}Kernel`s.
+    - Added single-pass VGPR + 1-barrier 8-warp `hcGroupedRmsNorm2048Kernel` and dispatched it from `gpuHcGroupedRmsNorm` when `nEmb == 2048`.
+  - `src/hippo_leap/gpu/kernels_norm.nim`:
+    - Added single-pass VGPR + 1-barrier 8-warp `rmsNorm2048Kernel` and `residualRmsNorm2048Kernel`, dispatched from `gpuRmsNorm` / `gpuResidualRmsNorm` when `dim == 2048`.
+  - `tests/simple_gpu_kernels.nim`: Added `testBf16SmallRowDualAndNorm2048` verifying `linearBf16SmallRow{Decode,Tile4}`, `gpuLinearDual` BF16 (`seqLen=1, 4, 7`), `hcGroupedRmsNorm2048`, `rmsNorm2048`, and `residualRmsNorm2048` against FP32/FP64 CPU references on both `SIMPLE` and `HIP`.
+- **Measured evidence (`high-steel` `gfx1100`, interleaved hot-clock A/B/A/B HIP-Graph microbenchmarks `bench_opt37_ab.nim` / `bench_opt37_interleaved.nim`):**
+  - `B=1 idxKProj [128×2048]` (10x): **`0.062–0.136 -> 0.032–0.081 ms` (`1.68×–1.92×`)** (hits every dense AND sparse Qwen4 token!).
+  - `B=1 idxQ+idxK` (10x, fused Dual BF16): **`0.132–0.286 -> 0.049–0.109 ms` (`2.63×–2.77×`)** (`-10` sparse launches/tok!).
+  - `B=4 idxKProj [128×2048]` (10x): **`0.073–0.142 -> 0.048–0.099 ms` (`1.44×–1.51×`)**.
+  - `B=4 idxQ+idxK` (10x, fused Dual BF16): **`0.141–0.320 -> 0.075–0.219 ms` (`1.46×–1.89×`)**.
+  - `QSA Score+TopK+SparseAttn+Gate (10x, B=1, ctx=3201)`: **`1.761 -> 1.356 ms`** (`-405 us/tok`, now faster than dense `1.492 ms` at `ctx=3201`; full 4-kernel sparse pipeline `0.375–0.831 ms` vs old div/mod phase-1 alone `0.273–1.158 ms`).
+  - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make test`, `make build-hippo`: **PASS**.
+- **Verdict:** `promote` (next: pull on `azem` and submit a `~/queue/queue` benchmark job covering Opt #35 + #36 + #37 across all 3 Qwen4 models `v9-Q4_K_XL`, `v9-Q6_K`, and `UD-Q4_K_XL`, while investigating Opt #38 — DeltaNet `128×128` `float4` coalesced state load/store, `2-rows/warp Q6_K` GEMV for LM Head/wqkv/ssmOut, and `B=4` MoE!).
