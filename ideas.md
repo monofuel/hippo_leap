@@ -1008,3 +1008,22 @@ For each completed experiment record:
   - `Q6_K [248320×2048] LM Head B=1`: `0.468 -> 0.475 ms` (`0.98x` — excluded via `nRows <= 16384` guard)
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`HIP_KERNELS_OK`), `make build-hippo` — all PASS.
 - **Verdict:** **PROMOTE**
+
+---
+
+### Opt #54 — 2-Row-Per-Warp `gpuLinearDual` Decode (`Q5_K`/`Q6_K`, `1.20x-1.44x`) & `linearDualQ6K_Q4KTile4_2RowKernel` (`B=2..4`, `1.29x` on 30L `wqkv+ssmGate`)
+
+- **Hypothesis:** In `gpuLinearDual`, `Q4_K` and `Q8_0` decode paths already used 2-rows-per-warp (`2Row`), while `dualDecodeQ5K` and `dualDecodeQ6K` remained 1-row (`1Row`). Likewise, at `seqLen in 2..4`, `linearDualQ6K_Q4KTile4Kernel` (called 30x/step on `wqkv (Q6_K [6144×2048]) + ssmGate (Q4_K [2048×2048])` for both `racha-v9-Q4_K_XL` and `UD-Q4_K_XL`) still ran `1Row` `dualTileQ6K` instead of Opt #48's `q6kTile4_2RowBody`. Upgrading `dualDecodeQ5K` (`2Row`), adding `dualDecodeQ6K2Row` (guarded by `mA.nRows + mB.nRows >= 2048` so small `512+512` `wk+wv` keeps faster `1Row`), and adding `linearDualQ6K_Q4KTile4_2RowKernel` (`mA.nRows >= 2048`) removes the remaining `1Row` Q6_K/Q5_K bottlenecks in DeltaNet and PLE dual projections across `B=1` and `B=2..4`.
+- **Changes (`src/hippo_leap/gpu/kernels_quant.nim`, `tests/simple_gpu_kernels.nim`):**
+  - Upgraded `dualDecodeQ5K` to `2Row` (`q5kDualRowDot` + odd-`nRows` fallback) and added `dualDecodeQ6K2Row`, `linearDualQ6K_Q4KDecode2RowKernel`, and `linearDualQ6K_Q6KDecode2RowKernel` (dispatched for `seqLen == 1` when `mA.nRows + mB.nRows >= 2048`).
+  - Added `linearDualQ6K_Q4KTile4_2RowKernel` combining `q6kTile4_2RowBody` (for `bx < blocksA`, `mA.nRows >= 2048`) with `dualTileQ4K` (for `bx >= blocksA`) at `seqLen in 2..4`.
+  - Added `testOpt54Dual2Row` covering `Q6_K+Q4_K` (`sl=1..4`), `Q6_K+Q6_K` (`1027+1029` and `515+515`), `Q5_K+Q5_K`, and `Q5_K+Q4_K` across odd `nRows` and both even (`512`) and odd (`768`, `nBlocks=3`) `nCols`.
+- **Measurements (`high-steel` `gfx1100`, HBM-cold):**
+  - `Dual Q6K 6144 + Q4K 2048 B=1 (30L wqkv+z)`: **`0.661 -> 0.551 ms` (`1.20x`**, `diff = 0.0`)
+  - `Dual Q6K 1024 + Q6K 1024 B=1 (40L PLE)`: **`0.450 -> 0.348 ms` (`1.29x`**, `diff = 0.0`)
+  - `Dual Q6K 512 + Q6K 512 B=1 (10L wk+wv)`: `0.093 -> 0.101 ms` (`0.91x` — excluded via `mA.nRows + mB.nRows >= 2048` guard)
+  - `Dual Q5K 6144 + Q4K 2048 B=1 (30L wqkv+z)`: **`0.733 -> 0.518 ms` (`1.42x`**, `diff = 0.0`)
+  - `Dual Q5K 1024 + Q5K 1024 B=1 (40L PLE)`: **`0.521 -> 0.362 ms` (`1.44x`**, `diff = 0.0`)
+  - `Dual Q6K 6144 + Q4K 2048 B=4 (30L wqkv+z)`: **`1.119 -> 0.866 ms` (`1.29x`**, `diff = 1.83e-4`)
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`HIP_KERNELS_OK`), `make build-hippo` — all PASS.
+- **Verdict:** **PROMOTE**

@@ -3756,6 +3756,68 @@ proc testOpt53Linear2RowDecode(stream: HippoStream) =
       doAssert maxDiff <= 1e-4'f32,
         "opt53 linear 2Row mismatch qt=" & $qType & " nRows=" & $nRows & " nCols=" & $nCols & " diff=" & $maxDiff
 
+proc testOpt54Dual2Row(stream: HippoStream) =
+  ## Verify 2-row Q5_K/Q6_K gpuLinearDual decode (B=1) and Q6_K+Q4_K Tile4 2Row (B=2..4) across odd rows & blocks.
+  proc mkQMat(qType, nRows, nCols, seed: int): GpuQuantMatrix =
+    let blkBytes =
+      case qType
+      of GgmlTypeQ4K: 144
+      of GgmlTypeQ5K: 176
+      else: 210
+    let nBlocks = nCols div 256
+    let bytes = nRows * nBlocks * blkBytes
+    var wH = newSeq[uint8](bytes)
+    for b in 0 ..< (nRows * nBlocks):
+      let o = b * blkBytes
+      if qType == GgmlTypeQ6K:
+        for i in 0 ..< 192: wH[o + i] = uint8((b * 7 + i * 3 + seed) and 0xFF)
+        for i in 192 ..< 208: wH[o + i] = uint8(((b + i + seed) and 0x0F) - 8)
+        wH[o + 208] = 0x00'u8; wH[o + 209] = 0x24'u8
+      else:
+        wH[o] = 0x00'u8; wH[o + 1] = 0x28'u8
+        wH[o + 2] = 0x00'u8; wH[o + 3] = 0x24'u8
+        for i in 4 ..< 16: wH[o + i] = uint8((b * 5 + i + seed) and 0x1F)
+        for i in 16 ..< blkBytes: wH[o + i] = uint8((b * 11 + i * 5 + seed) and 0xFF)
+    GpuQuantMatrix(buf: uploadGpuBuf(addr wH[0], bytes, stream),
+                   qType: int32(qType), nCols: nCols, nRows: nRows, sliceBytes: bytes)
+
+  for nCols in [512, 768]:
+    for (qA, qB, nA, nB, maxSl) in [
+      (GgmlTypeQ6K, GgmlTypeQ4K, 2051, 515, 4),
+      (GgmlTypeQ6K, GgmlTypeQ6K, 1027, 1029, 1),
+      (GgmlTypeQ6K, GgmlTypeQ6K, 515, 515, 1),
+      (GgmlTypeQ5K, GgmlTypeQ5K, 1027, 1029, 1),
+      (GgmlTypeQ5K, GgmlTypeQ4K, 2051, 515, 1),
+    ]:
+      var mA = mkQMat(qA, nA, nCols, 11)
+      var mB = mkQMat(qB, nB, nCols, 37)
+      defer:
+        freeGpuBuf(mA.buf); freeGpuBuf(mB.buf)
+      for sl in 1 .. maxSl:
+        var xH = newSeq[float32](sl * nCols)
+        for i in 0 ..< xH.len:
+          xH[i] = float32(((i * 17 + 5 + sl) mod 27) - 13) * 0.03'f32
+        var xB = uploadGpuBuf(addr xH[0], xH.len * 4, stream)
+        var dAR = allocGpuBuf(sl * nA * 4); var dBR = allocGpuBuf(sl * nB * 4)
+        var dAG = allocGpuBuf(sl * nA * 4); var dBG = allocGpuBuf(sl * nB * 4)
+        defer:
+          freeGpuBuf(xB); freeGpuBuf(dAR); freeGpuBuf(dBR); freeGpuBuf(dAG); freeGpuBuf(dBG)
+        gpuLinear(dAR.devPtr, xB.devPtr, mA, sl, stream)
+        gpuLinear(dBR.devPtr, xB.devPtr, mB, sl, stream)
+        gpuLinearDual(dAG.devPtr, dBG.devPtr, xB.devPtr, mA, mB, sl, stream)
+        hippoStreamSynchronize(stream)
+        var hAR = newSeq[float32](sl * nA); var hAG = newSeq[float32](sl * nA)
+        var hBR = newSeq[float32](sl * nB); var hBG = newSeq[float32](sl * nB)
+        hippoMemcpy(addr hAR[0], dAR.devPtr, hAR.len * 4, HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr hAG[0], dAG.devPtr, hAG.len * 4, HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr hBR[0], dBR.devPtr, hBR.len * 4, HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr hBG[0], dBG.devPtr, hBG.len * 4, HippoMemcpyDeviceToHost)
+        var md = 0.0'f32
+        for i in 0 ..< hAR.len: md = max(md, abs(hAG[i] - hAR[i]))
+        for i in 0 ..< hBR.len: md = max(md, abs(hBG[i] - hBR[i]))
+        doAssert md <= 2e-3'f32,
+          "opt54 dual 2Row mismatch qA=" & $qA & " qB=" & $qB & " nA=" & $nA & " nCols=" & $nCols & " sl=" & $sl & " diff=" & $md
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -3794,6 +3856,7 @@ proc main() =
   testOpt50MoeDown512(stream)
   testOpt51MoeGateUp2Row(stream)
   testOpt53Linear2RowDecode(stream)
+  testOpt54Dual2Row(stream)
 
 when isMainModule:
   main()
