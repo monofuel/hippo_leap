@@ -3116,6 +3116,110 @@ proc testOpt41HcUpLds2Str(stream: HippoStream) =
           doAssert approxEq(hF[i], hR[i], max(5e-4'f32, abs(hR[i]) * 5e-4'f32)),
             "opt41 hcUp mismatch qt=" & $qt & " hc=" & $hc & " sl=" & $sl
 
+proc testOpt42Tile4LdsX(stream: HippoStream) =
+  ## Verify 16B-aligned LDS sX Tile4 and Dual Tile4 kernels across partial edge blocks and odd-block tails.
+  proc mkMat(qt, nRows, nCols, seed: int): GpuQuantMatrix =
+    let (be, bb) =
+      case qt
+      of GgmlTypeQ4K: (256, 144)
+      of GgmlTypeQ5K: (256, 176)
+      of GgmlTypeQ6K: (256, 210)
+      of GgmlTypeBF16: (1, 2)
+      else: (32, 34)
+    let rowBytes = (nCols div be) * bb
+    var data = newSeq[uint8](nRows * rowBytes)
+    if qt == GgmlTypeBF16:
+      for i in 0 ..< (data.len div 2):
+        let v = float32(((i * 7 + seed) mod 19) - 9) * 0.05'f32
+        let u = cast[uint32](v) shr 16'u32
+        data[i * 2] = uint8(u and 0xFF'u32)
+        data[i * 2 + 1] = uint8((u shr 8'u32) and 0xFF'u32)
+    else:
+      for b in 0 ..< (data.len div bb):
+        let o = b * bb
+        case qt
+        of GgmlTypeQ4K:
+          data[o] = 0x00'u8; data[o + 1] = 0x28'u8
+          data[o + 2] = 0x00'u8; data[o + 3] = 0x24'u8
+          for i in 4 ..< 16: data[o + i] = uint8((b * 3 + i + seed) and 0x1F)
+          for i in 16 ..< 144: data[o + i] = uint8((b * 7 + i * 5 + seed) and 0xFF)
+        of GgmlTypeQ5K:
+          data[o] = 0x00'u8; data[o + 1] = 0x28'u8
+          data[o + 2] = 0x00'u8; data[o + 3] = 0x24'u8
+          for i in 4 ..< 16: data[o + i] = uint8((b * 3 + i + seed) and 0x1F)
+          for i in 16 ..< 176: data[o + i] = uint8((b * 11 + i * 5 + seed) and 0xFF)
+        of GgmlTypeQ6K:
+          for i in 0 ..< 192: data[o + i] = uint8((b * 5 + i * 3 + seed) and 0xFF)
+          for i in 192 ..< 208: data[o + i] = uint8(((b + i + seed) and 0x0F) - 8)
+          data[o + 208] = 0x00'u8; data[o + 209] = 0x24'u8
+        else:
+          data[o] = 0x00'u8; data[o + 1] = 0x28'u8
+          for i in 2 ..< 34: data[o + i] = uint8(((b * 5 + i * 7 + seed) and 0x3F) - 32)
+    GpuQuantMatrix(buf: uploadGpuBuf(addr data[0], data.len, stream),
+                   qType: int32(qt), nCols: nCols, nRows: nRows, sliceBytes: data.len)
+
+  # Single-output Tile4 with partial edge blocks (nRows=269) + odd/remainder tails.
+  for (qt, nCols) in [(GgmlTypeQ4K, 512), (GgmlTypeQ4K, 768),
+                      (GgmlTypeQ5K, 512), (GgmlTypeQ5K, 768),
+                      (GgmlTypeQ8_0, 512), (GgmlTypeQ8_0, 352),
+                      (GgmlTypeBF16, 512), (GgmlTypeBF16, 320)]:
+    let nRows = 269
+    let mat = mkMat(qt, nRows, nCols, qt + nCols)
+    for sl in [2, 3, 4]:
+      var xH = newSeq[float32](sl * nCols)
+      for i in 0 ..< xH.len: xH[i] = float32(((i * 13 + 7) mod 25) - 12) * 0.03'f32
+      let xB = uploadGpuBuf(addr xH[0], xH.len * 4, stream)
+      let dBat = allocGpuBuf(sl * nRows * 4)
+      let dRef = allocGpuBuf(sl * nRows * 4)
+      gpuLinear(dBat.devPtr, xB.devPtr, mat, sl, stream)
+      for t in 0 ..< sl:
+        let xOff = cast[pointer](cast[uint](xB.devPtr) + uint(t * nCols * 4))
+        let dOff = cast[pointer](cast[uint](dRef.devPtr) + uint(t * nRows * 4))
+        gpuLinear(dOff, xOff, mat, 1, stream)
+      hippoStreamSynchronize(stream)
+      var hB = newSeq[float32](sl * nRows); var hR = newSeq[float32](sl * nRows)
+      hippoMemcpy(addr hB[0], dBat.devPtr, hB.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hR[0], dRef.devPtr, hR.len * 4, HippoMemcpyDeviceToHost)
+      for i in 0 ..< hB.len:
+        doAssert approxEq(hB[i], hR[i], max(5e-4'f32, abs(hR[i]) * 5e-4'f32)),
+          "opt42 single mismatch qt=" & $qt & " nc=" & $nCols & " sl=" & $sl
+
+  # Dual-output Tile4 with partial edge blocks (nRowsA=269, nRowsB=277) + odd super-blocks.
+  for (qA, qB, nCols, rA, rB) in [
+      (GgmlTypeQ4K, GgmlTypeQ4K, 768, 269, 277),
+      (GgmlTypeQ5K, GgmlTypeQ5K, 768, 269, 277),
+      (GgmlTypeQ8_0, GgmlTypeQ8_0, 512, 269, 277),
+      (GgmlTypeQ6K, GgmlTypeQ4K, 768, 269, 277),
+      (GgmlTypeQ8_0, GgmlTypeQ4K, 768, 269, 277),
+      (GgmlTypeQ5K, GgmlTypeQ4K, 768, 269, 277),
+      (GgmlTypeBF16, GgmlTypeBF16, 320, 1029, 1035)]:
+    let mA = mkMat(qA, rA, nCols, qA * 17 + 1)
+    let mB = mkMat(qB, rB, nCols, qB * 23 + 2)
+    for sl in [2, 3, 4]:
+      var xH = newSeq[float32](sl * nCols)
+      for i in 0 ..< xH.len: xH[i] = float32(((i * 11 + 5) mod 23) - 11) * 0.03'f32
+      let xB = uploadGpuBuf(addr xH[0], xH.len * 4, stream)
+      let dAF = allocGpuBuf(sl * rA * 4); let dBF = allocGpuBuf(sl * rB * 4)
+      let dAR = allocGpuBuf(sl * rA * 4); let dBR = allocGpuBuf(sl * rB * 4)
+      gpuLinearDual(dAF.devPtr, dBF.devPtr, xB.devPtr, mA, mB, sl, stream)
+      for t in 0 ..< sl:
+        let xOff = cast[pointer](cast[uint](xB.devPtr) + uint(t * nCols * 4))
+        gpuLinear(cast[pointer](cast[uint](dAR.devPtr) + uint(t * rA * 4)), xOff, mA, 1, stream)
+        gpuLinear(cast[pointer](cast[uint](dBR.devPtr) + uint(t * rB * 4)), xOff, mB, 1, stream)
+      hippoStreamSynchronize(stream)
+      var hAF = newSeq[float32](sl * rA); var hAR = newSeq[float32](sl * rA)
+      var hBF = newSeq[float32](sl * rB); var hBR = newSeq[float32](sl * rB)
+      hippoMemcpy(addr hAF[0], dAF.devPtr, hAF.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hAR[0], dAR.devPtr, hAR.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hBF[0], dBF.devPtr, hBF.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hBR[0], dBR.devPtr, hBR.len * 4, HippoMemcpyDeviceToHost)
+      for i in 0 ..< hAF.len:
+        doAssert approxEq(hAF[i], hAR[i], max(5e-4'f32, abs(hAR[i]) * 5e-4'f32)),
+          "opt42 dual A mismatch qA=" & $qA & " qB=" & $qB & " sl=" & $sl
+      for i in 0 ..< hBF.len:
+        doAssert approxEq(hBF[i], hBR[i], max(5e-4'f32, abs(hBR[i]) * 5e-4'f32)),
+          "opt42 dual B mismatch qA=" & $qA & " qB=" & $qB & " sl=" & $sl
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -3148,6 +3252,7 @@ proc main() =
   testOpt39Hc2BlkHoistAndBf16Tile(stream)
   testOpt40F32RouterAndSmallRow(stream)
   testOpt41HcUpLds2Str(stream)
+  testOpt42Tile4LdsX(stream)
 
 when isMainModule:
   main()

@@ -783,4 +783,27 @@ For each completed experiment record:
   - `HC Up Q5_K B=4 (40L)`: **`1.770 -> 1.442 ms` (`1.23×` before zero-BC padding + `U64`, `maxDiff=4.7e-09`)**.
   - `HC Up Q8_0 B=4 (40L)`: **`1.298 -> 1.220 ms` (`1.06×` before 8-way BC pad, `maxDiff=0.0e+00`)**.
   - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make test`, `make build-hippo`: **PASS**.
-- **Verdict:** `promote` (next: Opt #42 — investigate **grouped MoE + shared-expert weight reuse at `seqLen >= 4` (`B=4` & `MTP=3`!)** + `2Blk` `moeGateUpGrouped{Q4K,Q5K}` & `moeDownGrouped{Q4K,Q5K}`, which cuts `MoE+Sh (40x)` `8.90–10.53 ms` (`35–40%` of `B=4`!) by eliminating 3× redundant reads of the `81 MB` shared expert + colliding routed experts!).
+- **Verdict:** `promote` (next: Opt #42 — investigate grouped MoE at `B=4` and LDS-cached `Tile4` GEMM kernels).
+
+### 2026-12-09 — Rejected Micro-Experiments (Logged Before Opt #42)
+- **A) Grouped MoE + Shared-Expert `2Blk` at `B=4` (`bench_opt42_moe_b4.nim`, `azem` queued `hippo-leap-moe-b4-diag`, 520 MB DRAM-cold 2L):**
+  - Across realistic `B=4` routed expert overlap (`uniq = 14..32 / 32`): `uniq=32` `12.291 -> 13.816 ms` (`0.89×`), `uniq=26` `11.241 -> 12.064 ms` (`0.93×`), `uniq=20` `10.103 -> 10.340 ms` (`0.98×`), `uniq=14` `8.678 -> 8.615 ms` (`1.01×`). Strix Halo's 32 MB MALL cache already deduplicates within-layer shared & colliding expert reads in `curWithSh`, while `grp2BlkWithSh` pays 2 extra launches (`groupByExpert` + `memset`) and `atomicAdd` overhead vs zero-atomic 2-row `moeDownSumWithShQ6K2RowKernel`. **Verdict:** `reject` grouped MoE at `seqLen = 4` (keep `seqLen >= 8` threshold).
+- **B) `Q4_K Tile4` `U64` without LDS (`bench_opt42_tile4_lds.nim`, `azem` queued `hippo-leap-tile4-ldsf4-diag`):**
+  - Widening `Q4_K` header/quant loads to `hippoLoadU64` while keeping global `x` loads regressed on `azem` (`0.856 -> 0.986 ms`, `0.87×`, despite `1.18×` on `high-steel`). **Verdict:** `reject` without LDS `sX`.
+- **C) `Q6_K Tile4` `LdsXF4` (`bench_opt42_tile4_lds.nim`, `azem` queued `hippo-leap-tile4-ldsf4-diag`):**
+  - Caching `x` in LDS for `Q6_K Tile4` improved `high-steel` (`1.25×`) but slightly regressed `azem` (`0.917 -> 0.972 ms`, `0.94×`) due to higher Q6_K dequant ALU + barrier cost. **Verdict:** `reject` for `Q6_K`; keep `Q6_K Tile4` unchanged so `azem` has zero regression.
+
+### 2026-12-09 — Phase 5 Opt #42: 16B-Aligned LDS-Cached `sX` (`ds_read_b128`) + `U64` + Pre-Dequantized `Tile4` & `Dual Tile4` GEMM Kernels (`Q4_K`, `Q5_K`, `Q8_0`, `BF16` — `1.26×–3.14×` on `azem`!)
+- **Hypothesis:** At `B=4` (`seqLen = 2..4`), every `Tile4` warp issued `16` global `float4` `x` loads per `288` bytes of Q4_K weights (`8×` redundant `x` loads per 8-warp block), saturating the VMEM/L1 issue pipe and throttling `Q4_K`/`Q5_K`/`Q8_0`/`BF16` Tile4 GEMMs to `33–150 GB/s` on `azem` (well below the `~195 GB/s` `B=1` ceiling). Cooperatively caching the active `4`-token `x` tile in **16-byte-aligned padded LDS (`sX`)** (`4×544` floats = `8.7 KB` for `Q4_K`/`Q5_K`, `4×288` = `4.6 KB` for `Q8_0`, `4×256` = `4.0 KB` for `BF16`) cuts global `x` loads by `8×` and reads `sX` via 128-bit `ds_read_b128` (`loadX4(sX, ...)`), while `hippoLoadU64` + pre-dequantized `w0..w15` shrinks the weight-load + inner-loop instruction count across all `DeltaNet`, `FullAttn`, `PLE`, and `Dual` `Tile4` projections.
+- **Exact change:**
+  - `src/hippo_leap/gpu/kernels_quant.nim`:
+    - Generalized `loadX4` parameter to `untyped` so `hippoLoadF32x4` works cleanly on both global `ptr UncheckedArray[cfloat]` and LDS `array[N, cfloat]` (`ds_read_b128`).
+    - Upgraded `Tile4` (`tileT == 4`) paths in `defineLinearQ4KTiledKernel`, `defineLinearQ5KTiledKernel`, `defineLinearQ8_0TiledKernel`, `defineLinearBf16TiledKernel`, and `dualTile{Q4K,Q5K,Q8_0,BF16}` (`defineLinearDual{Same,Mixed}TiledKernel` with `ldsSize: static int`, keeping `Q6_K` and `Tile8` at `ldsSize = 0`) to cooperatively load `sX` with block-uniform `hippoSyncthreads()`, `hippoLoadU64` weight loads (guarded by `when declared(hippoLoadU64)`), pre-dequantized `w0..w15`, and `loadX4(sX, ...)`, deferring `row >= nRows` exit until after the main loop before odd/remainder tails.
+  - `tests/simple_gpu_kernels.nim`: Added `testOpt42Tile4LdsX` verifying single and dual `Tile4` (`Q4_K`, `Q5_K`, `Q8_0`, `BF16`, `Q6K_Q4K`, `Q8_0_Q4K`, `Q5K_Q4K`) with partial edge blocks (`nRows = 269, 277, 1029, 1035`), odd/remainder `nCols` (`768`, `352`, `320`), and `seqLen = 2, 3, 4` on both `SIMPLE` and `HIP`.
+- **Measured evidence (`bench_opt42_tile4_lds.nim`, `azem` `gfx1151` queued `hippo-leap-tile4-ldsf4-diag` + `high-steel` `gfx1100`):**
+  - `Q4_K Tile4 [8192×2048] ×10L B=4 (94.4 MB)`: **`0.856 -> 0.677 ms` (`1.26×`, `139 GB/s`)** on `azem`; **`0.593 -> 0.356 ms` (`1.67×`, `d=4.8e-06`)** on `high-steel`.
+  - `Q5_K Tile4 [8192×2048] ×10L B=4 (115.3 MB)`: **`1.135 -> 0.759 ms` (`1.50×`, `152 GB/s`)** on `azem`; **`0.451 -> 0.284 ms` (`1.59×`, `d=4.3e-06`)** on `high-steel`.
+  - `Q8_0 Tile4 [8192×2048] ×10L B=4 (178.3 MB)`: **`1.194 -> 0.922 ms` (`1.29×`, `193 GB/s` — 97% of peak!)** on `azem`; **`0.394 -> 0.310 ms` (`1.27×`, `d=0.0e+00`)** on `high-steel`.
+  - `BF16 Tile4 [8192×2048] ×4L B=4 (134.2 MB)`: **`4.128 -> 1.316 ms` (`3.14×`!!)** on `azem`; **`0.396 -> 0.240 ms` (`1.65×`, `d=0.0e+00`)** on `high-steel`.
+  - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make test`, `make build-hippo`: **PASS**.
+- **Verdict:** `promote` (next: pull Opt #41 + #42 on `azem` and run queued 3-model live benchmark + `-d:profileHippo`, then target `FullAttn`, `pp2000` prefill, and `fusedGateUpSilu` `Tile4`!).
