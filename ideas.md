@@ -8,10 +8,12 @@ verdicts below. Failed experiments remain here as negative evidence.
 
 *Primary Qwen4 benchmark targets going forward: `monofuel/racha-qwen4-35b-a3b-v9/racha-qwen4-35b-a3b-v9-Q6_K.gguf`, `monofuel/racha-qwen4-35b-a3b-v9/racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf`, and `unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` (do not benchmark `OpenUncensored`).*
 
-1. **FP16 runtime LoRA weights + WMMA grouped MoE prefill:**
-   - Store LoRA `A` and `B^T` in FP16 (halving LoRA weight VRAM & bandwidth: 338 MB -> 169 MB at `r=64`, cutting runtime LoRA decode overhead by ~40–50%) and accelerate grouped MoE prefill expert GEMMs with WMMA when expert token counts `>= 16`.
-2. **Multi-slot batched decode (`parallelism = 2..4`) & matched Azem 35B re-benchmark:**
-   - Re-benchmark `racha-v9` (`Q4_K_XL`, `Q6_K`) and `UD-Q4_K_XL` vs `llama.cpp` on Azem & High Steel once active GPU jobs free VRAM; evaluate continuous batching across 2–4 concurrent HTTP slots.
+1. **Multi-slot Prefix-Cache Sharing across `--parallel` Slots:**
+   - Extend `savePrefixCheckpoint` / `restorePrefixCheckpoint` to support any slot `0 ..< nSlots` (using per-slot byte sizes `convSlotBytes`/`recSlotBytes`/`pleSlotBytes`) and wire turn-boundary checkpointing + restore into `forwardPrefillSlot` & `scheduler.nim` so concurrent multi-agent requests sharing a system prompt skip 90%+ of prefill.
+2. **Decode-path Fusions (`RmsNorm + Linear` / `FusedGateUpSilu` for `Q5_K`/`Q6_K` / `MoE` `Q4_K`/`Q6_K` decode tuning for Azem & High Steel):**
+   - Profile Qwen3.5-4B and Qwen4-35B decode + prefill with `-d:profileHippo` to target remaining launch/memory hotspots.
+3. **Matched Azem & High Steel 35B Re-Benchmark (waiting on active host GPU jobs):**
+   - Once Azem `v10-qwen4` training (`PID 3008860`) and/or High Steel ComfyUI (`PID 3977642`) complete, run matched full benchmarks on `racha-v9` (`Q4_K_XL`, `Q6_K`) and `UD-Q4_K_XL` (`pp128`/`pp512`/`pp2048` + `tg128`, `MTP=0`/`MTP=3` greedy & stochastic, `--batch 4`, sparse QSA HIP Graph at `ctx=4096`, runtime FP16 LoRA) vs `llama.cpp`.
 
 ## Experiment log
 
@@ -268,3 +270,12 @@ For each completed experiment record:
   - `tests/e2e_continuous_batching.nim`: **PASS** — Wave 1 fired 4 simultaneous mixed HTTP requests (`chat sync greedy`, `chat SSE greedy + include_usage`, `chat SSE temp=0.4`, `responses SSE greedy`): Slot 0 achieved **100% bit-exact parity** with single-request baseline (`Red, blue, yellow`), all SSE streams delivered live chunks + `[DONE]`/`response.completed`. Wave 2 fired 6 concurrent requests onto 4 slots and completed all 6 via dynamic queue re-admission.
   - `make build-hippo`, `make test`, `tests/integration_batch_decode.nim`: **PASS**.
 - **Verdict:** `promote` (next: memory-bounded chunked prefill for long contexts + multi-slot prefix-cache sharing).
+
+### 2026-12-08 — Phase 5 Opt #15: Memory-Bounded Chunked Prefill (`PrefillChunkSize = 512`) + `skipLmHead` + Exact QSA Workspace Sizing
+- **Hypothesis:** Without chunking, `initWorkspace` allocates `scratch0..3`, `act0/1`, `hcState/hcScratch`, `moeInter`, and `qsaScores` linearly in prompt length (~410–540 KB/tok on Qwen4-35B -> 1.7–2.2 GB at 4K tokens, OOM'ing 24 GB High Steel!). Chunking prefill into `PrefillChunkSize = 512` chunks (skipping `lm_head` on intermediate chunks and populating MTP incrementally per chunk) + sizing `qsaPoolK`/`qsaScores`/`qsaSelPools` by `minCompress` (`16×` smaller) will hard-cap Qwen4 workspace VRAM at ~215 MB for arbitrary 32K+ prompts with zero parity loss.
+- **Exact change:** Added `PrefillChunkSize* = 512`, `skipLmHead` flag in `forwardGpuBody`/`forwardTokensGpu`, `forwardPrefillRangeChunked` (incremental per-chunk MTP init + intermediate `lm_head` skip), chunked `forwardPrefillSlot`, and `minCompress`-based QSA workspace allocation in `src/hippo_leap/gpu/engine.nim`; added `tests/integration_chunked_prefill.nim`.
+- **Measured evidence (`high-steel` `gfx1100`, `Qwen3.5-4B-Q4_K_M.gguf`, 1,280-token prompt = 512 + 512 + 256):**
+  - `tests/integration_chunked_prefill.nim`: **0.00e+00 max logit diff** (bit-exact!) between chunked vs unchunked single-pass prefill and between slot 1 vs slot 0; **16/16 greedy tokens bit-exact**.
+  - `scratch0` VRAM: `62.9 MB -> 25.2 MB` (**2.50× smaller** at 1,280 tok; scales to **8× smaller** at 4,096 tok and **16× smaller** at 8,192 tok; `qsaScores` an extra **16× smaller** on Qwen4).
+  - `tests/integration_prefix_cache.nim`, `make build-hippo`, `make test`: **PASS**.
+- **Verdict:** `promote` (next: multi-slot prefix-cache sharing across `--parallel` slots).

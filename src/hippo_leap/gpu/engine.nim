@@ -53,6 +53,7 @@ const
   MaxCheckpointKvTokens = 4096
   MinCheckpointTokens = 32
   MinCheckpointStepTokens = 64
+  PrefillChunkSize* = 512
   GpuCandMaxOut = 1024
   GpuCandMaxBatch = 8
 
@@ -321,10 +322,17 @@ proc initWorkspace(ws: var GpuWorkspace, hp: HParams, maxSeqLen, maxContextLen: 
     ensureGpuBuf(ws.pleEmb, maxSeqLen * pleFlatDim * sizeof(float32))
 
   if hp.indexerTopK > 0 and hp.indexerHeadSize > 0:
-    let maxPools = max(maxContextLen, 1)
+    var minCompress = 0
+    for c in hp.compressRatios:
+      if int(c) > 0 and (minCompress == 0 or int(c) < minCompress):
+        minCompress = int(c)
+    if minCompress <= 0:
+      minCompress = 1
+    let maxPools = max(maxContextLen div minCompress, 1)
+    let maxTopPools = max(hp.indexerTopK div minCompress, 1)
     ensureGpuBuf(ws.qsaPoolK, maxPools * hp.indexerHeadSize * sizeof(float32))
     ensureGpuBuf(ws.qsaScores, maxSeqLen * maxPools * sizeof(float32))
-    ensureGpuBuf(ws.qsaSelPools, maxSeqLen * hp.indexerTopK * sizeof(int32))
+    ensureGpuBuf(ws.qsaSelPools, maxSeqLen * maxTopPools * sizeof(int32))
 
 proc slotDevPtr(buf: GpuBuf, slot, slotBytes: int): pointer {.inline.} =
   ## Return device pointer for sequence slot `slot` inside a multi-slot GPU buffer.
@@ -1981,7 +1989,8 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
                     allTokenLogits = false, saveSsmSnap = false,
                     useSparse = false, slotIdx = 0, isBatch = false,
                     batchSlots: openArray[int32] = [],
-                    batchPos: openArray[int32] = []) =
+                    batchPos: openArray[int32] = [],
+                    skipLmHead = false) =
   ## Run GPU transformer layers from tokenIdBuf (+ pleEmb for qwen4exp), leaving logits in act0.
   let stream = engine.ws.stream
   gpuEmbedding(engine.ws.act0.devPtr, engine.weights.tokEmb,
@@ -2037,7 +2046,7 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
                                      engine.weights.layers[l + 1].hcAttnNorm.devPtr,
                                      hp.hcMult, hp.nEmb, seqLen, hp.rmsEps, stream)
           attnXnPrecomputed = true
-        elif l == hp.nLayer - 1 and (seqLen == 1 or allTokenLogits):
+        elif l == hp.nLayer - 1 and not skipLmHead and (seqLen == 1 or allTokenLogits):
           gpuHcCombineGroupedRmsNorm(engine.ws.hcScratch.devPtr, engine.ws.hcState.devPtr,
                                      engine.ws.scratch0.devPtr, engine.ws.hcInject.devPtr,
                                      engine.weights.outputHcNorm.devPtr,
@@ -2048,21 +2057,22 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
                        engine.ws.hcInject.devPtr, hp.hcMult, hp.nEmb, seqLen, stream)
           attnXnPrecomputed = false
 
-    # Final HC collapse -> LM head logits in act0 (all tokens during MTP verify, last token otherwise).
-    var emptyMat: GpuQuantMatrix
-    let logitsSeq = if allTokenLogits: seqLen else: 1
-    let headHcPtr = if allTokenLogits:
-      engine.ws.hcState.devPtr
-    else:
-      let hcDim = hp.hcMult * hp.nEmb
-      let lastHcOff = (seqLen - 1) * hcDim * sizeof(float32)
-      cast[pointer](cast[uint](engine.ws.hcState.devPtr) + uint(lastHcOff))
-    timeOp(hcMs, stream):
-      runHcMix(engine, headHcPtr, engine.weights.outputHcNorm, emptyMat,
-               engine.weights.outputHcDown, emptyMat, engine.weights.outputHcUp,
-               hp, logitsSeq, wantInject = false, xnPrecomputed = finalXnPrecomputed)
-    timeOp(lmHeadMs, stream):
-      gpuLinear(engine.ws.act0.devPtr, engine.ws.act1.devPtr, engine.weights.outputWeight, logitsSeq, stream)
+    # Final HC collapse -> LM head logits in act0 (skipped on intermediate prefill chunks).
+    if not skipLmHead:
+      var emptyMat: GpuQuantMatrix
+      let logitsSeq = if allTokenLogits: seqLen else: 1
+      let headHcPtr = if allTokenLogits:
+        engine.ws.hcState.devPtr
+      else:
+        let hcDim = hp.hcMult * hp.nEmb
+        let lastHcOff = (seqLen - 1) * hcDim * sizeof(float32)
+        cast[pointer](cast[uint](engine.ws.hcState.devPtr) + uint(lastHcOff))
+      timeOp(hcMs, stream):
+        runHcMix(engine, headHcPtr, engine.weights.outputHcNorm, emptyMat,
+                 engine.weights.outputHcDown, emptyMat, engine.weights.outputHcUp,
+                 hp, logitsSeq, wantInject = false, xnPrecomputed = finalXnPrecomputed)
+      timeOp(lmHeadMs, stream):
+        gpuLinear(engine.ws.act0.devPtr, engine.ws.act1.devPtr, engine.weights.outputWeight, logitsSeq, stream)
 
     when defined(profileHippo):
       if seqLen == 1 or allTokenLogits:
@@ -2151,17 +2161,18 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
         gpuAdd(engine.ws.act0.devPtr, engine.ws.act0.devPtr,
                engine.ws.scratch0.devPtr, hp.nEmb * seqLen, stream)
 
-  let logitsSeq = if allTokenLogits: seqLen else: 1
-  let headHidden = if allTokenLogits:
-    engine.ws.act0.devPtr
-  else:
-    let lastTokOff = (seqLen - 1) * hp.nEmb * sizeof(float32)
-    cast[pointer](cast[uint](engine.ws.act0.devPtr) + uint(lastTokOff))
-  timeOp(otherMs, stream):
-    gpuRmsNorm(engine.ws.act1.devPtr, headHidden, engine.weights.outputNorm.devPtr,
-               hp.nEmb, logitsSeq, hp.rmsEps, stream)
-  timeOp(lmHeadMs, stream):
-    gpuLinear(engine.ws.act0.devPtr, engine.ws.act1.devPtr, engine.weights.outputWeight, logitsSeq, stream)
+  if not skipLmHead:
+    let logitsSeq = if allTokenLogits: seqLen else: 1
+    let headHidden = if allTokenLogits:
+      engine.ws.act0.devPtr
+    else:
+      let lastTokOff = (seqLen - 1) * hp.nEmb * sizeof(float32)
+      cast[pointer](cast[uint](engine.ws.act0.devPtr) + uint(lastTokOff))
+    timeOp(otherMs, stream):
+      gpuRmsNorm(engine.ws.act1.devPtr, headHidden, engine.weights.outputNorm.devPtr,
+                 hp.nEmb, logitsSeq, hp.rmsEps, stream)
+    timeOp(lmHeadMs, stream):
+      gpuLinear(engine.ws.act0.devPtr, engine.ws.act1.devPtr, engine.weights.outputWeight, logitsSeq, stream)
 
   when defined(profileHippo):
     if seqLen == 1:
@@ -2178,7 +2189,8 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
         echo &"  Norms/Other   : {gProfileStats.otherMs/n:6.2f} ms ({100.0*gProfileStats.otherMs/n/tot:4.1f}%)"
 
 proc forwardTokensGpu*(engine: var HippoEngine, hp: HParams,
-                       tokens: openArray[int32], startPos: int) =
+                       tokens: openArray[int32], startPos: int,
+                       skipLmHead = false) =
   ## Run full transformer forward pass on GPU for `tokens`, leaving last-token logits in act0.
   let seqLen = tokens.len
   if startPos + seqLen > engine.maxContextLen:
@@ -2196,7 +2208,7 @@ proc forwardTokensGpu*(engine: var HippoEngine, hp: HParams,
     timeOp(pleMs, stream):
       pleLookupAndUpload(engine, hp, tokens, startPos)
 
-  forwardGpuBody(engine, hp, seqLen, startPos, useDevPos = false)
+  forwardGpuBody(engine, hp, seqLen, startPos, useDevPos = false, skipLmHead = skipLmHead)
 
   if hp.arch == "qwen4exp":
     for tok in tokens:
@@ -2450,12 +2462,29 @@ proc initMtpChunk(engine: var HippoEngine, hp: HParams,
 
 proc initMtpAfterPrefill*(engine: var HippoEngine, hp: HParams,
                           promptTokens: openArray[int32]) =
-  ## Populate MTP KV cache over the newly prefilled prompt suffix and save pending_h.
+  ## Populate MTP KV cache over any uninitialized prompt suffix and save pending_h.
   if not engine.weights.mtp.present or promptTokens.len == 0:
+    return
+  if engine.mtpValidLen >= promptTokens.len:
     return
   let startPos = engine.lastPrefillStartPos
   initMtpChunk(engine, hp, promptTokens.toOpenArray(startPos, promptTokens.len - 1), startPos)
   hippoStreamSynchronize(engine.ws.stream)
+
+proc forwardPrefillRangeChunked(engine: var HippoEngine, hp: HParams,
+                                tokens: openArray[int32], rangeStart, rangeEnd: int,
+                                needMtp, computeFinalLogits: bool) =
+  ## Prefill tokens[rangeStart ..< rangeEnd] in memory-bounded PrefillChunkSize chunks,
+  ## skipping lm_head on non-final chunks and populating MTP incrementally per chunk.
+  var pos = rangeStart
+  while pos < rangeEnd:
+    let cEnd = min(pos + PrefillChunkSize, rangeEnd)
+    let isFinal = computeFinalLogits and (cEnd == rangeEnd)
+    forwardTokensGpu(engine, hp, tokens.toOpenArray(pos, cEnd - 1), pos,
+                     skipLmHead = not isFinal)
+    if needMtp and engine.weights.mtp.present:
+      initMtpChunk(engine, hp, tokens.toOpenArray(pos, cEnd - 1), pos)
+    pos = cEnd
 
 proc forwardPrefillLastLogits*(engine: var HippoEngine, hp: HParams,
                                tokens: openArray[int32],
@@ -2527,14 +2556,14 @@ proc forwardPrefillLastLogits*(engine: var HippoEngine, hp: HParams,
       if splitPos > startPos and splitPos <= maxReuse and
          splitPos >= MinCheckpointTokens and splitPos <= MaxCheckpointKvTokens and
          (startPos == 0 or splitPos - startPos >= MinCheckpointStepTokens):
-        forwardTokensGpu(engine, hp, tokens.toOpenArray(startPos, splitPos - 1), startPos)
-        if needMtp and engine.weights.mtp.present:
-          initMtpChunk(engine, hp, tokens.toOpenArray(startPos, splitPos - 1), startPos)
+        forwardPrefillRangeChunked(engine, hp, tokens, startPos, splitPos,
+                                   needMtp = needMtp, computeFinalLogits = false)
         savePrefixCheckpoint(engine, hp)
         startPos = splitPos
 
   engine.lastPrefillStartPos = startPos
-  forwardTokensGpu(engine, hp, tokens.toOpenArray(startPos, tokens.len - 1), startPos)
+  forwardPrefillRangeChunked(engine, hp, tokens, startPos, tokens.len,
+                             needMtp = needMtp, computeFinalLogits = true)
   hippoStreamSynchronize(engine.ws.stream)
   result = newTensor(@[1, hp.nVocab])
   hippoMemcpy(addr result.data[0], engine.ws.act0.devPtr,
@@ -3170,30 +3199,38 @@ proc forwardPrefillSlot*(engine: var HippoEngine, hp: HParams, slot: int,
 
   engine.resetSlot(slot)
   let seqLen = tokens.len
-  let oldScratchPtr = engine.ws.scratch0.devPtr
-  initWorkspace(engine.ws, hp, seqLen, engine.maxContextLen)
-  if engine.ws.scratch0.devPtr != oldScratchPtr:
-    invalidateDecodeGraph(engine)
-
   let stream = engine.ws.stream
-  hippoMemcpyAsync(engine.ws.tokenIdBuf.devPtr, unsafeAddr tokens[0],
-                   seqLen * sizeof(int32), HippoMemcpyHostToDevice, stream)
-  if hp.arch == "qwen4exp":
-    timeOp(pleMs, stream):
-      pleLookupAndUpload(engine, hp, tokens, startPos = 0, slotIdx = slot)
+  var pos = 0
+  while pos < seqLen:
+    let cEnd = min(pos + PrefillChunkSize, seqLen)
+    let cLen = cEnd - pos
+    let isFinal = (cEnd == seqLen)
+    let oldScratchPtr = engine.ws.scratch0.devPtr
+    initWorkspace(engine.ws, hp, cLen, engine.maxContextLen)
+    if engine.ws.scratch0.devPtr != oldScratchPtr:
+      invalidateDecodeGraph(engine)
 
-  forwardGpuBody(engine, hp, seqLen, startPos = 0, useDevPos = false, slotIdx = slot)
+    hippoMemcpyAsync(engine.ws.tokenIdBuf.devPtr, unsafeAddr tokens[pos],
+                     cLen * sizeof(int32), HippoMemcpyHostToDevice, stream)
+    if hp.arch == "qwen4exp":
+      timeOp(pleMs, stream):
+        pleLookupAndUpload(engine, hp, tokens.toOpenArray(pos, cEnd - 1),
+                           startPos = pos, slotIdx = slot)
 
-  if hp.arch == "qwen4exp":
-    for tok in tokens:
-      engine.slotPrevTokens[slot].add(tok)
-      if slot == 0:
-        engine.prevTokens.add(tok)
-  engine.kv.slotCurLen[slot] = seqLen
-  if slot == 0:
-    engine.kv.curLen = seqLen
-    for tok in tokens:
-      engine.cachedTokens.add(tok)
+    forwardGpuBody(engine, hp, cLen, startPos = pos, useDevPos = false,
+                   slotIdx = slot, skipLmHead = not isFinal)
+
+    if hp.arch == "qwen4exp":
+      for ti in pos ..< cEnd:
+        engine.slotPrevTokens[slot].add(tokens[ti])
+        if slot == 0:
+          engine.prevTokens.add(tokens[ti])
+    engine.kv.slotCurLen[slot] = cEnd
+    if slot == 0:
+      engine.kv.curLen = cEnd
+      for ti in pos ..< cEnd:
+        engine.cachedTokens.add(tokens[ti])
+    pos = cEnd
 
   hippoStreamSynchronize(stream)
   result = newTensor(@[1, hp.nVocab])
