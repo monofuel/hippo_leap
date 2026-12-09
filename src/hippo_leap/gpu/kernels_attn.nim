@@ -173,8 +173,8 @@ proc gpuStoreKv*(kCache, vCache, kSrc, vSrc: pointer,
 # Cuts 4 kernel launches and 6 intermediate global round-trips per attention layer.
 # ---------------------------------------------------------------------------
 
-template ropeElemFromShared(sBuf: untyped, d, ropeDim: cint,
-                            posF, freqBase: cfloat, neoxFlag: cint): cfloat =
+template ropeElemFromShared*(sBuf: untyped, d, ropeDim: cint,
+                             posF, freqBase: cfloat, neoxFlag: cint): cfloat =
   ## Apply NeoX or adjacent-pair RoPE to element d from shared memory sBuf[0..<headDim].
   block:
     var outV = sBuf[int(d)]
@@ -200,10 +200,10 @@ template ropeElemFromShared(sBuf: untyped, d, ropeDim: cint,
         outV = if (d and 1'i32) == 0'i32: x0 * c - x1 * s else: x0 * s + x1 * c
     outV
 
-template headRmsNormAndRopeBody(qValExpr: cfloat, normWPtr: ptr cfloat,
-                                tid: int, d, headDim, ropeDim: cint,
-                                posF, eps, freqBase: cfloat, neoxFlag: cint,
-                                sSq, sHead: untyped): cfloat =
+template headRmsNormAndRopeBody*(qValExpr: cfloat, normWPtr: ptr cfloat,
+                                 tid: int, d, headDim, ropeDim: cint,
+                                 posF, eps, freqBase: cfloat, neoxFlag: cint,
+                                 sSq, sHead: untyped): cfloat =
   ## Normalize head element (if normWPtr != nil), sync to sHead, and apply RoPE.
   block:
     var v = qValExpr

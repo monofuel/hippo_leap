@@ -3220,6 +3220,192 @@ proc testOpt42Tile4LdsX(stream: HippoStream) =
         doAssert approxEq(hBF[i], hBR[i], max(5e-4'f32, abs(hBR[i]) * 5e-4'f32)),
           "opt42 dual B mismatch qA=" & $qA & " qB=" & $qB & " sl=" & $sl
 
+proc testOpt45FusedAttnPrep(stream: HippoStream) =
+  ## Verify bit-exact parity of fused gpuPrepAttnQkvIdxBatched and gpuPrepAttnQkvIdxDevPos vs separate kernels.
+  proc dlF32(b: GpuBuf, n: int, st: HippoStream): seq[float32] =
+    result = newSeq[float32](n)
+    hippoMemcpyAsync(addr result[0], b.devPtr, n * 4, HippoMemcpyDeviceToHost, st)
+    hippoStreamSynchronize(st)
+  proc chkClose(lbl: string, a, b: seq[float32], tol: float32) =
+    doAssert a.len == b.len, lbl & " len mismatch"
+    for i in 0 ..< a.len:
+      doAssert abs(a[i] - b[i]) <= tol, lbl & " mismatch at " & $i & ": " & $a[i] & " vs " & $b[i]
+
+  const
+    nHead = 4
+    nHeadKv = 2
+    headDim = 64
+    ropeDim = 32
+    idxDim = 32
+    nIdxQ = 2
+    kpool = 4
+    maxCtx = 32
+    maxPools = maxCtx div kpool
+    batchSize = 4
+    eps = 1e-6'f32
+    freqBase = 1000000.0'f32
+
+  var
+    qSrc = newSeq[float32](batchSize * nHead * 2 * headDim)
+    kSrc = newSeq[float32](batchSize * nHeadKv * headDim)
+    vSrc = newSeq[float32](batchSize * nHeadKv * headDim)
+    idxKSrc = newSeq[float32](batchSize * idxDim)
+    idxQSrc = newSeq[float32](batchSize * nIdxQ * idxDim)
+    qNW = newSeq[float32](headDim)
+    kNW = newSeq[float32](headDim)
+    ikNW = newSeq[float32](idxDim)
+    iqNW = newSeq[float32](idxDim)
+    initIdxK = newSeq[float32](batchSize * maxCtx * idxDim)
+
+  for i in 0 ..< qSrc.len: qSrc[i] = 0.2'f32 * sin(float32(i * 3 + 1))
+  for i in 0 ..< kSrc.len: kSrc[i] = 0.2'f32 * cos(float32(i * 5 + 2))
+  for i in 0 ..< vSrc.len: vSrc[i] = 0.15'f32 * sin(float32(i * 7 + 3))
+  for i in 0 ..< idxKSrc.len: idxKSrc[i] = 0.25'f32 * cos(float32(i * 11 + 1))
+  for i in 0 ..< idxQSrc.len: idxQSrc[i] = 0.25'f32 * sin(float32(i * 13 + 5))
+  for i in 0 ..< headDim:
+    qNW[i] = 0.9'f32 + 0.01'f32 * float32(i)
+    kNW[i] = 1.1'f32 - 0.005'f32 * float32(i)
+  for i in 0 ..< idxDim:
+    ikNW[i] = 0.85'f32 + 0.02'f32 * float32(i)
+    iqNW[i] = 1.05'f32 - 0.01'f32 * float32(i)
+  for i in 0 ..< initIdxK.len: initIdxK[i] = 0.1'f32 * sin(float32(i + 7))
+
+  var
+    dQSrc = uploadGpuBuf(addr qSrc[0], qSrc.len * 4, stream)
+    dKSrc = uploadGpuBuf(addr kSrc[0], kSrc.len * 4, stream)
+    dVSrc = uploadGpuBuf(addr vSrc[0], vSrc.len * 4, stream)
+    dIkSrc = uploadGpuBuf(addr idxKSrc[0], idxKSrc.len * 4, stream)
+    dQNW = uploadGpuBuf(addr qNW[0], headDim * 4, stream)
+    dKNW = uploadGpuBuf(addr kNW[0], headDim * 4, stream)
+    dIkNW = uploadGpuBuf(addr ikNW[0], idxDim * 4, stream)
+    dIqNW = uploadGpuBuf(addr iqNW[0], idxDim * 4, stream)
+    posH = @[3'i32, 6'i32, 7'i32, 11'i32] # mixes pool boundaries (3,7,11) and non-boundary (6)
+    slotH = @[0'i32, 1'i32, 2'i32, 3'i32]
+    dPos = uploadGpuBuf(addr posH[0], batchSize * 4, stream)
+    dSlot = uploadGpuBuf(addr slotH[0], batchSize * 4, stream)
+
+  defer:
+    freeGpuBuf(dQSrc); freeGpuBuf(dKSrc); freeGpuBuf(dVSrc); freeGpuBuf(dIkSrc)
+    freeGpuBuf(dQNW); freeGpuBuf(dKNW); freeGpuBuf(dIkNW); freeGpuBuf(dIqNW)
+    freeGpuBuf(dPos); freeGpuBuf(dSlot)
+
+  # 1) Batched fused (Q+Gate + KV + IdxK+Pool + IdxQ) vs 4 separate launches
+  var
+    dQA = allocGpuBuf(batchSize * nHead * headDim * 4)
+    dQB = allocGpuBuf(batchSize * nHead * headDim * 4)
+    dGA = allocGpuBuf(batchSize * nHead * headDim * 4)
+    dGB = allocGpuBuf(batchSize * nHead * headDim * 4)
+    dKCA = allocGpuBuf(batchSize * maxCtx * nHeadKv * headDim * 2)
+    dKCB = allocGpuBuf(batchSize * maxCtx * nHeadKv * headDim * 2)
+    dVCA = allocGpuBuf(batchSize * maxCtx * nHeadKv * headDim * 2)
+    dVCB = allocGpuBuf(batchSize * maxCtx * nHeadKv * headDim * 2)
+    dIkCA = uploadGpuBuf(addr initIdxK[0], initIdxK.len * 4, stream)
+    dIkCB = uploadGpuBuf(addr initIdxK[0], initIdxK.len * 4, stream)
+    dIkPA = allocGpuBuf(batchSize * maxPools * idxDim * 4)
+    dIkPB = allocGpuBuf(batchSize * maxPools * idxDim * 4)
+    dIqA = uploadGpuBuf(addr idxQSrc[0], idxQSrc.len * 4, stream)
+    dIqB = uploadGpuBuf(addr idxQSrc[0], idxQSrc.len * 4, stream)
+  defer:
+    freeGpuBuf(dQA); freeGpuBuf(dQB); freeGpuBuf(dGA); freeGpuBuf(dGB)
+    freeGpuBuf(dKCA); freeGpuBuf(dKCB); freeGpuBuf(dVCA); freeGpuBuf(dVCB)
+    freeGpuBuf(dIkCA); freeGpuBuf(dIkCB); freeGpuBuf(dIkPA); freeGpuBuf(dIkPB)
+    freeGpuBuf(dIqA); freeGpuBuf(dIqB)
+
+  hippoMemsetAsync(dKCA.devPtr, 0, dKCA.sizeBytes, stream)
+  hippoMemsetAsync(dKCB.devPtr, 0, dKCB.sizeBytes, stream)
+  hippoMemsetAsync(dVCA.devPtr, 0, dVCA.sizeBytes, stream)
+  hippoMemsetAsync(dVCB.devPtr, 0, dVCB.sizeBytes, stream)
+  hippoMemsetAsync(dIkPA.devPtr, 0, dIkPA.sizeBytes, stream)
+  hippoMemsetAsync(dIkPB.devPtr, 0, dIkPB.sizeBytes, stream)
+
+  gpuPrepQGateRmsRopeBatched(dQA.devPtr, dGA.devPtr, dQSrc.devPtr, dQNW.devPtr, dPos.devPtr,
+                             nHead, headDim, ropeDim, batchSize, true, eps, freqBase, true, stream)
+  gpuPrepKvRmsRopeStoreBatched(dKCA.devPtr, dVCA.devPtr, dKSrc.devPtr, dVSrc.devPtr, dKNW.devPtr,
+                               dPos.devPtr, dSlot.devPtr, nHeadKv, headDim, ropeDim, maxCtx, batchSize,
+                               eps, freqBase, true, stream)
+  gpuStoreIdxKRawAndPoolBatched(dIkCA.devPtr, dIkPA.devPtr, dIkSrc.devPtr, dIkNW.devPtr,
+                                dPos.devPtr, dSlot.devPtr, idxDim, kpool, ropeDim, maxCtx, maxPools, batchSize,
+                                eps, freqBase, stream)
+  gpuPrepQGateRmsRopeBatched(dIqA.devPtr, nil, dIqA.devPtr, dIqNW.devPtr, dPos.devPtr,
+                             nIdxQ, idxDim, ropeDim, batchSize, false, eps, freqBase, true, stream)
+
+  gpuPrepAttnQkvIdxBatched(dQB.devPtr, dGB.devPtr, dQSrc.devPtr, dQNW.devPtr,
+                           dKCB.devPtr, dVCB.devPtr, dKSrc.devPtr, dVSrc.devPtr, dKNW.devPtr,
+                           dIkCB.devPtr, dIkPB.devPtr, dIkSrc.devPtr, dIkNW.devPtr,
+                           dIqB.devPtr, dIqB.devPtr, dIqNW.devPtr, dPos.devPtr, dSlot.devPtr,
+                           nHead, nHeadKv, headDim, ropeDim, true, true, true,
+                           idxDim, kpool, maxCtx, maxPools, nIdxQ, batchSize,
+                           eps, freqBase, true, stream)
+  hippoStreamSynchronize(stream)
+
+  let hQA = dlF32(dQA, batchSize * nHead * headDim, stream)
+  let hQB = dlF32(dQB, batchSize * nHead * headDim, stream)
+  let hGA = dlF32(dGA, batchSize * nHead * headDim, stream)
+  let hGB = dlF32(dGB, batchSize * nHead * headDim, stream)
+  let hIkCA = dlF32(dIkCA, initIdxK.len, stream)
+  let hIkCB = dlF32(dIkCB, initIdxK.len, stream)
+  let hIkPA = dlF32(dIkPA, batchSize * maxPools * idxDim, stream)
+  let hIkPB = dlF32(dIkPB, batchSize * maxPools * idxDim, stream)
+  let hIqA = dlF32(dIqA, idxQSrc.len, stream)
+  let hIqB = dlF32(dIqB, idxQSrc.len, stream)
+  var hKCA = newSeq[uint16](batchSize * maxCtx * nHeadKv * headDim)
+  var hKCB = newSeq[uint16](batchSize * maxCtx * nHeadKv * headDim)
+  var hVCA = newSeq[uint16](batchSize * maxCtx * nHeadKv * headDim)
+  var hVCB = newSeq[uint16](batchSize * maxCtx * nHeadKv * headDim)
+  hippoMemcpyAsync(addr hKCA[0], dKCA.devPtr, dKCA.sizeBytes, HippoMemcpyDeviceToHost, stream)
+  hippoMemcpyAsync(addr hKCB[0], dKCB.devPtr, dKCB.sizeBytes, HippoMemcpyDeviceToHost, stream)
+  hippoMemcpyAsync(addr hVCA[0], dVCA.devPtr, dVCA.sizeBytes, HippoMemcpyDeviceToHost, stream)
+  hippoMemcpyAsync(addr hVCB[0], dVCB.devPtr, dVCB.sizeBytes, HippoMemcpyDeviceToHost, stream)
+  hippoStreamSynchronize(stream)
+
+  chkClose("opt45 batched Q", hQB, hQA, 1e-6'f32)
+  chkClose("opt45 batched Gate", hGB, hGA, 1e-6'f32)
+  chkClose("opt45 batched idxK raw", hIkCB, hIkCA, 1e-6'f32)
+  chkClose("opt45 batched idxK pool", hIkPB, hIkPA, 1e-6'f32)
+  chkClose("opt45 batched idxQ", hIqB, hIqA, 1e-6'f32)
+  doAssert hKCA == hKCB, "opt45 batched K cache mismatch"
+  doAssert hVCA == hVCB, "opt45 batched V cache mismatch"
+
+  # 2) DevPos fused (seqLen = 1, pos = 3 pool boundary) vs separate DevPos kernels
+  hippoMemsetAsync(dKCA.devPtr, 0, dKCA.sizeBytes, stream)
+  hippoMemsetAsync(dKCB.devPtr, 0, dKCB.sizeBytes, stream)
+  hippoMemsetAsync(dVCA.devPtr, 0, dVCA.sizeBytes, stream)
+  hippoMemsetAsync(dVCB.devPtr, 0, dVCB.sizeBytes, stream)
+  hippoMemsetAsync(dIkPA.devPtr, 0, dIkPA.sizeBytes, stream)
+  hippoMemsetAsync(dIkPB.devPtr, 0, dIkPB.sizeBytes, stream)
+  hippoMemcpyAsync(dIqA.devPtr, addr idxQSrc[0], idxQSrc.len * 4, HippoMemcpyHostToDevice, stream)
+  hippoMemcpyAsync(dIqB.devPtr, addr idxQSrc[0], idxQSrc.len * 4, HippoMemcpyHostToDevice, stream)
+
+  gpuPrepQGateRmsRopeDevPos(dQA.devPtr, dGA.devPtr, dQSrc.devPtr, dQNW.devPtr, dPos.devPtr,
+                            nHead, headDim, ropeDim, 1, true, eps, freqBase, true, stream)
+  gpuPrepKvRmsRopeStoreDevPos(dKCA.devPtr, dVCA.devPtr, dKSrc.devPtr, dVSrc.devPtr, dKNW.devPtr,
+                              dPos.devPtr, nHeadKv, headDim, ropeDim, 1, eps, freqBase, true, stream)
+  gpuStoreIdxKRawAndPool1DevPos(dIkCA.devPtr, dIkPA.devPtr, dIkSrc.devPtr, dIkNW.devPtr, dPos.devPtr,
+                                idxDim, kpool, ropeDim, eps, freqBase, stream)
+  gpuPrepQGateRmsRopeDevPos(dIqA.devPtr, nil, dIqA.devPtr, dIqNW.devPtr, dPos.devPtr,
+                            nIdxQ, idxDim, ropeDim, 1, false, eps, freqBase, true, stream)
+
+  gpuPrepAttnQkvIdxDevPos(dQB.devPtr, dGB.devPtr, dQSrc.devPtr, dQNW.devPtr,
+                          dKCB.devPtr, dVCB.devPtr, dKSrc.devPtr, dVSrc.devPtr, dKNW.devPtr,
+                          dIkCB.devPtr, dIkPB.devPtr, dIkSrc.devPtr, dIkNW.devPtr,
+                          dIqB.devPtr, dIqB.devPtr, dIqNW.devPtr, dPos.devPtr,
+                          nHead, nHeadKv, headDim, ropeDim, true, true, true,
+                          idxDim, kpool, nIdxQ, 1, eps, freqBase, true, stream)
+  hippoStreamSynchronize(stream)
+
+  chkClose("opt45 devpos Q", dlF32(dQB, nHead * headDim, stream),
+           dlF32(dQA, nHead * headDim, stream), 1e-6'f32)
+  chkClose("opt45 devpos Gate", dlF32(dGB, nHead * headDim, stream),
+           dlF32(dGA, nHead * headDim, stream), 1e-6'f32)
+  chkClose("opt45 devpos idxK pool", dlF32(dIkPB, maxPools * idxDim, stream),
+           dlF32(dIkPA, maxPools * idxDim, stream), 1e-6'f32)
+  chkClose("opt45 devpos idxQ", dlF32(dIqB, nIdxQ * idxDim, stream),
+           dlF32(dIqA, nIdxQ * idxDim, stream), 1e-6'f32)
+  hippoMemcpyAsync(addr hKCA[0], dKCA.devPtr, maxCtx * nHeadKv * headDim * 2, HippoMemcpyDeviceToHost, stream)
+  hippoMemcpyAsync(addr hKCB[0], dKCB.devPtr, maxCtx * nHeadKv * headDim * 2, HippoMemcpyDeviceToHost, stream)
+  hippoStreamSynchronize(stream)
+  doAssert hKCA[0 ..< maxCtx * nHeadKv * headDim] == hKCB[0 ..< maxCtx * nHeadKv * headDim], "opt45 devpos K cache mismatch"
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -3253,6 +3439,7 @@ proc main() =
   testOpt40F32RouterAndSmallRow(stream)
   testOpt41HcUpLds2Str(stream)
   testOpt42Tile4LdsX(stream)
+  testOpt45FusedAttnPrep(stream)
 
 when isMainModule:
   main()

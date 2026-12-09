@@ -4809,3 +4809,226 @@ proc gpuMtpAdvanceDraft*(tokenIdBuf, posBuf, argmaxBuf, draftOutBuf: pointer,
   var di = draftIdx.cint
   hippoLaunchKernel(mtpAdvanceDraftKernel, gridDim = newDim3(1'u32), blockDim = newDim3(1'u32),
                     stream = stream, args = hippoArgs(tb, pb, ab, db, di))
+
+proc prepAttnQkvIdxBatchedKernel(qOut, gateOut, qSrc, qNormW: ptr cfloat,
+                                 kCache, vCache: ptr uint16, kSrc, vSrc, kNormW: ptr cfloat,
+                                 idxKCache, idxKPool, idxKSrc, idxKNormW: ptr cfloat,
+                                 idxQOut, idxQSrc, idxQNormW: ptr cfloat,
+                                 posArr, slotArr: ptr cint,
+                                 nHeads, nHeadKv, headDim, ropeDim, hasQGate: cint,
+                                 hasIdxK, doIdxPool, idxDim, kpool, maxContextLen, maxPools: cint,
+                                 nIdxQHeads: cint,
+                                 eps, freqBase: cfloat, neoxFlag: cint) {.hippoGlobal.} =
+  ## Fused batched Q+Gate RMSNorm+RoPE + KV RMSNorm+RoPE+FP16 store + IdxK store/pool + optional IdxQ prep.
+  when HippoWarpSize >= 32:
+    var sSq {.hippoShared.}: array[GpuWarpsPerBlock, cfloat]
+  else:
+    var sSq {.hippoShared.}: array[GpuBlockSize, cfloat]
+  var sHead {.hippoShared.}: array[GpuBlockSize, cfloat]
+  var sMean {.hippoShared.}: array[256, cfloat]
+
+  let bx = cint(blockIdx.x)
+  let t = cint(blockIdx.y)
+  let tid = int(threadIdx.x)
+  let d = cint(tid)
+  let pos = cast[ptr UncheckedArray[cint]](posArr)[t]
+
+  if bx < nHeads:
+    let h = bx
+    let outBase = (t * nHeads + h) * headDim
+    let src = cast[ptr UncheckedArray[cfloat]](qSrc)
+    var qVal = 0.0'f32
+    if d < headDim:
+      if hasQGate != 0'i32:
+        let inBase = (t * nHeads + h) * (2'i32 * headDim)
+        qVal = src[inBase + d]
+        cast[ptr UncheckedArray[cfloat]](gateOut)[outBase + d] = src[inBase + headDim + d]
+      else:
+        qVal = src[outBase + d]
+    let rot = headRmsNormAndRopeBody(qVal, qNormW, tid, d, headDim, ropeDim,
+                                     cfloat(pos), eps, freqBase, neoxFlag, sSq, sHead)
+    if d < headDim:
+      cast[ptr UncheckedArray[cfloat]](qOut)[outBase + d] = rot
+    return
+
+  if bx < nHeads + nHeadKv:
+    let h = bx - nHeads
+    let slot = cast[ptr UncheckedArray[cint]](slotArr)[t]
+    let kvDim = nHeadKv * headDim
+    let srcBase = (t * nHeadKv + h) * headDim
+    let kVal = if d < headDim: cast[ptr UncheckedArray[cfloat]](kSrc)[srcBase + d] else: 0.0'f32
+    let kRot = headRmsNormAndRopeBody(kVal, kNormW, tid, d, headDim, ropeDim,
+                                      cfloat(pos), eps, freqBase, neoxFlag, sSq, sHead)
+    if d < headDim:
+      let dstOff = (int64(slot) * int64(maxContextLen) + int64(pos)) * int64(kvDim) + int64(h * headDim + d)
+      cast[ptr UncheckedArray[uint16]](kCache)[dstOff] = hippoFloatToHalf(kRot)
+      cast[ptr UncheckedArray[uint16]](vCache)[dstOff] =
+        hippoFloatToHalf(cast[ptr UncheckedArray[cfloat]](vSrc)[srcBase + d])
+    return
+
+  let idxBlk = nHeads + nHeadKv
+  if hasIdxK != 0'i32 and bx == idxBlk:
+    let slot = cast[ptr UncheckedArray[cint]](slotArr)[t]
+    let rawBase = int64(slot) * int64(maxContextLen) * int64(idxDim)
+    let raw = cast[ptr UncheckedArray[cfloat]](addr cast[ptr UncheckedArray[cfloat]](idxKCache)[rawBase])
+    let src = cast[ptr UncheckedArray[cfloat]](idxKSrc)
+    var dd = d
+    while dd < idxDim:
+      raw[pos * idxDim + dd] = src[t * idxDim + dd]
+      dd = dd + GpuBlockSize.cint
+    if doIdxPool != 0'i32 and ((pos + 1'i32) mod kpool) == 0'i32:
+      let p = (pos + 1'i32) div kpool - 1'i32
+      let nw = cast[ptr UncheckedArray[cfloat]](idxKNormW)
+      let outp = cast[ptr UncheckedArray[cfloat]](idxKPool)
+      let outBase = (int64(slot) * int64(maxPools) + int64(p)) * int64(idxDim)
+      qsaPoolOnePoolBody(outp, raw, nw, sHead, sMean, p, idxDim, kpool, ropeDim,
+                         outBase, eps, freqBase, tid)
+    return
+
+  let iqH = bx - idxBlk - hasIdxK
+  if iqH >= 0'i32 and iqH < nIdxQHeads:
+    let outBase = (t * nIdxQHeads + iqH) * idxDim
+    let qVal = if d < idxDim: cast[ptr UncheckedArray[cfloat]](idxQSrc)[outBase + d] else: 0.0'f32
+    let rot = headRmsNormAndRopeBody(qVal, idxQNormW, tid, d, idxDim, ropeDim,
+                                     cfloat(pos), eps, freqBase, neoxFlag, sSq, sHead)
+    if d < idxDim:
+      cast[ptr UncheckedArray[cfloat]](idxQOut)[outBase + d] = rot
+
+proc prepAttnQkvIdxDevPosKernel(qOut, gateOut, qSrc, qNormW: ptr cfloat,
+                                kCache, vCache: ptr uint16, kSrc, vSrc, kNormW: ptr cfloat,
+                                idxKCache, idxKPool, idxKSrc, idxKNormW: ptr cfloat,
+                                idxQOut, idxQSrc, idxQNormW: ptr cfloat,
+                                posPtr: ptr cint,
+                                nHeads, nHeadKv, headDim, ropeDim, hasQGate: cint,
+                                hasIdxK, doIdxPool, idxDim, kpool, nIdxQHeads: cint,
+                                eps, freqBase: cfloat, neoxFlag: cint) {.hippoGlobal.} =
+  ## Graph-captureable single-slot fused Q+Gate + KV store + IdxK store/pool + optional IdxQ prep.
+  when HippoWarpSize >= 32:
+    var sSq {.hippoShared.}: array[GpuWarpsPerBlock, cfloat]
+  else:
+    var sSq {.hippoShared.}: array[GpuBlockSize, cfloat]
+  var sHead {.hippoShared.}: array[GpuBlockSize, cfloat]
+  var sMean {.hippoShared.}: array[256, cfloat]
+
+  let startPos = posPtr[]
+  let bx = cint(blockIdx.x)
+  let t = cint(blockIdx.y)
+  let pos = startPos + t
+  let tid = int(threadIdx.x)
+  let d = cint(tid)
+
+  if bx < nHeads:
+    let h = bx
+    let outBase = (t * nHeads + h) * headDim
+    let src = cast[ptr UncheckedArray[cfloat]](qSrc)
+    var qVal = 0.0'f32
+    if d < headDim:
+      if hasQGate != 0'i32:
+        let inBase = (t * nHeads + h) * (2'i32 * headDim)
+        qVal = src[inBase + d]
+        cast[ptr UncheckedArray[cfloat]](gateOut)[outBase + d] = src[inBase + headDim + d]
+      else:
+        qVal = src[outBase + d]
+    let rot = headRmsNormAndRopeBody(qVal, qNormW, tid, d, headDim, ropeDim,
+                                     cfloat(pos), eps, freqBase, neoxFlag, sSq, sHead)
+    if d < headDim:
+      cast[ptr UncheckedArray[cfloat]](qOut)[outBase + d] = rot
+    return
+
+  if bx < nHeads + nHeadKv:
+    let h = bx - nHeads
+    let kvDim = nHeadKv * headDim
+    let srcBase = (t * nHeadKv + h) * headDim
+    let kVal = if d < headDim: cast[ptr UncheckedArray[cfloat]](kSrc)[srcBase + d] else: 0.0'f32
+    let kRot = headRmsNormAndRopeBody(kVal, kNormW, tid, d, headDim, ropeDim,
+                                      cfloat(pos), eps, freqBase, neoxFlag, sSq, sHead)
+    if d < headDim:
+      let dstOff = pos * kvDim + h * headDim + d
+      cast[ptr UncheckedArray[uint16]](kCache)[dstOff] = hippoFloatToHalf(kRot)
+      cast[ptr UncheckedArray[uint16]](vCache)[dstOff] =
+        hippoFloatToHalf(cast[ptr UncheckedArray[cfloat]](vSrc)[srcBase + d])
+    return
+
+  let idxBlk = nHeads + nHeadKv
+  if hasIdxK != 0'i32 and bx == idxBlk:
+    let raw = cast[ptr UncheckedArray[cfloat]](idxKCache)
+    let src = cast[ptr UncheckedArray[cfloat]](idxKSrc)
+    var dd = d
+    while dd < idxDim:
+      raw[pos * idxDim + dd] = src[t * idxDim + dd]
+      dd = dd + GpuBlockSize.cint
+    if doIdxPool != 0'i32 and ((pos + 1'i32) mod kpool) == 0'i32:
+      let p = (pos + 1'i32) div kpool - 1'i32
+      let nw = cast[ptr UncheckedArray[cfloat]](idxKNormW)
+      let outp = cast[ptr UncheckedArray[cfloat]](idxKPool)
+      qsaPoolOnePoolBody(outp, raw, nw, sHead, sMean, p, idxDim, kpool, ropeDim,
+                         int64(p) * int64(idxDim), eps, freqBase, tid)
+    return
+
+  let iqH = bx - idxBlk - hasIdxK
+  if iqH >= 0'i32 and iqH < nIdxQHeads:
+    let outBase = (t * nIdxQHeads + iqH) * idxDim
+    let qVal = if d < idxDim: cast[ptr UncheckedArray[cfloat]](idxQSrc)[outBase + d] else: 0.0'f32
+    let rot = headRmsNormAndRopeBody(qVal, idxQNormW, tid, d, idxDim, ropeDim,
+                                     cfloat(pos), eps, freqBase, neoxFlag, sSq, sHead)
+    if d < idxDim:
+      cast[ptr UncheckedArray[cfloat]](idxQOut)[outBase + d] = rot
+
+proc gpuPrepAttnQkvIdxBatched*(qOut, gateOut, qSrc, qNormW,
+                               kCache, vCache, kSrc, vSrc, kNormW,
+                               idxKCache, idxKPool, idxKSrc, idxKNormW,
+                               idxQOut, idxQSrc, idxQNormW,
+                               posBuf, slotBuf: pointer,
+                               nHeads, nHeadKv, headDim, ropeDim: int, hasQGate: bool,
+                               hasIdxK, doIdxPool: bool,
+                               idxDim, kpool, maxContextLen, maxPools, nIdxQHeads, batchSize: int,
+                               eps, freqBase: float32, neox: bool, stream: HippoStream) =
+  ## Launch one fused batched attention prep kernel replacing up to 4 separate launches per FullAttn layer.
+  let hik = if hasIdxK: 1 else: 0
+  let totalBlks = nHeads + nHeadKv + hik + nIdxQHeads
+  let grid = newDim3(totalBlks.uint32, batchSize.uint32)
+  let blk = newDim3(GpuBlockSize.uint32)
+  var qo = qOut; var go = gateOut; var qs = qSrc; var qn = qNormW
+  var kc = kCache; var vc = vCache; var ks = kSrc; var vs = vSrc; var kn = kNormW
+  var ikc = idxKCache; var ikp = idxKPool; var iks = idxKSrc; var ikn = idxKNormW
+  var iqo = idxQOut; var iqs = idxQSrc; var iqn = idxQNormW
+  var pb = posBuf; var sb = slotBuf
+  var nh = nHeads.cint; var nhk = nHeadKv.cint; var hd = headDim.cint; var rd = ropeDim.cint
+  var hqg = (if hasQGate: 1'i32 else: 0'i32)
+  var hikC = hik.cint; var dip = (if doIdxPool: 1'i32 else: 0'i32)
+  var id = idxDim.cint; var kp = kpool.cint; var mc = maxContextLen.cint; var mp = maxPools.cint
+  var niq = nIdxQHeads.cint
+  var e = eps.cfloat; var fb = freqBase.cfloat; var nf = (if neox: 1'i32 else: 0'i32)
+  hippoLaunchKernel(prepAttnQkvIdxBatchedKernel, gridDim = grid, blockDim = blk, stream = stream,
+                    args = hippoArgs(qo, go, qs, qn, kc, vc, ks, vs, kn, ikc, ikp, iks, ikn,
+                                     iqo, iqs, iqn, pb, sb, nh, nhk, hd, rd, hqg, hikC, dip,
+                                     id, kp, mc, mp, niq, e, fb, nf))
+
+proc gpuPrepAttnQkvIdxDevPos*(qOut, gateOut, qSrc, qNormW,
+                              kCache, vCache, kSrc, vSrc, kNormW,
+                              idxKCache, idxKPool, idxKSrc, idxKNormW,
+                              idxQOut, idxQSrc, idxQNormW,
+                              posBuf: pointer,
+                              nHeads, nHeadKv, headDim, ropeDim: int, hasQGate: bool,
+                              hasIdxK, doIdxPool: bool,
+                              idxDim, kpool, nIdxQHeads, seqLen: int,
+                              eps, freqBase: float32, neox: bool, stream: HippoStream) =
+  ## Launch one graph-captureable single-slot fused attention prep kernel replacing up to 4 launches/layer.
+  let hik = if hasIdxK: 1 else: 0
+  let totalBlks = nHeads + nHeadKv + hik + nIdxQHeads
+  let grid = newDim3(totalBlks.uint32, seqLen.uint32)
+  let blk = newDim3(GpuBlockSize.uint32)
+  var qo = qOut; var go = gateOut; var qs = qSrc; var qn = qNormW
+  var kc = kCache; var vc = vCache; var ks = kSrc; var vs = vSrc; var kn = kNormW
+  var ikc = idxKCache; var ikp = idxKPool; var iks = idxKSrc; var ikn = idxKNormW
+  var iqo = idxQOut; var iqs = idxQSrc; var iqn = idxQNormW
+  var pb = posBuf
+  var nh = nHeads.cint; var nhk = nHeadKv.cint; var hd = headDim.cint; var rd = ropeDim.cint
+  var hqg = (if hasQGate: 1'i32 else: 0'i32)
+  var hikC = hik.cint; var dip = (if doIdxPool: 1'i32 else: 0'i32)
+  var id = idxDim.cint; var kp = kpool.cint; var niq = nIdxQHeads.cint
+  var e = eps.cfloat; var fb = freqBase.cfloat; var nf = (if neox: 1'i32 else: 0'i32)
+  hippoLaunchKernel(prepAttnQkvIdxDevPosKernel, gridDim = grid, blockDim = blk, stream = stream,
+                    args = hippoArgs(qo, go, qs, qn, kc, vc, ks, vs, kn, ikc, ikp, iks, ikn,
+                                     iqo, iqs, iqn, pb, nh, nhk, hd, rd, hqg, hikC, dip,
+                                     id, kp, niq, e, fb, nf))

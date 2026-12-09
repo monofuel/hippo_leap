@@ -1049,6 +1049,8 @@ proc moeDownSumWithShQ5K_Q8_0_2RowKernel(dstOut, interData: ptr cfloat,
     if hasRow1:
       dst[tok * outRows + row1] = totalAcc1
 
+defineMoeDownSumWithShMixedKernel(moeDownSumWithShQ6K_Q8_0Kernel, 256, 210, q6kRowDot, 32, 34, q8_0RowDot)
+defineMoeDownSumWithShMixedKernel(moeDownSumWithShQ5K_Q8_0Kernel, 256, 176, q5kRowDot, 32, 34, q8_0RowDot)
 defineMoeDownSumWithShMixedKernel(moeDownSumWithShQ4K_Q8_0Kernel, 256, 144, q4kRowDot, 32, 34, q8_0RowDot)
 defineMoeDownSumWithShMixedKernel(moeDownSumWithShQ4K_Q6KKernel, 256, 144, q4kRowDot, 256, 210, q6kRowDot)
 defineMoeDownSumWithShMixedKernel(moeDownSumWithShQ6K_Q4KKernel, 256, 210, q6kRowDot, 256, 144, q4kRowDot)
@@ -1305,15 +1307,23 @@ proc gpuMoeDownSumWithSh*(dstOut, interBuf, indices, weights: pointer,
     else:
       raise newException(ValueError, "unsupported MoE+shared down quant type: " & $rType)
   elif rType == GgmlTypeQ6K and sType == GgmlTypeQ8_0:
-    let grid2 = newDim3(((downExps.nRows + RowsPerBlock * 2 - 1) div (RowsPerBlock * 2)).uint32,
-                        seqLen.uint32)
-    hippoLaunchKernel(moeDownSumWithShQ6K_Q8_0_2RowKernel, gridDim = grid2, blockDim = blk, stream = stream,
-                      args = hippoArgs(oPtr, iPtr, dPtr, sdPtr, idxPtr, wPtr, nc, nr, tk, dsb))
+    if seqLen == 1:
+      hippoLaunchKernel(moeDownSumWithShQ6K_Q8_0Kernel, gridDim = grid, blockDim = blk, stream = stream,
+                        args = hippoArgs(oPtr, iPtr, dPtr, sdPtr, idxPtr, wPtr, nc, nr, tk, dsb))
+    else:
+      let grid2 = newDim3(((downExps.nRows + RowsPerBlock * 2 - 1) div (RowsPerBlock * 2)).uint32,
+                          seqLen.uint32)
+      hippoLaunchKernel(moeDownSumWithShQ6K_Q8_0_2RowKernel, gridDim = grid2, blockDim = blk, stream = stream,
+                        args = hippoArgs(oPtr, iPtr, dPtr, sdPtr, idxPtr, wPtr, nc, nr, tk, dsb))
   elif rType == GgmlTypeQ5K and sType == GgmlTypeQ8_0:
-    let grid2 = newDim3(((downExps.nRows + RowsPerBlock * 2 - 1) div (RowsPerBlock * 2)).uint32,
-                        seqLen.uint32)
-    hippoLaunchKernel(moeDownSumWithShQ5K_Q8_0_2RowKernel, gridDim = grid2, blockDim = blk, stream = stream,
-                      args = hippoArgs(oPtr, iPtr, dPtr, sdPtr, idxPtr, wPtr, nc, nr, tk, dsb))
+    if seqLen == 1:
+      hippoLaunchKernel(moeDownSumWithShQ5K_Q8_0Kernel, gridDim = grid, blockDim = blk, stream = stream,
+                        args = hippoArgs(oPtr, iPtr, dPtr, sdPtr, idxPtr, wPtr, nc, nr, tk, dsb))
+    else:
+      let grid2 = newDim3(((downExps.nRows + RowsPerBlock * 2 - 1) div (RowsPerBlock * 2)).uint32,
+                          seqLen.uint32)
+      hippoLaunchKernel(moeDownSumWithShQ5K_Q8_0_2RowKernel, gridDim = grid2, blockDim = blk, stream = stream,
+                        args = hippoArgs(oPtr, iPtr, dPtr, sdPtr, idxPtr, wPtr, nc, nr, tk, dsb))
   elif rType == GgmlTypeQ4K and sType == GgmlTypeQ8_0:
     hippoLaunchKernel(moeDownSumWithShQ4K_Q8_0Kernel, gridDim = grid, blockDim = blk, stream = stream,
                       args = hippoArgs(oPtr, iPtr, dPtr, sdPtr, idxPtr, wPtr, nc, nr, tk, dsb))
