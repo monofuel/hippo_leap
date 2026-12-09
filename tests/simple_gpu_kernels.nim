@@ -3091,7 +3091,7 @@ proc testOpt41HcUpLds2Str(stream: HippoStream) =
           for i in 2 ..< 34: data[o + i] = uint8(((b * 5 + i * 7 + hc) and 0x3F) - 32)
       let wU = GpuQuantMatrix(buf: uploadGpuBuf(addr data[0], data.len, stream),
                               qType: int32(qt), nCols: HcLR, nRows: nRows, sliceBytes: data.len)
-      for sl in [2, 3, 4, 5]:
+      for sl in [1, 2, 3, 4, 5]:
         var xH = newSeq[float32](sl * hc * NEmb)
         var loH = newSeq[float32](sl * HcLR)
         for i in 0 ..< xH.len: xH[i] = float32(((i * 11 + 3 + hc) mod 23) - 11) * 0.03'f32

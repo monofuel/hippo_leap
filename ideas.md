@@ -976,3 +976,18 @@ For each completed experiment record:
   - `MoE GateUp Q6_K (40L)`: `B=4` **`2.210 -> 2.124 ms` (`1.04×`!!)** (keeping `1Row` at `B=1`).
   - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim` (`testOpt51MoeGateUp2Row`), `make test`, `make build-hippo`: **PASS**.
 - **Verdict:** `promote`.
+
+---
+
+### Opt #52 — Zero-LDS 2-Stream Half-Warp (`2StrNoLds`) + `hippoLoadU64` + Parallel-Lane Sigmoid `HC Up` `B=1` Decode (`Q4_K`/`Q5_K`/`Q6_K`)
+
+- **Hypothesis:** In `hcUpGatedMean{Q4K,Q5K,Q6K}DecodeKernel` (`B=1`, `hc == 4`, `hcLowRank == 256`), each warp previously processed 1 stream at a time across all 32 lanes (4 serial stream passes, 20 `shfl` reductions, and 4 serial `hippoExpf` sigmoids on lane 0). Splitting each warp into two 16-lane half-warps (`sHalf = lane shr 4`) processes 2 streams simultaneously in parallel (`(0, 1)` then `(2, 3)`), doubles weight load width via `hippoLoadU64` for `Q4_K`/`Q5_K` (8 quants/lane instead of 4), halves warp reductions (`4` `shflXor`s instead of `5`, 2 passes instead of 4), and computes all 4 stream sigmoids in parallel on lanes `{0, 1, 16, 17}` with zero LDS or barriers.
+- **Changes (`src/hippo_leap/gpu/kernels_qwen4.nim`, `tests/simple_gpu_kernels.nim`):**
+  - Moved `hcUpWarpHalfReduceSum`/`hcUpWarpReduceSumXor` above the decode kernels and upgraded the `hc == 4` fast path in `hcUpGatedMeanQ4KDecodeKernel`, `hcUpGatedMeanQ5KDecodeKernel`, and `hcUpGatedMeanQ6KDecodeKernel` to the zero-LDS 2-stream half-warp layout with `when declared(hippoLoadU64)` fallback and parallel 4-lane sigmoid reduction. Kept the `hc != 4` fallback path intact.
+  - Extended `testOpt41HcUp` in `tests/simple_gpu_kernels.nim` to include `sl = 1` alongside `2..5` across all quant types (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`) and both `hc == 4` and `hc != 4`.
+- **Measurements (`high-steel` `gfx1100`, 80-layer HBM-cold `hc=4, nEmb=2048, lr=256, B=1`):**
+  - `HC Up Q4_K (80L) B=1`: **`0.519 -> 0.403 ms` (`1.29x`**, `maxDiff = 1.46e-6`)
+  - `HC Up Q5_K (80L) B=1`: **`0.785 -> 0.559 ms` (`1.40x`**, `maxDiff = 6.85e-7`)
+  - `HC Up Q6_K (80L) B=1`: **`0.494 -> 0.455 ms` (`1.08x`**, `maxDiff = 2.46e-7`)
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`HIP_KERNELS_OK`), `make build-hippo` — all PASS.
+- **Verdict:** **PROMOTE**
