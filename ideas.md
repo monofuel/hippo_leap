@@ -679,3 +679,47 @@ For each completed experiment record:
     - **`MoE GateUp Q4_K (40L)`:** `B=1` **`0.786 -> 0.595 ms` (`1.32×–1.38×`)**, `B=4` **`2.656 -> 1.955 ms` (`1.36×–1.39×`!)**.
   - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make test`, `make build-hippo`: **PASS**.
 - **Verdict:** `promote` (next: pull on `azem` and submit queued 3-model full benchmark for Opt #38, then build Opt #39: `2Blk`/`8Blk` HC `Down`/`Up` kernels + large-row `BF16 Tile4/Tile8` for `UD-Q4_K_XL` `ple_key/value` + `Q6_K` `moeGateUp` VGPR trim!).
+
+### 2026-12-09 — Azem (`gfx1151`, Framework Desktop) Queued 3-Model Verification for Opt #38 (`cbd2d2d`)
+- **Queued GPU job:** `hippo-leap-phase5-bench-cbd2d2d` (`215s`, `succeeded`, `HIP_KERNELS_OK` on `gfx1151`).
+- **3-model live results on `azem` (`d63fd3f -> cbd2d2d`):**
+  - **`racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf` (32 GB, `0.5s` load):**
+    - `BST B=1 --mtp 0`: `62.68` -> **`66.61 ± 0.00 tok/s` GPU (`+6.3%`, `+51.0%` over `44.1` baseline; `62.86` wall)**.
+    - `BST B=1 --mtp 3` (`81.1%` accept): `89.57` -> **`97.37 ± 0.03 tok/s` GPU (`+8.7%`, `89.13` wall)**.
+    - `BST B=4 --mtp 0`: `140.53` -> **`154.90 ± 0.50 tok/s` combined GPU (`+10.2%`, peak `155.4`, now beating `v9-Q6_K`)**.
+    - `pp2000` tg: `60.46` -> **`63.97 ± 0.05 tok/s` (`+5.8%`)**; `pp3200 QSA` tg: `59.11` -> **`62.18 ± 0.12 tok/s` (`+5.2%`)**; `pp3200 --mtp 3`: `95.78` -> **`104.64 ± 0.03 tok/s` GPU (`+9.3%`)**.
+    - `-d:profileHippo` `B=4` step sum: `30.24 ms` -> **`27.23 ms` (`-3.01 ms/step`, `-10.0%`)**.
+  - **`racha-qwen4-35b-a3b-v9-Q6_K.gguf` (39 GB, `0.7s` load):**
+    - `BST B=1 --mtp 0`: **`62.04 ± 0.00 tok/s`** (`61.79` prev); `--mtp 3`: `84.79` -> **`85.88 ± 0.20 tok/s`** (peak `86.1`); `B=4`: **`143.10 ± 1.81 tok/s`** (peak `144.9`); `pp2000` tg: **`59.87`**; `pp3200 QSA` tg: **`58.60`**.
+  - **`Qwen4-35B-A3B-UD-Q4_K_XL` (35 GB 2-shard, `0.6s` load):**
+    - `BST B=1 --mtp 0`: `54.06` -> **`55.84 ± 0.01 tok/s` GPU (`+3.3%`)**.
+    - `BST B=1 --mtp 3` (`52.7%` accept): `~51.4` -> **`61.96 ± 2.46 tok/s` GPU (`+20.5%`, peak `64.4`)**.
+    - `BST B=4 --mtp 0`: `111.85` -> **`131.31 ± 1.03 tok/s` combined GPU (`+17.4%`, peak `132.3`)**.
+    - `pp3200 QSA` tg: `51.65` -> **`53.18 ± 0.01 tok/s` (`+3.0%`)**.
+    - `-d:profileHippo` `B=4` step sum: `37.02 ms` -> **`31.53 ms` (`-5.49 ms/step`, `-14.8%`)**.
+
+### 2026-12-09 — Rejected Micro-Experiment (Logged Before Opt #39)
+- **A) Quad-split low-VGPR `q6kDualRowDot` for `moeGateUpSiluWithShQ6KKernel` (`bench_q6k_vgpr.nim`):**
+  - Compiler `-Rpass-analysis=kernel-resource-usage` proved RDNA3 Wave32 already achieves full **16 waves/SIMD occupancy** up to 96 VGPRs (e.g. `VGPRs: 92 -> Occupancy: 16`), and splitting `q6kDualRowDot` into 4-float quads regressed `B=4` (`2.196 -> 2.288 ms`, `0.96×`). **Verdict:** `reject`.
+
+### 2026-12-09 — Phase 5 Opt #39: `2Blk`/`8Blk` Quantized HC Down, Hoisted-`lo` Tile4 HC Up, & Large-Row BF16 Tile4/Tile8 (+ Dual BF16)
+- **Hypothesis:** In the `azem` `-d:profileHippo` breakdown, `HC (81x)` consumed `4.87–5.75 ms` (`16–18%` of total `B=4` decode time) because `hcDownRowDot{Q4K,Q5K,Q6K,Q8_0}{,Decode}` still used old `1Blk` `Q4_K`/`Q5_K`, **scalar byte-by-byte** `Q6_K` (no `hippoLoadU32`, no `hippoLoadF32x4`, no `2Blk`), and `4Blk` `Q8_0`, while `hcUpGatedMean*Kernel` (`Tile4`) re-loaded `lo[0..255]` `4×` (once per HC stream) and used `4Blk` `Q8_0`. Meanwhile, `UD-Q4_K_XL` `PLE` took `0.97 ms` at `B=4` (vs `0.23–0.29 ms` on `v9`) because `ple_key [8192×2048]` and `ple_value [2048×2048]` are **BF16** (`40 MB`) and `linearBf16Kernel` had no weight-reusing `Tile4`/`Tile8` path for `nRows > 512`, reading `40 MB` `4×` (`160 MB`) from DRAM on every `B=4` step.
+- **Exact change:**
+  - `src/hippo_leap/gpu/kernels_qwen4.nim`:
+    - Upgraded `hcDownRowDot{Q4K,Q5K,Q6K}{,Decode}` to `2Blk` half-warp (`hippoLoadU32` + `hippoLoadF32x4`, `blkIdx = warpId * 2`, stride `16`, handling arbitrary odd/even `nBlocks` via `curBlk < nBlocks`) and `hcDownRowDotQ8_0{,Decode}` to `8Blk` (`blkPar = lane shr 2`, `subOff = (lane and 3) * 8`, stride `64`).
+    - Upgraded `hcUpGatedMeanQ8_0DecodeKernel` from `4Blk` (2 blocks/lane) to `8Blk` (1 block/lane).
+    - Added hoisted-4-token-`lo` `hcUpGatedMean{Q4K,Q5K,Q6K,Q8_0}Tile4HoistKernel` (`Q8_0` uses `8Blk` 1-pass), dispatched from `gpuHcUpGatedMeanQuant` for `seqLen >= 2` when `hcLowRank == 256`.
+  - `src/hippo_leap/gpu/kernels_quant.nim`:
+    - Added `defineLinearBf16TiledKernel` (`linearBf16Tile4Kernel`, `linearBf16Tile8Kernel`, 8 BF16/lane via 4× `uint32` + 2× `float4` `x`) and dispatched it in `gpuLinear` for `GgmlTypeBF16` (`not accum and seqLen >= 2 and (w.nCols and 7) == 0`).
+    - Added `dualTileBF16` + `linearDualBf16LargeTile{4,8}Kernel` and dispatched it in `gpuLinearDual` for `GgmlTypeBF16 + GgmlTypeBF16` (`seqLen in 2..8`), fusing `UD-Q4_K_XL` `ple_key + ple_value` into 1 weight-reusing launch.
+  - `tests/simple_gpu_kernels.nim`: Added `testOpt39Hc2BlkHoistAndBf16Tile` verifying `hcDown` (`Q4K/Q5K/Q6K/Q8_0`, even `1024` & odd `768` `hcDim`), `hcUp` (`hcLowRank=256`), and large-row `BF16` `gpuLinear` + `gpuLinearDual` (`nCols = 320, 512`) at `seqLen = 1, 4, 7` on both `SIMPLE` and `HIP`.
+- **Measured evidence (`high-steel` `gfx1100`, HBM-cold 40L microbenchmarks `bench_hc_opt39.nim` & `bench_hc_up.nim`):**
+  - `HC Down Q4_K (40L)`: `B=1` **`0.480 -> 0.394 ms` (`1.22×`)**, `B=4` **`0.537 -> 0.409 ms` (`1.31×`)** (`maxDiff=4.58e-05`).
+  - `HC Down Q6_K (40L)`: `B=1` **`0.366 -> 0.300 ms` (`1.22×`)**, `B=4` **`0.573 -> 0.334 ms` (`1.72×`!)** (`maxDiff=7.63e-05`).
+  - `HC Down Q8_0 (40L)`: `B=1` **`0.415 -> 0.350 ms` (`1.19×`)**, `B=4` **`0.609 -> 0.390 ms` (`1.56×`!)** (`maxDiff=1.91e-06`).
+  - `HC Up Q4_K B=4 (40L)`: **`0.955 -> 0.653 ms` (`1.46×`!, `maxDiff=0.00e+00`)**.
+  - `HC Up Q6_K B=4 (40L)`: **`0.778 -> 0.534 ms` (`1.46×`!, `maxDiff=8.94e-08`)**.
+  - `HC Up Q8_0 (40L)`: `B=1` **`0.311 -> 0.296 ms` (`1.05×`)**, `B=4` **`0.681 -> 0.440 ms` (`1.55×`!, `maxDiff=3.73e-08`)**.
+  - `PLE BF16 [8192+2048]×2048 B=4`: **`0.144 -> 0.104 ms` (`1.38×`, `maxDiff=2.61e-08`)** on `high-steel` (and eliminates 3× 40 MB DRAM re-reads on `azem`).
+  - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make test`, `make build-hippo`: **PASS**.
+- **Verdict:** `promote` (next: Opt #40 — 8-warp/row 1-barrier `F32 SmallRow Decode + Tile4` for the 40× `F32 [256×2048]` MoE router (`2.99×` measured at `B=4`!), `8Blk` `DeltaNet BetaAlpha Q8_0`, and `2Blk`/`8Blk` `linear{Q4K,Q8_0}SmallRowPrefillKernel`, then queue `azem` 3-model verification!).
