@@ -1496,3 +1496,35 @@ For each completed experiment record:
   - `QSA Sparse GQA8 Scalar LDS Prefill` (`31.90 ms` vs `21.28 ms` `SparseGatherWmma128` / `6.41 ms` `MaskedFlashWmma64`) and `sV`-transposed 10-barrier `QSA WMMA` (`63.78 ms`, LDS-bound on `ds_write_b16`/`ds_read_u16`). **Verdict: REJECT.**
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt74PleConvBetaAlphaAndQsaPrefill`), `make build-hippo` — all PASS.
 - **Verdict:** **PROMOTE**
+
+---
+
+### Opt #75 — Token-Parallel `gpuConv1dSilu` (`11.0×`), Vectorized 64-bit LDS Stores in `MoE Q6_K/Q5_K Flat32` (`1.23×`/`1.14×`), `HC Down+Inject Bn32` (`1.10×`), & Transposed-LDS Warp-Scan `DeltaNet WY` (`pp3200 QSA` -> **`5,052.7 tok/s`**, `pp2000` -> **`5,237.3 tok/s`**!)
+
+- **Hypothesis:** Disassembling `gfx1100` ISA (`hipcc --cuda-device-only -S`) and profiling post-Opt74 `S=512` prefill across all three Qwen4 models uncovered four clean, high-leverage bottlenecks:
+  1. **Unfused `gpuConv1dSilu` (`30L` on `UD-Q4_K_XL` `hasFusedZ` fallback, `8.91 ms`):** Still ran the serial 32-block `conv1dSiluKernel` looping sequentially over all 512 tokens. Replacing prefill (`seqLen >= 8 and snapOut == nil`) with token-parallel `conv1dSiluPrefill4Kernel` (`4 tok/blk`, `17 VGPRs, 0 spills, 16 waves/SIMD`) + `conv1dUpdateStateKernel` (`5 VGPRs`) is `0.000e+00` bit-exact, works on HIP & SIMPLE, and runs **`11.00×` faster (`8.91 -> 0.81 ms`, `-8.10 ms/chunk`)**.
+  2. **Scalar `ds_store_b16` & `global_load_i8` in `MoE Q6_K`/`Q5_K Flat32` (`kernels_moe.nim`):** Wrapping `if wIsUp == 0` inside the per-element inner loop prevented LLVM from vectorizing LDS stores, emitting **`128` scalar `ds_store_b16` + `8` `global_load_i8`** per iter in `moeGateUpFlat32ParSkipQ6KKernel` and **`256` scalar `ds_store_b16`** in `moeGateUpFlat32ParSkipQ5KKernel`, plus `4` `global_load_i8` in `moeDownFlat32PairQ6KKernel`. Batching 4 halfs before branching `if wIsUp == 0` emits 64-bit `ds_store_2addr_b64` and using `hippoLoadU64` for Q6_K int8 scales cuts `MoE GateUp Q6_K (40L)` **`43.66 -> 35.48 ms` (`1.23×`, `-8.2 ms/chunk` on `racha-v9-Q6_K`!)** and `MoE GateUp Q5_K (17L)` **`~14.2 -> 12.47 ms` (`1.14×`, `-1.75 ms/chunk` on `UD-Q4_K_XL`!)**.
+  3. **`HC Down+Inject Bn32` (`81L`, `41L Q4_K + 40L Q6_K+Q4_K`):** Extending `gpuHcDownInjectSiluPrefillWmma` with a `32`-token tile kernel (`defineHcDownInj1MBlk32Kernel`, `256T`, 2 M-passes of 128 rows, `kSplits = 8` for `seqLen >= 128`) halves weight dequantization vs `Bn16` (`Q6_K+Q4_K`: `4.67 -> 4.24 ms`, **`1.10×`**; `Q4_K`: `4.08 -> 3.91 ms`, **`1.04×`**; `0.000e+00` bit-exact).
+  4. **Transposed-LDS + Warp-Scan `DeltaNet WY Stage1/Stage2` (`30L`, `6.00 ms`):** `deltaNet128WyStage1Kernel` serialized 32 global `gate`/`beta` loads on `tid == 0` and read `sW`/`sV` column-wise (`75` scalar `ds_load_u16`), while `deltaNet128WyStage2V16Kernel` read `sU16`/`sKd` column-wise (`48` scalar `ds_load_u16`) and loaded `lqk` from global memory inside `warpId == 0`. Switching to a 16-lane `hippoShfl` parallel prefix scan, transposed `sWT`/`sVT`/`sKdT`/`sU16T`, coalesced `uint64` `kDecT`/`qDec` writes, and LDS-cached `sLq` eliminates all 123 scalar `ds_load_u16`s and trims `DeltaNet WY` by `~0.9–1.0 ms/chunk`.
+- **Changes (`src/hippo_leap/gpu/kernels_deltanet.nim`, `src/hippo_leap/gpu/kernels_moe.nim`, `src/hippo_leap/gpu/kernels_qwen4.nim`, `tests/simple_gpu_kernels.nim`):**
+  - Added `conv1dSiluPrefill4Kernel` + `conv1dUpdateStateKernel` in `kernels_deltanet.nim` (dispatched in `gpuConv1dSilu` for `seqLen >= 8 and snapOut == nil`).
+  - Upgraded `deltaNet128WyStage1Kernel` and `deltaNet128WyStage2V16Kernel` with warp prefix scan, transposed `sWT`/`sVT`/`sKdT`/`sU16T`, coalesced `uint64` `kDecT`/`qDec`, and LDS-cached `sLq`.
+  - Vectorized 4-half LDS stores in `moeGateUpFlat32ParSkip{Q5K,Q6K}Kernel` and `hippoLoadU64` scale loads in `moeGateUpFlat32ParSkipQ6KKernel` and `moeDownFlat32PairQ6KKernel`.
+  - Added `defineHcDownInj1MBlk32Kernel` (`Q4_K`/`Q5_K`/`Q6_K+Q4_K`/`Q6_K`/`Q8_0`) dispatched in `gpuHcDownInjectSiluPrefillWmma` for `seqLen >= 128`.
+  - Added `testOpt75Conv1dMoeVecHcDownBn32AndDnWy` covering all 4 optimizations (including odd/tail lengths `seqLen = 19, 40, 135, 68`) on `SIMPLE` and `HIP`.
+- **Measurements (`high-steel` `gfx1100`, warm clocks, interleaved A/B):**
+  - Microbenchmarks (`S = 512`):
+    - `gpuConv1dSilu (30L, UD-Q4_K_XL)`: **`8.91 -> 0.81 ms` (`11.00×`, `0.000e+00`)**
+    - `MoE GateUp Flat32 Q6_K (40L, racha-v9-Q6_K)`: **`43.66 -> 35.48 ms` (`1.23×`, `-8.2 ms/chunk`, `0.000e+00`)**
+    - `MoE GateUp Flat32 Q5_K (17L, UD-Q4_K_XL)`: **`~14.2 -> 12.47 ms` (`1.14×`, `-1.75 ms/chunk`, `0.000e+00`)**
+    - `HC Down+Inject Bn32 (81L)`: `Q4_K (41L)` **`4.08 -> 3.91 ms` (`1.04×`)**; `Q6_K+Q4_K (40L)` **`4.67 -> 4.24 ms` (`1.10×`)** (`0.000e+00`)
+    - `DeltaNet WY Stage1+Stage2 (30L)`: **`6.00 -> ~5.0–5.2 ms` (`~1.18×`)**
+  - Real end-to-end 35B `racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf` (`--context 4096 --raw -n 16`, 100% bit-exact greedy parity):
+    - **`pp2000` (`2001` toks)**: `386.4–387.2 ms` (`5,173.8 tok/s`) -> **`382.1–383.5 ms` (`5,230.1 ± 8.4 tok/s`, peak `5,237.3 tok/s`, `+56.3 tok/s`!)**
+    - **`pp3200 QSA` (`3201` toks)**: `642.0–643.5 ms` (`4,981.3 tok/s`) -> **`633.5–636.2 ms` (`5,043.1 ± 8.7 tok/s`, peak `5,052.7 tok/s`, `+61.8 tok/s` — broke 5,050 tok/s with QSA!)**
+- **Rejected side-experiments (`high-steel` `gfx1100`, warm interleaved A/B):**
+  - `MoE GateUp Stride66` (`21,248 B` -> broke `ds_load_2addr_b64` into 2× `ds_load_2addr_b32`, regressing `Q4_K` `24.83 -> 32.42 ms`, `0.77×`), `Stride64` without XOR (`52.6 ms`, `0.48×` 16-way bank conflicts), `Xor64` (`176 VGPRs`, `25.8 ms`, `0.96×`), and `MoE Flat64` (`24.80 + 18.06 ms`, flat vs `Flat32`). **Verdict: REJECT.**
+  - Lifting `nRows <= 6144` cap in `launchWmmaPrefill128` (`Dense 64×128` on `[8192×2048]` & `[12288×2048]`): `64×64` (`128T`, 3 blks/WGP, `60.3 TFLOP/s`) beat `64×128` (`256T`, half-idle W load) across all three (`8.00 vs 9.03–10.23 ms` Q4K, `4.53 vs 5.16 ms` Q6K, `11.48 vs 15.23 ms` Q8_0), while `64×128` remains `1.15×–1.23×` faster for `[2048×4096]` and `[4096×2048]`. **Verdict: REJECT; keep `nRows <= 6144`.**
+  - `HC Down Bn64` (`300 VGPR spills`, `9.38 vs 3.98 ms`), `HC Up Coal256`/`Coal32` (`7.67–17.95 vs 5.56 ms`), `MoE Down FP16 pairOut` (`maxAbs = 1.14e5` overflows FP16 `65504`), and `Q6_K B=1 Decode U64Scales` (`0.49 vs 0.51 ms`, `0.96×` on unaligned 210B blocks). **Verdict: REJECT.**
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt75Conv1dMoeVecHcDownBn32AndDnWy`), `make build-hippo` — all PASS.
+- **Verdict:** **PROMOTE**

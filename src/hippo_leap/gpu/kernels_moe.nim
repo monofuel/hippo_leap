@@ -4002,14 +4002,24 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
             const hShHi = uint32(sp * 2 + 1)
             template u5(q4w, qh4w: uint32, qOff: int) =
               block:
-                template p1(shB: uint32, iO: int) =
-                  let lb = (q4w shr shB) and 0xFF'u32
-                  let hb = (qh4w shr shB) and 0xFF'u32
-                  let vLo = hippoFloatToHalf(hippoFmaf(d0, cfloat((lb and 0x0F'u32) or (((hb shr hShLo) and 1'u32) shl 4'u32)), m0))
-                  let vHi = hippoFloatToHalf(hippoFmaf(d1, cfloat((lb shr 4'u32) or (((hb shr hShHi) and 1'u32) shl 4'u32)), m1))
-                  if wIsUp == 0'i32: sWg[oLo + qOff + iO] = vLo; sWg[oLo + 32 + qOff + iO] = vHi
-                  else: sWu[oLo + qOff + iO] = vLo; sWu[oLo + 32 + qOff + iO] = vHi
-                p1(0'u32, 0); p1(8'u32, 1); p1(16'u32, 2); p1(24'u32, 3)
+                let b0 = q4w and 0xFF'u32; let b1 = (q4w shr 8'u32) and 0xFF'u32
+                let b2 = (q4w shr 16'u32) and 0xFF'u32; let b3 = q4w shr 24'u32
+                let hb0 = qh4w and 0xFF'u32; let hb1 = (qh4w shr 8'u32) and 0xFF'u32
+                let hb2 = (qh4w shr 16'u32) and 0xFF'u32; let hb3 = qh4w shr 24'u32
+                let v0 = hippoFloatToHalf(hippoFmaf(d0, cfloat((b0 and 0x0F'u32) or (((hb0 shr hShLo) and 1'u32) shl 4'u32)), m0))
+                let v1 = hippoFloatToHalf(hippoFmaf(d0, cfloat((b1 and 0x0F'u32) or (((hb1 shr hShLo) and 1'u32) shl 4'u32)), m0))
+                let v2 = hippoFloatToHalf(hippoFmaf(d0, cfloat((b2 and 0x0F'u32) or (((hb2 shr hShLo) and 1'u32) shl 4'u32)), m0))
+                let v3 = hippoFloatToHalf(hippoFmaf(d0, cfloat((b3 and 0x0F'u32) or (((hb3 shr hShLo) and 1'u32) shl 4'u32)), m0))
+                let v4 = hippoFloatToHalf(hippoFmaf(d1, cfloat((b0 shr 4'u32) or (((hb0 shr hShHi) and 1'u32) shl 4'u32)), m1))
+                let v5 = hippoFloatToHalf(hippoFmaf(d1, cfloat((b1 shr 4'u32) or (((hb1 shr hShHi) and 1'u32) shl 4'u32)), m1))
+                let v6 = hippoFloatToHalf(hippoFmaf(d1, cfloat((b2 shr 4'u32) or (((hb2 shr hShHi) and 1'u32) shl 4'u32)), m1))
+                let v7 = hippoFloatToHalf(hippoFmaf(d1, cfloat((b3 shr 4'u32) or (((hb3 shr hShHi) and 1'u32) shl 4'u32)), m1))
+                if wIsUp == 0'i32:
+                  sWg[oLo + qOff + 0] = v0; sWg[oLo + qOff + 1] = v1; sWg[oLo + qOff + 2] = v2; sWg[oLo + qOff + 3] = v3
+                  sWg[oLo + 32 + qOff + 0] = v4; sWg[oLo + 32 + qOff + 1] = v5; sWg[oLo + 32 + qOff + 2] = v6; sWg[oLo + 32 + qOff + 3] = v7
+                else:
+                  sWu[oLo + qOff + 0] = v0; sWu[oLo + qOff + 1] = v1; sWu[oLo + qOff + 2] = v2; sWu[oLo + qOff + 3] = v3
+                  sWu[oLo + 32 + qOff + 0] = v4; sWu[oLo + 32 + qOff + 1] = v5; sWu[oLo + 32 + qOff + 2] = v6; sWu[oLo + 32 + qOff + 3] = v7
             when declared(hippoLoadU64):
               let q64a = hippoLoadU64(addr wMat[qb]); let q64b = hippoLoadU64(addr wMat[qb + 8'i64])
               u5(uint32(q64a and 0xFFFFFFFF'u64), qh0, 0); u5(uint32(q64a shr 32'u64), qh1, 4)
@@ -4139,22 +4149,29 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       let h2 = (kBase shr 7'i32) and 1'i32
       let qlOff0 = int64(h2 * 64'i32 + wQ4 * 8'i32)
       let qhOff = 128'i64 + int64(h2 * 32'i32 + wQ4 * 8'i32)
-      let scRel = 192'i64 + int64(h2 * 8'i32 + wHalf)
+      let scBaseOff = 192'i64 + int64(h2 * 8'i32)
+      let scShift = uint32(wHalf * 8'i32)
 
       var ql0a0 = 0'u32; var ql0a1 = 0'u32; var ql1a0 = 0'u32; var ql1a1 = 0'u32; var qha0 = 0'u32; var qha1 = 0'u32
       var s0a = 0.0'f32; var s1a = 0.0'f32; var s2a = 0.0'f32; var s3a = 0.0'f32
       if gRow0 < expertRows:
         let bs = int64(gRow0) * rowStride + int64(blk) * 210'i64
         let ds = hippoHalfToFloat(uint16(wMat[bs + 208'i64]) or (uint16(wMat[bs + 209'i64]) shl 8))
-        s0a = ds * cfloat(cast[int8](wMat[bs + scRel])); s1a = ds * cfloat(cast[int8](wMat[bs + scRel + 2'i64]))
-        s2a = ds * cfloat(cast[int8](wMat[bs + scRel + 4'i64])); s3a = ds * cfloat(cast[int8](wMat[bs + scRel + 6'i64]))
         when declared(hippoLoadU64):
+          let sc64 = hippoLoadU64(addr wMat[bs + scBaseOff])
+          s0a = ds * cfloat(cast[int8](uint8((sc64 shr scShift) and 0xFF'u64)))
+          s1a = ds * cfloat(cast[int8](uint8((sc64 shr (scShift + 16'u32)) and 0xFF'u64)))
+          s2a = ds * cfloat(cast[int8](uint8((sc64 shr (scShift + 32'u32)) and 0xFF'u64)))
+          s3a = ds * cfloat(cast[int8](uint8((sc64 shr (scShift + 48'u32)) and 0xFF'u64)))
           let t0 = hippoLoadU64(addr wMat[bs + qlOff0]); let t1 = hippoLoadU64(addr wMat[bs + qlOff0 + 32'i64])
           let th = hippoLoadU64(addr wMat[bs + qhOff])
           ql0a0 = uint32(t0 and 0xFFFFFFFF'u64); ql0a1 = uint32(t0 shr 32'u64)
           ql1a0 = uint32(t1 and 0xFFFFFFFF'u64); ql1a1 = uint32(t1 shr 32'u64)
           qha0 = uint32(th and 0xFFFFFFFF'u64); qha1 = uint32(th shr 32'u64)
         else:
+          let scRel = scBaseOff + int64(wHalf)
+          s0a = ds * cfloat(cast[int8](wMat[bs + scRel])); s1a = ds * cfloat(cast[int8](wMat[bs + scRel + 2'i64]))
+          s2a = ds * cfloat(cast[int8](wMat[bs + scRel + 4'i64])); s3a = ds * cfloat(cast[int8](wMat[bs + scRel + 6'i64]))
           ql0a0 = hippoLoadU32(addr wMat[bs + qlOff0]); ql0a1 = hippoLoadU32(addr wMat[bs + qlOff0 + 4'i64])
           ql1a0 = hippoLoadU32(addr wMat[bs + qlOff0 + 32'i64]); ql1a1 = hippoLoadU32(addr wMat[bs + qlOff0 + 36'i64])
           qha0 = hippoLoadU32(addr wMat[bs + qhOff]); qha1 = hippoLoadU32(addr wMat[bs + qhOff + 4'i64])
@@ -4164,15 +4181,21 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       if gRow1 < expertRows:
         let bs = int64(gRow1) * rowStride + int64(blk) * 210'i64
         let ds = hippoHalfToFloat(uint16(wMat[bs + 208'i64]) or (uint16(wMat[bs + 209'i64]) shl 8))
-        s0b = ds * cfloat(cast[int8](wMat[bs + scRel])); s1b = ds * cfloat(cast[int8](wMat[bs + scRel + 2'i64]))
-        s2b = ds * cfloat(cast[int8](wMat[bs + scRel + 4'i64])); s3b = ds * cfloat(cast[int8](wMat[bs + scRel + 6'i64]))
         when declared(hippoLoadU64):
+          let sc64 = hippoLoadU64(addr wMat[bs + scBaseOff])
+          s0b = ds * cfloat(cast[int8](uint8((sc64 shr scShift) and 0xFF'u64)))
+          s1b = ds * cfloat(cast[int8](uint8((sc64 shr (scShift + 16'u32)) and 0xFF'u64)))
+          s2b = ds * cfloat(cast[int8](uint8((sc64 shr (scShift + 32'u32)) and 0xFF'u64)))
+          s3b = ds * cfloat(cast[int8](uint8((sc64 shr (scShift + 48'u32)) and 0xFF'u64)))
           let t0 = hippoLoadU64(addr wMat[bs + qlOff0]); let t1 = hippoLoadU64(addr wMat[bs + qlOff0 + 32'i64])
           let th = hippoLoadU64(addr wMat[bs + qhOff])
           ql0b0 = uint32(t0 and 0xFFFFFFFF'u64); ql0b1 = uint32(t0 shr 32'u64)
           ql1b0 = uint32(t1 and 0xFFFFFFFF'u64); ql1b1 = uint32(t1 shr 32'u64)
           qhb0 = uint32(th and 0xFFFFFFFF'u64); qhb1 = uint32(th shr 32'u64)
         else:
+          let scRel = scBaseOff + int64(wHalf)
+          s0b = ds * cfloat(cast[int8](wMat[bs + scRel])); s1b = ds * cfloat(cast[int8](wMat[bs + scRel + 2'i64]))
+          s2b = ds * cfloat(cast[int8](wMat[bs + scRel + 4'i64])); s3b = ds * cfloat(cast[int8](wMat[bs + scRel + 6'i64]))
           ql0b0 = hippoLoadU32(addr wMat[bs + qlOff0]); ql0b1 = hippoLoadU32(addr wMat[bs + qlOff0 + 4'i64])
           ql1b0 = hippoLoadU32(addr wMat[bs + qlOff0 + 32'i64]); ql1b1 = hippoLoadU32(addr wMat[bs + qlOff0 + 36'i64])
           qhb0 = hippoLoadU32(addr wMat[bs + qhOff]); qhb1 = hippoLoadU32(addr wMat[bs + qhOff + 4'i64])
@@ -4187,13 +4210,20 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
               if gR < expertRows:
                 template u4(qlw0, qlw1, qhw: uint32, off: int) =
                   block:
-                    template u1(shB: uint32, iO: int) =
-                      let lb0 = (qlw0 shr shB) and 0xFF'u32; let lb1 = (qlw1 shr shB) and 0xFF'u32; let hb = (qhw shr shB) and 0xFF'u32
-                      let v0 = hippoFloatToHalf(sA * cfloat(cint(((lb0 shr qlShift) and 0x0F'u32) or (((hb shr qhShift0) and 3'u32) shl 4'u32)) - 32'i32))
-                      let v1 = hippoFloatToHalf(sB * cfloat(cint(((lb1 shr qlShift) and 0x0F'u32) or (((hb shr qhShift1) and 3'u32) shl 4'u32)) - 32'i32))
-                      if wIsUp == 0'i32: sWg[oLo + off + iO] = v0; sWg[oLo + 32 + off + iO] = v1
-                      else: sWu[oLo + off + iO] = v0; sWu[oLo + 32 + off + iO] = v1
-                    u1(0'u32, 0); u1(8'u32, 1); u1(16'u32, 2); u1(24'u32, 3)
+                    let v0 = hippoFloatToHalf(sA * cfloat(cint(((qlw0 and 0xFF'u32) shr qlShift and 0x0F'u32) or (((qhw and 0xFF'u32) shr qhShift0 and 3'u32) shl 4'u32)) - 32'i32))
+                    let v1 = hippoFloatToHalf(sA * cfloat(cint((((qlw0 shr 8'u32) and 0xFF'u32) shr qlShift and 0x0F'u32) or ((((qhw shr 8'u32) and 0xFF'u32) shr qhShift0 and 3'u32) shl 4'u32)) - 32'i32))
+                    let v2 = hippoFloatToHalf(sA * cfloat(cint((((qlw0 shr 16'u32) and 0xFF'u32) shr qlShift and 0x0F'u32) or ((((qhw shr 16'u32) and 0xFF'u32) shr qhShift0 and 3'u32) shl 4'u32)) - 32'i32))
+                    let v3 = hippoFloatToHalf(sA * cfloat(cint(((qlw0 shr 24'u32) shr qlShift and 0x0F'u32) or (((qhw shr 24'u32) shr qhShift0 and 3'u32) shl 4'u32)) - 32'i32))
+                    let v4 = hippoFloatToHalf(sB * cfloat(cint(((qlw1 and 0xFF'u32) shr qlShift and 0x0F'u32) or (((qhw and 0xFF'u32) shr qhShift1 and 3'u32) shl 4'u32)) - 32'i32))
+                    let v5 = hippoFloatToHalf(sB * cfloat(cint((((qlw1 shr 8'u32) and 0xFF'u32) shr qlShift and 0x0F'u32) or ((((qhw shr 8'u32) and 0xFF'u32) shr qhShift1 and 3'u32) shl 4'u32)) - 32'i32))
+                    let v6 = hippoFloatToHalf(sB * cfloat(cint((((qlw1 shr 16'u32) and 0xFF'u32) shr qlShift and 0x0F'u32) or ((((qhw shr 16'u32) and 0xFF'u32) shr qhShift1 and 3'u32) shl 4'u32)) - 32'i32))
+                    let v7 = hippoFloatToHalf(sB * cfloat(cint(((qlw1 shr 24'u32) shr qlShift and 0x0F'u32) or (((qhw shr 24'u32) shr qhShift1 and 3'u32) shl 4'u32)) - 32'i32))
+                    if wIsUp == 0'i32:
+                      sWg[oLo + off + 0] = v0; sWg[oLo + off + 1] = v1; sWg[oLo + off + 2] = v2; sWg[oLo + off + 3] = v3
+                      sWg[oLo + 32 + off + 0] = v4; sWg[oLo + 32 + off + 1] = v5; sWg[oLo + 32 + off + 2] = v6; sWg[oLo + 32 + off + 3] = v7
+                    else:
+                      sWu[oLo + off + 0] = v0; sWu[oLo + off + 1] = v1; sWu[oLo + off + 2] = v2; sWu[oLo + off + 3] = v3
+                      sWu[oLo + 32 + off + 0] = v4; sWu[oLo + 32 + off + 1] = v5; sWu[oLo + 32 + off + 2] = v6; sWu[oLo + 32 + off + 3] = v7
                 u4(w00, w10, wh0, 0); u4(w01, w11, wh1, 4)
               else:
                 if wIsUp == 0'i32:
@@ -4611,20 +4641,26 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       if gRow < outRows:
         let bs = int64(gRow) * rowStride + int64(blk) * 210'i64
         let dScale = hippoHalfToFloat(uint16(dw[bs + 208'i64]) or (uint16(dw[bs + 209'i64]) shl 8))
-        let scBase = bs + 192'i64 + int64(h2 * 8'i32 + wHalf)
-        sc0 = dScale * cfloat(cast[int8](dw[scBase]))
-        sc1 = dScale * cfloat(cast[int8](dw[scBase + 2'i64]))
-        sc2 = dScale * cfloat(cast[int8](dw[scBase + 4'i64]))
-        sc3 = dScale * cfloat(cast[int8](dw[scBase + 6'i64]))
         let qlOff0 = int64(h2 * 64'i32 + wQ4 * 8'i32)
         let qhOff = 128'i64 + int64(h2 * 32'i32 + wQ4 * 8'i32)
         when declared(hippoLoadU64):
+          let sc64 = hippoLoadU64(addr dw[bs + 192'i64 + int64(h2 * 8'i32)])
+          let sh0 = uint32(wHalf * 8'i32)
+          sc0 = dScale * cfloat(cast[int8](uint8((sc64 shr sh0) and 0xFF'u64)))
+          sc1 = dScale * cfloat(cast[int8](uint8((sc64 shr (sh0 + 16'u32)) and 0xFF'u64)))
+          sc2 = dScale * cfloat(cast[int8](uint8((sc64 shr (sh0 + 32'u32)) and 0xFF'u64)))
+          sc3 = dScale * cfloat(cast[int8](uint8((sc64 shr (sh0 + 48'u32)) and 0xFF'u64)))
           let t0 = hippoLoadU64(addr dw[bs + qlOff0]); let t1 = hippoLoadU64(addr dw[bs + qlOff0 + 32'i64])
           let th = hippoLoadU64(addr dw[bs + qhOff])
           ql0_0 = uint32(t0 and 0xFFFFFFFF'u64); ql0_1 = uint32(t0 shr 32'u64)
           ql1_0 = uint32(t1 and 0xFFFFFFFF'u64); ql1_1 = uint32(t1 shr 32'u64)
           qh_0 = uint32(th and 0xFFFFFFFF'u64); qh_1 = uint32(th shr 32'u64)
         else:
+          let scBase = bs + 192'i64 + int64(h2 * 8'i32 + wHalf)
+          sc0 = dScale * cfloat(cast[int8](dw[scBase]))
+          sc1 = dScale * cfloat(cast[int8](dw[scBase + 2'i64]))
+          sc2 = dScale * cfloat(cast[int8](dw[scBase + 4'i64]))
+          sc3 = dScale * cfloat(cast[int8](dw[scBase + 6'i64]))
           ql0_0 = hippoLoadU32(addr dw[bs + qlOff0]); ql0_1 = hippoLoadU32(addr dw[bs + qlOff0 + 4'i64])
           ql1_0 = hippoLoadU32(addr dw[bs + qlOff0 + 32'i64]); ql1_1 = hippoLoadU32(addr dw[bs + qlOff0 + 36'i64])
           qh_0 = hippoLoadU32(addr dw[bs + qhOff]); qh_1 = hippoLoadU32(addr dw[bs + qhOff + 4'i64])
