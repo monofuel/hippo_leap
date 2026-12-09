@@ -8,13 +8,11 @@ verdicts below. Failed experiments remain here as negative evidence.
 
 *Primary Qwen4 benchmark targets going forward: `monofuel/racha-qwen4-35b-a3b-v9/racha-qwen4-35b-a3b-v9-Q6_K.gguf`, `monofuel/racha-qwen4-35b-a3b-v9/racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf`, and `unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` (do not benchmark `OpenUncensored`).*
 
-1. **Fused quantized `ssm_beta_alpha` / `ssm_alpha+beta` (`Q8_0`/`Q6_K`) + Sparse QSA HIP Graph (`startPos >= 2048`):**
-   - Fuse `ssm_alpha`/`ssm_beta` + gate/beta for `Q8_0` and `Q6_K` (-60 launches/tok) and capture a second HIP Graph for sparse QSA decode (`startPos >= indexerTopK`).
-2. **GPU-side sampling + lossless stochastic MTP speculative decoding (`temperature > 0`):**
-   - Move `top_k`/`min_p`/`top_p`/temperature sampling to GPU (avoid 1 MB/tok logits D2H) and add standard rejection sampling (`min(1, p_target/p_draft)`) so `temperature > 0` requests keep the +35–45% MTP speedup.
-3. **FP16 runtime LoRA weights + WMMA grouped MoE prefill:**
+1. **Lossless stochastic MTP speculative decoding (`temperature > 0`) + GPU-assisted sampling:**
+   - Add standard speculative rejection sampling (`min(1, p_target/p_draft)` with residual resampling `norm(max(0, p_target - p_draft))`) for MTP verify logits so `temperature > 0` requests (Flywheel `t=0.2`, Switchyard chat) keep the +35–45% MTP speedup.
+2. **FP16 runtime LoRA weights + WMMA grouped MoE prefill:**
    - Halve LoRA weight bandwidth (`F32 -> FP16` for `A`/`B^T`) and accelerate grouped MoE prefill expert GEMMs with WMMA when expert token counts `>= 16`.
-4. **Multi-slot batched decode (`parallelism = 2..4`) & matched Azem 35B re-benchmark:**
+3. **Multi-slot batched decode (`parallelism = 2..4`) & matched Azem 35B re-benchmark:**
    - Re-benchmark `racha-v9` (`Q4_K_XL`, `Q6_K`) and `UD-Q4_K_XL` vs `llama.cpp` on Azem & High Steel once active GPU jobs free VRAM; evaluate continuous batching across 2–4 concurrent HTTP slots.
 
 ## Experiment log
@@ -184,3 +182,14 @@ For each completed experiment record:
     - Interleaved thread switch (restored after unrelated conversation overwrote GPU KV+SSM): `1096/1115 tok` (`1137.0 ms -> 706.2 ms`, `1.61×`).
   - `./hippo_leap bench --prefix-cache` (803-tok system prompt): **`5016.57 ± 547.50 tok/s` (`5786.0 tok/s` peak, `138.8 ms` PP)**.
 - **Verdict:** `promote` (next: fused quantized `ssm_beta_alpha` + sparse QSA HIP Graph).
+
+### 2026-12-08 — Phase 5 Opt #6: Fused quantized `ssm_beta_alpha` / split `ssm_alpha+beta` (`Q8_0`, `Q6_K`, `F32`) + Parallel Top-K Sparse QSA HIP Graph
+- **Hypothesis:** Fusing `ssm_alpha` + `ssm_beta` (packed or split) + softplus/sigmoid into a single 256-thread warp-shuffle kernel (`Q8_0`, `Q6_K`, `F32`, `seqLen <= 8`) eliminates 48–60 launches/token, and adding device-position QSA kernels + 256-thread parallel Top-K pool selection enables full HIP Graph capture for long-context (`> 2048`) Qwen4 decode and MTP.
+- **Exact change:** Added `deltaNetBetaAlphaGate{Q8_0,Q6K,F32}Kernel`, `gpuDeltaNetBetaAlphaGateQuant`, 256-thread parallel `qsaTopKPoolsKernel`, and `gpuQsa{PoolKeys,SparseAttention}DevPos` in `src/hippo_leap/gpu/kernels_qwen4.nim`; wired fused beta/alpha and `sparseDecodeGraphExec`/`sparseMtpDraftGraphExec`/`sparseMtpVerifyGraphExec` in `src/hippo_leap/gpu/engine.nim`; added `testFusedQuantBetaAlphaAndQsaDevPos` in `tests/simple_gpu_kernels.nim`.
+- **Measured evidence (`high-steel` `gfx1100`):**
+  - `make test-kernels` (`SIMPLE`) + HIP `tests/simple_gpu_kernels.nim` (`Q8_0` split+packed, `Q6_K` split, `F32` split `< 2e-4`, QSA DevPos vs host-pos `< 1e-6`): **PASS**.
+  - Exact Qwen4 / Qwen3.5 microbenchmark (best of 5):
+    - `seq=1`: `Q8_0 [32×2048]` `10.3 -> 3.8 us` (**2.72×**), `Q6_K [32×2048]` `9.8 -> 3.8 us` (**2.54×**), `F32 [32×2560]` `10.3 -> 3.8 us` (**2.76×**).
+    - `seq=4`: `Q8_0` `12.0 -> 4.0 us` (**2.97×**), `Q6_K` `11.2 -> 3.3 us` (**3.38×**), `F32` `31.2 -> 4.1 us` (**7.68×**, saves `0.82 ms`).
+  - `Qwen3.5-4B-Q4_K_M.gguf` `pp576 + tg64`: 100% bit-exact 64-token greedy parity.
+- **Verdict:** `promote` (next: lossless stochastic MTP speculative decoding for `temperature > 0`).

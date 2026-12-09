@@ -97,11 +97,18 @@ type
     when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
       decodeGraphExec*: hipGraphExec_t
       decodeGraphReady*: bool
+      sparseDecodeGraphExec*: hipGraphExec_t
+      sparseDecodeGraphReady*: bool
       mtpDraftGraphExec*: hipGraphExec_t
       mtpDraftGraphReady*: bool
+      sparseMtpDraftGraphExec*: hipGraphExec_t
+      sparseMtpDraftGraphReady*: bool
       mtpVerifyGraphExec*: hipGraphExec_t
       mtpVerifyGraphReady*: bool
       mtpVerifyGraphLen*: int
+      sparseMtpVerifyGraphExec*: hipGraphExec_t
+      sparseMtpVerifyGraphReady*: bool
+      sparseMtpVerifyGraphLen*: int
 
 proc initZeroCopyRegions(engine: var HippoEngine, m: Model) =
   ## Register GPU-used GGUF mmap ranges on unified-memory APUs for zero-copy weight access.
@@ -864,13 +871,23 @@ proc invalidateDecodeGraph(engine: var HippoEngine) =
     if engine.decodeGraphReady:
       hippoGraphExecDestroy(engine.decodeGraphExec)
       engine.decodeGraphReady = false
+    if engine.sparseDecodeGraphReady:
+      hippoGraphExecDestroy(engine.sparseDecodeGraphExec)
+      engine.sparseDecodeGraphReady = false
     if engine.mtpDraftGraphReady:
       hippoGraphExecDestroy(engine.mtpDraftGraphExec)
       engine.mtpDraftGraphReady = false
+    if engine.sparseMtpDraftGraphReady:
+      hippoGraphExecDestroy(engine.sparseMtpDraftGraphExec)
+      engine.sparseMtpDraftGraphReady = false
     if engine.mtpVerifyGraphReady:
       hippoGraphExecDestroy(engine.mtpVerifyGraphExec)
       engine.mtpVerifyGraphReady = false
       engine.mtpVerifyGraphLen = 0
+    if engine.sparseMtpVerifyGraphReady:
+      hippoGraphExecDestroy(engine.sparseMtpVerifyGraphExec)
+      engine.sparseMtpVerifyGraphReady = false
+      engine.sparseMtpVerifyGraphLen = 0
 
 proc destroyEngine*(engine: var HippoEngine) =
   ## Release Hippo stream, events, graph, zero-copy registrations, and GPU allocations owned by engine.
@@ -1232,7 +1249,7 @@ proc runPleLayer(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
 
 proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                        hp: HParams, startPos, seqLen: int, hasQGate: bool,
-                       isQwen4 = false, useDevPos = false) =
+                       isQwen4 = false, useDevPos = false, useSparse = false) =
   ## Execute full GQA attention (with optional Q+Gate, QK-norm, and Qwen4 QSA indexer) into scratch0.
   let stream = engine.ws.stream
   let xNorm = engine.ws.act1.devPtr
@@ -1292,28 +1309,48 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
     if useDevPos:
       gpuStoreIdxKRawDevPos(engine.kv.idxK[kvSlot].devPtr, s3, posPtr,
                             hp.indexerHeadSize, seqLen, stream)
+      if useSparse and lw.compressRatio > 0 and hp.indexerTopK > 0:
+        let maxPools = engine.maxContextLen div lw.compressRatio
+        let maxTopPools = hp.indexerTopK div lw.compressRatio
+        if maxPools > maxTopPools and maxTopPools > 0:
+          gpuQsaPoolKeysDevPos(engine.ws.qsaPoolK.devPtr, engine.kv.idxK[kvSlot].devPtr,
+                               lw.indexerKNorm.devPtr, posPtr, hp.indexerHeadSize,
+                               lw.compressRatio, ropeDim, maxPools, seqLen,
+                               hp.rmsEps, hp.ropeFreqBase, stream)
+          gpuLinear(s3, xNorm, lw.indexerQProj, seqLen, stream)
+          gpuRmsNormHeads(s3, lw.indexerQNorm.devPtr, hp.indexerNHead, hp.indexerHeadSize,
+                          seqLen, hp.rmsEps, stream)
+          gpuRopeDevPos(s3, posPtr, hp.indexerNHead, hp.indexerHeadSize, ropeDim,
+                        seqLen, hp.ropeFreqBase, neox, stream)
+          gpuQsaSparseAttentionDevPos(s1, s0, engine.kv.k[kvSlot].devPtr, engine.kv.v[kvSlot].devPtr,
+                                      s3, engine.ws.qsaPoolK.devPtr, engine.ws.qsaScores.devPtr,
+                                      engine.ws.qsaSelPools.devPtr, posPtr,
+                                      hp.nHead, hp.nHeadKv, hp.headDim,
+                                      hp.indexerNHead, hp.indexerHeadSize,
+                                      seqLen, lw.compressRatio, maxPools, maxTopPools, stream)
+          usedSparse = true
     else:
       gpuStoreIdxKRaw(engine.kv.idxK[kvSlot].devPtr, s3, hp.indexerHeadSize, startPos, seqLen, stream)
-    let totalCtx = startPos + seqLen
-    if not useDevPos and lw.compressRatio > 0 and hp.indexerTopK > 0 and totalCtx > hp.indexerTopK:
-      let nPools = totalCtx div lw.compressRatio
-      let nTopPools = min(nPools, hp.indexerTopK div lw.compressRatio)
-      if nPools > nTopPools and nTopPools > 0:
-        gpuQsaPoolKeys(engine.ws.qsaPoolK.devPtr, engine.kv.idxK[kvSlot].devPtr,
-                       lw.indexerKNorm.devPtr, hp.indexerHeadSize, lw.compressRatio,
-                       ropeDim, nPools, hp.rmsEps, hp.ropeFreqBase, stream)
-        gpuLinear(s3, xNorm, lw.indexerQProj, seqLen, stream)
-        gpuRmsNormHeads(s3, lw.indexerQNorm.devPtr, hp.indexerNHead, hp.indexerHeadSize,
-                        seqLen, hp.rmsEps, stream)
-        gpuRope(s3, hp.indexerNHead, hp.indexerHeadSize, ropeDim, startPos, seqLen,
-                hp.ropeFreqBase, neox, stream)
-        gpuQsaSparseAttention(s1, s0, engine.kv.k[kvSlot].devPtr, engine.kv.v[kvSlot].devPtr,
-                              s3, engine.ws.qsaPoolK.devPtr, engine.ws.qsaScores.devPtr,
-                              engine.ws.qsaSelPools.devPtr,
-                              hp.nHead, hp.nHeadKv, hp.headDim,
-                              hp.indexerNHead, hp.indexerHeadSize,
-                              startPos, seqLen, lw.compressRatio, nPools, nTopPools, stream)
-        usedSparse = true
+      let totalCtx = startPos + seqLen
+      if lw.compressRatio > 0 and hp.indexerTopK > 0 and totalCtx > hp.indexerTopK:
+        let nPools = totalCtx div lw.compressRatio
+        let nTopPools = min(nPools, hp.indexerTopK div lw.compressRatio)
+        if nPools > nTopPools and nTopPools > 0:
+          gpuQsaPoolKeys(engine.ws.qsaPoolK.devPtr, engine.kv.idxK[kvSlot].devPtr,
+                         lw.indexerKNorm.devPtr, hp.indexerHeadSize, lw.compressRatio,
+                         ropeDim, nPools, hp.rmsEps, hp.ropeFreqBase, stream)
+          gpuLinear(s3, xNorm, lw.indexerQProj, seqLen, stream)
+          gpuRmsNormHeads(s3, lw.indexerQNorm.devPtr, hp.indexerNHead, hp.indexerHeadSize,
+                          seqLen, hp.rmsEps, stream)
+          gpuRope(s3, hp.indexerNHead, hp.indexerHeadSize, ropeDim, startPos, seqLen,
+                  hp.ropeFreqBase, neox, stream)
+          gpuQsaSparseAttention(s1, s0, engine.kv.k[kvSlot].devPtr, engine.kv.v[kvSlot].devPtr,
+                                s3, engine.ws.qsaPoolK.devPtr, engine.ws.qsaScores.devPtr,
+                                engine.ws.qsaSelPools.devPtr,
+                                hp.nHead, hp.nHeadKv, hp.headDim,
+                                hp.indexerNHead, hp.indexerHeadSize,
+                                startPos, seqLen, lw.compressRatio, nPools, nTopPools, stream)
+          usedSparse = true
 
   if not usedSparse:
     if useDevPos:
@@ -1404,11 +1441,26 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
   let gatePtr = s3
   let betaPtr = cast[pointer](cast[uint](s3) + uint(headVecBytes))
   let hasSsmBaLora = hasLora and engine.lora.layers[layerIdx].hasSsmBaLora
-  if lw.ssmBetaAlpha.buf.devPtr != nil and lw.ssmBetaAlpha.qType == GgmlTypeBF16 and not hasSsmBaLora:
-    gpuDeltaNetBetaAlphaGateBf16(gatePtr, betaPtr, xNorm, lw.ssmBetaAlpha.buf.devPtr,
-                                 lw.ssmDtBias.devPtr, lw.ssmA.devPtr,
-                                 hp.nEmb, nVHeads, seqLen, stream)
-  else:
+  var fusedBaDone = false
+  if not hasSsmBaLora:
+    if lw.ssmBetaAlpha.buf.devPtr != nil:
+      if lw.ssmBetaAlpha.qType == GgmlTypeBF16:
+        gpuDeltaNetBetaAlphaGateBf16(gatePtr, betaPtr, xNorm, lw.ssmBetaAlpha.buf.devPtr,
+                                     lw.ssmDtBias.devPtr, lw.ssmA.devPtr,
+                                     hp.nEmb, nVHeads, seqLen, stream)
+        fusedBaDone = true
+      else:
+        fusedBaDone = gpuDeltaNetBetaAlphaGateQuant(
+          gatePtr, betaPtr, xNorm, lw.ssmBetaAlpha.buf.devPtr, nil,
+          lw.ssmDtBias.devPtr, lw.ssmA.devPtr, lw.ssmBetaAlpha.qType,
+          hp.nEmb, nVHeads, seqLen, isSplit = false, stream)
+    elif lw.ssmAlpha.qType == lw.ssmBeta.qType:
+      fusedBaDone = gpuDeltaNetBetaAlphaGateQuant(
+        gatePtr, betaPtr, xNorm, lw.ssmBeta.buf.devPtr, lw.ssmAlpha.buf.devPtr,
+        lw.ssmDtBias.devPtr, lw.ssmA.devPtr, lw.ssmBeta.qType,
+        hp.nEmb, nVHeads, seqLen, isSplit = true, stream)
+
+  if not fusedBaDone:
     var alphaPtr = s1
     var betaRawPtr = cast[pointer](cast[uint](s1) + uint(headVecBytes))
     if lw.ssmBetaAlpha.buf.devPtr != nil:
@@ -1562,7 +1614,8 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
 
 proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
                     seqLen, startPos: int, useDevPos: bool,
-                    allTokenLogits = false, saveSsmSnap = false) =
+                    allTokenLogits = false, saveSsmSnap = false,
+                    useSparse = false) =
   ## Run GPU transformer layers from tokenIdBuf (+ pleEmb for qwen4exp), leaving logits in act0.
   let stream = engine.ws.stream
   gpuEmbedding(engine.ws.act0.devPtr, engine.weights.tokEmb,
@@ -1591,7 +1644,7 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
       else:
         timeOp(fullAttnMs, stream):
           runGatedAttention(engine, lw, l, hp, startPos, seqLen, hasQGate = true,
-                            isQwen4 = true, useDevPos = useDevPos)
+                            isQwen4 = true, useDevPos = useDevPos, useSparse = useSparse)
       timeOp(hcMs, stream):
         gpuHcCombineGroupedRmsNorm(engine.ws.hcScratch.devPtr, engine.ws.hcState.devPtr,
                                    engine.ws.scratch0.devPtr, engine.ws.hcInject.devPtr,
@@ -1772,9 +1825,21 @@ proc forwardTokensGpu*(engine: var HippoEngine, hp: HParams,
     engine.cachedTokens.add(tok)
   engine.kv.curLen = startPos + seqLen
 
+proc qsaGraphMode(hp: HParams, totalCtx: int): int =
+  ## Return 0 for dense HIP graph, 1 for sparse QSA HIP graph, or -1 in the narrow transition window.
+  if hp.indexerTopK <= 0 or totalCtx <= hp.indexerTopK:
+    return 0
+  var maxCompress = 0
+  for c in hp.compressRatios:
+    if int(c) > maxCompress:
+      maxCompress = int(c)
+  if maxCompress > 0 and totalCtx >= hp.indexerTopK + maxCompress:
+    return 1
+  -1
+
 proc forwardDecodeTokenTimed*(engine: var HippoEngine, hp: HParams,
                               token: int32, gpuMs: var float32): int32 =
-  ## Run one decode step on GPU (via captured HIP Graph when available), returning next token + GPU ms.
+  ## Run one decode step on GPU (via captured dense or sparse QSA HIP Graph), returning next token + GPU ms.
   let stream = engine.ws.stream
   let startPos = engine.kv.curLen
   if startPos + 1 > engine.maxContextLen:
@@ -1783,17 +1848,29 @@ proc forwardDecodeTokenTimed*(engine: var HippoEngine, hp: HParams,
   var posVal = cint(startPos)
 
   when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
-    let canUseGraph = (hp.indexerTopK == 0) or (startPos + 1 <= hp.indexerTopK)
-    if canUseGraph:
-      if not engine.decodeGraphReady:
-        hippoStreamSynchronize(stream)
-        hippoStreamBeginCapture(stream)
-        forwardGpuBody(engine, hp, 1, 0, useDevPos = true)
-        gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream)
-        let graph = hippoStreamEndCapture(stream)
-        engine.decodeGraphExec = hippoGraphInstantiate(graph)
-        hippoGraphDestroy(graph)
-        engine.decodeGraphReady = true
+    let gMode = qsaGraphMode(hp, startPos + 1)
+    if gMode >= 0:
+      let useSparse = gMode == 1
+      if not useSparse:
+        if not engine.decodeGraphReady:
+          hippoStreamSynchronize(stream)
+          hippoStreamBeginCapture(stream)
+          forwardGpuBody(engine, hp, 1, 0, useDevPos = true, useSparse = false)
+          gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream)
+          let graph = hippoStreamEndCapture(stream)
+          engine.decodeGraphExec = hippoGraphInstantiate(graph)
+          hippoGraphDestroy(graph)
+          engine.decodeGraphReady = true
+      else:
+        if not engine.sparseDecodeGraphReady:
+          hippoStreamSynchronize(stream)
+          hippoStreamBeginCapture(stream)
+          forwardGpuBody(engine, hp, 1, 0, useDevPos = true, useSparse = true)
+          gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream)
+          let graph = hippoStreamEndCapture(stream)
+          engine.sparseDecodeGraphExec = hippoGraphInstantiate(graph)
+          hippoGraphDestroy(graph)
+          engine.sparseDecodeGraphReady = true
 
       hippoEventRecord(engine.ws.benchStartEvt, stream)
       hippoMemcpyAsync(engine.ws.tokenIdBuf.devPtr, addr tokVal, sizeof(int32),
@@ -1802,7 +1879,10 @@ proc forwardDecodeTokenTimed*(engine: var HippoEngine, hp: HParams,
                        HippoMemcpyHostToDevice, stream)
       if hp.arch == "qwen4exp":
         pleLookupAndUpload(engine, hp, [tokVal], startPos)
-      hippoGraphLaunch(engine.decodeGraphExec, stream)
+      if not useSparse:
+        hippoGraphLaunch(engine.decodeGraphExec, stream)
+      else:
+        hippoGraphLaunch(engine.sparseDecodeGraphExec, stream)
       hippoEventRecord(engine.ws.benchEndEvt, stream)
       hippoStreamSynchronize(stream)
       gpuMs = hippoEventElapsedTime(engine.ws.benchStartEvt, engine.ws.benchEndEvt)
@@ -1830,7 +1910,7 @@ proc forwardDecodeTokenTimed*(engine: var HippoEngine, hp: HParams,
 proc forwardDecodeTokenLogitsTimed*(engine: var HippoEngine, hp: HParams,
                                     token: int32, logitsOut: var seq[float32],
                                     gpuMs: var float32) =
-  ## Run one decode step on GPU (via captured HIP Graph when available) and copy logits [nVocab] to host.
+  ## Run one decode step on GPU (via captured dense or sparse QSA HIP Graph) and copy logits [nVocab] to host.
   let stream = engine.ws.stream
   let startPos = engine.kv.curLen
   if startPos + 1 > engine.maxContextLen:
@@ -1840,17 +1920,29 @@ proc forwardDecodeTokenLogitsTimed*(engine: var HippoEngine, hp: HParams,
   logitsOut.setLen(hp.nVocab)
 
   when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
-    let canUseGraph = (hp.indexerTopK == 0) or (startPos + 1 <= hp.indexerTopK)
-    if canUseGraph:
-      if not engine.decodeGraphReady:
-        hippoStreamSynchronize(stream)
-        hippoStreamBeginCapture(stream)
-        forwardGpuBody(engine, hp, 1, 0, useDevPos = true)
-        gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream)
-        let graph = hippoStreamEndCapture(stream)
-        engine.decodeGraphExec = hippoGraphInstantiate(graph)
-        hippoGraphDestroy(graph)
-        engine.decodeGraphReady = true
+    let gMode = qsaGraphMode(hp, startPos + 1)
+    if gMode >= 0:
+      let useSparse = gMode == 1
+      if not useSparse:
+        if not engine.decodeGraphReady:
+          hippoStreamSynchronize(stream)
+          hippoStreamBeginCapture(stream)
+          forwardGpuBody(engine, hp, 1, 0, useDevPos = true, useSparse = false)
+          gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream)
+          let graph = hippoStreamEndCapture(stream)
+          engine.decodeGraphExec = hippoGraphInstantiate(graph)
+          hippoGraphDestroy(graph)
+          engine.decodeGraphReady = true
+      else:
+        if not engine.sparseDecodeGraphReady:
+          hippoStreamSynchronize(stream)
+          hippoStreamBeginCapture(stream)
+          forwardGpuBody(engine, hp, 1, 0, useDevPos = true, useSparse = true)
+          gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream)
+          let graph = hippoStreamEndCapture(stream)
+          engine.sparseDecodeGraphExec = hippoGraphInstantiate(graph)
+          hippoGraphDestroy(graph)
+          engine.sparseDecodeGraphReady = true
 
       hippoEventRecord(engine.ws.benchStartEvt, stream)
       hippoMemcpyAsync(engine.ws.tokenIdBuf.devPtr, addr tokVal, sizeof(int32),
@@ -1859,7 +1951,10 @@ proc forwardDecodeTokenLogitsTimed*(engine: var HippoEngine, hp: HParams,
                        HippoMemcpyHostToDevice, stream)
       if hp.arch == "qwen4exp":
         pleLookupAndUpload(engine, hp, [tokVal], startPos)
-      hippoGraphLaunch(engine.decodeGraphExec, stream)
+      if not useSparse:
+        hippoGraphLaunch(engine.decodeGraphExec, stream)
+      else:
+        hippoGraphLaunch(engine.sparseDecodeGraphExec, stream)
       hippoEventRecord(engine.ws.benchEndEvt, stream)
       hippoStreamSynchronize(stream)
       gpuMs = hippoEventElapsedTime(engine.ws.benchStartEvt, engine.ws.benchEndEvt)
@@ -1881,7 +1976,8 @@ proc forwardDecodeTokenLogitsTimed*(engine: var HippoEngine, hp: HParams,
               hp.nVocab * sizeof(float32), HippoMemcpyDeviceToHost)
 
 proc runMtpForwardBody(engine: var HippoEngine, hp: HParams, hInPtr: pointer,
-                       seqLen, startPos: int, wantLogits, useDevPos: bool) =
+                       seqLen, startPos: int, wantLogits, useDevPos: bool,
+                       useSparse = false) =
   ## Run Qwen4 MTP layer (blk.<nLayer>) from tokenIdBuf and hInPtr, leaving h_mtp in hcState.
   let stream = engine.ws.stream
   let mtp = engine.weights.mtp
@@ -1904,7 +2000,7 @@ proc runMtpForwardBody(engine: var HippoEngine, hp: HParams, hInPtr: pointer,
            lw.hcAttnDown, lw.hcAttnInject, lw.hcAttnUp, hp, seqLen,
            wantInject = true, xnPrecomputed = false)
   runGatedAttention(engine, lw, hp.nLayer, hp, startPos, seqLen, hasQGate = true,
-                    isQwen4 = true, useDevPos = useDevPos)
+                    isQwen4 = true, useDevPos = useDevPos, useSparse = useSparse)
   gpuHcCombineGroupedRmsNorm(engine.ws.hcScratch.devPtr, engine.ws.hcState.devPtr,
                              engine.ws.scratch0.devPtr, engine.ws.hcInject.devPtr,
                              lw.hcFfnNorm.devPtr, hc, hp.nEmb, seqLen, hp.rmsEps, stream)
@@ -2095,35 +2191,67 @@ proc forwardMtpStepTimed*(engine: var HippoEngine, hp: HParams,
   let rowBytes = hcDim * sizeof(float32)
 
   when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
-    let canUseMtpGraph = (hp.indexerTopK == 0) or (startPos + verifyMax <= hp.indexerTopK)
-    if canUseMtpGraph:
-      if not engine.mtpDraftGraphReady:
-        hippoStreamSynchronize(stream)
-        hippoStreamBeginCapture(stream)
-        runMtpForwardBody(engine, hp, engine.ws.mtpDraftH.devPtr, 1, 0,
-                          wantLogits = true, useDevPos = true)
-        hippoMemcpyAsync(engine.ws.mtpDraftH.devPtr, engine.ws.hcState.devPtr, rowBytes,
-                         HippoMemcpyDeviceToDevice, stream)
-        let dGraph = hippoStreamEndCapture(stream)
-        engine.mtpDraftGraphExec = hippoGraphInstantiate(dGraph)
-        hippoGraphDestroy(dGraph)
-        engine.mtpDraftGraphReady = true
-      if verifyMax == nDrafts + 1 and
-         (not engine.mtpVerifyGraphReady or engine.mtpVerifyGraphLen != verifyMax):
-        if engine.mtpVerifyGraphReady:
-          hippoGraphExecDestroy(engine.mtpVerifyGraphExec)
-          engine.mtpVerifyGraphReady = false
-        hippoStreamSynchronize(stream)
-        hippoStreamBeginCapture(stream)
-        forwardGpuBody(engine, hp, verifyMax, 0, useDevPos = true,
-                       allTokenLogits = true, saveSsmSnap = true)
-        gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr,
-                       hp.nVocab, verifyMax, stream)
-        let vGraph = hippoStreamEndCapture(stream)
-        engine.mtpVerifyGraphExec = hippoGraphInstantiate(vGraph)
-        hippoGraphDestroy(vGraph)
-        engine.mtpVerifyGraphReady = true
-        engine.mtpVerifyGraphLen = verifyMax
+    let gModeStart = qsaGraphMode(hp, startPos + 1)
+    let gModeEnd = qsaGraphMode(hp, startPos + verifyMax)
+    let mtpGraphMode = if gModeStart >= 0 and gModeStart == gModeEnd: gModeStart else: -1
+    if mtpGraphMode >= 0:
+      let useSparse = mtpGraphMode == 1
+      if not useSparse:
+        if not engine.mtpDraftGraphReady:
+          hippoStreamSynchronize(stream)
+          hippoStreamBeginCapture(stream)
+          runMtpForwardBody(engine, hp, engine.ws.mtpDraftH.devPtr, 1, 0,
+                            wantLogits = true, useDevPos = true, useSparse = false)
+          hippoMemcpyAsync(engine.ws.mtpDraftH.devPtr, engine.ws.hcState.devPtr, rowBytes,
+                           HippoMemcpyDeviceToDevice, stream)
+          let dGraph = hippoStreamEndCapture(stream)
+          engine.mtpDraftGraphExec = hippoGraphInstantiate(dGraph)
+          hippoGraphDestroy(dGraph)
+          engine.mtpDraftGraphReady = true
+        if verifyMax == nDrafts + 1 and
+           (not engine.mtpVerifyGraphReady or engine.mtpVerifyGraphLen != verifyMax):
+          if engine.mtpVerifyGraphReady:
+            hippoGraphExecDestroy(engine.mtpVerifyGraphExec)
+            engine.mtpVerifyGraphReady = false
+          hippoStreamSynchronize(stream)
+          hippoStreamBeginCapture(stream)
+          forwardGpuBody(engine, hp, verifyMax, 0, useDevPos = true,
+                         allTokenLogits = true, saveSsmSnap = true, useSparse = false)
+          gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr,
+                         hp.nVocab, verifyMax, stream)
+          let vGraph = hippoStreamEndCapture(stream)
+          engine.mtpVerifyGraphExec = hippoGraphInstantiate(vGraph)
+          hippoGraphDestroy(vGraph)
+          engine.mtpVerifyGraphReady = true
+          engine.mtpVerifyGraphLen = verifyMax
+      else:
+        if not engine.sparseMtpDraftGraphReady:
+          hippoStreamSynchronize(stream)
+          hippoStreamBeginCapture(stream)
+          runMtpForwardBody(engine, hp, engine.ws.mtpDraftH.devPtr, 1, 0,
+                            wantLogits = true, useDevPos = true, useSparse = true)
+          hippoMemcpyAsync(engine.ws.mtpDraftH.devPtr, engine.ws.hcState.devPtr, rowBytes,
+                           HippoMemcpyDeviceToDevice, stream)
+          let dGraph = hippoStreamEndCapture(stream)
+          engine.sparseMtpDraftGraphExec = hippoGraphInstantiate(dGraph)
+          hippoGraphDestroy(dGraph)
+          engine.sparseMtpDraftGraphReady = true
+        if verifyMax == nDrafts + 1 and
+           (not engine.sparseMtpVerifyGraphReady or engine.sparseMtpVerifyGraphLen != verifyMax):
+          if engine.sparseMtpVerifyGraphReady:
+            hippoGraphExecDestroy(engine.sparseMtpVerifyGraphExec)
+            engine.sparseMtpVerifyGraphReady = false
+          hippoStreamSynchronize(stream)
+          hippoStreamBeginCapture(stream)
+          forwardGpuBody(engine, hp, verifyMax, 0, useDevPos = true,
+                         allTokenLogits = true, saveSsmSnap = true, useSparse = true)
+          gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr,
+                         hp.nVocab, verifyMax, stream)
+          let vGraph = hippoStreamEndCapture(stream)
+          engine.sparseMtpVerifyGraphExec = hippoGraphInstantiate(vGraph)
+          hippoGraphDestroy(vGraph)
+          engine.sparseMtpVerifyGraphReady = true
+          engine.sparseMtpVerifyGraphLen = verifyMax
 
   hippoEventRecord(engine.ws.benchStartEvt, stream)
   when defined(profileMtp):
@@ -2136,7 +2264,9 @@ proc forwardMtpStepTimed*(engine: var HippoEngine, hp: HParams,
   var actualDrafts = 0
   var curTok = lastToken
   when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
-    if canUseMtpGraph and engine.mtpDraftGraphReady:
+    let draftGraphReady = (mtpGraphMode == 0 and engine.mtpDraftGraphReady) or
+                          (mtpGraphMode == 1 and engine.sparseMtpDraftGraphReady)
+    if draftGraphReady:
       hippoMemcpyAsync(engine.ws.mtpDraftH.devPtr, engine.ws.mtpPendingH.devPtr, rowBytes,
                        HippoMemcpyDeviceToDevice, stream)
       for d in 0 ..< kDraft:
@@ -2145,7 +2275,10 @@ proc forwardMtpStepTimed*(engine: var HippoEngine, hp: HParams,
                          HippoMemcpyHostToDevice, stream)
         hippoMemcpyAsync(engine.ws.posBuf.devPtr, addr dPos, sizeof(cint),
                          HippoMemcpyHostToDevice, stream)
-        hippoGraphLaunch(engine.mtpDraftGraphExec, stream)
+        if mtpGraphMode == 0:
+          hippoGraphLaunch(engine.mtpDraftGraphExec, stream)
+        else:
+          hippoGraphLaunch(engine.sparseMtpDraftGraphExec, stream)
         hippoStreamSynchronize(stream)
         var dTok: cint
         hippoMemcpy(addr dTok, engine.ws.argmaxResult.devPtr, sizeof(cint), HippoMemcpyDeviceToHost)
@@ -2203,11 +2336,17 @@ proc forwardMtpStepTimed*(engine: var HippoEngine, hp: HParams,
 
   var usedVerifyGraph = false
   when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
-    if canUseMtpGraph and engine.mtpVerifyGraphReady and engine.mtpVerifyGraphLen == verifyLen:
+    if mtpGraphMode == 0 and engine.mtpVerifyGraphReady and engine.mtpVerifyGraphLen == verifyLen:
       var vPos = cint(startPos)
       hippoMemcpyAsync(engine.ws.posBuf.devPtr, addr vPos, sizeof(cint),
                        HippoMemcpyHostToDevice, stream)
       hippoGraphLaunch(engine.mtpVerifyGraphExec, stream)
+      usedVerifyGraph = true
+    elif mtpGraphMode == 1 and engine.sparseMtpVerifyGraphReady and engine.sparseMtpVerifyGraphLen == verifyLen:
+      var vPos = cint(startPos)
+      hippoMemcpyAsync(engine.ws.posBuf.devPtr, addr vPos, sizeof(cint),
+                       HippoMemcpyHostToDevice, stream)
+      hippoGraphLaunch(engine.sparseMtpVerifyGraphExec, stream)
       usedVerifyGraph = true
   if not usedVerifyGraph:
     forwardGpuBody(engine, hp, verifyLen, startPos, useDevPos = false,

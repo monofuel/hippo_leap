@@ -962,6 +962,189 @@ proc testDeltaNet128Reg(stream: HippoStream) =
   checkSeq(4, true, false)
   checkSeq(16, false, true)
 
+proc testFusedQuantBetaAlphaAndQsaDevPos(stream: HippoStream) =
+  ## Verify fused quantized ssm_beta_alpha/split gate kernels (Q8_0, Q6_K, F32) and DevPos QSA sparse attention.
+  const
+    NCols = 512
+    NV = 16
+    SeqLen = 4
+
+  var xH = newSeq[float32](SeqLen * NCols)
+  var dtH = newSeq[float32](NV)
+  var aH = newSeq[float32](NV)
+  for i in 0 ..< xH.len: xH[i] = float32(((i * 11 + 3) mod 23) - 11) * 0.04'f32
+  for h in 0 ..< NV:
+    dtH[h] = 0.05'f32 * float32((h mod 5) - 2)
+    aH[h] = -0.3'f32 * float32((h mod 4) + 1)
+
+  let xB = uploadGpuBuf(addr xH[0], xH.len * 4, stream)
+  let dtB = uploadGpuBuf(addr dtH[0], dtH.len * 4, stream)
+  let aB = uploadGpuBuf(addr aH[0], aH.len * 4, stream)
+  let gFused = allocGpuBuf(SeqLen * NV * 4)
+  let bFused = allocGpuBuf(SeqLen * NV * 4)
+  let gRef = allocGpuBuf(SeqLen * NV * 4)
+  let bRef = allocGpuBuf(SeqLen * NV * 4)
+  let tmpAlpha = allocGpuBuf(SeqLen * NV * 4)
+  let tmpBeta = allocGpuBuf(SeqLen * NV * 4)
+
+  proc verifySplit(qType: int32, wbBytes, waBytes: var seq[uint8]) =
+    let mB = GpuQuantMatrix(buf: uploadGpuBuf(addr wbBytes[0], wbBytes.len, stream),
+                            nCols: NCols, nRows: NV, qType: qType)
+    let mA = GpuQuantMatrix(buf: uploadGpuBuf(addr waBytes[0], waBytes.len, stream),
+                            nCols: NCols, nRows: NV, qType: qType)
+    gpuLinear(tmpAlpha.devPtr, xB.devPtr, mA, SeqLen, stream)
+    gpuLinear(tmpBeta.devPtr, xB.devPtr, mB, SeqLen, stream)
+    gpuDeltaNetGate(gRef.devPtr, bRef.devPtr, tmpAlpha.devPtr, dtB.devPtr, aB.devPtr, tmpBeta.devPtr, NV, SeqLen, stream)
+    let ok = gpuDeltaNetBetaAlphaGateQuant(gFused.devPtr, bFused.devPtr, xB.devPtr,
+                                           mB.buf.devPtr, mA.buf.devPtr, dtB.devPtr, aB.devPtr,
+                                           qType, NCols, NV, SeqLen, isSplit = true, stream)
+    hippoStreamSynchronize(stream)
+    if ok:
+      var gf = newSeq[float32](SeqLen * NV); var gr = newSeq[float32](SeqLen * NV)
+      var bf = newSeq[float32](SeqLen * NV); var br = newSeq[float32](SeqLen * NV)
+      hippoMemcpy(addr gf[0], gFused.devPtr, gf.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr gr[0], gRef.devPtr, gr.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr bf[0], bFused.devPtr, bf.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr br[0], bRef.devPtr, br.len * 4, HippoMemcpyDeviceToHost)
+      for i in 0 ..< gf.len:
+        doAssert approxEq(gf[i], gr[i], 2e-4'f32)
+        doAssert approxEq(bf[i], br[i], 2e-4'f32)
+
+  # 1. Q8_0 split & packed
+  block:
+    let rb = (NCols div 32) * 34
+    var wb = newSeq[uint8](NV * rb); var wa = newSeq[uint8](NV * rb)
+    for r in 0 ..< NV:
+      for b in 0 ..< (NCols div 32):
+        let bs = r * rb + b * 34
+        let hb = quant.floatToHalf(float32(0.01 * float((r + b) mod 5 + 1)))
+        let ha = quant.floatToHalf(float32(0.012 * float((r * 2 + b) mod 5 + 1)))
+        wb[bs] = uint8(hb and 0xFF'u16); wb[bs + 1] = uint8(hb shr 8)
+        wa[bs] = uint8(ha and 0xFF'u16); wa[bs + 1] = uint8(ha shr 8)
+        for j in 0 ..< 32:
+          wb[bs + 2 + j] = cast[uint8](int8(((r * 5 + b * 7 + j * 3) mod 17) - 8))
+          wa[bs + 2 + j] = cast[uint8](int8(((r * 3 + b * 11 + j * 5) mod 17) - 8))
+    verifySplit(GgmlTypeQ8_0, wb, wa)
+
+    var packed = wb & wa
+    let mPacked = GpuQuantMatrix(buf: uploadGpuBuf(addr packed[0], packed.len, stream),
+                                 nCols: NCols, nRows: 2 * NV, qType: GgmlTypeQ8_0)
+    let ok = gpuDeltaNetBetaAlphaGateQuant(gFused.devPtr, bFused.devPtr, xB.devPtr,
+                                           mPacked.buf.devPtr, nil, dtB.devPtr, aB.devPtr,
+                                           GgmlTypeQ8_0, NCols, NV, SeqLen, isSplit = false, stream)
+    hippoStreamSynchronize(stream)
+    if ok:
+      var gf = newSeq[float32](SeqLen * NV); var gr = newSeq[float32](SeqLen * NV)
+      var bf = newSeq[float32](SeqLen * NV); var br = newSeq[float32](SeqLen * NV)
+      hippoMemcpy(addr gf[0], gFused.devPtr, gf.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr gr[0], gRef.devPtr, gr.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr bf[0], bFused.devPtr, bf.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr br[0], bRef.devPtr, br.len * 4, HippoMemcpyDeviceToHost)
+      for i in 0 ..< gf.len:
+        doAssert approxEq(gf[i], gr[i], 2e-4'f32)
+        doAssert approxEq(bf[i], br[i], 2e-4'f32)
+
+  # 2. Q6_K split
+  block:
+    let rb = (NCols div 256) * 210
+    var wb = newSeq[uint8](NV * rb); var wa = newSeq[uint8](NV * rb)
+    for r in 0 ..< NV:
+      for b in 0 ..< (NCols div 256):
+        let bs = r * rb + b * 210
+        for j in 0 ..< 128:
+          wb[bs + j] = uint8((r * 7 + b * 11 + j * 5) and 0xFF)
+          wa[bs + j] = uint8((r * 13 + b * 3 + j * 9) and 0xFF)
+        for j in 0 ..< 64:
+          wb[bs + 128 + j] = uint8((r * 5 + b * 17 + j * 3) and 0xFF)
+          wa[bs + 128 + j] = uint8((r * 9 + b * 7 + j * 11) and 0xFF)
+        for j in 0 ..< 16:
+          wb[bs + 192 + j] = cast[uint8](int8(((r * 3 + b * 5 + j * 7) mod 13) - 6))
+          wa[bs + 192 + j] = cast[uint8](int8(((r * 5 + b * 3 + j * 9) mod 13) - 6))
+        let hd = quant.floatToHalf(float32(0.004 * float((r + b) mod 5 + 1)))
+        wb[bs + 208] = uint8(hd and 0xFF'u16); wb[bs + 209] = uint8(hd shr 8)
+        wa[bs + 208] = uint8(hd and 0xFF'u16); wa[bs + 209] = uint8(hd shr 8)
+    verifySplit(GgmlTypeQ6K, wb, wa)
+
+  # 3. F32 split
+  block:
+    var wbF = newSeq[float32](NV * NCols); var waF = newSeq[float32](NV * NCols)
+    for i in 0 ..< wbF.len:
+      wbF[i] = float32(((i * 7 + 1) mod 19) - 9) * 0.02'f32
+      waF[i] = float32(((i * 5 + 3) mod 17) - 8) * 0.02'f32
+    var wb = newSeq[uint8](wbF.len * 4); var wa = newSeq[uint8](waF.len * 4)
+    copyMem(addr wb[0], addr wbF[0], wb.len)
+    copyMem(addr wa[0], addr waF[0], wa.len)
+    verifySplit(GgmlTypeF32, wb, wa)
+
+  # 4. QSA DevPos + parallel Top-K vs host-pos QSA reference.
+  block:
+    const
+      NHead = 4
+      NHeadKv = 2
+      HeadDim = 64
+      NIdxHead = 2
+      IdxDim = 32
+      KPool = 8
+      StartPos = 320
+      QSeq = 4
+      MaxCtx = 512
+      TopK = 64
+    let nPools = (StartPos + QSeq) div KPool
+    let maxPools = MaxCtx div KPool
+    let maxTopPools = TopK div KPool
+    let nTopPools = min(nPools, maxTopPools)
+    let kvDim = NHeadKv * HeadDim
+
+    var kH = newSeq[uint16](MaxCtx * kvDim)
+    var vH = newSeq[uint16](MaxCtx * kvDim)
+    var idxKH = newSeq[float32](MaxCtx * IdxDim)
+    var nwH = newSeq[float32](IdxDim)
+    var qH = newSeq[float32](QSeq * NHead * HeadDim)
+    var idxQH = newSeq[float32](QSeq * NIdxHead * IdxDim)
+    for i in 0 ..< kH.len: kH[i] = quant.floatToHalf(float32(((i * 7 + 1) mod 23) - 11) * 0.05'f32)
+    for i in 0 ..< vH.len: vH[i] = quant.floatToHalf(float32(((i * 5 + 3) mod 19) - 9) * 0.05'f32)
+    for i in 0 ..< idxKH.len: idxKH[i] = float32(((i * 11 + 5) mod 29) - 14) * 0.04'f32
+    for i in 0 ..< nwH.len: nwH[i] = 1.0'f32 + 0.02'f32 * float32(i)
+    for i in 0 ..< qH.len: qH[i] = float32(((i * 13 + 7) mod 21) - 10) * 0.06'f32
+    for i in 0 ..< idxQH.len: idxQH[i] = float32(((i * 3 + 9) mod 25) - 12) * 0.05'f32
+
+    let kB = uploadGpuBuf(addr kH[0], kH.len * 2, stream)
+    let vB = uploadGpuBuf(addr vH[0], vH.len * 2, stream)
+    let idxKB = uploadGpuBuf(addr idxKH[0], idxKH.len * 4, stream)
+    let nwB = uploadGpuBuf(addr nwH[0], nwH.len * 4, stream)
+    let qB = uploadGpuBuf(addr qH[0], qH.len * 4, stream)
+    let idxQB = uploadGpuBuf(addr idxQH[0], idxQH.len * 4, stream)
+    var posVal = StartPos.cint
+    let posB = uploadGpuBuf(addr posVal, 4, stream)
+
+    let pool1 = allocGpuBuf(maxPools * IdxDim * 4)
+    let pool2 = allocGpuBuf(maxPools * IdxDim * 4)
+    let sc1 = allocGpuBuf(QSeq * maxPools * 4)
+    let sc2 = allocGpuBuf(QSeq * maxPools * 4)
+    let sel1 = allocGpuBuf(QSeq * maxTopPools * 4)
+    let sel2 = allocGpuBuf(QSeq * maxTopPools * 4)
+    let out1 = allocGpuBuf(QSeq * NHead * HeadDim * 4)
+    let out2 = allocGpuBuf(QSeq * NHead * HeadDim * 4)
+
+    gpuQsaPoolKeys(pool1.devPtr, idxKB.devPtr, nwB.devPtr, IdxDim, KPool, IdxDim, nPools, 1e-6'f32, 10000.0'f32, stream)
+    gpuQsaSparseAttention(out1.devPtr, qB.devPtr, kB.devPtr, vB.devPtr, idxQB.devPtr, pool1.devPtr,
+                          sc1.devPtr, sel1.devPtr, NHead, NHeadKv, HeadDim, NIdxHead, IdxDim,
+                          StartPos, QSeq, KPool, nPools, nTopPools, stream)
+
+    gpuQsaPoolKeysDevPos(pool2.devPtr, idxKB.devPtr, nwB.devPtr, posB.devPtr, IdxDim, KPool, IdxDim, maxPools, QSeq, 1e-6'f32, 10000.0'f32, stream)
+    gpuQsaSparseAttentionDevPos(out2.devPtr, qB.devPtr, kB.devPtr, vB.devPtr, idxQB.devPtr, pool2.devPtr,
+                                sc2.devPtr, sel2.devPtr, posB.devPtr, NHead, NHeadKv, HeadDim, NIdxHead, IdxDim,
+                                QSeq, KPool, maxPools, maxTopPools, stream)
+    hippoStreamSynchronize(stream)
+
+    var h1 = newSeq[float32](QSeq * NHead * HeadDim)
+    var h2 = newSeq[float32](QSeq * NHead * HeadDim)
+    hippoMemcpy(addr h1[0], out1.devPtr, h1.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr h2[0], out2.devPtr, h2.len * 4, HippoMemcpyDeviceToHost)
+    for i in 0 ..< h1.len:
+      doAssert approxEq(h1[i], h2[i], 1e-6'f32),
+        "QSA DevPos mismatch at " & $i & ": " & $h1[i] & " vs " & $h2[i]
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -977,6 +1160,7 @@ proc main() =
   testFusedQuantHc(stream)
   testWmmaQuantPrefill(stream)
   testDeltaNet128Reg(stream)
+  testFusedQuantBetaAlphaAndQsaDevPos(stream)
 
 when isMainModule:
   main()
