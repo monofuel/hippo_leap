@@ -3880,24 +3880,23 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
               for i in 0 ..< 16:
                 hippoWmmaSetF16(fragB, i, sX[bRowBase + kOff + i])
                 hippoWmmaSetF16(fragA, i, sWg[aRowBase + kOff + i])
-              cg = hippoWmmaF32_16x16x16_f16(fragA, fragB, cg)
+              cg = hippoWmmaF32_16x16x16_f16(fragB, fragA, cg)
               for i in 0 ..< 16:
                 hippoWmmaSetF16(fragA, i, sWu[aRowBase + kOff + i])
-              cu = hippoWmmaF32_16x16x16_f16(fragA, fragB, cu)
+              cu = hippoWmmaF32_16x16x16_f16(fragB, fragA, cu)
             stepGU(0); stepGU(16); stepGU(32); stepGU(48)
           hippoSyncthreads()
 
       runSp(0); runSp(1); runSp(2); runSp(3)
       kBase = kBase + 256'i32
 
-    let localTok = warpN * 16'i32 + lane16
-    let outTok = sTok[localTok]
-    if outTok >= 0'i32:
-      let outBase = (outTok * topK + sSlot[localTok]) * expertRows
-      let mBase = rowBase + warpM * 16'i32 + laneHi
+    let r = rowBase + warpM * 16'i32 + lane16
+    if r < expertRows and activeWarp:
+      let tokBase = warpN * 16'i32 + laneHi
       for i in 0 ..< 8:
-        let r = mBase + cint(i * 2)
-        if r < expertRows:
+        let lt = tokBase + cint(i * 2)
+        if lt < pLen:
+          let outBase = (sTok[lt] * topK + sSlot[lt]) * expertRows
           let gv = hippoWmmaGetF32(cg, i)
           let uv = hippoWmmaGetF32(cu, i)
           dst[outBase + r] = (gv / (1.0'f32 + hippoExpf(-gv))) * uv
@@ -4054,24 +4053,23 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
               for i in 0 ..< 16:
                 hippoWmmaSetF16(fragB, i, sX[bRowBase + kOff + i])
                 hippoWmmaSetF16(fragA, i, sWg[aRowBase + kOff + i])
-              cg = hippoWmmaF32_16x16x16_f16(fragA, fragB, cg)
+              cg = hippoWmmaF32_16x16x16_f16(fragB, fragA, cg)
               for i in 0 ..< 16:
                 hippoWmmaSetF16(fragA, i, sWu[aRowBase + kOff + i])
-              cu = hippoWmmaF32_16x16x16_f16(fragA, fragB, cu)
+              cu = hippoWmmaF32_16x16x16_f16(fragB, fragA, cu)
             stepGU(0); stepGU(16); stepGU(32); stepGU(48)
           hippoSyncthreads()
 
       runSp(0); runSp(1); runSp(2); runSp(3)
       kBase = kBase + 256'i32
 
-    let localTok = warpN * 16'i32 + lane16
-    let outTok = sTok[localTok]
-    if outTok >= 0'i32:
-      let outBase = (outTok * topK + sSlot[localTok]) * expertRows
-      let mBase = rowBase + warpM * 16'i32 + laneHi
+    let r = rowBase + warpM * 16'i32 + lane16
+    if r < expertRows and activeWarp:
+      let tokBase = warpN * 16'i32 + laneHi
       for i in 0 ..< 8:
-        let r = mBase + cint(i * 2)
-        if r < expertRows:
+        let lt = tokBase + cint(i * 2)
+        if lt < pLen:
+          let outBase = (sTok[lt] * topK + sSlot[lt]) * expertRows
           let gv = hippoWmmaGetF32(cg, i)
           let uv = hippoWmmaGetF32(cu, i)
           dst[outBase + r] = (gv / (1.0'f32 + hippoExpf(-gv))) * uv
@@ -4254,10 +4252,10 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
               for i in 0 ..< 16:
                 hippoWmmaSetF16(fragB, i, sX[bRowBase + kOff + i])
                 hippoWmmaSetF16(fragA, i, sWg[aRowBase + kOff + i])
-              cg = hippoWmmaF32_16x16x16_f16(fragA, fragB, cg)
+              cg = hippoWmmaF32_16x16x16_f16(fragB, fragA, cg)
               for i in 0 ..< 16:
                 hippoWmmaSetF16(fragA, i, sWu[aRowBase + kOff + i])
-              cu = hippoWmmaF32_16x16x16_f16(fragA, fragB, cu)
+              cu = hippoWmmaF32_16x16x16_f16(fragB, fragA, cu)
             stepGU(0); stepGU(16); stepGU(32); stepGU(48)
           hippoSyncthreads()
 
@@ -4265,14 +4263,13 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       runNib(1, s2a, s3a, s2b, s3b, kBase + 64'i32)
       kBase = kBase + 128'i32
 
-    let localTok = warpN * 16'i32 + lane16
-    let outTok = sTok[localTok]
-    if outTok >= 0'i32:
-      let outBase = (outTok * topK + sSlot[localTok]) * expertRows
-      let mBase = rowBase + warpM * 16'i32 + laneHi
+    let r = rowBase + warpM * 16'i32 + lane16
+    if r < expertRows and activeWarp:
+      let tokBase = warpN * 16'i32 + laneHi
       for i in 0 ..< 8:
-        let r = mBase + cint(i * 2)
-        if r < expertRows:
+        let lt = tokBase + cint(i * 2)
+        if lt < pLen:
+          let outBase = (sTok[lt] * topK + sSlot[lt]) * expertRows
           let gv = hippoWmmaGetF32(cg, i)
           let uv = hippoWmmaGetF32(cu, i)
           dst[outBase + r] = (gv / (1.0'f32 + hippoExpf(-gv))) * uv
@@ -4403,23 +4400,21 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
               for i in 0 ..< 16:
                 hippoWmmaSetF16(fragB, i, sX[bRowBase + kOff + i])
                 hippoWmmaSetF16(fragA, i, sW[aRowBase + kOff + i])
-              c0 = hippoWmmaF32_16x16x16_f16(fragA, fragB, c0)
+              c0 = hippoWmmaF32_16x16x16_f16(fragB, fragA, c0)
             stepK(0); stepK(16); stepK(32); stepK(48)
           hippoSyncthreads()
 
       runSp(0); runSp(1); runSp(2); runSp(3)
       kBase = kBase + 256'i32
 
-    let localTok = warpN * 16'i32 + lane16
-    let outPair = sPair[localTok]
-    if outPair >= 0'i32:
-      let ew = sWeight[localTok]
-      let outBase = outPair * outRows
-      let mBase = rowBase + warpM * 16'i32 + laneHi
+    let r = rowBase + warpM * 16'i32 + lane16
+    if r < outRows and activeWarp:
+      let tokBase = warpN * 16'i32 + laneHi
       for i in 0 ..< 8:
-        let r = mBase + cint(i * 2)
-        if r < outRows:
-          dst[outBase + r] = ew * hippoWmmaGetF32(c0, i)
+        let lt = tokBase + cint(i * 2)
+        if lt < pLen:
+          let outPair = sPair[lt]
+          dst[outPair * outRows + r] = sWeight[lt] * hippoWmmaGetF32(c0, i)
 
   proc moeDownFlat32PairQ5KKernel(pairOut, interData: ptr cfloat, downExps: ptr uint8,
                                   weightsData: ptr cfloat,
@@ -4551,23 +4546,21 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
               for i in 0 ..< 16:
                 hippoWmmaSetF16(fragB, i, sX[bRowBase + kOff + i])
                 hippoWmmaSetF16(fragA, i, sW[aRowBase + kOff + i])
-              c0 = hippoWmmaF32_16x16x16_f16(fragA, fragB, c0)
+              c0 = hippoWmmaF32_16x16x16_f16(fragB, fragA, c0)
             stepK(0); stepK(16); stepK(32); stepK(48)
           hippoSyncthreads()
 
       runSp(0); runSp(1); runSp(2); runSp(3)
       kBase = kBase + 256'i32
 
-    let localTok = warpN * 16'i32 + lane16
-    let outPair = sPair[localTok]
-    if outPair >= 0'i32:
-      let ew = sWeight[localTok]
-      let outBase = outPair * outRows
-      let mBase = rowBase + warpM * 16'i32 + laneHi
+    let r = rowBase + warpM * 16'i32 + lane16
+    if r < outRows and activeWarp:
+      let tokBase = warpN * 16'i32 + laneHi
       for i in 0 ..< 8:
-        let r = mBase + cint(i * 2)
-        if r < outRows:
-          dst[outBase + r] = ew * hippoWmmaGetF32(c0, i)
+        let lt = tokBase + cint(i * 2)
+        if lt < pLen:
+          let outPair = sPair[lt]
+          dst[outPair * outRows + r] = sWeight[lt] * hippoWmmaGetF32(c0, i)
 
   proc moeDownFlat32PairQ6KKernel(pairOut, interData: ptr cfloat, downExps: ptr uint8,
                                   weightsData: ptr cfloat,
@@ -4706,7 +4699,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
               for i in 0 ..< 16:
                 hippoWmmaSetF16(fragB, i, sX[bRowBase + kOff + i])
                 hippoWmmaSetF16(fragA, i, sW[aRowBase + kOff + i])
-              c0 = hippoWmmaF32_16x16x16_f16(fragA, fragB, c0)
+              c0 = hippoWmmaF32_16x16x16_f16(fragB, fragA, c0)
             stepK(0); stepK(16); stepK(32); stepK(48)
           hippoSyncthreads()
 
@@ -4714,16 +4707,14 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       runSub(1, sc2, sc3, kBase + 64'i32)
       kBase = kBase + 128'i32
 
-    let localTok = warpN * 16'i32 + lane16
-    let outPair = sPair[localTok]
-    if outPair >= 0'i32:
-      let ew = sWeight[localTok]
-      let outBase = outPair * outRows
-      let mBase = rowBase + warpM * 16'i32 + laneHi
+    let r = rowBase + warpM * 16'i32 + lane16
+    if r < outRows and activeWarp:
+      let tokBase = warpN * 16'i32 + laneHi
       for i in 0 ..< 8:
-        let r = mBase + cint(i * 2)
-        if r < outRows:
-          dst[outBase + r] = ew * hippoWmmaGetF32(c0, i)
+        let lt = tokBase + cint(i * 2)
+        if lt < pLen:
+          let outPair = sPair[lt]
+          dst[outPair * outRows + r] = sWeight[lt] * hippoWmmaGetF32(c0, i)
 
   proc moeReduceTopKF32Vec4Kernel(dstOut, pairOut: ptr cfloat,
                                   outRows, topK, seqLen: cint) {.hippoGlobal.} =

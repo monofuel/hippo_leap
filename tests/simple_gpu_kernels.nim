@@ -5884,6 +5884,77 @@ proc testOpt75Conv1dMoeVecHcDownBn32AndDnWy(stream: HippoStream) =
       doAssert approxEq(hStWy[i], hStRef[i], max(5e-3'f32, abs(hStRef[i]) * 5e-3'f32)),
         "opt75 dnWy state mismatch i=" & $i & " got=" & $hStWy[i] & " ref=" & $hStRef[i]
 
+proc testOpt76CoalescedWmmaAndHcUp128(stream: HippoStream) =
+  ## Verify Opt #76 256T 64x128 HC Up + GatedMean (all 4 quants, odd nEmb=2051, odd seqLen=135) with coalesced WMMA epilogues.
+  const
+    Hc = 4
+    NEmb = 2051
+    HcLR = 256
+    SeqLen = 135
+  var hXn = newSeq[float32](SeqLen * Hc * NEmb)
+  var hLo = newSeq[float32](SeqLen * HcLR)
+  for i in 0 ..< hXn.len:
+    hXn[i] = float32(((i * 11 + 5) mod 23) - 11) * 0.03'f32
+  for i in 0 ..< hLo.len:
+    hLo[i] = float32(((i * 17 + 3) mod 19) - 9) * 0.04'f32
+  let dXn = uploadGpuBuf(addr hXn[0], hXn.len * 4, stream)
+  let dLo = uploadGpuBuf(addr hLo[0], hLo.len * 4, stream)
+  let dOutFused = allocGpuBuf(SeqLen * NEmb * 4)
+  let dGateRef = allocGpuBuf(SeqLen * Hc * NEmb * 4)
+  let dOutRef = allocGpuBuf(SeqLen * NEmb * 4)
+
+  for qt in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeQ8_0]:
+    let (be, bb) =
+      case qt
+      of GgmlTypeQ4K: (256, 144)
+      of GgmlTypeQ5K: (256, 176)
+      of GgmlTypeQ6K: (256, 210)
+      else: (32, 34)
+    let nRows = Hc * NEmb
+    let rowBytes = (HcLR div be) * bb
+    var data = newSeq[uint8](nRows * rowBytes)
+    for b in 0 ..< (data.len div bb):
+      let o = b * bb
+      case qt
+      of GgmlTypeQ4K:
+        data[o] = 0x00'u8; data[o + 1] = 0x20'u8
+        data[o + 2] = 0x00'u8; data[o + 3] = 0x1c'u8
+        for i in 4 ..< 16: data[o + i] = uint8((b * 3 + i + 1) and 0x1F)
+        for i in 16 ..< 144: data[o + i] = uint8((b * 7 + i * 5 + 3) and 0xFF)
+      of GgmlTypeQ5K:
+        data[o] = 0x00'u8; data[o + 1] = 0x20'u8
+        data[o + 2] = 0x00'u8; data[o + 3] = 0x1c'u8
+        for i in 4 ..< 16: data[o + i] = uint8((b * 3 + i + 2) and 0x1F)
+        for i in 16 ..< 176: data[o + i] = uint8((b * 11 + i * 5 + 7) and 0xFF)
+      of GgmlTypeQ6K:
+        for i in 0 ..< 192: data[o + i] = uint8((b * 5 + i * 3 + 1) and 0xFF)
+        for i in 192 ..< 208: data[o + i] = uint8(((b + i) and 0x0F) - 8)
+        data[o + 208] = 0x00'u8; data[o + 209] = 0x20'u8
+      else:
+        data[o] = 0x00'u8; data[o + 1] = 0x20'u8
+        for i in 2 ..< 34: data[o + i] = uint8(((b * 5 + i * 7 + 3) and 0x3F) - 32)
+    let wU = GpuQuantMatrix(buf: uploadGpuBuf(addr data[0], data.len, stream),
+                            qType: int32(qt), nCols: HcLR, nRows: nRows, sliceBytes: data.len)
+    let ok = gpuHcUpGatedMeanQuant(dOutFused.devPtr, dXn.devPtr, dLo.devPtr, wU.buf.devPtr,
+                                   int32(qt), Hc, NEmb, HcLR, SeqLen, stream)
+    when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+      doAssert ok, "opt76 hcUp 64x128 must succeed on HIP qt=" & $qt
+    if not ok:
+      continue
+    gpuLinear(dGateRef.devPtr, dLo.devPtr, wU, SeqLen, stream)
+    gpuHcGatedMean(dOutRef.devPtr, dXn.devPtr, dGateRef.devPtr, Hc, NEmb, SeqLen, stream)
+    hippoStreamSynchronize(stream)
+    var hGot = newSeq[float32](SeqLen * NEmb)
+    var hRef = newSeq[float32](SeqLen * NEmb)
+    hippoMemcpy(addr hGot[0], dOutFused.devPtr, hGot.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr hRef[0], dOutRef.devPtr, hRef.len * 4, HippoMemcpyDeviceToHost)
+    for t in [0, 1, 63, 64, 127, 128, SeqLen - 1]:
+      for d in [0, 1, 15, 16, 63, 64, 1024, NEmb - 2, NEmb - 1]:
+        let idx = t * NEmb + d
+        doAssert approxEq(hGot[idx], hRef[idx], max(1e-3'f32, abs(hRef[idx]) * 1e-3'f32)),
+          "opt76 hcUp64x128 mismatch qt=" & $qt & " t=" & $t & " d=" & $d &
+          " got=" & $hGot[idx] & " ref=" & $hRef[idx]
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -5939,6 +6010,7 @@ proc main() =
   testOpt73DenseWmma64x128AndMoeHoist(stream)
   testOpt74PleConvBetaAlphaAndQsaPrefill(stream)
   testOpt75Conv1dMoeVecHcDownBn32AndDnWy(stream)
+  testOpt76CoalescedWmmaAndHcUp128(stream)
 
 when isMainModule:
   main()

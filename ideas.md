@@ -1528,3 +1528,33 @@ For each completed experiment record:
   - `HC Down Bn64` (`300 VGPR spills`, `9.38 vs 3.98 ms`), `HC Up Coal256`/`Coal32` (`7.67–17.95 vs 5.56 ms`), `MoE Down FP16 pairOut` (`maxAbs = 1.14e5` overflows FP16 `65504`), and `Q6_K B=1 Decode U64Scales` (`0.49 vs 0.51 ms`, `0.96×` on unaligned 210B blocks). **Verdict: REJECT.**
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt75Conv1dMoeVecHcDownBn32AndDnWy`), `make build-hippo` — all PASS.
 - **Verdict:** **PROMOTE**
+
+---
+
+### Opt #76 — Coalesced `(X, W)` Swapped-Operand WMMA Epilogues Across All Prefill Kernels (`1.06×–1.32×`) & `256T 64×128` `HC Up + GatedMean` (`pp2000` -> **`5,655.0 tok/s`**, `pp3200 QSA` -> **`5,448.1 tok/s`**!)
+
+- **Hypothesis:** Auditing the WMMA epilogues across `kernels_quant.nim`, `kernels_moe.nim`, and `kernels_qwen4.nim` revealed a pervasive 16× memory-transaction penalty: passing `(fragA = W, fragB = X)` to RDNA3 `v_wmma_f32_16x16x16_f16` mapped `col = lane16` (`0..15`) to **16 different tokens** (separated by `nRows * 4B` = `8–32 KiB` stride!) and `row = i*2 + laneHi` to output features. Every epilogue write (and `hcUp`'s `1.3 GiB` `xn` read!) issued 16 separate 64-byte cache-line transactions per warp store (`16×` write/read amplification). Because RDNA3 WMMA's `A` and `B` operands have identical 16-half lane layouts, simply swapping the operand order to **`hippoWmmaF32_16x16x16_f16(fragB_X, fragA_W, acc)`** transposes the output tile with **zero extra LDS, zero extra barriers, and zero extra VGPRs** so `lane 0..15` and `lane 16..31` each access **16 contiguous floats (100% 64-byte coalesced)** across features `r = mBase + lane16` for uniform tokens `t = tBase + i*2 + laneHi`. Furthermore, extending `HC Up + GatedMean` with a `256T 64×128` kernel (`defineHcUpGatedMeanWmma64x128Kernel`, `Q6_K` using `wmmaLoadTile64Q6KCoal4_256`) halves `wUp` weight traffic (`4×` vs `8×` reads per 512-tok chunk) for both `high-steel` and `azem`.
+- **Changes (`src/hippo_leap/gpu/kernels_quant.nim`, `src/hippo_leap/gpu/kernels_moe.nim`, `src/hippo_leap/gpu/kernels_qwen4.nim`, `tests/simple_gpu_kernels.nim`):**
+  - Swapped `(fragA, fragB) -> (fragB, fragA)` with coalesced feature-major epilogues in all 8 WMMA prefill templates in `kernels_quant.nim` (`defineWmmaPrefill{32,64,32Bk64,64Bk64,64x128}Kernel` & `defineWmmaFusedGateUp{32,64,64Bk64}Kernel`).
+  - Swapped `(fragA, fragB) -> (fragB, fragA)` with coalesced epilogues + uniform half-warp token/pair predicates in all 6 flat-tile MoE prefill kernels in `kernels_moe.nim` (`moeGateUpFlat32ParSkip{Q4K,Q5K,Q6K}Kernel` & `moeDownFlat32Pair{Q4K,Q5K,Q6K}Kernel`).
+  - Swapped `(fragA, fragB) -> (fragB, fragA)` in `defineHcUpGatedMeanWmma{32,64}Kernel` and `defineHcDownInj1MBlk{16,32}Kernel`, and added `defineHcUpGatedMeanWmma64x128Kernel` (`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`, dispatched for `seqLen >= 128 and dBlks * tBlks128 >= 64`) in `kernels_qwen4.nim`.
+  - Added `testOpt76CoalescedWmmaAndHcUp128` verifying `hcUpGatedMeanWmma64x128` across all 4 quants with odd `nEmb = 2051` and odd `seqLen = 135` on `SIMPLE` and `HIP`.
+- **Measurements (`high-steel` `gfx1100`, warm clocks, interleaved A/B, `0.00e+00` bit-exact):**
+  - Microbenchmarks (`S = 512`):
+    - `HC Up Q4_K (81L)`: `6.414 -> 5.601 ms` (`1.15×` swap64) -> **`5.465 ms` (`1.17×` swap128, `0.0e+00`)**
+    - `HC Up Q6_K (81L)`: `7.003 -> 5.830 ms` (`1.20×` swap64) -> **`5.647 ms` (`1.24×` swap128, `0.0e+00`)**
+    - `HC Up Q8_0 (81L, UD-Q4_K_XL)`: `6.939 -> 5.332 ms` (`1.30×` swap64) -> **`5.240 ms` (`1.32×` swap128, `-1.70 ms`, `0.0e+00`)**
+    - `Dense 64×64 Q4_K [8192×2048] ×30L`: **`9.423 -> 8.499 ms` (`1.11×`, `-0.92 ms`, `0.0e+00`)**
+    - `Dense 64×128 Q4_K [4096×2048] ×30L`: **`5.312 -> 4.603 ms` (`1.15×`, `-0.71 ms`, `0.0e+00`)**
+    - `Dense 64×128 Q6_K [2048×4096] ×40L`: **`7.187 -> 6.653 ms` (`1.08×`, `-0.53 ms`, `0.0e+00`)**
+    - `MoE Zipfian (40L, Q4_K+Q6_K)`: **`45.905 -> ~43.4 ms` (`~1.06×`, `-2.5 ms/chunk`, `0.0e+00`)**
+  - Real end-to-end 35B `racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf` (`--context 4096 --raw -n 16`, 100% bit-exact greedy parity + 676-tok needle-in-haystack `AZEM-76-COALESCED` verified exact):
+    - **`pp2000` (`2001` toks)**: `382.1–383.5 ms` (`5,230.1 tok/s`) -> **`353.8–354.3 ms` (`5,651.3 ± 2.8 tok/s`, peak `5,655.0 tok/s`, `+421.2 tok/s` / `+8.1%` / `-28.6 ms`!!)** (`+64.0%` / `+2,207 tok/s` cumulative Opt #70–#76!)
+    - **`pp3200 QSA` (`3201` toks)**: `633.5–636.2 ms` (`5,043.1 tok/s`) -> **`587.5–588.9 ms` (`5,441.4 ± 5.1 tok/s`, peak `5,448.1 tok/s`, `+398.3 tok/s` / `+7.9%` / `-46.5 ms`!!)**
+    - **`pp512` (`521` toks)**: `117.7–122.5 ms` (`4,313.9 tok/s`) -> **`110.6–112.0 ms` (`4,688.7 ± 19.8 tok/s`, peak `4,712.7 tok/s`, `+374.8 tok/s` / `+8.7%`!!)**
+    - **`B=1` GPU decode**: **`183.98 tok/s`** (unchanged).
+- **Rejected side-experiments (`high-steel` `gfx1100`, warm interleaved A/B):**
+  - `MoE GateUp DualBucket (128T 64×16 small + 256T 64×32 large)`: `25.034 ms` vs single-launch `Swap32` `24.661 ms` (`0.985×` — extra launch drain + 1-row/thread non-Coal2 load on small tiles outweighed occupancy gain). **Verdict: REJECT.**
+  - `MoE Down 128×32 Swap Q6_K` (2 passes of 64 rows reusing `sX`): `18.605 ms` vs `64×32 Swap` `17.925 ms` (`0.96×` — extra barrier + 2× register pressure outweighed halved `sX` loads). **Verdict: REJECT.**
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt76CoalescedWmmaAndHcUp128`), `make build-hippo` — all PASS.
+- **Verdict:** **PROMOTE**
