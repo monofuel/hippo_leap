@@ -1041,3 +1041,15 @@ For each completed experiment record:
   - `MoE Down Q5_K + Q8_0 (40L) B=4`: **`1.356 -> 1.296 ms` (`1.05x`**, `maxDiff = 0.0`)
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`HIP_KERNELS_OK`), `make build-hippo` — all PASS.
 - **Verdict:** **PROMOTE**
+
+---
+
+### Opt #56 — Zero-LDS 2-Stream Half-Warp (`2StrNoLds`) `HC Up Q8_0` `B=1` Decode (`UD-Q4_K_XL` `1.11x`)
+
+- **Hypothesis:** GGUF inspection showed `Qwen4-35B-A3B-UD-Q4_K_XL` uses `Q8_0` for all 80 `hc_attn_up`/`hc_ffn_up` tensors (`256x8192`). Extending Opt #52's zero-LDS 2-stream half-warp (`sHalf = lane shr 4`, 16 lanes/stream, `blkPar = (lane shr 1) and 7`, 16 elements/lane, 4 `shflXor`s, parallel 4-lane sigmoid) to `hcUpGatedMeanQ8_0DecodeKernel` (`hc == 4`) completes the `2StrNoLds` decode upgrade across all four quant types (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`).
+- **Changes (`src/hippo_leap/gpu/kernels_qwen4.nim`):**
+  - Replaced the `hc == 4` fast path in `hcUpGatedMeanQ8_0DecodeKernel` with the zero-LDS 2-stream half-warp kernel (`16` elements/lane via 4x `hippoLoadU32`, `hcUpWarpHalfReduceSum`, parallel lanes `{0, 1, 16, 17}` sigmoid). Kept the `hc != 4` fallback path intact.
+- **Measurements (`high-steel` `gfx1100`, 80-layer HBM-cold `hc=4, nEmb=2048, lr=256, B=1`):**
+  - `HC Up Q8_0 (80L) B=1`: **`0.538 -> 0.484 ms` (`1.11x`**, `maxDiff = 5.96e-8`)
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt41HcUp` covers `Q8_0, sl=1, hc=4` & `hc!=4`), `make build-hippo` — all PASS.
+- **Verdict:** **PROMOTE**

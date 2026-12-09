@@ -2021,7 +2021,7 @@ when HippoWarpSize >= 32:
 
   proc hcUpGatedMeanQ8_0DecodeKernel(mixedOut, xn, lo: ptr cfloat, wUpData: ptr uint8,
                                      hc, nEmb: cint, invHc: cfloat) {.hippoGlobal.} =
-    ## Zero-LDS single-token Q8_0 HC up-projection + sigmoid gate + stream mean (8Blk, 4-stream hoisted loads).
+    ## Zero-LDS single-token Q8_0 HC up-projection + sigmoid gate + stream mean (2-stream half-warp for hc==4).
     let tid = cint(threadIdx.x)
     let warpId = tid shr 5'i32
     let lane = tid and 31'i32
@@ -2031,6 +2031,63 @@ when HippoWarpSize >= 32:
     let w = cast[ptr UncheckedArray[uint8]](wUpData)
     let x = cast[ptr UncheckedArray[cfloat]](xn)
     let loArr = cast[ptr UncheckedArray[cfloat]](lo)
+
+    if hc == 4'i32:
+      let sHalf = lane shr 4'i32
+      let blkPar = (lane shr 1'i32) and 7'i32
+      let subOff = (lane and 1'i32) * 16'i32
+      let xb = blkPar * 32'i32 + subOff
+      var l0, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11, l12, l13, l14, l15: cfloat
+      when declared(hippoLoadF32x4):
+        hippoLoadF32x4(addr loArr[xb], l0, l1, l2, l3)
+        hippoLoadF32x4(addr loArr[xb + 4'i32], l4, l5, l6, l7)
+        hippoLoadF32x4(addr loArr[xb + 8'i32], l8, l9, l10, l11)
+        hippoLoadF32x4(addr loArr[xb + 12'i32], l12, l13, l14, l15)
+      else:
+        l0 = loArr[xb]; l1 = loArr[xb + 1'i32]; l2 = loArr[xb + 2'i32]; l3 = loArr[xb + 3'i32]
+        l4 = loArr[xb + 4'i32]; l5 = loArr[xb + 5'i32]; l6 = loArr[xb + 6'i32]; l7 = loArr[xb + 7'i32]
+        l8 = loArr[xb + 8'i32]; l9 = loArr[xb + 9'i32]; l10 = loArr[xb + 10'i32]; l11 = loArr[xb + 11'i32]
+        l12 = loArr[xb + 12'i32]; l13 = loArr[xb + 13'i32]; l14 = loArr[xb + 14'i32]; l15 = loArr[xb + 15'i32]
+
+      template evalQ8Pair(baseS: static cint): cfloat =
+        block:
+          let bs = int64((baseS + sHalf) * nEmb + d) * 272'i64 + int64(blkPar) * 34'i64
+          let d0 = hippoHalfToFloat(uint16(w[bs]) or (uint16(w[bs + 1'i64]) shl 8))
+          let q0 = hippoLoadU32(addr w[bs + 2'i64 + int64(subOff)])
+          let q1 = hippoLoadU32(addr w[bs + 6'i64 + int64(subOff)])
+          let q2 = hippoLoadU32(addr w[bs + 10'i64 + int64(subOff)])
+          let q3 = hippoLoadU32(addr w[bs + 14'i64 + int64(subOff)])
+          let dotA = hippoFmaf(cfloat(cast[int8](q0 and 0xFF'u32)), l0,
+                     hippoFmaf(cfloat(cast[int8]((q0 shr 8'u32) and 0xFF'u32)), l1,
+                     hippoFmaf(cfloat(cast[int8]((q0 shr 16'u32) and 0xFF'u32)), l2,
+                     hippoFmaf(cfloat(cast[int8](q0 shr 24'u32)), l3,
+                     hippoFmaf(cfloat(cast[int8](q1 and 0xFF'u32)), l4,
+                     hippoFmaf(cfloat(cast[int8]((q1 shr 8'u32) and 0xFF'u32)), l5,
+                     hippoFmaf(cfloat(cast[int8]((q1 shr 16'u32) and 0xFF'u32)), l6,
+                               cfloat(cast[int8](q1 shr 24'u32)) * l7)))))))
+          let dotB = hippoFmaf(cfloat(cast[int8](q2 and 0xFF'u32)), l8,
+                     hippoFmaf(cfloat(cast[int8]((q2 shr 8'u32) and 0xFF'u32)), l9,
+                     hippoFmaf(cfloat(cast[int8]((q2 shr 16'u32) and 0xFF'u32)), l10,
+                     hippoFmaf(cfloat(cast[int8](q2 shr 24'u32)), l11,
+                     hippoFmaf(cfloat(cast[int8](q3 and 0xFF'u32)), l12,
+                     hippoFmaf(cfloat(cast[int8]((q3 shr 8'u32) and 0xFF'u32)), l13,
+                     hippoFmaf(cfloat(cast[int8]((q3 shr 16'u32) and 0xFF'u32)), l14,
+                               cfloat(cast[int8](q3 shr 24'u32)) * l15)))))))
+          d0 * (dotA + dotB)
+
+      let g01 = hcUpWarpHalfReduceSum(evalQ8Pair(0'i32))
+      let g23 = hcUpWarpHalfReduceSum(evalQ8Pair(2'i32))
+      let myG = if (lane and 1'i32) == 0'i32: g01 else: g23
+      let myS = sHalf + (lane and 1'i32) * 2'i32
+      var contrib = 0.0'f32
+      if (lane and 14'i32) == 0'i32:
+        contrib = x[myS * nEmb + d] / (1.0'f32 + hippoExpf(-myG))
+      let sSum = (contrib + hippoShflXor(contrib, 1'i32)) +
+                 (hippoShflXor(contrib, 16'i32) + hippoShflXor(contrib, 17'i32))
+      if lane == 0'i32:
+        cast[ptr UncheckedArray[cfloat]](mixedOut)[d] = sSum * invHc
+      return
+
     let blkPar = lane shr 2'i32
     let subOff = (lane and 3'i32) * 8'i32
     let xb = blkPar * 32'i32 + subOff
@@ -2056,23 +2113,6 @@ when HippoWarpSize >= 32:
                 hippoFmaf(cfloat(cast[int8]((qb shr 16'u32) and 0xFF'u32)), l6,
                           cfloat(cast[int8](qb shr 24'u32)) * l7)))))))
       d0 * dot
-
-    if hc == 4'i32:
-      let g0 = evalQ8Stream(0'i32)
-      let g1 = evalQ8Stream(1'i32)
-      let g2 = evalQ8Stream(2'i32)
-      let g3 = evalQ8Stream(3'i32)
-      let gv0 = warpReduceSum(g0)
-      let gv1 = warpReduceSum(g1)
-      let gv2 = warpReduceSum(g2)
-      let gv3 = warpReduceSum(g3)
-      if lane == 0'i32:
-        let sSum = (x[d] / (1.0'f32 + hippoExpf(-gv0)) +
-                    x[nEmb + d] / (1.0'f32 + hippoExpf(-gv1))) +
-                   (x[2'i32 * nEmb + d] / (1.0'f32 + hippoExpf(-gv2)) +
-                    x[3'i32 * nEmb + d] / (1.0'f32 + hippoExpf(-gv3)))
-        cast[ptr UncheckedArray[cfloat]](mixedOut)[d] = sSum * invHc
-      return
 
     var sSum = 0.0'f32
     var s = 0'i32
