@@ -744,18 +744,6 @@ For each completed experiment record:
   - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make test`, `make build-hippo`: **PASS**.
 - **Verdict:** `promote`.
 
-### 2026-12-09 — Phase 5 Opt #48: 2-Row-Per-Warp `Q6_K Tile4` Single & Dual GEMM (`1.16×–1.35×` on `LM Head` & `v9-Q6_K` `B=2..4`!)
-- **Hypothesis:** Disassembling `linearQ6KPrefillKernel` (`LM Head` `[248320×2048]`, `417 MB`) revealed why `LM Head B=4` dropped to `176 GB/s` (`2.37 ms`) on `azem` vs `229 GB/s` (`1.82 ms`) at `B=1` (and `570 GB/s` vs `828 GB/s` on `high-steel`): every warp issued 16 serialized `global_load_b128` of `x` per superblock-pair behind 4 `if nTok > t` `s_cbranch` stalls, while LDS caching (`sX`) regressed `Q6_K` (`0.57×`) due to sync/occupancy overhead. Processing **2 output rows per warp** (`q6kTile4_2RowBody`) with a dedicated unbranched `nTok == 4` fast path halves `x` loads with **zero LDS and zero barriers** while overlapping both rows' Q6_K DRAM fetches.
-- **Exact change:**
-  - `src/hippo_leap/gpu/kernels_quant.nim`: Added shared `q6kTile4_2RowBody` template (2-superblock main loop with unbranched `nTok == 4` fast path + `nTok = 1..3` path + odd-`nBlocks` remainder tail + odd-`nRows` masking), `linearQ6KPrefill2RowKernel` (dispatched in `gpuLinear` for `seqLen in 2..4` and `w.nRows >= 2048`), and `linearDualQ6K_Q6KTile4_2RowKernel` (dispatched in `gpuLinearDual` for `seqLen <= 4` and `mA.nRows + mB.nRows >= 2048`).
-  - `tests/simple_gpu_kernels.nim`: Added `testOpt48Q6KTile4_2Row` verifying single (`nRows = 2051`, `nCols in [512, 768]`) and dual (`nRowsA = 1029`, `nRowsB = 1035`, `nCols = 768`) across `seqLen in [2, 3, 4]` vs FP64 CPU dequant reference on `SIMPLE` and `HIP`.
-- **Measured evidence (`bench_opt47.nim` + `bench_opt47b.nim` on `high-steel` `gfx1100`, bit-exact `maxDiff = 0.00e+00`):**
-  - `LM Head Q6_K [248320×2048]` (`417 MB`, all 3 Qwen4 models): `B=2` **`0.594 -> 0.486 ms` (`1.22×`)**, `B=3` **`0.596 -> 0.505 ms` (`1.18×`)**, `B=4` **`0.713 -> 0.554 ms` (`1.29×–1.35×`, `570 -> 767 GB/s`, closing 82% of the B=4 vs B=1 gap!)**.
-  - `Q6_K [8192×2048] ×10L` (`v9-Q6_K` `wq`/`wqkv`): `B=2` **`1.13×`**, `B=3` **`1.17×`**, `B=4` **`0.326 -> 0.251 ms` (`1.30×`)**.
-  - `Q6_K [2048×2048] ×40L` (`v9-Q6_K` `wo`): `B=2` **`1.12×`**, `B=3` **`1.04×`**, `B=4` **`0.438 -> 0.376 ms` (`1.16×`)**.
-  - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim` (`testOpt48Q6KTile4_2Row`), `make test`, `make build-hippo`: **PASS**.
-- **Verdict:** `promote`.
-
 ### 2026-12-09 — Azem (`gfx1151`, Framework Desktop) Queued 3-Model Verification for Opt #39 + #40 (`5b32fad`)
 - **Queued GPU job:** `hippo-leap-phase5-bench-5b32fad` (`218s`, `succeeded`, `HIP_KERNELS_OK` on `gfx1151`).
 - **3-model live results on `azem` (`cbd2d2d -> 5b32fad`):**
@@ -820,18 +808,6 @@ For each completed experiment record:
   - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make test`, `make build-hippo`: **PASS**.
 - **Verdict:** `promote`.
 
-### 2026-12-09 — Phase 5 Opt #48: 2-Row-Per-Warp `Q6_K Tile4` Single & Dual GEMM (`1.16×–1.35×` on `LM Head` & `v9-Q6_K` `B=2..4`!)
-- **Hypothesis:** Disassembling `linearQ6KPrefillKernel` (`LM Head` `[248320×2048]`, `417 MB`) revealed why `LM Head B=4` dropped to `176 GB/s` (`2.37 ms`) on `azem` vs `229 GB/s` (`1.82 ms`) at `B=1` (and `570 GB/s` vs `828 GB/s` on `high-steel`): every warp issued 16 serialized `global_load_b128` of `x` per superblock-pair behind 4 `if nTok > t` `s_cbranch` stalls, while LDS caching (`sX`) regressed `Q6_K` (`0.57×`) due to sync/occupancy overhead. Processing **2 output rows per warp** (`q6kTile4_2RowBody`) with a dedicated unbranched `nTok == 4` fast path halves `x` loads with **zero LDS and zero barriers** while overlapping both rows' Q6_K DRAM fetches.
-- **Exact change:**
-  - `src/hippo_leap/gpu/kernels_quant.nim`: Added shared `q6kTile4_2RowBody` template (2-superblock main loop with unbranched `nTok == 4` fast path + `nTok = 1..3` path + odd-`nBlocks` remainder tail + odd-`nRows` masking), `linearQ6KPrefill2RowKernel` (dispatched in `gpuLinear` for `seqLen in 2..4` and `w.nRows >= 2048`), and `linearDualQ6K_Q6KTile4_2RowKernel` (dispatched in `gpuLinearDual` for `seqLen <= 4` and `mA.nRows + mB.nRows >= 2048`).
-  - `tests/simple_gpu_kernels.nim`: Added `testOpt48Q6KTile4_2Row` verifying single (`nRows = 2051`, `nCols in [512, 768]`) and dual (`nRowsA = 1029`, `nRowsB = 1035`, `nCols = 768`) across `seqLen in [2, 3, 4]` vs FP64 CPU dequant reference on `SIMPLE` and `HIP`.
-- **Measured evidence (`bench_opt47.nim` + `bench_opt47b.nim` on `high-steel` `gfx1100`, bit-exact `maxDiff = 0.00e+00`):**
-  - `LM Head Q6_K [248320×2048]` (`417 MB`, all 3 Qwen4 models): `B=2` **`0.594 -> 0.486 ms` (`1.22×`)**, `B=3` **`0.596 -> 0.505 ms` (`1.18×`)**, `B=4` **`0.713 -> 0.554 ms` (`1.29×–1.35×`, `570 -> 767 GB/s`, closing 82% of the B=4 vs B=1 gap!)**.
-  - `Q6_K [8192×2048] ×10L` (`v9-Q6_K` `wq`/`wqkv`): `B=2` **`1.13×`**, `B=3` **`1.17×`**, `B=4` **`0.326 -> 0.251 ms` (`1.30×`)**.
-  - `Q6_K [2048×2048] ×40L` (`v9-Q6_K` `wo`): `B=2` **`1.12×`**, `B=3` **`1.04×`**, `B=4` **`0.438 -> 0.376 ms` (`1.16×`)**.
-  - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim` (`testOpt48Q6KTile4_2Row`), `make test`, `make build-hippo`: **PASS**.
-- **Verdict:** `promote`.
-
 ### 2026-12-09 — Azem (`gfx1151`, Framework Desktop) Queued 3-Model Verification for Opt #41 + #42 (`3bf10c5`)
 - **Queued GPU job:** `hippo-leap-phase5-bench-3bf10c5` (`234s`, `succeeded`, `HIP_KERNELS_OK` on `gfx1151`).
 - **3-model live results on `azem` (`5b32fad -> 3bf10c5`):**
@@ -867,18 +843,6 @@ For each completed experiment record:
   - `MoE Down Q6_K (40L)`: `B=1` **`1.218 -> 1.200 ms` (`1.01×`)** on `azem` & **`0.500 -> 0.482 ms` (`1.04×`, `1.43×` under contention)** on `high-steel`; `B=4` **`5.113 -> 4.996 ms` (`1.02×`)** on `azem` & **`1.520 -> 1.453 ms` (`1.05×`)** on `high-steel` (`maxDiff = 0.0e+00`).
   - `HC Down Q4_K (40L)` (`high-steel`): `B=1` **`1.04×`**, `B=4` **`1.06×`**.
   - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make test`, `make build-hippo`: **PASS**.
-- **Verdict:** `promote`.
-
-### 2026-12-09 — Phase 5 Opt #48: 2-Row-Per-Warp `Q6_K Tile4` Single & Dual GEMM (`1.16×–1.35×` on `LM Head` & `v9-Q6_K` `B=2..4`!)
-- **Hypothesis:** Disassembling `linearQ6KPrefillKernel` (`LM Head` `[248320×2048]`, `417 MB`) revealed why `LM Head B=4` dropped to `176 GB/s` (`2.37 ms`) on `azem` vs `229 GB/s` (`1.82 ms`) at `B=1` (and `570 GB/s` vs `828 GB/s` on `high-steel`): every warp issued 16 serialized `global_load_b128` of `x` per superblock-pair behind 4 `if nTok > t` `s_cbranch` stalls, while LDS caching (`sX`) regressed `Q6_K` (`0.57×`) due to sync/occupancy overhead. Processing **2 output rows per warp** (`q6kTile4_2RowBody`) with a dedicated unbranched `nTok == 4` fast path halves `x` loads with **zero LDS and zero barriers** while overlapping both rows' Q6_K DRAM fetches.
-- **Exact change:**
-  - `src/hippo_leap/gpu/kernels_quant.nim`: Added shared `q6kTile4_2RowBody` template (2-superblock main loop with unbranched `nTok == 4` fast path + `nTok = 1..3` path + odd-`nBlocks` remainder tail + odd-`nRows` masking), `linearQ6KPrefill2RowKernel` (dispatched in `gpuLinear` for `seqLen in 2..4` and `w.nRows >= 2048`), and `linearDualQ6K_Q6KTile4_2RowKernel` (dispatched in `gpuLinearDual` for `seqLen <= 4` and `mA.nRows + mB.nRows >= 2048`).
-  - `tests/simple_gpu_kernels.nim`: Added `testOpt48Q6KTile4_2Row` verifying single (`nRows = 2051`, `nCols in [512, 768]`) and dual (`nRowsA = 1029`, `nRowsB = 1035`, `nCols = 768`) across `seqLen in [2, 3, 4]` vs FP64 CPU dequant reference on `SIMPLE` and `HIP`.
-- **Measured evidence (`bench_opt47.nim` + `bench_opt47b.nim` on `high-steel` `gfx1100`, bit-exact `maxDiff = 0.00e+00`):**
-  - `LM Head Q6_K [248320×2048]` (`417 MB`, all 3 Qwen4 models): `B=2` **`0.594 -> 0.486 ms` (`1.22×`)**, `B=3` **`0.596 -> 0.505 ms` (`1.18×`)**, `B=4` **`0.713 -> 0.554 ms` (`1.29×–1.35×`, `570 -> 767 GB/s`, closing 82% of the B=4 vs B=1 gap!)**.
-  - `Q6_K [8192×2048] ×10L` (`v9-Q6_K` `wq`/`wqkv`): `B=2` **`1.13×`**, `B=3` **`1.17×`**, `B=4` **`0.326 -> 0.251 ms` (`1.30×`)**.
-  - `Q6_K [2048×2048] ×40L` (`v9-Q6_K` `wo`): `B=2` **`1.12×`**, `B=3` **`1.04×`**, `B=4` **`0.438 -> 0.376 ms` (`1.16×`)**.
-  - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim` (`testOpt48Q6KTile4_2Row`), `make test`, `make build-hippo`: **PASS**.
 - **Verdict:** `promote`.
 
 ### 2026-12-09 — Rejected Micro-Experiments (Logged Before Opt #44)
