@@ -295,3 +295,12 @@ For each completed experiment record:
   - `UD-Q4_K_XL` L25..40 (`Q5_K`/`Q5_K` + `Q8_0` shared): `seq=1` `80.0 -> 57.5 us` (**1.39×**, `-0.90 ms/40L`); `seq=4` `184.3 -> 156.2 us` (**1.18×**, `-1.12 ms/40L`).
   - `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim` (`testMixedQuantMoeAndFusedGateUp`), `make build-hippo`, `make test`: **PASS**.
 - **Verdict:** `promote` (next: profile Qwen4/Qwen3.5 decode hotspots & check `Q5_K` 2-row / `Q5_K` HC + `racha-v9` `ssm_alpha`/`ssm_beta` fusions).
+
+### 2026-12-08 — Phase 5 Opt #18: Branchless 32-bit `Q5_K` Scale Unpacking + `q5kDualRowDot` + 2-Row `Q5_K` MoE Down
+- **Hypothesis:** Opt #17's benchmark revealed that `UD-Q4_K_XL`'s 16 `Q5_K` layers were `1.36×–1.75×` slower than its `Q4_K`/`Q6_K` layers despite smaller block bytes (`176 B` vs `210 B`). Profiling the code showed ALL five `Q5_K` hot kernels still used branching byte-by-byte `getScaleMinK4Device` (8 byte loads + 2 divergent branches per super-block) and lacked `q5kDualRowDot` / 2-row MoE Down. Switching every `Q5_K` kernel to branchless 32-bit `getScaleMinK4PairWords`, adding `q5kDualRowDot`, and upgrading `moeDownSumWithShQ5K_Q8_0` to 2-rows/warp will close the entire `Q5_K` performance gap.
+- **Exact change:** Added `q5kDualRowDot*` and switched `q5kRowDot`, `q5kDualRowDot`, `fusedGateUpSiluQ5KKernel`, and `linearQ5KPrefillKernel` to branchless `getScaleMinK4PairWords` in `src/hippo_leap/gpu/kernels_quant.nim`; upgraded `moeGateUpSiluWithShQ5KKernel`, `moeGateUpWithShQ5K_{Q8_0,Q6K}Kernel`, `moeDownSumWithShQ5K_Q8_0_2RowKernel`, `moeGateUpGroupedQ5KKernel`, and `moeDownGroupedQ5KKernel` in `src/hippo_leap/gpu/kernels_moe.nim`.
+- **Measured evidence (`high-steel` `gfx1100`, exact `UD-Q4_K_XL` L25..40 `Q5_K/Q5_K + Q8_0` shapes, best of 5 × 3 runs):**
+  - `seq=1`: `57.5 -> 49.8 us` (**1.15× faster** on top of Opt #17; **1.61×** total vs original `80.0 us`).
+  - `seq=4` (MTP=3 verify / `B=4` batch): `156.2 -> 117.4 us` (**1.33× faster** on top of Opt #17; **1.57×** total vs original `184.3 us`; saves `1.55 ms/step` across 40 `Q5_K` layers).
+  - `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make build-hippo`, `make test`: **PASS**.
+- **Verdict:** `promote` (next: profile decode hotspots with `-d:profileHippo` and target the next largest ms contributor).
