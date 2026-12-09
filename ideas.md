@@ -1607,3 +1607,47 @@ For each completed experiment record:
   - `Low-LDS DeltaNet WY Stage 1/2` (`15.3/15.7 KiB` -> 4 blks/WGP): extra barrier + `Stage 1` VGPRs jumping `60 -> 114` gave only `5.27 vs 5.325 ms` back-to-back (`~0.05 ms` noise). **Verdict: REJECT.**
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt77F32Bf16WmmaSharedGateAndFlashGate`), `make build-hippo` — all PASS.
 - **Verdict:** **PROMOTE**
+
+### Azem (`gfx1151`, Framework Desktop) Queued 3-Model Verification for Opt #77 (`570d52e`)
+- **Queued GPU job:** `hippo-leap-phase5-bench-570d52e` (`succeeded`, `HIP_KERNELS_OK` + `ALL_AZEM_BENCHMARKS_DONE`).
+- **3-model live results on `azem` (`df379a4` -> `570d52e`):**
+  - **`racha-qwen4-35b-a3b-v9-Q4_K_XL` (32 GB):**
+    - **`pp2000`**: `1,538.5` -> **`1,620.5 ± 9.9 tok/s` (peak `1,630.4 tok/s`, `+82.0 tok/s` / `+5.3%`!! `3.02×` over `539.6` at `3bf10c5`)**
+    - **`pp3200 QSA`**: `1,518.2` -> **`1,603.8 ± 3.1 tok/s` (peak `1,606.9 tok/s`, `+85.6 tok/s` / `+5.6%` — broke 1,600 tok/s with QSA!)**
+    - **`BST B=1`**: `71.46 tok/s` GPU; **`BST MTP=3`**: **`113.95 tok/s` GPU (`114.1` peak!)**; **`pp3200 MTP=3`**: **`125.61 tok/s` GPU (`125.7` peak!)**; **`BST B=4`**: **`197.14 tok/s` GPU (`197.3` peak)**.
+  - **`racha-qwen4-35b-a3b-v9-Q6_K` (39 GB):**
+    - **`pp2000`**: `1,388.6` -> **`1,464.5 ± 5.2 tok/s` (peak `1,469.7 tok/s`, `+75.9 tok/s` / `+5.5%`!!)**
+    - **`pp3200 QSA`**: `1,293.9` -> **`1,359.5 ± 2.4 tok/s` (peak `1,361.9 tok/s`, `+65.6 tok/s` / `+5.1%`!!)**
+    - **`BST B=1`**: **`62.61 tok/s` GPU**; **`BST B=4`**: **`181.61 tok/s` GPU (`182.0` peak — new record!)**.
+  - **`Qwen4-35B-A3B-UD-Q4_K_XL` (35 GB 2-shard):**
+    - **`pp3200 QSA`**: `1,476.1` -> **`1,575.1 ± 4.7 tok/s` (peak `1,579.8 tok/s`, `+99.0 tok/s` / `+6.7%`!!)**
+    - **`BST B=1`**: **`56.91 tok/s` GPU**; **`BST MTP=3`**: **`73.96 tok/s` GPU (`74.5` peak)**; **`BST B=4`**: **`173.86 tok/s` GPU (`174.0` peak)**.
+
+---
+
+### Opt #78 — Dynamic CU-Wave-Aligned Even-Split Split-K (`HC Down+Inject` `1.31×–1.37×`, `DeltaNet BA` `1.19×`), Zero-Div Block Reduce, & All-256T `Coal4_256` `64×128` WMMA (`pp2000` -> **`5,916.7 tok/s`**, `pp3200 QSA` -> **`5,656.1 tok/s`**!)
+
+- **Hypothesis:** Auditing GPU wave occupancy across `high-steel` (`96` CUs / `48` WGPs) and `azem` (`40` CUs / `20` WGPs) revealed two structural bottlenecks:
+  1. **Split-K Wave-Tail Quantization in `HC Down+Inject` (`81L`, `7.33 ms` `v9-Q4_K_XL` / `5.94 ms` `UD-Q4_K_XL`) & `DeltaNet BA` (`30L`):** `hcDownInj1MBlk32Kernel` (`23,616 B` LDS = `2` blks/WGP = `96` blks/wave on `high-steel`, `40` blks/wave on `azem`) hardcoded `kSplits = 8` -> `16 * 8 = 128` blocks (`1.33` waves on `high-steel`, leaving 64 CUs idle on Wave 2; `3.20` waves on `azem`). Switching to even K-tile distribution (`floor`/`ceil(kTiles/kSplits)` with zero idle splits), querying `hippoDeviceInfo().cuCount` once to pick exact full-wave `kSplits` (`12` -> `192` blks = `2.00×` waves on `high-steel`; `10` -> `160` blks = `4.00×` waves on `azem`), and replacing the scalar `div`/`mod` reduce with zero-div block-per-token `hcDownInjSplitReduceKernel` cuts 81L `HC Down+Inject` by **`1.31×` (`7.327 -> 5.575 ms` on `v9-Q4_K_XL`)** and **`1.37×` (`5.938 -> 4.327 ms` on `UD-Q4_K_XL`)**. Applying the same wave-aligned even-split to `DeltaNet BA` (`kSplits = 6` on `high-steel` / `5` on `azem`) speeds up phase 1 by **`1.19×` (`0.261 -> 0.219 ms`)**.
+  2. **Half-Idle `256T` Weight Loaders in `64×128` WMMA (`Q4_K`, `Q5_K`, `Q8_0`):** Only `Q6_K` had `wmmaLoadTile64Q6KCoal4_256`; `Q4_K`, `Q5_K`, and `Q8_0` ran `if tid < 128`, leaving 128 of 256 threads idle during weight dequantization in both `defineWmmaPrefill64x128Kernel` and `defineHcUpGatedMeanWmma64x128Kernel`. Adding `wmmaLoadTile64{Q4K,Q5K,Q8_0}Coal4_256` (4 threads/row × 16 elems/thread, `hippoLoadU64`) puts all 256 threads to work (`0.0e+00` bit-exact, `1.03×–1.06×` faster on `HC Up` and `Q8_0` `Dense 64×128`).
+- **Changes (`src/hippo_leap/gpu/kernels_quant.nim`, `src/hippo_leap/gpu/kernels_qwen4.nim`, `tests/simple_gpu_kernels.nim`):**
+  - Added `wmmaLoadTile64{Q4K,Q5K,Q8_0}Coal4_256*` in `kernels_quant.nim` and updated `defineWmmaPrefill64x128Kernel` + `defineHcUpGatedMeanWmma64x128Kernel` to use all-256T `Coal4_256` loaders across all 4 quants.
+  - Added `getCachedGpuCuCount()`, even K-tile Split-K slicing, CU-wave-aligned `kSplits`, and zero-div block-per-token `hcDownInjSplitReduceKernel` in `kernels_qwen4.nim` for both `gpuHcDownInjectSiluPrefillWmma` and `gpuDeltaNetBetaAlphaGateQuant`.
+  - Added `testOpt78WaveAlignedSplitKAndCoal4` verifying non-divisible `kTiles` (`hcDim = 768, 1280` and `nCols = 704`) with odd `seqLen = 135` on `SIMPLE` and `HIP`.
+- **Measurements (`high-steel` `gfx1100`, warm clocks, interleaved A/B):**
+  - Microbenchmarks (`S = 512`):
+    - `HC Down+Inj (81L)` `v9-Q4_K_XL` (`41 Q4_K + 40 Q6_K+Q4_K`): **`7.327 -> 5.575 ms` (`1.31×`, `-1.75 ms/chunk`)** (`k6=6.462`, `k8=7.323`, `k12=5.575`, `k16=7.046`, `k18=5.806`, `k24=5.900 ms`).
+    - `HC Down+Inj (81L)` `UD-Q4_K_XL` (`81 Q8_0`): **`5.938 -> 4.327 ms` (`1.37×`, `-1.61 ms/chunk`)**.
+    - `DeltaNet BA Q8_0 (30L)` phase 1: **`0.261 -> 0.219 ms` (`1.19×`)**.
+    - `Coal4_256` (`0.0e+00` bit-exact): `HC Up Q4_K (81L)` **`5.317 -> 5.181 ms`**; `Q5_K` **`5.745 -> 5.429 ms` (`1.06×`)**; `Q8_0` **`5.162 -> 4.962 ms` (`1.04×`)**; `Dense 64×128 Q8_0 [2048×4096] × 30L` **`5.178 -> 4.988 ms` (`1.04×`)**.
+  - Real end-to-end 35B `racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf` (`--context 4096 --raw -n 16`, 100% bit-exact greedy parity + 1,300-tok needle `AZEM-78-WAVEALIGN` verified exact at `5,708.0 tok/s`):
+    - **`pp2000` (`2001` toks)**: `5,784.1 ± 7.9` (`346.0 ms`) -> **`5,905.6 ± 7.8 tok/s` (`338.2–339.3 ms`, peak `5,916.7 tok/s`, `+121.5 tok/s` / `-7.2 ms`!!)** (`+71.5%` / `+2,462 tok/s` cumulative Opt #70–#78!)
+    - **`pp3200 QSA` (`3201` toks)**: `5,556.8 ± 4.3` (`576.0 ms`) -> **`5,649.8 ± 5.8 tok/s` (`565.9–567.3 ms`, peak `5,656.1 tok/s`, `+92.9 tok/s` / `-9.5 ms`!!)**
+    - **`pp512` (`521` toks)**: `4,680.8 ± 8.9` -> **`4,709.0 ± 11.4 tok/s` (peak `4,720.3 tok/s`)**.
+- **Rejected side-experiments (`high-steel` `gfx1100`, warm interleaved A/B):**
+  - `HC Down 1Pass` (`sW[260×72]`, `42 KiB` -> 1 blk/WGP): `8.149–9.326 ms` vs `2Pass` `5.575 ms`. **Verdict: REJECT.**
+  - `Dense 64×64 Q6_K Half-SB Reuse`: `14.186` vs `11.147 ms` (`0.79×`, VGPR pressure). **Verdict: REJECT.**
+  - `Dense/HC Up 64×128 Bk=32` (`15.4 KiB` -> 4 blks/WGP): `Q6_K 7.986` vs `6.420 ms`, `Q4_K 3.961` vs `3.878 ms`, `Q8_0 4.583` vs `4.070 ms` (2× barriers & scale reloads). **Verdict: REJECT.**
+  - `Dense/HC Up 128T 32×128 Bk=64` (`21.76 KiB` -> 3 blks/WGP): `Q6_K 14.270` vs `6.128 ms`, `HC Up 8.61–9.21` vs `4.66–6.91 ms` (serialized 8× `loadX` + 2× `X` reads). **Verdict: REJECT.**
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt78WaveAlignedSplitKAndCoal4`), `make build-hippo` — all PASS.
+- **Verdict:** **PROMOTE**

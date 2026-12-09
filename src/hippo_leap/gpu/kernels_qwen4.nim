@@ -763,10 +763,12 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       let rowValid = wLocalRow < 2'i32 * nVHeads
 
       let kTiles = nCols div 64'i32
-      let tPerSplit = (kTiles + kSplits - 1'i32) div kSplits
-      let kStart = ks * tPerSplit * 64'i32
-      var kEnd = kStart + tPerSplit * 64'i32
-      if kEnd > nCols: kEnd = nCols
+      let baseT = kTiles div kSplits
+      let remT = kTiles - baseT * kSplits
+      let tStart = ks * baseT + (if ks < remT: ks else: remT)
+      let tCnt = baseT + (if ks < remT: 1'i32 else: 0'i32)
+      let kStart = tStart * 64'i32
+      let kEnd = (tStart + tCnt) * 64'i32
 
       var acc = hippoWmmaZeroF32()
       var kBase = kStart
@@ -858,6 +860,17 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
   defineDeltaNetBaWmma64x16SplitKernel(deltaNetBaWmma64x16SplitQ4KKernel, wmmaLoadTile64Q4K)
   defineDeltaNetBaWmma64x16SplitKernel(deltaNetBaWmma64x16SplitQ5KKernel, wmmaLoadTile64Q5K)
 
+var cachedGpuCuCount = 0
+
+proc getCachedGpuCuCount(): int =
+  ## Query and cache the active Hippo GPU compute unit count once.
+  if cachedGpuCuCount <= 0:
+    when declared(hippoDeviceInfo):
+      cachedGpuCuCount = max(1, hippoDeviceInfo().cuCount)
+    else:
+      cachedGpuCuCount = 1
+  cachedGpuCuCount
+
 proc gpuDeltaNetBetaAlphaGateQuant*(gateOut, betaOut, xNorm, wBeta, wAlpha, dtBias, aData: pointer,
                                     qType: int32, nCols, nVHeads, seqLen: int,
                                     isSplit: bool, stream: HippoStream,
@@ -872,12 +885,17 @@ proc gpuDeltaNetBetaAlphaGateQuant*(gateOut, betaOut, xNorm, wBeta, wAlpha, dtBi
         var wb = wBeta; var wa = wAlpha; var dt = dtBias; var ad = aData
         var nc = nCols.cint; var nv = nVHeads.cint; var sl = seqLen.cint
         var sp = (if isSplit: 1'i32 else: 0'i32)
-        let tBlks = uint32((seqLen + 15) div 16)
+        let tBlksInt = (seqLen + 15) div 16
+        let tBlks = uint32(tBlksInt)
         let kTiles = nCols div 64
-        var kSplits = 4
-        while kSplits > 1 and (partBuf == nil or kSplits > kTiles or
-                               kSplits * seqLen * 2 * nVHeads * sizeof(float32) > partBufBytes):
-          kSplits = kSplits shr 1
+        let cu = getCachedGpuCuCount()
+        let targetBlocks = if cu >= 64: cu * 2 elif cu >= 16: cu * 4 else: 128
+        var kSplits = if partBuf == nil: 1 else: min(8, max(1, (targetBlocks + tBlksInt - 1) div tBlksInt))
+        let sliceBytes = seqLen * 2 * nVHeads * sizeof(float32)
+        if kSplits > kTiles:
+          kSplits = kTiles
+        if sliceBytes > 0 and kSplits * sliceBytes > partBufBytes:
+          kSplits = partBufBytes div sliceBytes
         if kSplits > 1:
           var pp = partBuf; var ksp = kSplits.cint
           let gridS = newDim3(tBlks, kSplits.uint32)
@@ -4424,11 +4442,10 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
           if r0 < nEmb: dst[oBase1 + r0] = sum01[i] * invHc
           if r1 < nEmb: dst[oBase1 + r1] = sum11[i] * invHc
 
-  template defineHcUpGatedMeanWmma64x128Kernel(procName: untyped, loadWTile64: untyped,
-                                               useQ6Coal4_256: static bool = false) =
+  template defineHcUpGatedMeanWmma64x128Kernel(procName: untyped, loadWTile64_256: untyped) =
     proc procName(mixedOut, xnData, loData: ptr cfloat, wUpData: ptr uint8,
                   hc, nEmb, hcLowRank, seqLen: cint, invHc: cfloat) {.hippoGlobal.} =
-      ## Fused 256T WMMA 64x128 HC wUp + sigmoid*xn + stream mean with coalesced (Lo, W) epilogue.
+      ## Fused 256T WMMA 64x128 HC wUp + sigmoid*xn + stream mean with all 256T active & coalesced epilogue.
       var sW {.hippoShared.}: array[WmmaBm * WmmaStride64, uint16]
       var sX {.hippoShared.}: array[128 * WmmaStride64, uint16]
       let tid = cint(threadIdx.x)
@@ -4441,9 +4458,6 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
 
       let dBase = cint(blockIdx.x) * WmmaBm.cint
       let tokBase = cint(blockIdx.y) * 128'i32
-      let wLocalRow = tid shr 1'i32
-      let wHalf = tid and 1'i32
-      let dRow = dBase + wLocalRow
       let xRow0 = tid shr 2'i32
       let xQ = (tid and 3'i32) * 16'i32
 
@@ -4471,20 +4485,9 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       while c < hc:
         var c00 = hippoWmmaZeroF32(); var c01 = hippoWmmaZeroF32()
         var c10 = hippoWmmaZeroF32(); var c11 = hippoWmmaZeroF32()
-        let gRow = c * nEmb + dRow
         var kBase = 0'i32
         while kBase < hcLowRank:
-          when useQ6Coal4_256:
-            wmmaLoadTile64Q6KCoal4_256(w, sW, c * nEmb + dBase, hcLowRank, (c + 1'i32) * nEmb, kBase, tid)
-          else:
-            if tid < 128'i32:
-              if dRow < nEmb:
-                loadWTile64(w, sW, gRow, wLocalRow, wHalf, hcLowRank, kBase)
-              else:
-                let dLo = int(wLocalRow) * WmmaStride64 + int(wHalf) * 16
-                for j in 0 ..< 16:
-                  sW[dLo + j] = 0'u16
-                  sW[dLo + 32 + j] = 0'u16
+          loadWTile64_256(w, sW, c * nEmb + dBase, hcLowRank, (c + 1'i32) * nEmb, kBase, tid)
           template loadXPass(tOff: static cint) =
             block:
               let lt = xRow0 + tOff
@@ -4562,10 +4565,10 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
   defineHcUpGatedMeanWmma64Kernel(hcUpGatedMeanWmma64Q5KKernel, wmmaLoadTile64Q5K)
   defineHcUpGatedMeanWmma64Kernel(hcUpGatedMeanWmma64Q6KKernel, wmmaLoadTile64Q6K)
   defineHcUpGatedMeanWmma64Kernel(hcUpGatedMeanWmma64Q8_0Kernel, wmmaLoadTile64Q8_0)
-  defineHcUpGatedMeanWmma64x128Kernel(hcUpGatedMeanWmma64x128Q4KKernel, wmmaLoadTile64Q4K)
-  defineHcUpGatedMeanWmma64x128Kernel(hcUpGatedMeanWmma64x128Q5KKernel, wmmaLoadTile64Q5K)
-  defineHcUpGatedMeanWmma64x128Kernel(hcUpGatedMeanWmma64x128Q6KKernel, wmmaLoadTile64Q6K, useQ6Coal4_256 = true)
-  defineHcUpGatedMeanWmma64x128Kernel(hcUpGatedMeanWmma64x128Q8_0Kernel, wmmaLoadTile64Q8_0)
+  defineHcUpGatedMeanWmma64x128Kernel(hcUpGatedMeanWmma64x128Q4KKernel, wmmaLoadTile64Q4KCoal4_256)
+  defineHcUpGatedMeanWmma64x128Kernel(hcUpGatedMeanWmma64x128Q5KKernel, wmmaLoadTile64Q5KCoal4_256)
+  defineHcUpGatedMeanWmma64x128Kernel(hcUpGatedMeanWmma64x128Q6KKernel, wmmaLoadTile64Q6KCoal4_256)
+  defineHcUpGatedMeanWmma64x128Kernel(hcUpGatedMeanWmma64x128Q8_0Kernel, wmmaLoadTile64Q8_0Coal4_256)
 
 proc gpuHcUpGatedMeanQuant*(mixedOut, xn, lo, wUpData: pointer,
                             qType: int32, hc, nEmb, hcLowRank, seqLen: int,
@@ -8009,9 +8012,12 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       let xCol = (tid and 15'i32) * 4'i32
 
       let kTilesTotal = hcDim div 64'i32
-      let kTilesPerSplit = (kTilesTotal + kSplits - 1'i32) div kSplits
-      let kStart = kSplitId * kTilesPerSplit * 64'i32
-      let kEnd = min(hcDim, (kSplitId + 1'i32) * kTilesPerSplit * 64'i32)
+      let baseT = kTilesTotal div kSplits
+      let remT = kTilesTotal - baseT * kSplits
+      let tStart = kSplitId * baseT + (if kSplitId < remT: kSplitId else: remT)
+      let tCnt = baseT + (if kSplitId < remT: 1'i32 else: 0'i32)
+      let kStart = tStart * 64'i32
+      let kEnd = (tStart + tCnt) * 64'i32
 
       var acc0 = hippoWmmaZeroF32()
       var acc1 = hippoWmmaZeroF32()
@@ -8117,9 +8123,12 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       let gTok = tokBase + xLocalTok
 
       let kTilesTotal = hcDim div 64'i32
-      let kTilesPerSplit = (kTilesTotal + kSplits - 1'i32) div kSplits
-      let kStart = kSplitId * kTilesPerSplit * 64'i32
-      let kEnd = min(hcDim, (kSplitId + 1'i32) * kTilesPerSplit * 64'i32)
+      let baseT = kTilesTotal div kSplits
+      let remT = kTilesTotal - baseT * kSplits
+      let tStart = kSplitId * baseT + (if kSplitId < remT: kSplitId else: remT)
+      let tCnt = baseT + (if kSplitId < remT: 1'i32 else: 0'i32)
+      let kStart = tStart * 64'i32
+      let kEnd = (tStart + tCnt) * 64'i32
 
       var a00 = hippoWmmaZeroF32(); var a01 = hippoWmmaZeroF32()
       var a10 = hippoWmmaZeroF32(); var a11 = hippoWmmaZeroF32()
@@ -8216,25 +8225,33 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
   proc hcDownInjSplitReduceKernel(
       loOut, injOut, partIn: ptr cfloat,
       hcLowRank, hc, seqLen, kSplits, wantInject: cint, invHc: cfloat) {.hippoGlobal.} =
-    ## Reduce Split-K partial slices, scale by 1/hc, apply SiLU to loOut, and split injOut.
-    let outCols = if wantInject != 0'i32: hcLowRank + hc else: hcLowRank
-    let total = seqLen * outCols
-    let idx = cint(blockIdx.x) * 256'i32 + cint(threadIdx.x)
-    if idx >= total:
+    ## Zero-div block-per-token Split-K reduce, scale by 1/hc, apply SiLU to loOut, and split injOut.
+    let tok = cint(blockIdx.x)
+    if tok >= seqLen:
       return
+    let tid = cint(threadIdx.x)
+    let outCols = if wantInject != 0'i32: hcLowRank + hc else: hcLowRank
+    let sliceStride = int64(seqLen) * int64(outCols)
+    let tokBase = int64(tok) * int64(outCols)
     let p = cast[ptr UncheckedArray[cfloat]](partIn)
-    var sum = 0.0'f32
-    var ks = 0'i32
-    while ks < kSplits:
-      sum = sum + p[int64(ks) * int64(total) + int64(idx)]
-      ks = ks + 1'i32
-    let val = sum * invHc
-    let tok = idx div outCols
-    let col = idx mod outCols
-    if col < hcLowRank:
+    var col = tid
+    while col < hcLowRank:
+      var sum = 0.0'f32
+      var ks = 0'i32
+      while ks < kSplits:
+        sum = sum + p[int64(ks) * sliceStride + tokBase + int64(col)]
+        ks = ks + 1'i32
+      let val = sum * invHc
       cast[ptr UncheckedArray[cfloat]](loOut)[tok * hcLowRank + col] = val / (1.0'f32 + hippoExpf(-val))
-    elif wantInject != 0'i32:
-      cast[ptr UncheckedArray[cfloat]](injOut)[tok * hc + (col - hcLowRank)] = val
+      col = col + 256'i32
+    if wantInject != 0'i32 and tid < hc:
+      var sum = 0.0'f32
+      var ks = 0'i32
+      let injCol = hcLowRank + tid
+      while ks < kSplits:
+        sum = sum + p[int64(ks) * sliceStride + tokBase + int64(injCol)]
+        ks = ks + 1'i32
+      cast[ptr UncheckedArray[cfloat]](injOut)[tok * hc + tid] = sum * invHc
 
 proc gpuHcDownInjectSiluPrefillWmma*(loOut, injectOut, partBuf, xn, wDownData, wInjData: pointer,
                                      qDownType, qInjType: int32,
@@ -8256,14 +8273,21 @@ proc gpuHcDownInjectSiluPrefillWmma*(loOut, injectOut, partBuf, xn, wDownData, w
     let useBn32 = seqLen >= 128
     let tBlks = if useBn32: (seqLen + 31) div 32 else: (seqLen + 15) div 16
     let kTiles = hcDim div 64
-    var kSplits = if useBn32 and tBlks >= 16: 8 else: 16
-    while kSplits > 1 and (kSplits > kTiles or kSplits * seqLen * outCols * sizeof(float32) > partBufBytes):
-      kSplits = kSplits shr 1
-    if kSplits == 1 and seqLen * outCols * sizeof(float32) > partBufBytes:
+    let sliceBytes = seqLen * outCols * sizeof(float32)
+    if sliceBytes <= 0 or sliceBytes > partBufBytes:
       return false
-    # Cap total grid near ~256-512 blocks so reduction stays tiny when seqLen is large.
-    while kSplits > 4 and tBlks * kSplits > 512:
-      kSplits = kSplits shr 1
+    let maxByBuf = partBufBytes div sliceBytes
+    let cu = getCachedGpuCuCount()
+    # Align grid = tBlks * kSplits to exact full waves (2 waves on 96-CU gfx1100 -> k12, 4 waves on 40-CU gfx1151 -> k10).
+    let targetBlocks = if cu >= 64: cu * 2 elif cu >= 16: cu * 4 else: 192
+    var kSplits = max(1, (targetBlocks + tBlks - 1) div tBlks)
+    let maxSplits = if useBn32: 24 else: 16
+    if kSplits > maxSplits:
+      kSplits = maxSplits
+    if kSplits > kTiles:
+      kSplits = kTiles
+    if kSplits > maxByBuf:
+      kSplits = maxByBuf
     var pp = partBuf; var xp = xn; var wd = wDownData
     var wi = if separateInj: wInjData else: wDownData
     var hd = hcDim.cint; var lr = hcLowRank.cint; var c = hc.cint
@@ -8305,8 +8329,7 @@ proc gpuHcDownInjectSiluPrefillWmma*(loOut, injectOut, partBuf, xn, wDownData, w
         hippoLaunchKernel(hcDownInj1MBlk16Q8_0Kernel, gridDim = grid, blockDim = blk, stream = stream,
                           args = hippoArgs(pp, xp, wd, wi, hd, lr, c, sl, ksp, wInjF, sepF))
     var lp = loOut; var ip = injectOut; var inv = cfloat(1.0 / float(hc))
-    let redBlks = ((seqLen * outCols + 255) div 256).uint32
-    hippoLaunchKernel(hcDownInjSplitReduceKernel, gridDim = newDim3(redBlks), blockDim = blk,
+    hippoLaunchKernel(hcDownInjSplitReduceKernel, gridDim = newDim3(seqLen.uint32), blockDim = blk,
                       stream = stream, args = hippoArgs(lp, ip, pp, lr, c, sl, ksp, wInjF, inv))
     return true
   else:

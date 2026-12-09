@@ -6078,6 +6078,106 @@ proc testOpt77F32Bf16WmmaSharedGateAndFlashGate(stream: HippoStream) =
       doAssert approxEq(oA[i], oB[i], 1e-5'f32),
         "opt77 flashWmma fused gate mismatch hd=" & $hd & " sl=" & $sl & " i=" & $i
 
+proc testOpt78WaveAlignedSplitKAndCoal4(stream: HippoStream) =
+  ## Verify Opt #78 even-split wave-aligned HC Down / DeltaNet BA Split-K (non-divisible kTiles) and Coal4_256.
+  proc quantizeQ8_0Rows(src: openArray[float32], nRows, nCols: int): seq[uint8] =
+    let rowBytes = (nCols div 32) * 34
+    result = newSeq[uint8](nRows * rowBytes)
+    for r in 0 ..< nRows:
+      quantizeRowQ8_0(cast[ptr UncheckedArray[float32]](unsafeAddr src[r * nCols]),
+                     cast[ptr UncheckedArray[uint8]](addr result[r * rowBytes]), nCols)
+
+  # 1. HC Down+Inject with non-divisible kTiles (hcDim=768 -> kTiles=12, hcDim=1280 -> kTiles=20, seqLen=135)
+  for hcDim in [768, 1280]:
+    const Hc = 4; const Lr = 64; const SeqLen = 135
+    var hXn = newSeq[float32](SeqLen * hcDim)
+    for i in 0 ..< hXn.len: hXn[i] = 0.03'f32 * sin(float32(i * 3 + 1))
+    var hWd = newSeq[float32](Lr * hcDim)
+    var hWi = newSeq[float32](Hc * hcDim)
+    for i in 0 ..< hWd.len: hWd[i] = 0.04'f32 * cos(float32(i * 5 + 2))
+    for i in 0 ..< hWi.len: hWi[i] = 0.05'f32 * sin(float32(i * 7 + 3))
+    let q8Wd = quantizeQ8_0Rows(hWd, Lr, hcDim)
+    let q8Wi = quantizeQ8_0Rows(hWi, Hc, hcDim)
+    var dXn = uploadGpuBuf(addr hXn[0], hXn.len * 4, stream)
+    var dWd = uploadGpuBuf(unsafeAddr q8Wd[0], q8Wd.len, stream)
+    var dWi = uploadGpuBuf(unsafeAddr q8Wi[0], q8Wi.len, stream)
+    var dLo = allocGpuBuf(SeqLen * Lr * 4)
+    var dInj = allocGpuBuf(SeqLen * Hc * 4)
+    var dPart = allocGpuBuf(24 * SeqLen * (Lr + Hc) * 4)
+    defer: freeGpuBuf(dXn); freeGpuBuf(dWd); freeGpuBuf(dWi); freeGpuBuf(dLo); freeGpuBuf(dInj); freeGpuBuf(dPart)
+    let ok = gpuHcDownInjectSiluPrefillWmma(
+      dLo.devPtr, dInj.devPtr, dPart.devPtr, dXn.devPtr, dWd.devPtr, dWi.devPtr,
+      GgmlTypeQ8_0, GgmlTypeQ8_0, hcDim, Lr, Hc, SeqLen, dPart.sizeBytes,
+      wantInject = true, separateInj = true, stream)
+    when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+      doAssert ok, "opt78 HC Down WMMA expected true"
+      hippoStreamSynchronize(stream)
+      var hLo = newSeq[float32](SeqLen * Lr); var hInj = newSeq[float32](SeqLen * Hc)
+      hippoMemcpy(addr hLo[0], dLo.devPtr, hLo.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hInj[0], dInj.devPtr, hInj.len * 4, HippoMemcpyDeviceToHost)
+      for t in [0, 31, 32, 127, SeqLen - 1]:
+        for r in [0, 15, Lr - 1]:
+          var s = 0.0'f32
+          for k in 0 ..< hcDim: s += hXn[t * hcDim + k] * hWd[r * hcDim + k]
+          let v = s / float32(Hc)
+          let refLo = v / (1.0'f32 + exp(-v))
+          doAssert approxEq(hLo[t * Lr + r], refLo, 2e-2'f32),
+            "opt78 HC Down lo mismatch hcDim=" & $hcDim & " t=" & $t & " r=" & $r &
+            " got=" & $hLo[t * Lr + r] & " ref=" & $refLo
+        for c in 0 ..< Hc:
+          var s = 0.0'f32
+          for k in 0 ..< hcDim: s += hXn[t * hcDim + k] * hWi[c * hcDim + k]
+          let refInj = s / float32(Hc)
+          doAssert approxEq(hInj[t * Hc + c], refInj, 2e-2'f32),
+            "opt78 HC Down inj mismatch hcDim=" & $hcDim & " t=" & $t & " c=" & $c
+    else:
+      discard ok
+
+  # 2. DeltaNet BA even-split with non-divisible kTiles (nCols=704 -> kTiles=11, seqLen=135)
+  block:
+    const NCols = 704; const NV = 32; const SeqLen = 135
+    var hX = newSeq[float32](SeqLen * NCols)
+    var hWb = newSeq[float32](NV * NCols); var hWa = newSeq[float32](NV * NCols)
+    var hDt = newSeq[float32](NV); var hA = newSeq[float32](NV)
+    for i in 0 ..< hX.len: hX[i] = 0.03'f32 * sin(float32(i * 3 + 1))
+    for i in 0 ..< hWb.len:
+      hWb[i] = 0.04'f32 * cos(float32(i * 5 + 2))
+      hWa[i] = 0.04'f32 * sin(float32(i * 7 + 1))
+    for i in 0 ..< NV: hDt[i] = 0.1'f32; hA[i] = -0.5'f32
+    let q8Wb = quantizeQ8_0Rows(hWb, NV, NCols)
+    let q8Wa = quantizeQ8_0Rows(hWa, NV, NCols)
+    var dX = uploadGpuBuf(addr hX[0], hX.len * 4, stream)
+    var dWb = uploadGpuBuf(unsafeAddr q8Wb[0], q8Wb.len, stream)
+    var dWa = uploadGpuBuf(unsafeAddr q8Wa[0], q8Wa.len, stream)
+    var dDt = uploadGpuBuf(addr hDt[0], NV * 4, stream)
+    var dA = uploadGpuBuf(addr hA[0], NV * 4, stream)
+    var dG = allocGpuBuf(SeqLen * NV * 4); var dB = allocGpuBuf(SeqLen * NV * 4)
+    var dPart = allocGpuBuf(8 * SeqLen * 2 * NV * 4)
+    defer: freeGpuBuf(dX); freeGpuBuf(dWb); freeGpuBuf(dWa); freeGpuBuf(dDt); freeGpuBuf(dA); freeGpuBuf(dG); freeGpuBuf(dB); freeGpuBuf(dPart)
+    let ok = gpuDeltaNetBetaAlphaGateQuant(
+      dG.devPtr, dB.devPtr, dX.devPtr, dWb.devPtr, dWa.devPtr, dDt.devPtr, dA.devPtr,
+      GgmlTypeQ8_0, NCols, NV, SeqLen, true, stream, dPart.devPtr, dPart.sizeBytes)
+    when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+      doAssert ok, "opt78 DN BA WMMA expected true"
+      hippoStreamSynchronize(stream)
+      var hG = newSeq[float32](SeqLen * NV); var hB = newSeq[float32](SeqLen * NV)
+      hippoMemcpy(addr hG[0], dG.devPtr, hG.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hB[0], dB.devPtr, hB.len * 4, HippoMemcpyDeviceToHost)
+      for t in [0, 15, 16, 127, SeqLen - 1]:
+        for h in [0, 15, NV - 1]:
+          var sb = 0.0'f32; var sa = 0.0'f32
+          for k in 0 ..< NCols:
+            sb += hX[t * NCols + k] * hWb[h * NCols + k]
+            sa += hX[t * NCols + k] * hWa[h * NCols + k]
+          let refB = 1.0'f32 / (1.0'f32 + exp(-sb))
+          let xg = sa + hDt[h]
+          let sp = if xg > 20.0'f32: xg else: ln(1.0'f32 + exp(xg))
+          let refG = hA[h] * sp
+          doAssert approxEq(hB[t * NV + h], refB, 2e-2'f32), "opt78 DN BA beta mismatch"
+          doAssert approxEq(hG[t * NV + h], refG, 2e-2'f32), "opt78 DN BA gate mismatch"
+    else:
+      discard ok
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -6135,6 +6235,7 @@ proc main() =
   testOpt75Conv1dMoeVecHcDownBn32AndDnWy(stream)
   testOpt76CoalescedWmmaAndHcUp128(stream)
   testOpt77F32Bf16WmmaSharedGateAndFlashGate(stream)
+  testOpt78WaveAlignedSplitKAndCoal4(stream)
 
 when isMainModule:
   main()
