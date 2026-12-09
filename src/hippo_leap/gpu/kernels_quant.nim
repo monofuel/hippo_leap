@@ -1768,6 +1768,8 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
     WmmaBn64* = 64
     WmmaBk* = 32
     WmmaStride* = 36
+    WmmaBk64* = 64
+    WmmaStride64* = 68
     WmmaThreads* = 128
 
   template wmmaLoadTileQ4K*(w: ptr UncheckedArray[uint8], sW: untyped,
@@ -1872,6 +1874,133 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       unpackQ6(8'u32, 1)
       unpackQ6(16'u32, 2)
       unpackQ6(24'u32, 3)
+      qIdx = qIdx + 1'i32
+
+  template wmmaLoadTile64Q4K*(w: ptr UncheckedArray[uint8], sW: untyped,
+                              gRow, wLocalRow, wHalf, nCols, kBase: cint) =
+    ## Load a 64x64 Q4_K tile into LDS in one superblock header+qs pass (2x fewer metadata loads & barriers).
+    let nBlocks = nCols div 256'i32
+    let blk = kBase shr 8'i32
+    let subPair = (kBase shr 6'i32) and 3'i32
+    let bs = int64(gRow) * int64(nBlocks) * 144'i64 + int64(blk) * 144'i64
+    let ddm = hippoLoadU32(addr w[bs])
+    let dAll = hippoHalfToFloat(uint16(ddm and 0xFFFF'u32))
+    let dMin = hippoHalfToFloat(uint16(ddm shr 16))
+    var sc0, mn0, sc1, mn1: uint32
+    getScaleMinK4PairWords(subPair, hippoLoadU32(addr w[bs + 4'i64]),
+                           hippoLoadU32(addr w[bs + 8'i64]),
+                           hippoLoadU32(addr w[bs + 12'i64]), sc0, mn0, sc1, mn1)
+    let d0 = dAll * cfloat(sc0)
+    let m0 = dMin * cfloat(mn0)
+    let d1 = dAll * cfloat(sc1)
+    let m1 = dMin * cfloat(mn1)
+    let qByteBase = bs + 16'i64 + int64(subPair * 32'i32 + wHalf * 16'i32)
+    let dstLo = int(wLocalRow) * WmmaStride64 + int(wHalf) * 16
+    let dstHi = dstLo + 32
+    var qIdx = 0'i32
+    while qIdx < 4'i32:
+      let q4 = hippoLoadU32(addr w[qByteBase + int64(qIdx * 4'i32)])
+      let b0 = q4 and 0xFF'u32
+      let b1 = (q4 shr 8'u32) and 0xFF'u32
+      let b2 = (q4 shr 16'u32) and 0xFF'u32
+      let b3 = q4 shr 24'u32
+      let oLo = dstLo + int(qIdx) * 4
+      let oHi = dstHi + int(qIdx) * 4
+      sW[oLo + 0] = hippoFloatToHalf(hippoFmaf(d0, cfloat(b0 and 0x0F'u32), -m0))
+      sW[oLo + 1] = hippoFloatToHalf(hippoFmaf(d0, cfloat(b1 and 0x0F'u32), -m0))
+      sW[oLo + 2] = hippoFloatToHalf(hippoFmaf(d0, cfloat(b2 and 0x0F'u32), -m0))
+      sW[oLo + 3] = hippoFloatToHalf(hippoFmaf(d0, cfloat(b3 and 0x0F'u32), -m0))
+      sW[oHi + 0] = hippoFloatToHalf(hippoFmaf(d1, cfloat(b0 shr 4'u32), -m1))
+      sW[oHi + 1] = hippoFloatToHalf(hippoFmaf(d1, cfloat(b1 shr 4'u32), -m1))
+      sW[oHi + 2] = hippoFloatToHalf(hippoFmaf(d1, cfloat(b2 shr 4'u32), -m1))
+      sW[oHi + 3] = hippoFloatToHalf(hippoFmaf(d1, cfloat(b3 shr 4'u32), -m1))
+      qIdx = qIdx + 1'i32
+
+  template wmmaLoadTile64Q5K*(w: ptr UncheckedArray[uint8], sW: untyped,
+                              gRow, wLocalRow, wHalf, nCols, kBase: cint) =
+    ## Load a 64x64 Q5_K tile into LDS in one superblock header+qs+qh pass.
+    let nBlocks = nCols div 256'i32
+    let blk = kBase shr 8'i32
+    let subPair = (kBase shr 6'i32) and 3'i32
+    let bs = int64(gRow) * int64(nBlocks) * 176'i64 + int64(blk) * 176'i64
+    let ddm = hippoLoadU32(addr w[bs])
+    let dAll = hippoHalfToFloat(uint16(ddm and 0xFFFF'u32))
+    let dMin = hippoHalfToFloat(uint16(ddm shr 16))
+    var sc0, mn0, sc1, mn1: uint32
+    getScaleMinK4PairWords(subPair, hippoLoadU32(addr w[bs + 4'i64]),
+                           hippoLoadU32(addr w[bs + 8'i64]),
+                           hippoLoadU32(addr w[bs + 12'i64]), sc0, mn0, sc1, mn1)
+    let d0 = dAll * cfloat(sc0)
+    let m0 = dMin * cfloat(mn0)
+    let d1 = dAll * cfloat(sc1)
+    let m1 = dMin * cfloat(mn1)
+    let qhByteBase = bs + 16'i64 + int64(wHalf * 16'i32)
+    let qByteBase = bs + 48'i64 + int64(subPair * 32'i32 + wHalf * 16'i32)
+    let dstLo = int(wLocalRow) * WmmaStride64 + int(wHalf) * 16
+    let dstHi = dstLo + 32
+    let hShLo = uint32(subPair * 2'i32)
+    let hShHi = hShLo + 1'u32
+    var qIdx = 0'i32
+    while qIdx < 4'i32:
+      let q4 = hippoLoadU32(addr w[qByteBase + int64(qIdx * 4'i32)])
+      let qh4 = hippoLoadU32(addr w[qhByteBase + int64(qIdx * 4'i32)])
+      let oLo = dstLo + int(qIdx) * 4
+      let oHi = dstHi + int(qIdx) * 4
+      template unpackQ5Pair(shB: uint32, idxOff: int) =
+        let lb = (q4 shr shB) and 0xFF'u32
+        let hb = (qh4 shr shB) and 0xFF'u32
+        let qvLo = (lb and 0x0F'u32) or (((hb shr hShLo) and 1'u32) shl 4'u32)
+        let qvHi = (lb shr 4'u32) or (((hb shr hShHi) and 1'u32) shl 4'u32)
+        sW[oLo + idxOff] = hippoFloatToHalf(hippoFmaf(d0, cfloat(qvLo), -m0))
+        sW[oHi + idxOff] = hippoFloatToHalf(hippoFmaf(d1, cfloat(qvHi), -m1))
+      unpackQ5Pair(0'u32, 0)
+      unpackQ5Pair(8'u32, 1)
+      unpackQ5Pair(16'u32, 2)
+      unpackQ5Pair(24'u32, 3)
+      qIdx = qIdx + 1'i32
+
+  template wmmaLoadTile64Q6K*(w: ptr UncheckedArray[uint8], sW: untyped,
+                              gRow, wLocalRow, wHalf, nCols, kBase: cint) =
+    ## Load a 64x64 Q6_K tile into LDS sharing dScale and qh across two adjacent 32-col quads.
+    let nBlocks = nCols div 256'i32
+    let blk = kBase shr 8'i32
+    let kPair = (kBase shr 6'i32) and 3'i32
+    let h2 = kPair shr 1'i32
+    let hiNib = kPair and 1'i32
+    let quad0 = hiNib * 2'i32
+    let quad1 = quad0 + 1'i32
+    let bs = int64(gRow) * int64(nBlocks) * 210'i64 + int64(blk) * 210'i64
+    let dScale = hippoHalfToFloat(uint16(w[bs + 208'i64]) or (uint16(w[bs + 209'i64]) shl 8))
+    let scBase = bs + 192'i64 + int64(h2 * 8'i32 + quad0 * 2'i32 + wHalf)
+    let scale0 = dScale * cfloat(cast[int8](w[scBase]))
+    let scale1 = dScale * cfloat(cast[int8](w[scBase + 2'i64]))
+    let qlOff0 = bs + int64(h2 * 64'i32 + wHalf * 16'i32)
+    let qlOff1 = qlOff0 + 32'i64
+    let qhOff = bs + 128'i64 + int64(h2 * 32'i32 + wHalf * 16'i32)
+    let qlShift = uint32(hiNib * 4'i32)
+    let qhShift0 = uint32(quad0 * 2'i32)
+    let qhShift1 = uint32(quad1 * 2'i32)
+    let dstLo = int(wLocalRow) * WmmaStride64 + int(wHalf) * 16
+    let dstHi = dstLo + 32
+    var qIdx = 0'i32
+    while qIdx < 4'i32:
+      let qlw0 = hippoLoadU32(addr w[qlOff0 + int64(qIdx * 4'i32)])
+      let qlw1 = hippoLoadU32(addr w[qlOff1 + int64(qIdx * 4'i32)])
+      let qhw = hippoLoadU32(addr w[qhOff + int64(qIdx * 4'i32)])
+      let oLo = dstLo + int(qIdx) * 4
+      let oHi = dstHi + int(qIdx) * 4
+      template unpackQ6Pair(shB: uint32, idxOff: int) =
+        let lb0 = (qlw0 shr shB) and 0xFF'u32
+        let lb1 = (qlw1 shr shB) and 0xFF'u32
+        let hb = (qhw shr shB) and 0xFF'u32
+        let qv0 = cint(((lb0 shr qlShift) and 0x0F'u32) or (((hb shr qhShift0) and 3'u32) shl 4'u32)) - 32'i32
+        let qv1 = cint(((lb1 shr qlShift) and 0x0F'u32) or (((hb shr qhShift1) and 3'u32) shl 4'u32)) - 32'i32
+        sW[oLo + idxOff] = hippoFloatToHalf(scale0 * cfloat(qv0))
+        sW[oHi + idxOff] = hippoFloatToHalf(scale1 * cfloat(qv1))
+      unpackQ6Pair(0'u32, 0)
+      unpackQ6Pair(8'u32, 1)
+      unpackQ6Pair(16'u32, 2)
+      unpackQ6Pair(24'u32, 3)
       qIdx = qIdx + 1'i32
 
   template wmmaLoadTileQ8_0(w: ptr UncheckedArray[uint8], sW: untyped,
