@@ -744,6 +744,28 @@ For each completed experiment record:
   - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make test`, `make build-hippo`: **PASS**.
 - **Verdict:** `promote`.
 
+### 2026-12-09 — Rejected Micro-Experiments (Logged Before Opt #44)
+- **A) `moeGateUpGroupedWmma32` Dual-LDS `sWg + sWu` (`bench_opt44_dualbuf.nim` on `high-steel`):**
+  - Doubling weight LDS (`7.2 KB -> 12.8 KB`) to overlap `gw` and `uw` loads and halve barriers (`4 -> 2`) was flat vs single `sW` (`1.570 -> 1.558 ms`, `1.01×`) because halving CU occupancy offset the saved barriers. **Verdict:** `reject`.
+- **B) `moeGateUpGroupedWmma16` (`Bn = 16, Bk = 32`, `bench_opt44_wmma_analysis.nim` on `high-steel`):**
+  - Narrowing Gate+Up to `Bn = 16` was flat on uniform `seq=512` (`1.570 -> 1.528 ms`, `1.03×` Q4_K; `0.99×` Q6_K) and regressed sharply on Zipf-skewed routing where experts with `cnt > 16` re-read `gw`/`uw` twice from DRAM. **Verdict:** `reject`.
+
+### 2026-12-09 — Phase 5 Opt #44: Compile-Time Unrolled WMMA `kSub` & Tile-Loader Loops + `Bk=64` MoE Gate+Up WMMA + `MoeWmmaMinAvg32 = 16` (`3.7×–5.0×` Linear & `1.58×–2.19×` MoE Prefill!)
+- **Hypothesis:** Disassembling `gfx1100` ISA for our WMMA prefill kernels (`hipcc --cuda-device-only -S`) revealed two severe LLVM codegen bottlenecks: (1) `while kSub < WmmaBk64:` (and `while kSub < WmmaBk:`) inside `defineWmmaPrefill*` and `defineMoeDownWmma*` was NOT unrolled by hipcc (`v_cmp_gt_i64` runtime loop with only 1 `v_wmma` body), serializing every `ds_load_b128` behind `s_waitcnt lgkmcnt` and preventing LDS/WMMA pipelining across all 4 K-substeps; (2) `while qIdx < 4'i32:` inside `wmmaLoadTile64{Q5K,Q6K}` (and `wmmaLoadTile*`) was likewise left un-unrolled by LLVM, serializing all `global_load_b32` weight loads; (3) `moeGateUpGroupedWmma32` still used `Bk = 32`, and `MoeWmmaMinAvg32 = 20` forced `seqLen = 512` (`PrefillChunkSize = 512`, `avg = 16`) onto `Dn16` instead of `Dn32`.
+- **Exact change:**
+  - `src/hippo_leap/gpu/kernels_quant.nim`: Added compile-time `wmmaUnroll4` / `wmmaUnroll8` templates; unrolled all `qIdx` loops across `wmmaLoadTile{Q4K,Q5K,Q6K,Q8_0,BF16}` and `wmmaLoadTile64{Q4K,Q5K,Q6K,Q8_0}` (plus `hippoLoadU64` headers in `wmmaLoadTile64Q5K`), unrolled `j` in `defineWmmaPrefill64Kernel` / `defineWmmaFusedGateUp64Kernel`, and replaced all `while kSub < WmmaBk{,64}:` loops in `defineWmmaPrefill{32,64}{,Bk64}Kernel` with explicit compile-time `stepK(0..48)` unrolling.
+  - `src/hippo_leap/gpu/kernels_moe.nim`: Upgraded `defineMoeGateUpWmma32` from `Bk = 32` to compile-time unrolled `Bk = 64` (`wmmaLoadTile64{Q4K,Q5K,Q6K}` + `stepG(0..48)` + `stepU(0..48)`), unrolled `stepK(0..48)` in `defineMoeDownWmma16` and `defineMoeDownWmma32`, and lowered `MoeWmmaMinAvg32` from `20` to `16` so `PrefillChunkSize = 512` uses `Dn32`.
+- **Measured evidence (`bench_opt44_unroll_all.nim`, `bench_opt44_q6unroll.nim`, `bench_opt44_dn16_vs_32.nim` on `high-steel` `gfx1100`, bit-exact `maxDiff = 0.0e+00`):**
+  - `Linear Q4_K [8192×2048] seq=512`: **`1.279 -> 0.258 ms` (`4.97×`!! `maxDiff = 0.0e+00`)**.
+  - `Linear Q5_K [8192×2048] seq=512`: **`1.241 -> 0.291 ms` (`4.27×`!! `maxDiff = 0.0e+00`)**.
+  - `Linear Q6_K [8192×2048] seq=512`: **`1.306 -> 0.332 ms` (`3.93×`!! `maxDiff = 0.0e+00`)**.
+  - `Linear Q8_0 [8192×2048] seq=512`: **`0.888 -> 0.239 ms` (`3.72×`!! `maxDiff = 0.0e+00`)**.
+  - `MoE Q4_K+Q6_K seq=512 skew (256E, top8)`: **`3.158 -> 1.440 ms` (`2.19×`!! `Gu 1.565 -> 0.741 ms`, `Dn 1.642 -> 0.699 ms`, `maxDiff = 0.0e+00`)**.
+  - `MoE Q6_K+Q6_K seq=512 skew (256E, top8)`: **`3.499 -> 2.215 ms` (`1.58×`!! `Gu 2.00 -> 1.516 ms`, `Dn 1.642 -> 0.699 ms`, `maxDiff = 0.0e+00`)**.
+  - `MoE Down seq=512`: `Dn32` beats `Dn16` across both `Q4_K` (`0.534 -> 0.475 ms`, `1.13×` unif / `1.01×` skew) and `Q6_K` (`0.862 -> 0.660 ms`, `1.31×` unif / `1.23×` skew).
+  - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim` (`testWmmaQuantPrefill` + `testMoeWmmaPrefill` vs FP64 CPU reference), `make test`, `make build-hippo`: **PASS**.
+- **Verdict:** `promote`.
+
 ### 2026-12-09 — Azem (`gfx1151`, Framework Desktop) Queued 3-Model Verification for Opt #39 + #40 (`5b32fad`)
 - **Queued GPU job:** `hippo-leap-phase5-bench-5b32fad` (`218s`, `succeeded`, `HIP_KERNELS_OK` on `gfx1151`).
 - **3-model live results on `azem` (`cbd2d2d -> 5b32fad`):**
@@ -808,6 +830,28 @@ For each completed experiment record:
   - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make test`, `make build-hippo`: **PASS**.
 - **Verdict:** `promote`.
 
+### 2026-12-09 — Rejected Micro-Experiments (Logged Before Opt #44)
+- **A) `moeGateUpGroupedWmma32` Dual-LDS `sWg + sWu` (`bench_opt44_dualbuf.nim` on `high-steel`):**
+  - Doubling weight LDS (`7.2 KB -> 12.8 KB`) to overlap `gw` and `uw` loads and halve barriers (`4 -> 2`) was flat vs single `sW` (`1.570 -> 1.558 ms`, `1.01×`) because halving CU occupancy offset the saved barriers. **Verdict:** `reject`.
+- **B) `moeGateUpGroupedWmma16` (`Bn = 16, Bk = 32`, `bench_opt44_wmma_analysis.nim` on `high-steel`):**
+  - Narrowing Gate+Up to `Bn = 16` was flat on uniform `seq=512` (`1.570 -> 1.528 ms`, `1.03×` Q4_K; `0.99×` Q6_K) and regressed sharply on Zipf-skewed routing where experts with `cnt > 16` re-read `gw`/`uw` twice from DRAM. **Verdict:** `reject`.
+
+### 2026-12-09 — Phase 5 Opt #44: Compile-Time Unrolled WMMA `kSub` & Tile-Loader Loops + `Bk=64` MoE Gate+Up WMMA + `MoeWmmaMinAvg32 = 16` (`3.7×–5.0×` Linear & `1.58×–2.19×` MoE Prefill!)
+- **Hypothesis:** Disassembling `gfx1100` ISA for our WMMA prefill kernels (`hipcc --cuda-device-only -S`) revealed two severe LLVM codegen bottlenecks: (1) `while kSub < WmmaBk64:` (and `while kSub < WmmaBk:`) inside `defineWmmaPrefill*` and `defineMoeDownWmma*` was NOT unrolled by hipcc (`v_cmp_gt_i64` runtime loop with only 1 `v_wmma` body), serializing every `ds_load_b128` behind `s_waitcnt lgkmcnt` and preventing LDS/WMMA pipelining across all 4 K-substeps; (2) `while qIdx < 4'i32:` inside `wmmaLoadTile64{Q5K,Q6K}` (and `wmmaLoadTile*`) was likewise left un-unrolled by LLVM, serializing all `global_load_b32` weight loads; (3) `moeGateUpGroupedWmma32` still used `Bk = 32`, and `MoeWmmaMinAvg32 = 20` forced `seqLen = 512` (`PrefillChunkSize = 512`, `avg = 16`) onto `Dn16` instead of `Dn32`.
+- **Exact change:**
+  - `src/hippo_leap/gpu/kernels_quant.nim`: Added compile-time `wmmaUnroll4` / `wmmaUnroll8` templates; unrolled all `qIdx` loops across `wmmaLoadTile{Q4K,Q5K,Q6K,Q8_0,BF16}` and `wmmaLoadTile64{Q4K,Q5K,Q6K,Q8_0}` (plus `hippoLoadU64` headers in `wmmaLoadTile64Q5K`), unrolled `j` in `defineWmmaPrefill64Kernel` / `defineWmmaFusedGateUp64Kernel`, and replaced all `while kSub < WmmaBk{,64}:` loops in `defineWmmaPrefill{32,64}{,Bk64}Kernel` with explicit compile-time `stepK(0..48)` unrolling.
+  - `src/hippo_leap/gpu/kernels_moe.nim`: Upgraded `defineMoeGateUpWmma32` from `Bk = 32` to compile-time unrolled `Bk = 64` (`wmmaLoadTile64{Q4K,Q5K,Q6K}` + `stepG(0..48)` + `stepU(0..48)`), unrolled `stepK(0..48)` in `defineMoeDownWmma16` and `defineMoeDownWmma32`, and lowered `MoeWmmaMinAvg32` from `20` to `16` so `PrefillChunkSize = 512` uses `Dn32`.
+- **Measured evidence (`bench_opt44_unroll_all.nim`, `bench_opt44_q6unroll.nim`, `bench_opt44_dn16_vs_32.nim` on `high-steel` `gfx1100`, bit-exact `maxDiff = 0.0e+00`):**
+  - `Linear Q4_K [8192×2048] seq=512`: **`1.279 -> 0.258 ms` (`4.97×`!! `maxDiff = 0.0e+00`)**.
+  - `Linear Q5_K [8192×2048] seq=512`: **`1.241 -> 0.291 ms` (`4.27×`!! `maxDiff = 0.0e+00`)**.
+  - `Linear Q6_K [8192×2048] seq=512`: **`1.306 -> 0.332 ms` (`3.93×`!! `maxDiff = 0.0e+00`)**.
+  - `Linear Q8_0 [8192×2048] seq=512`: **`0.888 -> 0.239 ms` (`3.72×`!! `maxDiff = 0.0e+00`)**.
+  - `MoE Q4_K+Q6_K seq=512 skew (256E, top8)`: **`3.158 -> 1.440 ms` (`2.19×`!! `Gu 1.565 -> 0.741 ms`, `Dn 1.642 -> 0.699 ms`, `maxDiff = 0.0e+00`)**.
+  - `MoE Q6_K+Q6_K seq=512 skew (256E, top8)`: **`3.499 -> 2.215 ms` (`1.58×`!! `Gu 2.00 -> 1.516 ms`, `Dn 1.642 -> 0.699 ms`, `maxDiff = 0.0e+00`)**.
+  - `MoE Down seq=512`: `Dn32` beats `Dn16` across both `Q4_K` (`0.534 -> 0.475 ms`, `1.13×` unif / `1.01×` skew) and `Q6_K` (`0.862 -> 0.660 ms`, `1.31×` unif / `1.23×` skew).
+  - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim` (`testWmmaQuantPrefill` + `testMoeWmmaPrefill` vs FP64 CPU reference), `make test`, `make build-hippo`: **PASS**.
+- **Verdict:** `promote`.
+
 ### 2026-12-09 — Azem (`gfx1151`, Framework Desktop) Queued 3-Model Verification for Opt #41 + #42 (`3bf10c5`)
 - **Queued GPU job:** `hippo-leap-phase5-bench-3bf10c5` (`234s`, `succeeded`, `HIP_KERNELS_OK` on `gfx1151`).
 - **3-model live results on `azem` (`5b32fad -> 3bf10c5`):**
@@ -843,4 +887,26 @@ For each completed experiment record:
   - `MoE Down Q6_K (40L)`: `B=1` **`1.218 -> 1.200 ms` (`1.01×`)** on `azem` & **`0.500 -> 0.482 ms` (`1.04×`, `1.43×` under contention)** on `high-steel`; `B=4` **`5.113 -> 4.996 ms` (`1.02×`)** on `azem` & **`1.520 -> 1.453 ms` (`1.05×`)** on `high-steel` (`maxDiff = 0.0e+00`).
   - `HC Down Q4_K (40L)` (`high-steel`): `B=1` **`1.04×`**, `B=4` **`1.06×`**.
   - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make test`, `make build-hippo`: **PASS**.
+- **Verdict:** `promote`.
+
+### 2026-12-09 — Rejected Micro-Experiments (Logged Before Opt #44)
+- **A) `moeGateUpGroupedWmma32` Dual-LDS `sWg + sWu` (`bench_opt44_dualbuf.nim` on `high-steel`):**
+  - Doubling weight LDS (`7.2 KB -> 12.8 KB`) to overlap `gw` and `uw` loads and halve barriers (`4 -> 2`) was flat vs single `sW` (`1.570 -> 1.558 ms`, `1.01×`) because halving CU occupancy offset the saved barriers. **Verdict:** `reject`.
+- **B) `moeGateUpGroupedWmma16` (`Bn = 16, Bk = 32`, `bench_opt44_wmma_analysis.nim` on `high-steel`):**
+  - Narrowing Gate+Up to `Bn = 16` was flat on uniform `seq=512` (`1.570 -> 1.528 ms`, `1.03×` Q4_K; `0.99×` Q6_K) and regressed sharply on Zipf-skewed routing where experts with `cnt > 16` re-read `gw`/`uw` twice from DRAM. **Verdict:** `reject`.
+
+### 2026-12-09 — Phase 5 Opt #44: Compile-Time Unrolled WMMA `kSub` & Tile-Loader Loops + `Bk=64` MoE Gate+Up WMMA + `MoeWmmaMinAvg32 = 16` (`3.7×–5.0×` Linear & `1.58×–2.19×` MoE Prefill!)
+- **Hypothesis:** Disassembling `gfx1100` ISA for our WMMA prefill kernels (`hipcc --cuda-device-only -S`) revealed two severe LLVM codegen bottlenecks: (1) `while kSub < WmmaBk64:` (and `while kSub < WmmaBk:`) inside `defineWmmaPrefill*` and `defineMoeDownWmma*` was NOT unrolled by hipcc (`v_cmp_gt_i64` runtime loop with only 1 `v_wmma` body), serializing every `ds_load_b128` behind `s_waitcnt lgkmcnt` and preventing LDS/WMMA pipelining across all 4 K-substeps; (2) `while qIdx < 4'i32:` inside `wmmaLoadTile64{Q5K,Q6K}` (and `wmmaLoadTile*`) was likewise left un-unrolled by LLVM, serializing all `global_load_b32` weight loads; (3) `moeGateUpGroupedWmma32` still used `Bk = 32`, and `MoeWmmaMinAvg32 = 20` forced `seqLen = 512` (`PrefillChunkSize = 512`, `avg = 16`) onto `Dn16` instead of `Dn32`.
+- **Exact change:**
+  - `src/hippo_leap/gpu/kernels_quant.nim`: Added compile-time `wmmaUnroll4` / `wmmaUnroll8` templates; unrolled all `qIdx` loops across `wmmaLoadTile{Q4K,Q5K,Q6K,Q8_0,BF16}` and `wmmaLoadTile64{Q4K,Q5K,Q6K,Q8_0}` (plus `hippoLoadU64` headers in `wmmaLoadTile64Q5K`), unrolled `j` in `defineWmmaPrefill64Kernel` / `defineWmmaFusedGateUp64Kernel`, and replaced all `while kSub < WmmaBk{,64}:` loops in `defineWmmaPrefill{32,64}{,Bk64}Kernel` with explicit compile-time `stepK(0..48)` unrolling.
+  - `src/hippo_leap/gpu/kernels_moe.nim`: Upgraded `defineMoeGateUpWmma32` from `Bk = 32` to compile-time unrolled `Bk = 64` (`wmmaLoadTile64{Q4K,Q5K,Q6K}` + `stepG(0..48)` + `stepU(0..48)`), unrolled `stepK(0..48)` in `defineMoeDownWmma16` and `defineMoeDownWmma32`, and lowered `MoeWmmaMinAvg32` from `20` to `16` so `PrefillChunkSize = 512` uses `Dn32`.
+- **Measured evidence (`bench_opt44_unroll_all.nim`, `bench_opt44_q6unroll.nim`, `bench_opt44_dn16_vs_32.nim` on `high-steel` `gfx1100`, bit-exact `maxDiff = 0.0e+00`):**
+  - `Linear Q4_K [8192×2048] seq=512`: **`1.279 -> 0.258 ms` (`4.97×`!! `maxDiff = 0.0e+00`)**.
+  - `Linear Q5_K [8192×2048] seq=512`: **`1.241 -> 0.291 ms` (`4.27×`!! `maxDiff = 0.0e+00`)**.
+  - `Linear Q6_K [8192×2048] seq=512`: **`1.306 -> 0.332 ms` (`3.93×`!! `maxDiff = 0.0e+00`)**.
+  - `Linear Q8_0 [8192×2048] seq=512`: **`0.888 -> 0.239 ms` (`3.72×`!! `maxDiff = 0.0e+00`)**.
+  - `MoE Q4_K+Q6_K seq=512 skew (256E, top8)`: **`3.158 -> 1.440 ms` (`2.19×`!! `Gu 1.565 -> 0.741 ms`, `Dn 1.642 -> 0.699 ms`, `maxDiff = 0.0e+00`)**.
+  - `MoE Q6_K+Q6_K seq=512 skew (256E, top8)`: **`3.499 -> 2.215 ms` (`1.58×`!! `Gu 2.00 -> 1.516 ms`, `Dn 1.642 -> 0.699 ms`, `maxDiff = 0.0e+00`)**.
+  - `MoE Down seq=512`: `Dn32` beats `Dn16` across both `Q4_K` (`0.534 -> 0.475 ms`, `1.13×` unif / `1.01×` skew) and `Q6_K` (`0.862 -> 0.660 ms`, `1.31×` unif / `1.23×` skew).
+  - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim` (`testWmmaQuantPrefill` + `testMoeWmmaPrefill` vs FP64 CPU reference), `make test`, `make build-hippo`: **PASS**.
 - **Verdict:** `promote`.

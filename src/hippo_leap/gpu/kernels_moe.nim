@@ -1999,17 +1999,17 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
   const
     MoeWmmaBn16 = 16
     MoeWmmaMinAvg16 = 6
-    MoeWmmaMinAvg32 = 20
+    MoeWmmaMinAvg32 = 16
 
-  template defineMoeGateUpWmma32(procName: untyped, loadWTile: untyped) =
+  template defineMoeGateUpWmma32(procName: untyped, loadWTile64: untyped) =
     proc procName(interOut, xData: ptr cfloat,
                   gateExps, upExps: ptr uint8,
                   countsData, offsetsData, activeData, pairsData: ptr int32,
                   nCols, expertRows, topK: cint,
                   gateSliceBytes, upSliceBytes: int64) {.hippoGlobal.} =
-      ## WMMA 64x32 grouped MoE Gate+Up+SiLU (2 M-warps x 2 N-warps, 128 threads, single reused sW + register fragB reuse).
-      var sW {.hippoShared.}: array[WmmaBm * WmmaStride, uint16]
-      var sX {.hippoShared.}: array[WmmaBn32 * WmmaStride, uint16]
+      ## WMMA 64x32 Bk=64 grouped MoE Gate+Up+SiLU (2 M-warps x 2 N-warps, unrolled K-substeps).
+      var sW {.hippoShared.}: array[WmmaBm * WmmaStride64, uint16]
+      var sX {.hippoShared.}: array[WmmaBn32 * WmmaStride64, uint16]
       var sTok {.hippoShared.}: array[WmmaBn32, cint]
       var sSlot {.hippoShared.}: array[WmmaBn32, cint]
 
@@ -2031,7 +2031,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       let gRow = rowBase + wLocalRow
 
       let xLocalTok = tid shr 2'i32
-      let xColOff = (tid and 3'i32) * 8'i32
+      let xColOff = (tid and 3'i32) * 16'i32
 
       let baseOff = cast[ptr UncheckedArray[int32]](offsetsData)[eidx]
       let pairs = cast[ptr UncheckedArray[int32]](pairsData)
@@ -2040,9 +2040,9 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       let x = cast[ptr UncheckedArray[cfloat]](xData)
       let dst = cast[ptr UncheckedArray[cfloat]](interOut)
 
-      let bRowBase = int(warpN * 16'i32 + lane16) * WmmaStride
-      let a0RowBase = int(warpM * 32'i32 + lane16) * WmmaStride
-      let a1RowBase = int(warpM * 32'i32 + 16'i32 + lane16) * WmmaStride
+      let bRowBase = int(warpN * 16'i32 + lane16) * WmmaStride64
+      let a0RowBase = int(warpM * 32'i32 + lane16) * WmmaStride64
+      let a1RowBase = int(warpM * 32'i32 + 16'i32 + lane16) * WmmaStride64
 
       var pStart = 0'i32
       while pStart < cnt:
@@ -2063,69 +2063,70 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         var kBase = 0'i32
         while kBase < nCols:
           if gRow < expertRows:
-            loadWTile(gw, sW, gRow, wLocalRow, wHalf, nCols, kBase)
+            loadWTile64(gw, sW, gRow, wLocalRow, wHalf, nCols, kBase)
           else:
-            let dBase = int(wLocalRow) * WmmaStride + int(wHalf) * 16
+            let dLo = int(wLocalRow) * WmmaStride64 + int(wHalf) * 16
             for j in 0 ..< 16:
-              sW[dBase + j] = 0'u16
+              sW[dLo + j] = 0'u16
+              sW[dLo + 32 + j] = 0'u16
 
-          let xDstBase = int(xLocalTok) * WmmaStride + int(xColOff)
+          let xDstBase = int(xLocalTok) * WmmaStride64 + int(xColOff)
           if myXTok >= 0'i32:
             let xSrc = myXTok * nCols + kBase + xColOff
-            var x0, x1, x2, x3, x4, x5, x6, x7: cfloat
-            loadX4(x, xSrc, x0, x1, x2, x3)
-            loadX4(x, xSrc + 4'i32, x4, x5, x6, x7)
-            sX[xDstBase + 0] = hippoFloatToHalf(x0)
-            sX[xDstBase + 1] = hippoFloatToHalf(x1)
-            sX[xDstBase + 2] = hippoFloatToHalf(x2)
-            sX[xDstBase + 3] = hippoFloatToHalf(x3)
-            sX[xDstBase + 4] = hippoFloatToHalf(x4)
-            sX[xDstBase + 5] = hippoFloatToHalf(x5)
-            sX[xDstBase + 6] = hippoFloatToHalf(x6)
-            sX[xDstBase + 7] = hippoFloatToHalf(x7)
+            var x0, x1, x2, x3: cfloat
+            for q in 0'i32 ..< 4'i32:
+              loadX4(x, xSrc + q * 4'i32, x0, x1, x2, x3)
+              let d = xDstBase + int(q) * 4
+              sX[d + 0] = hippoFloatToHalf(x0)
+              sX[d + 1] = hippoFloatToHalf(x1)
+              sX[d + 2] = hippoFloatToHalf(x2)
+              sX[d + 3] = hippoFloatToHalf(x3)
           else:
-            for j in 0 ..< 8:
+            for j in 0 ..< 16:
               sX[xDstBase + j] = 0'u16
           hippoSyncthreads()
 
-          var fragB0 {.noinit.}: HippoWmmaHalf16
-          var fragB1 {.noinit.}: HippoWmmaHalf16
-          var fragA0 {.noinit.}: HippoWmmaHalf16
-          var fragA1 {.noinit.}: HippoWmmaHalf16
-          for i in 0 ..< 16:
-            hippoWmmaSetF16(fragB0, i, sX[bRowBase + i])
-            hippoWmmaSetF16(fragA0, i, sW[a0RowBase + i])
-            hippoWmmaSetF16(fragA1, i, sW[a1RowBase + i])
-          cg0 = hippoWmmaF32_16x16x16_f16(fragA0, fragB0, cg0)
-          cg1 = hippoWmmaF32_16x16x16_f16(fragA1, fragB0, cg1)
-          for i in 0 ..< 16:
-            hippoWmmaSetF16(fragB1, i, sX[bRowBase + 16 + i])
-            hippoWmmaSetF16(fragA0, i, sW[a0RowBase + 16 + i])
-            hippoWmmaSetF16(fragA1, i, sW[a1RowBase + 16 + i])
-          cg0 = hippoWmmaF32_16x16x16_f16(fragA0, fragB1, cg0)
-          cg1 = hippoWmmaF32_16x16x16_f16(fragA1, fragB1, cg1)
+          template stepG(kOff: static int) =
+            var fragB {.noinit.}: HippoWmmaHalf16
+            var fragA0 {.noinit.}: HippoWmmaHalf16
+            var fragA1 {.noinit.}: HippoWmmaHalf16
+            for i in 0 ..< 16:
+              hippoWmmaSetF16(fragB, i, sX[bRowBase + kOff + i])
+              hippoWmmaSetF16(fragA0, i, sW[a0RowBase + kOff + i])
+              hippoWmmaSetF16(fragA1, i, sW[a1RowBase + kOff + i])
+            cg0 = hippoWmmaF32_16x16x16_f16(fragA0, fragB, cg0)
+            cg1 = hippoWmmaF32_16x16x16_f16(fragA1, fragB, cg1)
+          stepG(0)
+          stepG(16)
+          stepG(32)
+          stepG(48)
           hippoSyncthreads()
 
           if gRow < expertRows:
-            loadWTile(uw, sW, gRow, wLocalRow, wHalf, nCols, kBase)
+            loadWTile64(uw, sW, gRow, wLocalRow, wHalf, nCols, kBase)
           else:
-            let dBase = int(wLocalRow) * WmmaStride + int(wHalf) * 16
+            let dLo = int(wLocalRow) * WmmaStride64 + int(wHalf) * 16
             for j in 0 ..< 16:
-              sW[dBase + j] = 0'u16
+              sW[dLo + j] = 0'u16
+              sW[dLo + 32 + j] = 0'u16
           hippoSyncthreads()
 
-          for i in 0 ..< 16:
-            hippoWmmaSetF16(fragA0, i, sW[a0RowBase + i])
-            hippoWmmaSetF16(fragA1, i, sW[a1RowBase + i])
-          cu0 = hippoWmmaF32_16x16x16_f16(fragA0, fragB0, cu0)
-          cu1 = hippoWmmaF32_16x16x16_f16(fragA1, fragB0, cu1)
-          for i in 0 ..< 16:
-            hippoWmmaSetF16(fragA0, i, sW[a0RowBase + 16 + i])
-            hippoWmmaSetF16(fragA1, i, sW[a1RowBase + 16 + i])
-          cu0 = hippoWmmaF32_16x16x16_f16(fragA0, fragB1, cu0)
-          cu1 = hippoWmmaF32_16x16x16_f16(fragA1, fragB1, cu1)
+          template stepU(kOff: static int) =
+            var fragB {.noinit.}: HippoWmmaHalf16
+            var fragA0 {.noinit.}: HippoWmmaHalf16
+            var fragA1 {.noinit.}: HippoWmmaHalf16
+            for i in 0 ..< 16:
+              hippoWmmaSetF16(fragB, i, sX[bRowBase + kOff + i])
+              hippoWmmaSetF16(fragA0, i, sW[a0RowBase + kOff + i])
+              hippoWmmaSetF16(fragA1, i, sW[a1RowBase + kOff + i])
+            cu0 = hippoWmmaF32_16x16x16_f16(fragA0, fragB, cu0)
+            cu1 = hippoWmmaF32_16x16x16_f16(fragA1, fragB, cu1)
+          stepU(0)
+          stepU(16)
+          stepU(32)
+          stepU(48)
           hippoSyncthreads()
-          kBase = kBase + WmmaBk.cint
+          kBase = kBase + WmmaBk64.cint
 
         let localTok = warpN * 16'i32 + lane16
         let outTok = sTok[localTok]
@@ -2238,15 +2239,17 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
               sX[xDstBase + j] = 0'u16
           hippoSyncthreads()
 
-          var kSub = 0
-          while kSub < WmmaBk64:
+          template stepK(kOff: static int) =
             var fragB {.noinit.}: HippoWmmaHalf16
             var fragA {.noinit.}: HippoWmmaHalf16
             for i in 0 ..< 16:
-              hippoWmmaSetF16(fragB, i, sX[bRowBase + kSub + i])
-              hippoWmmaSetF16(fragA, i, sW[aRowBase + kSub + i])
+              hippoWmmaSetF16(fragB, i, sX[bRowBase + kOff + i])
+              hippoWmmaSetF16(fragA, i, sW[aRowBase + kOff + i])
             c0 = hippoWmmaF32_16x16x16_f16(fragA, fragB, c0)
-            kSub = kSub + 16
+          stepK(0)
+          stepK(16)
+          stepK(32)
+          stepK(48)
           hippoSyncthreads()
           kBase = kBase + WmmaBk64.cint
 
@@ -2353,18 +2356,20 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
               sX[xDstBase + j] = 0'u16
           hippoSyncthreads()
 
-          var kSub = 0
-          while kSub < WmmaBk64:
+          template stepK(kOff: static int) =
             var fragB {.noinit.}: HippoWmmaHalf16
             var fragA0 {.noinit.}: HippoWmmaHalf16
             var fragA1 {.noinit.}: HippoWmmaHalf16
             for i in 0 ..< 16:
-              hippoWmmaSetF16(fragB, i, sX[bRowBase + kSub + i])
-              hippoWmmaSetF16(fragA0, i, sW[a0RowBase + kSub + i])
-              hippoWmmaSetF16(fragA1, i, sW[a1RowBase + kSub + i])
+              hippoWmmaSetF16(fragB, i, sX[bRowBase + kOff + i])
+              hippoWmmaSetF16(fragA0, i, sW[a0RowBase + kOff + i])
+              hippoWmmaSetF16(fragA1, i, sW[a1RowBase + kOff + i])
             c0 = hippoWmmaF32_16x16x16_f16(fragA0, fragB, c0)
             c1 = hippoWmmaF32_16x16x16_f16(fragA1, fragB, c1)
-            kSub = kSub + 16
+          stepK(0)
+          stepK(16)
+          stepK(32)
+          stepK(48)
           hippoSyncthreads()
           kBase = kBase + WmmaBk64.cint
 
@@ -2385,9 +2390,9 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         hippoSyncthreads()
         pStart = pStart + WmmaBn32.cint
 
-  defineMoeGateUpWmma32(moeGateUpGroupedWmma32Q4KKernel, wmmaLoadTileQ4K)
-  defineMoeGateUpWmma32(moeGateUpGroupedWmma32Q5KKernel, wmmaLoadTileQ5K)
-  defineMoeGateUpWmma32(moeGateUpGroupedWmma32Q6KKernel, wmmaLoadTileQ6K)
+  defineMoeGateUpWmma32(moeGateUpGroupedWmma32Q4KKernel, wmmaLoadTile64Q4K)
+  defineMoeGateUpWmma32(moeGateUpGroupedWmma32Q5KKernel, wmmaLoadTile64Q5K)
+  defineMoeGateUpWmma32(moeGateUpGroupedWmma32Q6KKernel, wmmaLoadTile64Q6K)
   defineMoeDownWmma16(moeDownGroupedWmma16Q4KKernel, wmmaLoadTile64Q4K)
   defineMoeDownWmma16(moeDownGroupedWmma16Q5KKernel, wmmaLoadTile64Q5K)
   defineMoeDownWmma16(moeDownGroupedWmma16Q6KKernel, wmmaLoadTile64Q6K)
