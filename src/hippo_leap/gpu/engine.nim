@@ -2519,14 +2519,15 @@ proc forwardPrefillRangeChunked(engine: var HippoEngine, hp: HParams,
                                 tokens: openArray[int32], rangeStart, rangeEnd: int,
                                 needMtp, computeFinalLogits: bool) =
   ## Prefill tokens[rangeStart ..< rangeEnd] in memory-bounded PrefillChunkSize chunks,
-  ## skipping lm_head on non-final chunks and populating MTP incrementally per chunk.
+  ## skipping lm_head on non-final chunks and populating MTP incrementally on non-final chunks.
   var pos = rangeStart
   while pos < rangeEnd:
     let cEnd = min(pos + PrefillChunkSize, rangeEnd)
     let isFinal = computeFinalLogits and (cEnd == rangeEnd)
+    engine.lastPrefillStartPos = pos
     forwardTokensGpu(engine, hp, tokens.toOpenArray(pos, cEnd - 1), pos,
                      skipLmHead = not isFinal)
-    if needMtp and engine.weights.mtp.present:
+    if needMtp and engine.weights.mtp.present and not isFinal:
       initMtpChunk(engine, hp, tokens.toOpenArray(pos, cEnd - 1), pos)
     pos = cEnd
 
@@ -2612,6 +2613,10 @@ proc forwardPrefillLastLogits*(engine: var HippoEngine, hp: HParams,
   result = newTensor(@[1, hp.nVocab])
   hippoMemcpy(addr result.data[0], engine.ws.act0.devPtr,
               hp.nVocab * sizeof(float32), HippoMemcpyDeviceToHost)
+  if needMtp and engine.weights.mtp.present and engine.mtpValidLen < tokens.len:
+    let mtpStart = engine.lastPrefillStartPos
+    initMtpChunk(engine, hp, tokens.toOpenArray(mtpStart, tokens.len - 1), mtpStart)
+    hippoStreamSynchronize(engine.ws.stream)
 
 proc forwardMtpStepTimed*(engine: var HippoEngine, hp: HParams,
                           lastToken: int32, nDrafts, maxEmit: int,

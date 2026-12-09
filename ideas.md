@@ -451,3 +451,11 @@ For each completed experiment record:
     - Round 3: `18.83 -> 17.17 ms/step` (**`424.8 -> 466.0 tok/s` wall, `426.0 -> 467.4 tok/s` GPU, `1.097×`**).
   - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make build-hippo`, `make test`: **PASS**.
 - **Verdict:** `promote` (next: investigate WMMA FlashAttention-2 for Qwen4 QSA sparse prefill at `ctx > 2048`, plus check `WmmaBk64` for Fused WMMA `Gate+Up+SiLU` and `Fused Dual Linear` for `wk+wv` / `wqkv+ssmGate` decode).
+
+### 2026-12-08 — Phase 5 Fix: Defer Final-Chunk `initMtpChunk` Until After Prefill Logits Readout
+- **Root cause:** Caught live on `racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf` (`--mtp 3` vs `--mtp 0`) on High Steel: in `forwardPrefillRangeChunked` (`src/hippo_leap/gpu/engine.nim`), when `needMtp = true` on the final chunk (`isFinal = true`), `initMtpChunk` ran `runMtpForward` -> `gpuEmbedding(engine.ws.act0.devPtr, ...)` *before* `forwardPrefillLastLogits` copied `act0` to host, clobbering the final LM-head logits so token 0 was sampled from prompt embeddings instead of logits (causing immediate greedy divergence and depressing MTP acceptance to `35.5%`).
+- **Exact change:** Updated `forwardPrefillRangeChunked` to run `initMtpChunk` inline only on non-final chunks (`not isFinal`) while recording `engine.lastPrefillStartPos = pos`, and moved the final chunk's `initMtpChunk` call in `forwardPrefillLastLogits` to right *after* `hippoMemcpy` copies `act0` to host.
+- **Measured evidence (`high-steel` `gfx1100`, live `racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf`, `--context 4096 --tokens 128`):**
+  - `--mtp 0` vs `--mtp 3` greedy output now matches verbatim from token 0 (`~105+` tokens character-for-character identical before a single FP32 associativity tie-break).
+  - `--mtp 3` acceptance jumped `35.5% -> 52.4%` (`2.57 tok/step`), peaking at **`164.5 tok/s` GPU (`150.0 tok/s` wall)** vs `--mtp 0` **`144.2 tok/s` GPU (`132.8 tok/s` wall)**.
+- **Verdict:** `promote` (next: profile live `racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf` with `-d:profileHippo` and `-d:profileMtp` plus `pp512`/`pp2048` and `--batch 4` on High Steel!).
