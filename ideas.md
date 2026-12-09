@@ -942,3 +942,19 @@ For each completed experiment record:
   - `DeltaNet 30L B=4 (480 MB R+W)`: **`0.817 -> 0.721 ms` (`1.13×`!! `615.9 -> 697.8 GB/s`, `outDiff = 7.15e-7`, `stateDiff = 1.49e-8`)**.
   - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim` (`testDeltaNet128Reg` decode + MTP snapshots + sigmoid/SiLU + batched), `make test`, `make build-hippo`: **PASS**.
 - **Verdict:** `promote`.
+
+
+### 2026-12-09 — Rejected Micro-Experiments (Logged Before Opt #50)
+- **A) 2-expert upfront overlap (`overlap2_512`) & 1-expert lookahead software pipeline (`pipe_512`) in `MoE Down Q6_K` (`bench_opt50_moedown.nim` on `high-steel`):**
+  - Holding 2 experts' Q6_K registers live simultaneously slightly trailed pure hoisted `spec1_512` at `B=1` (`0.530` / `0.537` vs `0.516 ms`) and `pipe_512` regressed `B=4` (`1.300` vs `1.127 ms`) due to doubled VGPR pressure. **Verdict:** `reject`; use lean hoisted `spec1_512` (`B=1`) and `2Row512` (`B>=2`).
+
+### 2026-12-09 — Phase 5 Opt #50: Hoisted `expertCols == 512` (`nBlocks == 2`) `1Row` (`B=1`) + `2Row` (`B>=2`) `MoE Down Q6_K` & `Q6_K+Q8_0` (`1.21×–1.23×` B=1, `1.06×` B=4!)
+- **Hypothesis:** Disassembling `moeDownSumWithShQ6KKernel` (`MoE+Sh` #1 subsystem: `31.7%` B=1, `37.5–40.8%` B=4) showed that for Qwen4's `expertCols = 512` (`nBlocks = 2`), `q6kRowDot`'s inner `while blkIdx < nPairs` loop ran only 1 iteration yet emitted runtime loop control, 23 instructions of dead odd-block remainder code, and recomputed all 5 Q6_K lane byte offsets (`ql0Off, ql1Off, qhOff, scOff, dOff`) and `xb` 9× per warp across `topK + 1` experts. Specializing `expertCols == 512` (`nBlocks == 2`) with hoisted lane byte offsets and fused `ew * dScale` eliminates the inner loop and dead remainder completely, while dispatching `1Row` (`256` blocks) for `B=1` and `2Row` (`512` blocks at `B=4`, halving `interData` loads) for `B >= 2` hits optimal occupancy and bandwidth across all 3 Qwen4 models (`v9-Q4_K_XL`, `v9-Q6_K`, `UD-Q4_K_XL`).
+- **Exact change:**
+  - `src/hippo_leap/gpu/kernels_moe.nim`: Added shared `q6k512RowEval` + `defineMoeDownQ6K512Kernel` (`1Row` for `seqLen == 1`) + `defineMoeDownQ6K_2Row512Kernel` (`2Row` for `seqLen >= 2`), instantiated for both `Q6_K + Q6_K` (`moeDownSumWithShQ6K{,2Row}512Kernel`) and `Q6_K + Q8_0` (`moeDownSumWithShQ6K_Q8_0_{,2Row}512Kernel`), dispatched in `gpuMoeDownSumWithSh` whenever `downExps.nCols == 512`.
+  - `tests/simple_gpu_kernels.nim`: Added `testOpt50MoeDown512` verifying `Q6_K+Q6_K` and `Q6_K+Q8_0` with `expertCols = 512`, odd `outRows = 131`, and `seqLen in [1, 2, 4]` vs FP64 CPU reference on `SIMPLE` and `HIP`.
+- **Measured evidence (`bench_opt50_moedown.nim` + `bench_opt50b_mixed.nim` on `high-steel` `gfx1100`, 40L HBM-cold, bit-exact `diff = 0.0`):**
+  - `MoE Down Q6_K+Q6_K (40L)`: `B=1` **`0.633 -> 0.516 ms` (`1.23×`!!)**; `B=2` **`0.734 -> 0.723 ms` (`1.02×`)**; `B=4` **`1.175 -> 1.114 ms` (`1.06×`)**.
+  - `MoE Down Q6_K+Q8_0 (40L)`: `B=1` **`0.643 -> 0.530 ms` (`1.21×`!!)**; `B=2` **`0.735 -> 0.704 ms` (`1.04×`)**; `B=4` **`1.128 -> 1.069 ms` (`1.06×`)**.
+  - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim` (`testOpt50MoeDown512`), `make test`, `make build-hippo`: **PASS**.
+- **Verdict:** `promote`.

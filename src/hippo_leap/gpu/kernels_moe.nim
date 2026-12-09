@@ -842,6 +842,188 @@ defineMoeDownSumWithShKernel(moeDownSumWithShQ6KKernel, 256, 210, q6kRowDot)
 defineMoeDownSumWithShKernel(moeDownSumWithShQ8_0Kernel, 32, 34, q8_0RowDot)
 defineMoeDownSumWithShKernel(moeDownSumWithShIQ4NLKernel, 32, 18, iq4nlRowDot)
 
+when HippoWarpSize >= 32:
+  template q6k512RowEval(wPtr: ptr UncheckedArray[uint8],
+                         ql0Off, ql1Off, qhOff, scOff, dOff: int64,
+                         x0, x1, x2, x3, x4, x5, x6, x7,
+                         x8, x9, x10, x11, x12, x13, x14, x15: cfloat,
+                         ew: cfloat, acc: var cfloat) =
+    block:
+      let ql0w = hippoLoadU32(addr wPtr[ql0Off])
+      let ql1w = hippoLoadU32(addr wPtr[ql1Off])
+      let qhw = hippoLoadU32(addr wPtr[qhOff])
+      let sc0 = cfloat(cast[int8](wPtr[scOff]))
+      let sc1 = cfloat(cast[int8](wPtr[scOff + 2'i64]))
+      let sc2 = cfloat(cast[int8](wPtr[scOff + 4'i64]))
+      let sc3 = cfloat(cast[int8](wPtr[scOff + 6'i64]))
+      let dScale = hippoHalfToFloat(uint16(wPtr[dOff]) or (uint16(wPtr[dOff + 1'i64]) shl 8))
+      var sum0 = 0.0'f32; var sum1 = 0.0'f32; var sum2 = 0.0'f32; var sum3 = 0.0'f32
+      template qa(sh: uint32, xa, xb2, xc, xd: cfloat) =
+        let a0 = (ql0w shr sh) and 0xFF'u32
+        let a1 = (ql1w shr sh) and 0xFF'u32
+        let ah = (qhw shr sh) and 0xFF'u32
+        sum0 = hippoFmaf(cfloat(cint((a0 and 0x0F'u32) or ((ah and 3'u32) shl 4'u32)) - 32'i32), xa, sum0)
+        sum1 = hippoFmaf(cfloat(cint((a1 and 0x0F'u32) or (((ah shr 2'u32) and 3'u32) shl 4'u32)) - 32'i32), xb2, sum1)
+        sum2 = hippoFmaf(cfloat(cint((a0 shr 4'u32) or (((ah shr 4'u32) and 3'u32) shl 4'u32)) - 32'i32), xc, sum2)
+        sum3 = hippoFmaf(cfloat(cint((a1 shr 4'u32) or (((ah shr 6'u32) and 3'u32) shl 4'u32)) - 32'i32), xd, sum3)
+      qa(0'u32, x0, x4, x8, x12)
+      qa(8'u32, x1, x5, x9, x13)
+      qa(16'u32, x2, x6, x10, x14)
+      qa(24'u32, x3, x7, x11, x15)
+      let blkDot = hippoFmaf(sc0, sum0, hippoFmaf(sc1, sum1, hippoFmaf(sc2, sum2, sc3 * sum3)))
+      acc = hippoFmaf(ew * dScale, blkDot, acc)
+
+  template defineMoeDownQ6K512Kernel(procName: untyped, sharedIsQ8: static bool) =
+    proc procName(dstOut, interData: ptr cfloat,
+                  downExps, shDown: ptr uint8,
+                  indicesData: ptr int32, weightsData: ptr cfloat,
+                  outRows, topK: cint, downSliceBytes: int64) {.hippoGlobal.} =
+      ## 1-row-per-warp hoisted expertCols==512 (nBlocks==2) Q6_K MoE Down+Shared for B=1.
+      let tid = cint(threadIdx.x)
+      let warpId = tid shr 5'i32
+      let lane = tid and 31'i32
+      let row = cint(blockIdx.x) * RowsPerBlock.cint + warpId
+      if row >= outRows:
+        return
+      let tok = cint(blockIdx.y)
+      let totalSlots = topK + 1'i32
+      let indices = cast[ptr UncheckedArray[int32]](indicesData)
+      let weights = cast[ptr UncheckedArray[cfloat]](weightsData)
+      let downBase = cast[ptr UncheckedArray[uint8]](downExps)
+      let interArr = cast[ptr UncheckedArray[cfloat]](interData)
+      let half = lane shr 4'i32
+      let sub = (lane shr 3'i32) and 1'i32
+      let blkPar = (lane shr 2'i32) and 1'i32
+      let lOff = sub * 16'i32 + (lane and 3'i32) * 4'i32
+      let rowBlkOff = int64(row) * 420'i64 + int64(blkPar) * 210'i64
+      let ql0Off = rowBlkOff + int64(half * 64'i32 + lOff)
+      let ql1Off = ql0Off + 32'i64
+      let qhOff = rowBlkOff + 128'i64 + int64(half * 32'i32 + lOff)
+      let scOff = rowBlkOff + 192'i64 + int64(half * 8'i32 + sub)
+      let dOff = rowBlkOff + 208'i64
+      let xb = blkPar * 256'i32 + half * 128'i32 + lOff
+
+      var totalAcc = 0.0'f32
+      var slot = 0'i32
+      while slot < topK:
+        let eidx = indices[tok * topK + slot]
+        let ew = weights[tok * totalSlots + slot]
+        let wPtr = cast[ptr UncheckedArray[uint8]](addr downBase[int64(eidx) * downSliceBytes])
+        let xBase = (tok * totalSlots + slot) * 512'i32 + xb
+        var x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15: cfloat
+        loadX4(interArr, xBase, x0, x1, x2, x3)
+        loadX4(interArr, xBase + 32'i32, x4, x5, x6, x7)
+        loadX4(interArr, xBase + 64'i32, x8, x9, x10, x11)
+        loadX4(interArr, xBase + 96'i32, x12, x13, x14, x15)
+        q6k512RowEval(wPtr, ql0Off, ql1Off, qhOff, scOff, dOff,
+                      x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, ew, totalAcc)
+        slot = slot + 1'i32
+
+      let shW = weights[tok * totalSlots + topK]
+      let shDw = cast[ptr UncheckedArray[uint8]](shDown)
+      when sharedIsQ8:
+        let shX = cast[ptr UncheckedArray[cfloat]](addr interArr[(tok * totalSlots + topK) * 512'i32])
+        let shDot = q8_0RowDot(shDw, shX, int64(row) * 16'i64 * 34'i64, 16'i32, lane, 32'i32)
+        totalAcc = hippoFmaf(shW, shDot, totalAcc)
+      else:
+        let sxBase = (tok * totalSlots + topK) * 512'i32 + xb
+        var x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15: cfloat
+        loadX4(interArr, sxBase, x0, x1, x2, x3)
+        loadX4(interArr, sxBase + 32'i32, x4, x5, x6, x7)
+        loadX4(interArr, sxBase + 64'i32, x8, x9, x10, x11)
+        loadX4(interArr, sxBase + 96'i32, x12, x13, x14, x15)
+        q6k512RowEval(shDw, ql0Off, ql1Off, qhOff, scOff, dOff,
+                      x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, shW, totalAcc)
+
+      totalAcc = warpReduceSum(totalAcc)
+      if lane == 0'i32:
+        cast[ptr UncheckedArray[cfloat]](dstOut)[tok * outRows + row] = totalAcc
+
+  template defineMoeDownQ6K_2Row512Kernel(procName: untyped, sharedIsQ8: static bool) =
+    proc procName(dstOut, interData: ptr cfloat,
+                  downExps, shDown: ptr uint8,
+                  indicesData: ptr int32, weightsData: ptr cfloat,
+                  outRows, topK: cint, downSliceBytes: int64) {.hippoGlobal.} =
+      ## 2-rows-per-warp hoisted expertCols==512 (nBlocks==2) Q6_K MoE Down+Shared for B>=2.
+      let tid = cint(threadIdx.x)
+      let warpId = tid shr 5'i32
+      let lane = tid and 31'i32
+      let row0 = (cint(blockIdx.x) * RowsPerBlock.cint + warpId) * 2'i32
+      if row0 >= outRows:
+        return
+      let row1 = row0 + 1'i32
+      let hasR1 = row1 < outRows
+      let tok = cint(blockIdx.y)
+      let totalSlots = topK + 1'i32
+      let indices = cast[ptr UncheckedArray[int32]](indicesData)
+      let weights = cast[ptr UncheckedArray[cfloat]](weightsData)
+      let downBase = cast[ptr UncheckedArray[uint8]](downExps)
+      let interArr = cast[ptr UncheckedArray[cfloat]](interData)
+      let half = lane shr 4'i32
+      let sub = (lane shr 3'i32) and 1'i32
+      let blkPar = (lane shr 2'i32) and 1'i32
+      let lOff = sub * 16'i32 + (lane and 3'i32) * 4'i32
+      let r0Blk = int64(row0) * 420'i64 + int64(blkPar) * 210'i64
+      let r1Blk = if hasR1: int64(row1) * 420'i64 + int64(blkPar) * 210'i64 else: r0Blk
+      let ql0_0 = r0Blk + int64(half * 64'i32 + lOff); let ql1_0 = ql0_0 + 32'i64
+      let qh_0 = r0Blk + 128'i64 + int64(half * 32'i32 + lOff)
+      let sc_0 = r0Blk + 192'i64 + int64(half * 8'i32 + sub); let d_0 = r0Blk + 208'i64
+      let ql0_1 = r1Blk + int64(half * 64'i32 + lOff); let ql1_1 = ql0_1 + 32'i64
+      let qh_1 = r1Blk + 128'i64 + int64(half * 32'i32 + lOff)
+      let sc_1 = r1Blk + 192'i64 + int64(half * 8'i32 + sub); let d_1 = r1Blk + 208'i64
+      let xb = blkPar * 256'i32 + half * 128'i32 + lOff
+
+      var acc0 = 0.0'f32; var acc1 = 0.0'f32
+      var slot = 0'i32
+      while slot < topK:
+        let eidx = indices[tok * topK + slot]
+        let ew = weights[tok * totalSlots + slot]
+        let wPtr = cast[ptr UncheckedArray[uint8]](addr downBase[int64(eidx) * downSliceBytes])
+        let xBase = (tok * totalSlots + slot) * 512'i32 + xb
+        var x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15: cfloat
+        loadX4(interArr, xBase, x0, x1, x2, x3)
+        loadX4(interArr, xBase + 32'i32, x4, x5, x6, x7)
+        loadX4(interArr, xBase + 64'i32, x8, x9, x10, x11)
+        loadX4(interArr, xBase + 96'i32, x12, x13, x14, x15)
+        q6k512RowEval(wPtr, ql0_0, ql1_0, qh_0, sc_0, d_0,
+                      x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, ew, acc0)
+        q6k512RowEval(wPtr, ql0_1, ql1_1, qh_1, sc_1, d_1,
+                      x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, ew, acc1)
+        slot = slot + 1'i32
+
+      let shW = weights[tok * totalSlots + topK]
+      let shDw = cast[ptr UncheckedArray[uint8]](shDown)
+      when sharedIsQ8:
+        let shX = cast[ptr UncheckedArray[cfloat]](addr interArr[(tok * totalSlots + topK) * 512'i32])
+        let shRow0 = int64(row0) * 16'i64 * 34'i64
+        let shRow1 = if hasR1: int64(row1) * 16'i64 * 34'i64 else: shRow0
+        acc0 = hippoFmaf(shW, q8_0RowDot(shDw, shX, shRow0, 16'i32, lane, 32'i32), acc0)
+        acc1 = hippoFmaf(shW, q8_0RowDot(shDw, shX, shRow1, 16'i32, lane, 32'i32), acc1)
+      else:
+        let sxBase = (tok * totalSlots + topK) * 512'i32 + xb
+        var x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15: cfloat
+        loadX4(interArr, sxBase, x0, x1, x2, x3)
+        loadX4(interArr, sxBase + 32'i32, x4, x5, x6, x7)
+        loadX4(interArr, sxBase + 64'i32, x8, x9, x10, x11)
+        loadX4(interArr, sxBase + 96'i32, x12, x13, x14, x15)
+        q6k512RowEval(shDw, ql0_0, ql1_0, qh_0, sc_0, d_0,
+                      x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, shW, acc0)
+        q6k512RowEval(shDw, ql0_1, ql1_1, qh_1, sc_1, d_1,
+                      x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, shW, acc1)
+
+      let r0 = warpReduceSum(acc0)
+      let r1 = warpReduceSum(acc1)
+      if lane == 0'i32:
+        let dst = cast[ptr UncheckedArray[cfloat]](dstOut)
+        dst[tok * outRows + row0] = r0
+        if hasR1:
+          dst[tok * outRows + row1] = r1
+
+  defineMoeDownQ6K512Kernel(moeDownSumWithShQ6K512Kernel, false)
+  defineMoeDownQ6K_2Row512Kernel(moeDownSumWithShQ6K_2Row512Kernel, false)
+  defineMoeDownQ6K512Kernel(moeDownSumWithShQ6K_Q8_0_512Kernel, true)
+  defineMoeDownQ6K_2Row512Kernel(moeDownSumWithShQ6K_Q8_0_2Row512Kernel, true)
+
 template defineMoeDownSumWithShMixedKernel(procName: untyped,
                                            rBlockElems: static int, rBlockBytes: static int, rDotExpr: untyped,
                                            sBlockElems: static int, sBlockBytes: static int, sDotExpr: untyped) =
@@ -1296,6 +1478,17 @@ proc gpuMoeDownSumWithSh*(dstOut, interBuf, indices, weights: pointer,
       hippoLaunchKernel(moeDownSumWithShQ5KKernel, gridDim = grid, blockDim = blk, stream = stream,
                         args = hippoArgs(oPtr, iPtr, dPtr, sdPtr, idxPtr, wPtr, nc, nr, tk, dsb))
     of GgmlTypeQ6K:
+      when HippoWarpSize >= 32:
+        if downExps.nCols == 512:
+          if seqLen == 1:
+            hippoLaunchKernel(moeDownSumWithShQ6K512Kernel, gridDim = grid, blockDim = blk, stream = stream,
+                              args = hippoArgs(oPtr, iPtr, dPtr, sdPtr, idxPtr, wPtr, nr, tk, dsb))
+          else:
+            let grid2 = newDim3(((downExps.nRows + RowsPerBlock * 2 - 1) div (RowsPerBlock * 2)).uint32,
+                                seqLen.uint32)
+            hippoLaunchKernel(moeDownSumWithShQ6K_2Row512Kernel, gridDim = grid2, blockDim = blk, stream = stream,
+                              args = hippoArgs(oPtr, iPtr, dPtr, sdPtr, idxPtr, wPtr, nr, tk, dsb))
+          return
       hippoLaunchKernel(moeDownSumWithShQ6KKernel, gridDim = grid, blockDim = blk, stream = stream,
                         args = hippoArgs(oPtr, iPtr, dPtr, sdPtr, idxPtr, wPtr, nc, nr, tk, dsb))
     of GgmlTypeQ8_0:
@@ -1307,6 +1500,17 @@ proc gpuMoeDownSumWithSh*(dstOut, interBuf, indices, weights: pointer,
     else:
       raise newException(ValueError, "unsupported MoE+shared down quant type: " & $rType)
   elif rType == GgmlTypeQ6K and sType == GgmlTypeQ8_0:
+    when HippoWarpSize >= 32:
+      if downExps.nCols == 512:
+        if seqLen == 1:
+          hippoLaunchKernel(moeDownSumWithShQ6K_Q8_0_512Kernel, gridDim = grid, blockDim = blk, stream = stream,
+                            args = hippoArgs(oPtr, iPtr, dPtr, sdPtr, idxPtr, wPtr, nr, tk, dsb))
+        else:
+          let grid2 = newDim3(((downExps.nRows + RowsPerBlock * 2 - 1) div (RowsPerBlock * 2)).uint32,
+                              seqLen.uint32)
+          hippoLaunchKernel(moeDownSumWithShQ6K_Q8_0_2Row512Kernel, gridDim = grid2, blockDim = blk, stream = stream,
+                            args = hippoArgs(oPtr, iPtr, dPtr, sdPtr, idxPtr, wPtr, nr, tk, dsb))
+        return
     if seqLen == 1:
       hippoLaunchKernel(moeDownSumWithShQ6K_Q8_0Kernel, gridDim = grid, blockDim = blk, stream = stream,
                         args = hippoArgs(oPtr, iPtr, dPtr, sdPtr, idxPtr, wPtr, nc, nr, tk, dsb))

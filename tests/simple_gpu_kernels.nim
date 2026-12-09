@@ -3491,6 +3491,102 @@ proc testOpt48Q6KTile4_2Row(stream: HippoStream) =
     chkClose("opt48 dual Q6K 2Row B s=" & $seqLen, dlF32(dB, seqLen * nRowsB, stream),
              refMatMulQ6(hWB, hX, nRowsB, nColsD, seqLen), 1e-3'f32)
 
+proc testOpt50MoeDown512(stream: HippoStream) =
+  ## Verify expertCols==512 hoisted 1Row (B=1) and 2Row (B>=2) Q6_K+Q6_K and Q6_K+Q8_0 MoE Down kernels.
+  const
+    NExp = 6
+    TopK = 3
+    ExpCols = 512
+    OutRows = 131 # odd row count to exercise hasR1 tail in 2Row512
+    Q6RowBytes = 2 * 210
+    Q8RowBytes = 16 * 34
+    Q6Slice = OutRows * Q6RowBytes
+    Q8Slice = OutRows * Q8RowBytes
+
+  var hDown = newSeq[uint8](NExp * Q6Slice)
+  for b in 0 ..< (hDown.len div 210):
+    let o = b * 210
+    for i in 0 ..< 192: hDown[o + i] = uint8((b * 5 + i * 3 + 11) and 0xFF)
+    for i in 192 ..< 208: hDown[o + i] = uint8(((b + i + 7) and 0x0F) - 8)
+    hDown[o + 208] = 0x00'u8; hDown[o + 209] = 0x24'u8
+  var hSh6 = newSeq[uint8](Q6Slice)
+  for b in 0 ..< (Q6Slice div 210):
+    let o = b * 210
+    for i in 0 ..< 192: hSh6[o + i] = uint8((b * 7 + i * 5 + 19) and 0xFF)
+    for i in 192 ..< 208: hSh6[o + i] = uint8(((b + i + 3) and 0x0F) - 8)
+    hSh6[o + 208] = 0x00'u8; hSh6[o + 209] = 0x24'u8
+  var hSh8 = newSeq[uint8](Q8Slice)
+  for b in 0 ..< (Q8Slice div 34):
+    let o = b * 34
+    hSh8[o] = 0x00'u8; hSh8[o + 1] = 0x28'u8
+    for i in 2 ..< 34: hSh8[o + i] = uint8(((b * 3 + i * 7) and 0x3F) - 32)
+
+  var dBuf = uploadGpuBuf(addr hDown[0], hDown.len, stream)
+  var sh6Buf = uploadGpuBuf(addr hSh6[0], hSh6.len, stream)
+  var sh8Buf = uploadGpuBuf(addr hSh8[0], hSh8.len, stream)
+  defer:
+    freeGpuBuf(dBuf); freeGpuBuf(sh6Buf); freeGpuBuf(sh8Buf)
+  let dMat = GpuQuantMatrix(buf: dBuf, qType: int32(GgmlTypeQ6K), nCols: ExpCols, nRows: OutRows, sliceBytes: Q6Slice)
+  let sh6Mat = GpuQuantMatrix(buf: sh6Buf, qType: int32(GgmlTypeQ6K), nCols: ExpCols, nRows: OutRows, sliceBytes: Q6Slice)
+  let sh8Mat = GpuQuantMatrix(buf: sh8Buf, qType: int32(GgmlTypeQ8_0), nCols: ExpCols, nRows: OutRows, sliceBytes: Q8Slice)
+
+  for seqLen in [1, 2, 4]:
+    let totalSlots = TopK + 1
+    var hInter = newSeq[float32](seqLen * totalSlots * ExpCols)
+    for i in 0 ..< hInter.len: hInter[i] = float32(((i * 13 + 7) mod 25) - 12) * 0.04'f32
+    var hIdx = newSeq[int32](seqLen * TopK)
+    var hW = newSeq[float32](seqLen * totalSlots)
+    for t in 0 ..< seqLen:
+      for s in 0 ..< TopK:
+        hIdx[t * TopK + s] = int32((t * 2 + s) mod NExp)
+        hW[t * totalSlots + s] = 0.2'f32 + 0.1'f32 * float32(s)
+      hW[t * totalSlots + TopK] = 0.35'f32
+    var iBuf = uploadGpuBuf(addr hInter[0], hInter.len * 4, stream)
+    var idxBuf = uploadGpuBuf(addr hIdx[0], hIdx.len * 4, stream)
+    var wBuf = uploadGpuBuf(addr hW[0], hW.len * 4, stream)
+    var o6Buf = allocGpuBuf(seqLen * OutRows * 4)
+    var o8Buf = allocGpuBuf(seqLen * OutRows * 4)
+    defer:
+      freeGpuBuf(iBuf); freeGpuBuf(idxBuf); freeGpuBuf(wBuf); freeGpuBuf(o6Buf); freeGpuBuf(o8Buf)
+
+    gpuMoeDownSumWithSh(o6Buf.devPtr, iBuf.devPtr, idxBuf.devPtr, wBuf.devPtr, dMat, sh6Mat, TopK, seqLen, stream)
+    gpuMoeDownSumWithSh(o8Buf.devPtr, iBuf.devPtr, idxBuf.devPtr, wBuf.devPtr, dMat, sh8Mat, TopK, seqLen, stream)
+    hippoStreamSynchronize(stream)
+
+    var got6 = newSeq[float32](seqLen * OutRows)
+    var got8 = newSeq[float32](seqLen * OutRows)
+    hippoMemcpy(addr got6[0], o6Buf.devPtr, got6.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr got8[0], o8Buf.devPtr, got8.len * 4, HippoMemcpyDeviceToHost)
+
+    var rowF = newSeq[float32](ExpCols)
+    var md6 = 0.0'f32; var md8 = 0.0'f32
+    for t in 0 ..< seqLen:
+      for r in 0 ..< OutRows:
+        var accRouted = 0.0'f64
+        for s in 0 ..< TopK:
+          let e = int(hIdx[t * TopK + s])
+          let ew = float64(hW[t * totalSlots + s])
+          quant.dequantRowQ6K(cast[ptr UncheckedArray[byte]](addr hDown[e * Q6Slice + r * Q6RowBytes]),
+                              cast[ptr UncheckedArray[float32]](addr rowF[0]), ExpCols)
+          var d = 0.0'f64
+          let xb = (t * totalSlots + s) * ExpCols
+          for c in 0 ..< ExpCols: d += float64(rowF[c]) * float64(hInter[xb + c])
+          accRouted += ew * d
+        let shW = float64(hW[t * totalSlots + TopK])
+        let sxb = (t * totalSlots + TopK) * ExpCols
+        quant.dequantRowQ6K(cast[ptr UncheckedArray[byte]](addr hSh6[r * Q6RowBytes]),
+                            cast[ptr UncheckedArray[float32]](addr rowF[0]), ExpCols)
+        var ds6 = 0.0'f64
+        for c in 0 ..< ExpCols: ds6 += float64(rowF[c]) * float64(hInter[sxb + c])
+        md6 = max(md6, abs(got6[t * OutRows + r] - float32(accRouted + shW * ds6)))
+        quant.dequantRowQ8_0(cast[ptr UncheckedArray[byte]](addr hSh8[r * Q8RowBytes]),
+                             cast[ptr UncheckedArray[float32]](addr rowF[0]), ExpCols)
+        var ds8 = 0.0'f64
+        for c in 0 ..< ExpCols: ds8 += float64(rowF[c]) * float64(hInter[sxb + c])
+        md8 = max(md8, abs(got8[t * OutRows + r] - float32(accRouted + shW * ds8)))
+    doAssert md6 <= 1e-3'f32, "opt50 Q6K+Q6K 512 s=" & $seqLen & " maxDiff=" & $md6
+    doAssert md8 <= 1e-3'f32, "opt50 Q6K+Q8_0 512 s=" & $seqLen & " maxDiff=" & $md8
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -3526,6 +3622,7 @@ proc main() =
   testOpt42Tile4LdsX(stream)
   testOpt45FusedAttnPrep(stream)
   testOpt48Q6KTile4_2Row(stream)
+  testOpt50MoeDown512(stream)
 
 when isMainModule:
   main()
