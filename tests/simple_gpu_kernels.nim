@@ -4476,6 +4476,198 @@ proc testOpt66Tile4SharedXAndSplitHalf(stream: HippoStream) =
       for i in 0 ..< got.len: md = max(md, abs(got[i] - expV[i]))
       doAssert md <= 1e-4'f32, "opt66 single 2Row mismatch qt=" & $qt & " sl=" & $sl & " md=" & $md
 
+proc testOpt67HcAndDualPlusBa(stream: HippoStream) =
+  ## Verify Opt #67 HC Down 1Row128Ovl2/2RowTile4, HC Up Ovl64/Ovl4Str, and Dual/Single+BetaAlpha fusions.
+  proc mkQMat(qt, nRows, nCols, seed: int): GpuQuantMatrix =
+    let (be, bb) =
+      case qt
+      of GgmlTypeQ4K: (256, 144)
+      of GgmlTypeQ6K: (256, 210)
+      else: (32, 34)
+    let rowBytes = (nCols div be) * bb
+    var data = newSeq[uint8](nRows * rowBytes)
+    for b in 0 ..< (data.len div bb):
+      let o = b * bb
+      case qt
+      of GgmlTypeQ4K:
+        data[o] = 0x00'u8; data[o + 1] = 0x28'u8
+        data[o + 2] = 0x00'u8; data[o + 3] = 0x24'u8
+        for i in 4 ..< 16: data[o + i] = uint8((b * 3 + i + seed) and 0x1F)
+        for i in 16 ..< 144: data[o + i] = uint8((b * 7 + i * 5 + seed) and 0xFF)
+      of GgmlTypeQ6K:
+        for i in 0 ..< 192: data[o + i] = uint8((b * 5 + i * 3 + seed) and 0xFF)
+        for i in 192 ..< 208: data[o + i] = uint8(((b + i + seed) and 0x0F) - 8)
+        data[o + 208] = 0x00'u8; data[o + 209] = 0x24'u8
+      else:
+        data[o] = 0x00'u8; data[o + 1] = 0x28'u8
+        for i in 2 ..< 34: data[o + i] = uint8(((b * 5 + i * 7 + seed) and 0x3F) - 32)
+    GpuQuantMatrix(buf: uploadGpuBuf(addr data[0], data.len, stream),
+                   qType: int32(qt), nCols: nCols, nRows: nRows, sliceBytes: data.len)
+
+  # 1. HC Down Q4_K+Q4_K at B=1 (both hcDim=2560 with tail and hcDim=4096) & B=2..4 (packed & separateInj).
+  for hcDim in [2560, 4096]:
+    const Hc = 4
+    const HcLR = 64
+    let mPacked = mkQMat(GgmlTypeQ4K, HcLR + Hc, hcDim, hcDim + 11)
+    let mDown = mkQMat(GgmlTypeQ4K, HcLR, hcDim, hcDim + 23)
+    let mInj = mkQMat(GgmlTypeQ4K, Hc, hcDim, hcDim + 37)
+    var xH = newSeq[float32](4 * hcDim)
+    for i in 0 ..< xH.len: xH[i] = float32(((i * 13 + 5) mod 23) - 11) * 0.02'f32
+    let xB = uploadGpuBuf(addr xH[0], xH.len * 4, stream)
+    let loF = allocGpuBuf(4 * HcLR * 4); let injF = allocGpuBuf(4 * Hc * 4)
+    let rawR = allocGpuBuf(4 * (HcLR + Hc) * 4)
+    let loR = allocGpuBuf(4 * HcLR * 4); let injR = allocGpuBuf(4 * Hc * 4)
+    for sl in [1, 2, 3, 4]:
+      for sep in [false, true]:
+        let wD = if sep: mDown.buf.devPtr else: mPacked.buf.devPtr
+        let wI = if sep: mInj.buf.devPtr else: nil
+        let ok = gpuHcDownInjectSiluQuant(loF.devPtr, injF.devPtr, xB.devPtr, wD, wI,
+                                          GgmlTypeQ4K, GgmlTypeQ4K, hcDim, HcLR, Hc, sl, true, sep, stream)
+        when HippoWarpSize >= 32: doAssert ok
+        if not ok: continue
+        if not sep:
+          gpuLinear(rawR.devPtr, xB.devPtr, mPacked, sl, stream)
+          gpuHcScaleSiluSplit(loR.devPtr, injR.devPtr, rawR.devPtr, HcLR, Hc, sl, stream)
+        else:
+          gpuLinear(loR.devPtr, xB.devPtr, mDown, sl, stream)
+          gpuLinear(injR.devPtr, xB.devPtr, mInj, sl, stream)
+          gpuHcScaleSiluSplit(loR.devPtr, nil, loR.devPtr, HcLR, Hc, sl, stream)
+        hippoStreamSynchronize(stream)
+        var hLoF = newSeq[float32](sl * HcLR); var hLoR = newSeq[float32](sl * HcLR)
+        hippoMemcpy(addr hLoF[0], loF.devPtr, hLoF.len * 4, HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr hLoR[0], loR.devPtr, hLoR.len * 4, HippoMemcpyDeviceToHost)
+        for i in 0 ..< hLoF.len:
+          doAssert approxEq(hLoF[i], hLoR[i], max(5e-4'f32, abs(hLoR[i]) * 5e-4'f32)),
+            "opt67 hcDown lo mismatch dim=" & $hcDim & " sl=" & $sl & " sep=" & $sep
+        if not sep:
+          var hInjF = newSeq[float32](sl * Hc); var hInjR = newSeq[float32](sl * Hc)
+          hippoMemcpy(addr hInjF[0], injF.devPtr, hInjF.len * 4, HippoMemcpyDeviceToHost)
+          hippoMemcpy(addr hInjR[0], injR.devPtr, hInjR.len * 4, HippoMemcpyDeviceToHost)
+          for i in 0 ..< hInjF.len:
+            doAssert approxEq(hInjF[i], hInjR[i], max(5e-4'f32, abs(hInjR[i]) * 5e-4'f32)),
+              "opt67 hcDown inj mismatch dim=" & $hcDim & " sl=" & $sl
+
+  # 2. HC Up Q4_K & Q6_K (hc=4, hcLowRank=256, odd nEmb=65 tail & even nEmb=128) at B=1..4.
+  for qt in [GgmlTypeQ4K, GgmlTypeQ6K]:
+    for nEmb in [65, 128]:
+      let wU = mkQMat(qt, 4 * nEmb, 256, qt * 17 + nEmb)
+      var xH = newSeq[float32](4 * 4 * nEmb); var loH = newSeq[float32](4 * 256)
+      for i in 0 ..< xH.len: xH[i] = float32(((i * 11 + 3) mod 23) - 11) * 0.03'f32
+      for i in 0 ..< loH.len: loH[i] = float32(((i * 17 + 5) mod 21) - 10) * 0.03'f32
+      let xB = uploadGpuBuf(addr xH[0], xH.len * 4, stream)
+      let loB = uploadGpuBuf(addr loH[0], loH.len * 4, stream)
+      let mixF = allocGpuBuf(4 * nEmb * 4); let gateR = allocGpuBuf(4 * 4 * nEmb * 4); let mixR = allocGpuBuf(4 * nEmb * 4)
+      for sl in [1, 2, 3, 4]:
+        let ok = gpuHcUpGatedMeanQuant(mixF.devPtr, xB.devPtr, loB.devPtr, wU.buf.devPtr,
+                                       int32(qt), 4, nEmb, 256, sl, stream)
+        when HippoWarpSize >= 32: doAssert ok
+        if not ok: continue
+        gpuLinear(gateR.devPtr, loB.devPtr, wU, sl, stream)
+        gpuHcGatedMean(mixR.devPtr, xB.devPtr, gateR.devPtr, 4, nEmb, sl, stream)
+        hippoStreamSynchronize(stream)
+        var hF = newSeq[float32](sl * nEmb); var hR = newSeq[float32](sl * nEmb)
+        hippoMemcpy(addr hF[0], mixF.devPtr, hF.len * 4, HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr hR[0], mixR.devPtr, hR.len * 4, HippoMemcpyDeviceToHost)
+        for i in 0 ..< hF.len:
+          doAssert approxEq(hF[i], hR[i], max(5e-4'f32, abs(hR[i]) * 5e-4'f32)),
+            "opt67 hcUp mismatch qt=" & $qt & " nEmb=" & $nEmb & " sl=" & $sl
+
+  # 3. Fused Dual+BetaAlpha & Single+BetaAlpha (all quant combos, packed & split, B=1..4).
+  const
+    NCols = 512
+    NrA = 2048
+    NrB = 2048
+    NV = 32
+  var xH = newSeq[float32](4 * NCols)
+  for i in 0 ..< xH.len: xH[i] = float32(((i * 19 + 7) mod 29) - 14) * 0.02'f32
+  let xB = uploadGpuBuf(addr xH[0], xH.len * 4, stream)
+  var dtH = newSeq[float32](NV); var ssmAH = newSeq[float32](NV)
+  for i in 0 ..< NV: dtH[i] = 0.1'f32 * float32(i mod 5); ssmAH[i] = -0.35'f32 - 0.04'f32 * float32(i mod 7)
+  let dtB = uploadGpuBuf(addr dtH[0], NV * 4, stream)
+  let ssmAB = uploadGpuBuf(addr ssmAH[0], NV * 4, stream)
+  let dAF = allocGpuBuf(4 * NrA * 4); let dBF = allocGpuBuf(4 * NrB * 4)
+  let dAR = allocGpuBuf(4 * NrA * 4); let dBR = allocGpuBuf(4 * NrB * 4)
+  let gF = allocGpuBuf(4 * NV * 4); let bF = allocGpuBuf(4 * NV * 4)
+  let gR = allocGpuBuf(4 * NV * 4); let bR = allocGpuBuf(4 * NV * 4)
+
+  let mQ4A = mkQMat(GgmlTypeQ4K, NrA, NCols, 101)
+  let mQ4B = mkQMat(GgmlTypeQ4K, NrB, NCols, 102)
+  let mQ6A = mkQMat(GgmlTypeQ6K, NrA, NCols, 103)
+  let mQ6B = mkQMat(GgmlTypeQ6K, NrB, NCols, 104)
+  let mQ8A = mkQMat(GgmlTypeQ8_0, NrA, NCols, 105)
+  let baQ8Packed = mkQMat(GgmlTypeQ8_0, 2 * NV, NCols, 201)
+  let baQ8Beta = mkQMat(GgmlTypeQ8_0, NV, NCols, 202)
+  let baQ8Alpha = mkQMat(GgmlTypeQ8_0, NV, NCols, 203)
+  let baQ6Beta = mkQMat(GgmlTypeQ6K, NV, NCols, 204)
+  let baQ6Alpha = mkQMat(GgmlTypeQ6K, NV, NCols, 205)
+
+  for (label, mA, mB, qBa, isSplit) in [
+    ("Q4+Q4+Q8_split", mQ4A, mQ4B, int32(GgmlTypeQ8_0), true),
+    ("Q4+Q4+Q8_pack",  mQ4A, mQ4B, int32(GgmlTypeQ8_0), false),
+    ("Q6+Q4+Q8_split", mQ6A, mQ4B, int32(GgmlTypeQ8_0), true),
+    ("Q4+Q6+Q8_swap",  mQ4A, mQ6B, int32(GgmlTypeQ8_0), true),
+    ("Q6+Q6+Q6_split", mQ6A, mQ6B, int32(GgmlTypeQ6K), true),
+    ("Q6+Q6+Q8_pack",  mQ6A, mQ6B, int32(GgmlTypeQ8_0), false)
+  ]:
+    let wBe = if qBa == GgmlTypeQ6K: baQ6Beta.buf.devPtr
+              elif isSplit: baQ8Beta.buf.devPtr else: baQ8Packed.buf.devPtr
+    let wAl = if qBa == GgmlTypeQ6K: baQ6Alpha.buf.devPtr
+              elif isSplit: baQ8Alpha.buf.devPtr else: nil
+    for sl in [1, 2, 3, 4]:
+      let ok = canLinearDualPlusBetaAlpha(mA, mB, qBa, NV, sl)
+      when HippoWarpSize >= 32: doAssert ok
+      if not ok: continue
+      gpuLinearDualPlusBetaAlpha(dAF.devPtr, dBF.devPtr, gF.devPtr, bF.devPtr, xB.devPtr,
+                                 mA, mB, wBe, wAl, dtB.devPtr, ssmAB.devPtr, qBa, NV, isSplit, sl, stream)
+      gpuLinearDual(dAR.devPtr, dBR.devPtr, xB.devPtr, mA, mB, sl, stream)
+      let okRef = gpuDeltaNetBetaAlphaGateQuant(gR.devPtr, bR.devPtr, xB.devPtr, wBe, wAl,
+                                                dtB.devPtr, ssmAB.devPtr, qBa, NCols, NV, sl, isSplit, stream)
+      doAssert okRef
+      hippoStreamSynchronize(stream)
+      var hAF = newSeq[float32](sl * NrA); var hAR = newSeq[float32](sl * NrA)
+      var hBF = newSeq[float32](sl * NrB); var hBR = newSeq[float32](sl * NrB)
+      var hGF = newSeq[float32](sl * NV); var hGR = newSeq[float32](sl * NV)
+      var hBtF = newSeq[float32](sl * NV); var hBtR = newSeq[float32](sl * NV)
+      hippoMemcpy(addr hAF[0], dAF.devPtr, hAF.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hAR[0], dAR.devPtr, hAR.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hBF[0], dBF.devPtr, hBF.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hBR[0], dBR.devPtr, hBR.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hGF[0], gF.devPtr, hGF.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hGR[0], gR.devPtr, hGR.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hBtF[0], bF.devPtr, hBtF.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hBtR[0], bR.devPtr, hBtR.len * 4, HippoMemcpyDeviceToHost)
+      for i in 0 ..< hAF.len: doAssert approxEq(hAF[i], hAR[i], 1e-4'f32), "opt67 dual+BA dstA " & label
+      for i in 0 ..< hBF.len: doAssert approxEq(hBF[i], hBR[i], 1e-4'f32), "opt67 dual+BA dstB " & label
+      for i in 0 ..< hGF.len: doAssert approxEq(hGF[i], hGR[i], max(5e-4'f32, abs(hGR[i]) * 5e-4'f32)), "opt67 dual+BA gate " & label
+      for i in 0 ..< hBtF.len: doAssert approxEq(hBtF[i], hBtR[i], 5e-4'f32), "opt67 dual+BA beta " & label
+
+  for isSplit in [false, true]:
+    let wBe = if isSplit: baQ8Beta.buf.devPtr else: baQ8Packed.buf.devPtr
+    let wAl = if isSplit: baQ8Alpha.buf.devPtr else: nil
+    for sl in [1, 2, 3, 4]:
+      let ok = canLinearPlusBetaAlpha(mQ8A, GgmlTypeQ8_0, NV, sl)
+      when HippoWarpSize >= 32: doAssert ok
+      if not ok: continue
+      gpuLinearPlusBetaAlpha(dAF.devPtr, gF.devPtr, bF.devPtr, xB.devPtr, mQ8A,
+                             wBe, wAl, dtB.devPtr, ssmAB.devPtr, GgmlTypeQ8_0, NV, isSplit, sl, stream)
+      gpuLinear(dAR.devPtr, xB.devPtr, mQ8A, sl, stream)
+      let okRef = gpuDeltaNetBetaAlphaGateQuant(gR.devPtr, bR.devPtr, xB.devPtr, wBe, wAl,
+                                                dtB.devPtr, ssmAB.devPtr, GgmlTypeQ8_0, NCols, NV, sl, isSplit, stream)
+      doAssert okRef
+      hippoStreamSynchronize(stream)
+      var hAF = newSeq[float32](sl * NrA); var hAR = newSeq[float32](sl * NrA)
+      var hGF = newSeq[float32](sl * NV); var hGR = newSeq[float32](sl * NV)
+      var hBtF = newSeq[float32](sl * NV); var hBtR = newSeq[float32](sl * NV)
+      hippoMemcpy(addr hAF[0], dAF.devPtr, hAF.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hAR[0], dAR.devPtr, hAR.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hGF[0], gF.devPtr, hGF.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hGR[0], gR.devPtr, hGR.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hBtF[0], bF.devPtr, hBtF.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hBtR[0], bR.devPtr, hBtR.len * 4, HippoMemcpyDeviceToHost)
+      for i in 0 ..< hAF.len: doAssert approxEq(hAF[i], hAR[i], 1e-4'f32), "opt67 single+BA dstA sl=" & $sl
+      for i in 0 ..< hGF.len: doAssert approxEq(hGF[i], hGR[i], max(5e-4'f32, abs(hGR[i]) * 5e-4'f32)), "opt67 single+BA gate sl=" & $sl
+      for i in 0 ..< hBtF.len: doAssert approxEq(hBtF[i], hBtR[i], 5e-4'f32), "opt67 single+BA beta sl=" & $sl
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -4522,6 +4714,7 @@ proc main() =
   testOpt63Gqa8FlashDecode(stream)
   testOpt64MoeDownQ4K512(stream)
   testOpt66Tile4SharedXAndSplitHalf(stream)
+  testOpt67HcAndDualPlusBa(stream)
 
 when isMainModule:
   main()

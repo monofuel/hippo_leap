@@ -2030,16 +2030,42 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
   let canFuseConv = headDim <= GpuBlockSize and (headDim and 31) == 0 and (vDim mod headDim) == 0
   let canDualQkvZ = (not hasFusedZ) and (not hasLora) and seqLen >= 1 and seqLen <= 8 and
                     engine.ws.hcScratch.devPtr != nil
+  let headVecBytes = seqLen * nVHeads * sizeof(float32)
+  let gatePtr = s3
+  let betaPtr = cast[pointer](cast[uint](s3) + uint(headVecBytes))
+  let hasSsmBaLora = hasLora and engine.lora.layers[layerIdx].hasSsmBaLora
+  var fusedBaDone = false
+  let hasBaPacked = lw.ssmBetaAlpha.buf.devPtr != nil
+  let hasBaSplit = (not hasBaPacked) and lw.ssmAlpha.qType == lw.ssmBeta.qType and
+                   lw.ssmBeta.buf.devPtr != nil and lw.ssmAlpha.buf.devPtr != nil
+  let baQType = if hasBaPacked: lw.ssmBetaAlpha.qType elif hasBaSplit: lw.ssmBeta.qType else: -1'i32
+  let baWBeta = if hasBaPacked: lw.ssmBetaAlpha.buf.devPtr else: lw.ssmBeta.buf.devPtr
+  let baWAlpha = if hasBaPacked: nil else: lw.ssmAlpha.buf.devPtr
+  let baIsSplit = hasBaSplit
+  let canFuseDualBa = (not hasSsmBaLora) and (hasBaPacked or hasBaSplit) and
+                      canLinearDualPlusBetaAlpha(lw.wqkv, lw.ssmGate, baQType, nVHeads, seqLen)
+  let canFuseSingleBa = (not hasSsmBaLora) and (hasBaPacked or hasBaSplit) and
+                        canLinearPlusBetaAlpha(lw.wqkvGate, baQType, nVHeads, seqLen)
   var zPtr: pointer
   if isBatch:
     if hasFusedZ:
       if not hasLora:
-        gpuLinear(s3, xNorm, lw.wqkvGate, seqLen, stream)
         zPtr = engine.ws.hcScratch.devPtr
-        gpuConv1dSiluSplitL2NormBatched(convStPtr, qPtr, kPtr, vPtr, zPtr, s3, lw.ssmConv1dW.devPtr,
-                                        engine.ws.batchSlotBuf.devPtr, convSlotElems,
-                                        convDim + vDim, nKHeads, headDim, vDim, hp.ssmConvKernel,
-                                        seqLen, hp.rmsEps, stream)
+        if canFuseSingleBa:
+          gpuLinearPlusBetaAlpha(s1, gatePtr, betaPtr, xNorm, lw.wqkvGate,
+                                 baWBeta, baWAlpha, lw.ssmDtBias.devPtr, lw.ssmA.devPtr,
+                                 baQType, nVHeads, baIsSplit, seqLen, stream)
+          fusedBaDone = true
+          gpuConv1dSiluSplitL2NormBatched(convStPtr, qPtr, kPtr, vPtr, zPtr, s1, lw.ssmConv1dW.devPtr,
+                                          engine.ws.batchSlotBuf.devPtr, convSlotElems,
+                                          convDim + vDim, nKHeads, headDim, vDim, hp.ssmConvKernel,
+                                          seqLen, hp.rmsEps, stream)
+        else:
+          gpuLinear(s3, xNorm, lw.wqkvGate, seqLen, stream)
+          gpuConv1dSiluSplitL2NormBatched(convStPtr, qPtr, kPtr, vPtr, zPtr, s3, lw.ssmConv1dW.devPtr,
+                                          engine.ws.batchSlotBuf.devPtr, convSlotElems,
+                                          convDim + vDim, nKHeads, headDim, vDim, hp.ssmConvKernel,
+                                          seqLen, hp.rmsEps, stream)
       else:
         gpuLinear(s3, xNorm, lw.wqkvGate, seqLen, stream)
         zPtr = engine.ws.hcScratch.devPtr
@@ -2053,7 +2079,13 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
     else:
       if canDualQkvZ:
         zPtr = engine.ws.hcScratch.devPtr
-        gpuLinearDual(s1, zPtr, xNorm, lw.wqkv, lw.ssmGate, seqLen, stream)
+        if canFuseDualBa:
+          gpuLinearDualPlusBetaAlpha(s1, zPtr, gatePtr, betaPtr, xNorm, lw.wqkv, lw.ssmGate,
+                                     baWBeta, baWAlpha, lw.ssmDtBias.devPtr, lw.ssmA.devPtr,
+                                     baQType, nVHeads, baIsSplit, seqLen, stream)
+          fusedBaDone = true
+        else:
+          gpuLinearDual(s1, zPtr, xNorm, lw.wqkv, lw.ssmGate, seqLen, stream)
       else:
         gpuLinear(s1, xNorm, lw.wqkv, seqLen, stream)
         if hasLora:
@@ -2066,7 +2098,13 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
     if hasFusedZ:
       if seqLen == 1:
         let qkvzPtr = engine.ws.hcScratch.devPtr
-        gpuLinear(qkvzPtr, xNorm, lw.wqkvGate, 1, stream)
+        if canFuseSingleBa:
+          gpuLinearPlusBetaAlpha(qkvzPtr, gatePtr, betaPtr, xNorm, lw.wqkvGate,
+                                 baWBeta, baWAlpha, lw.ssmDtBias.devPtr, lw.ssmA.devPtr,
+                                 baQType, nVHeads, baIsSplit, 1, stream)
+          fusedBaDone = true
+        else:
+          gpuLinear(qkvzPtr, xNorm, lw.wqkvGate, 1, stream)
         zPtr = cast[pointer](cast[uint](qkvzPtr) + uint(convDim * sizeof(float32)))
         if hasLora:
           maybeLoraAdd(engine, qkvzPtr, xNorm, engine.lora.layers[layerIdx].wqkv, 1)
@@ -2076,12 +2114,22 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                                  convDim + vDim, nKHeads, headDim, vDim, hp.ssmConvKernel,
                                  1, hp.rmsEps, stream, snapOut = convSnapPtr)
       elif not hasLora:
-        gpuLinear(s3, xNorm, lw.wqkvGate, seqLen, stream)
         zPtr = engine.ws.hcScratch.devPtr
-        gpuConv1dSiluSplitL2Norm(convStPtr,
-                                 qPtr, kPtr, vPtr, zPtr, s3, lw.ssmConv1dW.devPtr,
-                                 convDim + vDim, nKHeads, headDim, vDim, hp.ssmConvKernel,
-                                 seqLen, hp.rmsEps, stream, snapOut = convSnapPtr)
+        if canFuseSingleBa:
+          gpuLinearPlusBetaAlpha(s1, gatePtr, betaPtr, xNorm, lw.wqkvGate,
+                                 baWBeta, baWAlpha, lw.ssmDtBias.devPtr, lw.ssmA.devPtr,
+                                 baQType, nVHeads, baIsSplit, seqLen, stream)
+          fusedBaDone = true
+          gpuConv1dSiluSplitL2Norm(convStPtr,
+                                   qPtr, kPtr, vPtr, zPtr, s1, lw.ssmConv1dW.devPtr,
+                                   convDim + vDim, nKHeads, headDim, vDim, hp.ssmConvKernel,
+                                   seqLen, hp.rmsEps, stream, snapOut = convSnapPtr)
+        else:
+          gpuLinear(s3, xNorm, lw.wqkvGate, seqLen, stream)
+          gpuConv1dSiluSplitL2Norm(convStPtr,
+                                   qPtr, kPtr, vPtr, zPtr, s3, lw.ssmConv1dW.devPtr,
+                                   convDim + vDim, nKHeads, headDim, vDim, hp.ssmConvKernel,
+                                   seqLen, hp.rmsEps, stream, snapOut = convSnapPtr)
       else:
         gpuLinear(s3, xNorm, lw.wqkvGate, seqLen, stream)
         zPtr = engine.ws.hcScratch.devPtr
@@ -2095,7 +2143,13 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
     else:
       if canDualQkvZ:
         zPtr = engine.ws.hcScratch.devPtr
-        gpuLinearDual(s1, zPtr, xNorm, lw.wqkv, lw.ssmGate, seqLen, stream)
+        if canFuseDualBa:
+          gpuLinearDualPlusBetaAlpha(s1, zPtr, gatePtr, betaPtr, xNorm, lw.wqkv, lw.ssmGate,
+                                     baWBeta, baWAlpha, lw.ssmDtBias.devPtr, lw.ssmA.devPtr,
+                                     baQType, nVHeads, baIsSplit, seqLen, stream)
+          fusedBaDone = true
+        else:
+          gpuLinearDual(s1, zPtr, xNorm, lw.wqkv, lw.ssmGate, seqLen, stream)
       else:
         gpuLinear(s1, xNorm, lw.wqkv, seqLen, stream)
         if hasLora:
@@ -2139,13 +2193,8 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
     else:
       gpuL2NormHeads(qPtr, 2 * nKHeads, headDim, 1, hp.rmsEps, stream)
 
-  # Compute alpha, betaRaw -> gate, beta packed in s3.
-  let headVecBytes = seqLen * nVHeads * sizeof(float32)
-  let gatePtr = s3
-  let betaPtr = cast[pointer](cast[uint](s3) + uint(headVecBytes))
-  let hasSsmBaLora = hasLora and engine.lora.layers[layerIdx].hasSsmBaLora
-  var fusedBaDone = false
-  if not hasSsmBaLora:
+  # Compute alpha, betaRaw -> gate, beta packed in s3 (skipped if already fused above).
+  if (not fusedBaDone) and (not hasSsmBaLora):
     if lw.ssmBetaAlpha.buf.devPtr != nil:
       if lw.ssmBetaAlpha.qType == GgmlTypeBF16:
         gpuDeltaNetBetaAlphaGateBf16(gatePtr, betaPtr, xNorm, lw.ssmBetaAlpha.buf.devPtr,

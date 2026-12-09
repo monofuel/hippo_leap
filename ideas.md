@@ -1262,3 +1262,32 @@ For each completed experiment record:
   - `Q4_K 2Row` runtime `while tt < nTok` loop (`91 VGPR`): slower than unbranched `if nTok == 4` (`0.663` vs `0.546 ms`) because it prevented cross-token scheduling. **Verdict: REJECT.**
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt66Tile4SharedXAndSplitHalf`), `make build-hippo` — all PASS.
 - **Verdict:** **PROMOTE**
+
+---
+
+### Opt #67 — Overlapped `HC Down 1Row128Ovl2`/`2RowTile4`, `64T` 4-Stream Overlapped `HC Up`, & Horizontal Block-Append `DN Dual/Single + BetaAlpha` Fusion (`184.1` B=1, `205.3` MTP=3, `453.4` B=4!)
+
+- **Hypothesis:** X-ray sub-kernel profiling of `racha-v9-Q4_K_XL` revealed three clean high-leverage wins that survive inside a real HIP Graph (`decodeGraphExec`) as well as direct `B=4`:
+  1. **`HC Down Q4_K (81x)`** ran `130` blocks × `256T` (`2Row`) at `B=1` (`96 + 34` wave-2 tail effect on 96-CU `high-steel` and `3*40 + 10` on 40-CU `azem`) with serialized row0/row1 loads, and lacked a `2Row` shared-`x` kernel at `B=4`.
+  2. **`HC Up Q4_K (60x)` & `Q6_K (21x)`** ran `256` blocks × `256T` with sequential stream-pair loads (`(0,1)` then `(2,3)`) at `B=1` and `PreDeq` + `sLo` LDS + runtime `if nTok > t` branches at `B=4`.
+  3. **`DN BetaAlpha (30x)`** (`[64×2048]`, `4.2 MB`) paid 30 standalone kernel-launch + drain barriers (`0.089 ms` B=1 HIP Graph, `0.106 ms` B=4) right after `wqkv+ssmGate` / `wqkvGate` reading the exact same `xNorm`. Horizontally appending `ceil(nVHeads/8) = 4` extra blocks onto the projection grid eliminates all 30 launches with zero atomics and zero extra barriers.
+- **Changes (`src/hippo_leap/gpu/kernels_qwen4.nim`, `src/hippo_leap/gpu/kernels_quant.nim`, `src/hippo_leap/gpu/engine.nim`, `tests/simple_gpu_kernels.nim`):**
+  - Added `hcDownInjectQ4K_Q4KDecode1Row128Ovl2` (`260` blocks × `128T`, 4 warps/row, 2-superblock overlapped `hippoLoadU64` loads, `124 VGPR`, 0 spills, supports both packed and `separateInj`) and `hcDown2RowDotQ4KTile4` / `hcDownInjectQ4K_Q4K_2Row` (`256T` overlapped row0+row1 `U64` loads sharing `x` `F32x4` + `xLo`/`xHi` sums, unbranched `nTok == 4`).
+  - Added `hcUpGatedMeanQ4KDecodeOvl64Kernel` (`64T`, `1024` blocks, overlapped 6 `U64` loads for all 4 streams upfront, `84 VGPR`, 0 spills) and zero-LDS 4-stream overlapped `hcUpGatedMean{Q4K,Q6K}Tile4Ovl4StrKernel` (`64T`, `1024` blocks, shared `lo` `F32x4` loads across `(0,1)+(2,3)`, unbranched `nTok == 4`).
+  - Added horizontal block-append `gpuLinearDualPlusBetaAlpha` (`Q4_K+Q4_K+Q8_0`, `Q6_K+Q4_K+Q8_0`, `Q6_K+Q6_K+Q6_K`, `Q6_K+Q6_K+Q8_0`, both packed and split `ssm_beta`/`ssm_alpha`, `B=1..4`) and `gpuLinearPlusBetaAlpha` (`Q8_0+Q8_0` for `UD-Q4_K_XL` `wqkvGate + ssmBetaAlpha`, `B=1..4`), wired into `engine.nim` (reusing `s1` for `wqkvGate` when `not hasLora` so `s3` holds `gate/beta` cleanly).
+  - Added `testOpt67HcAndDualPlusBa` verifying all new HC Down, HC Up (including odd `nEmb=65` and `hcDim=2560` tail), Dual+BetaAlpha (all 6 combos), and Single+BetaAlpha kernels on `SIMPLE` and `HIP`.
+- **Measurements (`high-steel` `gfx1100`, warm GPU clocks):**
+  - Microbenchmarks (HBM-cold pools, `B=1` inside real HIP Graph, `B=4` direct):
+    - `HC Down Q4_K (81x) B=1 (HIP Graph)`: **`0.396 -> 0.356 ms` (`1.11x`)**; `B=4`: **`0.542–0.615 -> 0.494 ms` (`1.10x–1.24x`)**
+    - `HC Up Q4_K (60x) B=1 (HIP Graph)`: **`0.299 -> 0.259 ms` (`1.15x`, `0.0e+00` bit-exact)**; `B=4`: **`0.451 -> 0.411 ms` (`1.10x`)**
+    - `HC Up Q6_K (21x) B=4`: **`0.155 -> 0.139 ms` (`1.12x`)**
+    - `DN Dual Q4+Q4 + BetaAlpha Q8_0 (30x) B=1 (HIP Graph)`: **`0.696 -> 0.643 ms` (`1.08x`, `-0.053 ms`)**; `B=4`: **`1.086 -> 0.986 ms` (`1.10x`, `-0.100 ms`)**
+  - Real end-to-end 35B `racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf` (`--context 2048`, `-n 64`, 100% bit-exact greedy parity across all 3 modes):
+    - **`B=1` (HIP Graph)**: `180.51 ± 0.01` -> **`183.83–183.94 tok/s` GPU (`184.1` peak, `+3.4 tok/s`, `+1.9%`; `163.04` wall)**
+    - **`MTP=3`** (`50.7%` accept): `204.31 ± 0.30` -> **`204.71–204.94 tok/s` GPU (`205.3` peak, `179.28` wall)**
+    - **`B=4`**: `451.96 ± 0.72` -> **`452.92 ± 0.42 tok/s` combined GPU (`453.4` peak, `451.06` wall)**
+- **Rejected side-experiments (`high-steel` `gfx1100`):**
+  - `HC Up Q4_K Ovl4Str 2d/warp 128b`: regressed `0.334 -> 0.354 ms` (halving grid to `128` blocks triggered 96-CU tail wave). **Verdict: REJECT.**
+  - `HC Up Q6_K B=1 Ovl 64T`: `0.096 -> 0.099 ms` (overlapping 6 `U32`s + 16 `x` floats hurt occupancy slightly; kept existing `256T` Q6_K B=1 kernel). **Verdict: REJECT.**
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt67HcAndDualPlusBa`), `make build-hippo` — all PASS.
+- **Verdict:** **PROMOTE**
