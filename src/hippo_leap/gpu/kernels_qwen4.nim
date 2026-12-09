@@ -470,14 +470,14 @@ when HippoWarpSize >= 32:
     gateOut, betaOut, xNorm: ptr cfloat, wBetaData, wAlphaData: ptr uint8,
     dtBias, aData: ptr cfloat, nCols, nVHeads, isSplit: cint
   ) {.hippoGlobal.} =
-    ## Fused Q8_0 ssm_beta_alpha (or split ssm_beta + ssm_alpha) + gate/beta activation.
+    ## Fused 8Blk Q8_0 ssm_beta_alpha (or split ssm_beta + ssm_alpha) + gate/beta activation.
     let h = cint(blockIdx.x)
     let tok = cint(blockIdx.y)
     let tid = cint(threadIdx.x)
     let warpId = tid shr 5'i32
     let lane = tid and 31'i32
-    let blkPar = lane shr 3'i32
-    let subOff = (lane and 7'i32) * 4'i32
+    let blkPar = lane shr 2'i32
+    let subOff = (lane and 3'i32) * 8'i32
     let nBlocks = nCols div 32'i32
     let rowBytes = int64(nBlocks) * 34'i64
     let wb = cast[ptr UncheckedArray[uint8]](wBetaData)
@@ -489,35 +489,47 @@ when HippoWarpSize >= 32:
 
     var bAcc = 0.0'f32
     var aAcc = 0.0'f32
-    var blkIdx = warpId * 4'i32
+    var blkIdx = warpId * 8'i32
     while blkIdx < nBlocks:
       let curBlk = blkIdx + blkPar
       if curBlk < nBlocks:
         let xb = xBase + curBlk * 32'i32 + subOff
-        var x0, x1, x2, x3: cfloat
+        var x0, x1, x2, x3, x4, x5, x6, x7: cfloat
         when declared(hippoLoadF32x4):
           hippoLoadF32x4(addr x[xb], x0, x1, x2, x3)
+          hippoLoadF32x4(addr x[xb + 4'i32], x4, x5, x6, x7)
         else:
           x0 = x[xb]; x1 = x[xb + 1'i32]; x2 = x[xb + 2'i32]; x3 = x[xb + 3'i32]
+          x4 = x[xb + 4'i32]; x5 = x[xb + 5'i32]; x6 = x[xb + 6'i32]; x7 = x[xb + 7'i32]
 
         let bsB = betaBase + int64(curBlk) * 34'i64
         let dB = hippoHalfToFloat(uint16(wb[bsB]) or (uint16(wb[bsB + 1'i64]) shl 8))
-        let qB = hippoLoadU32(addr wb[bsB + 2'i64 + int64(subOff)])
-        let dotB = hippoFmaf(cfloat(cast[int8](qB and 0xFF'u32)), x0,
-                   hippoFmaf(cfloat(cast[int8]((qB shr 8'u32) and 0xFF'u32)), x1,
-                   hippoFmaf(cfloat(cast[int8]((qB shr 16'u32) and 0xFF'u32)), x2,
-                             cfloat(cast[int8](qB shr 24'u32)) * x3)))
+        let qBa = hippoLoadU32(addr wb[bsB + 2'i64 + int64(subOff)])
+        let qBb = hippoLoadU32(addr wb[bsB + 6'i64 + int64(subOff)])
+        let dotB = hippoFmaf(cfloat(cast[int8](qBa and 0xFF'u32)), x0,
+                   hippoFmaf(cfloat(cast[int8]((qBa shr 8'u32) and 0xFF'u32)), x1,
+                   hippoFmaf(cfloat(cast[int8]((qBa shr 16'u32) and 0xFF'u32)), x2,
+                   hippoFmaf(cfloat(cast[int8](qBa shr 24'u32)), x3,
+                   hippoFmaf(cfloat(cast[int8](qBb and 0xFF'u32)), x4,
+                   hippoFmaf(cfloat(cast[int8]((qBb shr 8'u32) and 0xFF'u32)), x5,
+                   hippoFmaf(cfloat(cast[int8]((qBb shr 16'u32) and 0xFF'u32)), x6,
+                             cfloat(cast[int8](qBb shr 24'u32)) * x7)))))))
         bAcc = hippoFmaf(dB, dotB, bAcc)
 
         let bsA = alphaBase + int64(curBlk) * 34'i64
         let dA = hippoHalfToFloat(uint16(wa[bsA]) or (uint16(wa[bsA + 1'i64]) shl 8))
-        let qA = hippoLoadU32(addr wa[bsA + 2'i64 + int64(subOff)])
-        let dotA = hippoFmaf(cfloat(cast[int8](qA and 0xFF'u32)), x0,
-                   hippoFmaf(cfloat(cast[int8]((qA shr 8'u32) and 0xFF'u32)), x1,
-                   hippoFmaf(cfloat(cast[int8]((qA shr 16'u32) and 0xFF'u32)), x2,
-                             cfloat(cast[int8](qA shr 24'u32)) * x3)))
+        let qAa = hippoLoadU32(addr wa[bsA + 2'i64 + int64(subOff)])
+        let qAb = hippoLoadU32(addr wa[bsA + 6'i64 + int64(subOff)])
+        let dotA = hippoFmaf(cfloat(cast[int8](qAa and 0xFF'u32)), x0,
+                   hippoFmaf(cfloat(cast[int8]((qAa shr 8'u32) and 0xFF'u32)), x1,
+                   hippoFmaf(cfloat(cast[int8]((qAa shr 16'u32) and 0xFF'u32)), x2,
+                   hippoFmaf(cfloat(cast[int8](qAa shr 24'u32)), x3,
+                   hippoFmaf(cfloat(cast[int8](qAb and 0xFF'u32)), x4,
+                   hippoFmaf(cfloat(cast[int8]((qAb shr 8'u32) and 0xFF'u32)), x5,
+                   hippoFmaf(cfloat(cast[int8]((qAb shr 16'u32) and 0xFF'u32)), x6,
+                             cfloat(cast[int8](qAb shr 24'u32)) * x7)))))))
         aAcc = hippoFmaf(dA, dotA, aAcc)
-      blkIdx = blkIdx + GpuWarpsPerBlock.cint * 4'i32
+      blkIdx = blkIdx + GpuWarpsPerBlock.cint * 8'i32
     finalizeBetaAlphaGate(bAcc, aAcc, tid, h, tok, nVHeads, gateOut, betaOut, dtBias, aData)
 
   proc deltaNetBetaAlphaGateQ6KKernel(

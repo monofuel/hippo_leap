@@ -723,3 +723,23 @@ For each completed experiment record:
   - `PLE BF16 [8192+2048]×2048 B=4`: **`0.144 -> 0.104 ms` (`1.38×`, `maxDiff=2.61e-08`)** on `high-steel` (and eliminates 3× 40 MB DRAM re-reads on `azem`).
   - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make test`, `make build-hippo`: **PASS**.
 - **Verdict:** `promote` (next: Opt #40 — 8-warp/row 1-barrier `F32 SmallRow Decode + Tile4` for the 40× `F32 [256×2048]` MoE router (`2.99×` measured at `B=4`!), `8Blk` `DeltaNet BetaAlpha Q8_0`, and `2Blk`/`8Blk` `linear{Q4K,Q8_0}SmallRowPrefillKernel`, then queue `azem` 3-model verification!).
+
+### 2026-12-09 — Rejected Micro-Experiment (Logged Before Opt #40)
+- **A) `Tile4` weight-reusing `deltaNetBetaAlphaQ8Tile4` at `B=4` (`bench_opt40.nim`):**
+  - At `nVHeads = 32`, collapsing `grid=(32, 4)` (`128` blocks) to `grid=(32, 1)` (`32` blocks) under-occupied 96-CU `high-steel` while the tiny `140 KB` weights were already 100% L2-hot, regressing `B=4` (`0.139 -> 0.162 ms`, `0.86×`). **Verdict:** `reject` `Tile4` for 32-row BetaAlpha; keep `grid=(nVHeads, seqLen)` with `8Blk` upgrade (`1.04×` B=1).
+
+### 2026-12-09 — Phase 5 Opt #40: 1-Barrier 8-Warp/Row `F32` MoE Router (`2.99×` at `B=4`), `2Blk`/`8Blk` Small-Row Quant Prefill, & `8Blk` DeltaNet BetaAlpha `Q8_0`
+- **Hypothesis:** Every Qwen4 MoE layer (`40×/step`, `84 MB` of F32 weights per step across all 3 models!) projects `ffn_gate_inp.weight` (`F32 [256×2048]`). Previously, `seqLen == 1` used 9-barrier `blockReduceSumShared` (`linearF32SmallRowKernel`), and `seqLen in 2..15` (`B=4`, `MTP=3` verify) fell into `linearF32PrefillKernel` (`1` warp/row = only **32 blocks** for 256 rows, leaving 67% of `high-steel` CUs idle and under-filling `azem`). Switching to an 8-warp/row 1-barrier `linearF32SmallRowDecodeKernel` + 256-block `linearF32SmallRowTile4Kernel` gives full GPU occupancy with weight reuse across tokens. Simultaneously upgrading `linearQ4KSmallRowPrefillKernel` (`2Blk`), `linearQ8_0SmallRowPrefillKernel` (`8Blk`), and `deltaNetBetaAlphaGateQ8_0Kernel` (`8Blk`, 1 iter/warp for `nCols=2048`) removes the last legacy `1Blk`/`4Blk` loops on decode/small-batch paths.
+- **Exact change:**
+  - `src/hippo_leap/gpu/kernels_quant.nim`:
+    - Added 8-warp/row 1-barrier `linearF32SmallRowDecodeKernel` (`seqLen == 1`) and `linearF32SmallRowTile4Kernel` (`seqLen in 2..15`, parallel `warpId < nTok` final warp-shuffle reduction), dispatched in `gpuLinear` (`of GgmlTypeF32`) for `not accum and w.nRows <= 512 and w.nCols >= 1024 and (w.nCols and 3) == 0`.
+    - Upgraded `linearQ4KSmallRowPrefillKernel` to `2Blk` and `linearQ8_0SmallRowPrefillKernel` to `8Blk` (with `curBlk < nBlocks` guards).
+  - `src/hippo_leap/gpu/kernels_qwen4.nim`:
+    - Upgraded `deltaNetBetaAlphaGateQ8_0Kernel` from `4Blk` (2 iters/warp) to `8Blk` (1 iter/warp for `nCols=2048`).
+  - `tests/simple_gpu_kernels.nim`: Added `testOpt40F32RouterAndSmallRow` verifying `F32 [256×2048]` (`seqLen=1, 4, 7`), `Q4_K`/`Q8_0` small-row (`[128×2048]`, `seqLen=1, 4, 7`), and `8Blk` `gpuDeltaNetBetaAlphaGateQuant` (`Q8_0`, `seqLen=1, 4`) on both `SIMPLE` and `HIP`.
+- **Measured evidence (`high-steel` `gfx1100`, HBM-cold `bench_opt40.nim`):**
+  - `F32 Router [256×2048] B=4 (40L, 84 MB)`: **`0.910 -> 0.305 ms` (`2.99×`!! `-605 us/step`, `maxDiff=1.49e-07`)**.
+  - `F32 Router [256×2048] B=1 (40L, 84 MB)`: **`0.325 -> 0.311 ms` (`1.04×`, `maxDiff=0.00e+00`)**.
+  - `DeltaNet BetaAlpha Q8_0 B=1 (30L)`: **`0.151 -> 0.145 ms` (`1.04×`, `maxDiff=0.00e+00`)**.
+  - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make test`, `make build-hippo`: **PASS**.
+- **Verdict:** `promote` (next: pull on `azem` and submit queued 3-model benchmark + full `-d:profileHippo` subsystem breakdown covering Opt #39 + #40, while preparing Opt #41 — `2Blk` grouped MoE prefill kernels `moeGateUpGroupedQ4K`/`Q5K` + `moeDownGroupedQ4K`/`Q5K` & `fusedGateUpSilu{Q4K,Q5K}Tiled`!).
