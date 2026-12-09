@@ -97,12 +97,19 @@ proc main() =
       doAssert got[i][j] == expected[i][j],
         fmt"Slot {i} token mismatch at step {j}: got={got[i][j]} exp={expected[i][j]}"
 
-  # 3) Also verify forwardDecodeBatchCandidatesTimed returns exact argmax as top candidate.
-  let (cands, _) = forwardDecodeBatchCandidatesTimed(eng, hp, @[0'i32, 1'i32, 2'i32, 3'i32],
-                                                     curTok, deltaCutoff = 5.0'f32)
-  doAssert cands.len == 4
+  # 3) Also verify forwardDecodeBatchCandidatesTimed returns exact argmax and lossless candidates.
+  let (argmaxIds, cands, _) = forwardDecodeBatchCandidatesTimed(eng, hp, @[0'i32, 1'i32, 2'i32, 3'i32],
+                                                                curTok, deltaCutoff = 5.0'f32)
+  doAssert argmaxIds.len == 4 and cands.len == 4
   for i in 0 ..< 4:
     doAssert cands[i].len >= 1, "expected >= 1 candidate for slot " & $i
+    var bestId = cands[i][0][0]
+    var bestVal = cands[i][0][1]
+    for pair in cands[i]:
+      if pair[1] > bestVal:
+        bestVal = pair[1]
+        bestId = pair[0]
+    doAssert bestId == argmaxIds[i], fmt"Slot {i} candidate top mismatch: {bestId} vs {argmaxIds[i]}"
 
   let b1Tps = float(b1Toks) / (b1GpuMs / 1000.0)
   let b4Tps = float(b4Toks) / (b4GpuMs / 1000.0)

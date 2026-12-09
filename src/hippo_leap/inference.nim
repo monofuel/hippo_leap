@@ -54,7 +54,7 @@ type
     lock*: Lock
     loaded*: bool
 
-proc completeUtf8PrefixLen(s: string): int =
+proc completeUtf8PrefixLen*(s: string): int =
   ## Return the byte length of s excluding any trailing incomplete multi-byte UTF-8 sequence.
   let n = s.len
   if n == 0:

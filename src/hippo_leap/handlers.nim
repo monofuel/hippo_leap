@@ -4,7 +4,7 @@ import
   std/[algorithm, json, locks, options, os, strformat, strutils, tables, times],
   jsony, mummy,
   openai_leap/common as oai_common,
-  ./[common, inference, responses_api, tokenizer]
+  ./[common, inference, responses_api, sampling, scheduler, tokenizer]
 
 type
   RegisteredLora* = object
@@ -14,6 +14,7 @@ type
 
 var
   inferCtx*: ptr InferenceContext
+  inferScheduler*: BatchScheduler = nil
   inferMtpDrafts*: int = 0
   inferDefaultMaxTokens*: int = 256
   inferBaseModelId*: string = ""
@@ -73,6 +74,21 @@ proc lookupRegisteredLora(modelName: string): tuple[found: bool, clearToBase: bo
     return (false, true, RegisteredLora())
   (false, false, RegisteredLora())
 
+proc resolveBatchLoraReq(modelName: string): BatchLoraReq =
+  ## Resolve a requested model name into a deferred LoRA swap specification for the batch scheduler.
+  let resolved = lookupRegisteredLora(modelName)
+  if resolved.clearToBase:
+    return BatchLoraReq(change: true, clearToBase: true)
+  if resolved.found:
+    return BatchLoraReq(
+      change: true,
+      clearToBase: false,
+      path: resolved.entry.path,
+      name: resolved.entry.name,
+      scale: resolved.entry.scale,
+    )
+  BatchLoraReq(change: false)
+
 proc applyModelLoraSelection(modelName: string) =
   ## Hot-swap or unload the active GPU LoRA adapter when modelName explicitly selects one.
   if inferCtx == nil or not inferCtx[].loaded:
@@ -82,6 +98,27 @@ proc applyModelLoraSelection(modelName: string) =
     clearLora(inferCtx[])
   elif resolved.found:
     setLora(inferCtx[], resolved.entry.path, resolved.entry.scale, adapterName = resolved.entry.name)
+
+proc runGenerateTurns(turns: seq[ChatTurn], maxTokens: int, modelName: string,
+                      sampling: SamplingParams, chatOpts: ChatFormatOptions,
+                      onToken: TokenCallback = nil): GenerateResult =
+  ## Dispatch generation through the continuous-batching scheduler when enabled, else single-slot.
+  if inferScheduler != nil:
+    let loraReq = resolveBatchLoraReq(modelName)
+    return generateTurnsBatched(
+      inferScheduler, turns, maxTokens,
+      sampling = sampling,
+      chatOpts = chatOpts,
+      loraReq = loraReq,
+      onToken = onToken,
+    )
+  generateTurns(
+    inferCtx[], turns, maxTokens,
+    mtpDrafts = inferMtpDrafts,
+    sampling = sampling,
+    chatOpts = chatOpts,
+    onToken = onToken,
+  )
 
 proc jsonError(request: Request, code: int, msg, errType: string) =
   ## Send an OpenAI-formatted JSON error response.
@@ -192,7 +229,16 @@ proc loadLoraHandler*(request: Request) {.gcsafe.} =
 
     let t0 = epochTime()
     try:
-      setLora(inferCtx[], path, scale, adapterName = resolvedName)
+      if inferScheduler != nil:
+        swapLoraBatched(inferScheduler, BatchLoraReq(
+          change: true,
+          clearToBase: false,
+          path: path,
+          name: resolvedName,
+          scale: scale,
+        ))
+      else:
+        setLora(inferCtx[], path, scale, adapterName = resolvedName)
       registerLora(resolvedName, path, scale)
     except CatchableError as e:
       jsonError(request, 400, e.msg, "invalid_request_error")
@@ -218,7 +264,10 @@ proc unloadLoraHandler*(request: Request) {.gcsafe.} =
     if inferCtx == nil or not inferCtx[].loaded:
       jsonError(request, 503, "model not loaded", "server_error")
       return
-    clearLora(inferCtx[])
+    if inferScheduler != nil:
+      swapLoraBatched(inferScheduler, BatchLoraReq(change: true, clearToBase: true))
+    else:
+      clearLora(inferCtx[])
   request.respond(200, headers, """{"status": "unloaded"}""")
 
 proc sseHeaders(): HttpHeaders =
@@ -259,11 +308,12 @@ proc chatCompletionsHandler*(request: Request) {.gcsafe.} =
     if effectiveModel.len == 0:
       effectiveModel = inferBaseModelId
 
-    try:
-      applyModelLoraSelection(parsed.model)
-    except CatchableError as e:
-      jsonError(request, 400, e.msg, "invalid_request_error")
-      return
+    if inferScheduler == nil:
+      try:
+        applyModelLoraSelection(parsed.model)
+      except CatchableError as e:
+        jsonError(request, 400, e.msg, "invalid_request_error")
+        return
 
     startedInThink = promptStartsInThink(inferCtx[].vocab, parsed.chatOpts)
 
@@ -291,11 +341,10 @@ proc chatCompletionsHandler*(request: Request) {.gcsafe.} =
         emitDeltas(streamParser.feed(delta))
 
       try:
-        genResult = generateTurns(inferCtx[], parsed.turns, maxTok,
-                                  mtpDrafts = inferMtpDrafts,
-                                  sampling = parsed.sampling,
-                                  chatOpts = parsed.chatOpts,
-                                  onToken = onTok)
+        genResult = runGenerateTurns(parsed.turns, maxTok, parsed.model,
+                                     sampling = parsed.sampling,
+                                     chatOpts = parsed.chatOpts,
+                                     onToken = onTok)
         emitDeltas(streamParser.flush())
         let finishReason = if emittedToolCalls > 0: "tool_calls"
                            elif genResult.finishReason.len > 0: genResult.finishReason
@@ -310,10 +359,9 @@ proc chatCompletionsHandler*(request: Request) {.gcsafe.} =
       return
 
     try:
-      genResult = generateTurns(inferCtx[], parsed.turns, maxTok,
-                                mtpDrafts = inferMtpDrafts,
-                                sampling = parsed.sampling,
-                                chatOpts = parsed.chatOpts)
+      genResult = runGenerateTurns(parsed.turns, maxTok, parsed.model,
+                                   sampling = parsed.sampling,
+                                   chatOpts = parsed.chatOpts)
     except CatchableError as e:
       jsonError(request, 500, e.msg, "server_error")
       return
@@ -352,11 +400,12 @@ proc createResponseHandler*(request: Request) {.gcsafe.} =
       jsonError(request, 400, "input must contain at least one text item", "invalid_request_error")
       return
 
-    try:
-      applyModelLoraSelection(parsed.model)
-    except CatchableError as e:
-      jsonError(request, 400, e.msg, "invalid_request_error")
-      return
+    if inferScheduler == nil:
+      try:
+        applyModelLoraSelection(parsed.model)
+      except CatchableError as e:
+        jsonError(request, 400, e.msg, "invalid_request_error")
+        return
 
     let maxTok = if parsed.maxOutputTokens.isSome: parsed.maxOutputTokens.get else: inferDefaultMaxTokens
     let effectiveModel = if parsed.model.len > 0: parsed.model else: inferBaseModelId
@@ -409,11 +458,10 @@ proc createResponseHandler*(request: Request) {.gcsafe.} =
         emitResponseDeltas(streamParser.feed(delta))
 
       try:
-        let genResult = generateTurns(inferCtx[], allTurns, maxTok,
-                                      mtpDrafts = inferMtpDrafts,
-                                      sampling = parsed.sampling,
-                                      chatOpts = parsed.chatOpts,
-                                      onToken = onTok)
+        let genResult = runGenerateTurns(allTurns, maxTok, parsed.model,
+                                         sampling = parsed.sampling,
+                                         chatOpts = parsed.chatOpts,
+                                         onToken = onTok)
         emitResponseDeltas(streamParser.flush())
         let parsedOut = parseAssistantOutput(genResult.text, startedInThink,
                                              callIdPrefix, parsed.chatOpts.tools)
@@ -454,10 +502,9 @@ proc createResponseHandler*(request: Request) {.gcsafe.} =
 
     var genResult: GenerateResult
     try:
-      genResult = generateTurns(inferCtx[], allTurns, maxTok,
-                                mtpDrafts = inferMtpDrafts,
-                                sampling = parsed.sampling,
-                                chatOpts = parsed.chatOpts)
+      genResult = runGenerateTurns(allTurns, maxTok, parsed.model,
+                                   sampling = parsed.sampling,
+                                   chatOpts = parsed.chatOpts)
     except CatchableError as e:
       jsonError(request, 500, e.msg, "server_error")
       return

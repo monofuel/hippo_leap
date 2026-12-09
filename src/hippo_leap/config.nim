@@ -10,6 +10,7 @@ type
     maxTokens*: int
     maxContextLen*: int
     mtpDrafts*: int
+    parallelSlots*: int
     loraPath*: string
     loraDir*: string
 
@@ -22,6 +23,7 @@ proc defaultConfig*(): ServerConfig =
     maxTokens: 256,
     maxContextLen: 2048,
     mtpDrafts: 0,
+    parallelSlots: 1,
     loraPath: "",
     loraDir: "",
   )
@@ -47,6 +49,9 @@ proc loadConfig*(): ServerConfig =
   let mtpEnv = getEnv("HIPPO_LEAP_MTP", "")
   if mtpEnv.len > 0:
     result.mtpDrafts = parseInt(mtpEnv)
+  let parallelEnv = getEnv("HIPPO_LEAP_PARALLEL", "")
+  if parallelEnv.len > 0:
+    result.parallelSlots = clamp(parseInt(parallelEnv), 1, 8)
   let loraEnv = getEnv("HIPPO_LEAP_LORA", "")
   if loraEnv.len > 0:
     result.loraPath = loraEnv

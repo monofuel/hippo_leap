@@ -3268,8 +3268,13 @@ proc forwardDecodeBatchGreedyTimed*(engine: var HippoEngine, hp: HParams,
 proc forwardDecodeBatchCandidatesTimed*(engine: var HippoEngine, hp: HParams,
                                         slots: openArray[int32],
                                         tokens: openArray[int32],
-                                        deltaCutoff: float32): tuple[cands: seq[seq[(int32, float32)]], gpuMs: float64] =
-  ## Decode one token per active slot in a single batched GPU pass and return GPU-filtered logit candidates per slot.
+                                        deltaCutoff: float32,
+                                        needCands: openArray[bool] = @[]): tuple[
+                                          argmax: seq[int32],
+                                          cands: seq[seq[(int32, float32)]],
+                                          gpuMs: float64] =
+  ## Decode one token per active slot in a single batched GPU pass, returning exact GPU argmax
+  ## and lossless filtered logit candidates per slot (with automatic row fallback on overflow).
   let batchSize = tokens.len
   if batchSize <= 0 or batchSize != slots.len or batchSize > GpuMaxBatchSlots:
     raise newException(ValueError, "invalid batch size for decode: " & $batchSize)
@@ -3316,9 +3321,12 @@ proc forwardDecodeBatchCandidatesTimed*(engine: var HippoEngine, hp: HParams,
                                  GpuCandMaxOut, deltaCutoff, stream)
   hippoEventRecord(engine.ws.benchEndEvt, stream)
 
+  var argmaxHost = newSeq[cint](batchSize)
   var counts = newSeq[int32](batchSize)
   var ids = newSeq[int32](batchSize * GpuCandMaxOut)
   var vals = newSeq[float32](batchSize * GpuCandMaxOut)
+  hippoMemcpyAsync(addr argmaxHost[0], engine.ws.argmaxResult.devPtr,
+                   batchSize * sizeof(cint), HippoMemcpyDeviceToHost, stream)
   hippoMemcpyAsync(addr counts[0], engine.ws.candCounts.devPtr,
                    batchSize * sizeof(int32), HippoMemcpyDeviceToHost, stream)
   hippoMemcpyAsync(addr ids[0], engine.ws.candIds.devPtr,
@@ -3327,13 +3335,33 @@ proc forwardDecodeBatchCandidatesTimed*(engine: var HippoEngine, hp: HParams,
                    batchSize * GpuCandMaxOut * sizeof(float32), HippoMemcpyDeviceToHost, stream)
   hippoStreamSynchronize(stream)
 
+  result.argmax = newSeq[int32](batchSize)
   result.cands = newSeq[seq[(int32, float32)]](batchSize)
+  var rowBuf: seq[float32]
   for i in 0 ..< batchSize:
     let sl = int(slots[i])
-    let n = min(int(counts[i]), GpuCandMaxOut)
-    result.cands[i] = newSeqOfCap[(int32, float32)](n)
-    for j in 0 ..< n:
-      result.cands[i].add((ids[i * GpuCandMaxOut + j], vals[i * GpuCandMaxOut + j]))
+    result.argmax[i] = int32(argmaxHost[i])
+    let wantCand = needCands.len == 0 or (i < needCands.len and needCands[i])
+    if wantCand:
+      let cnt = int(counts[i])
+      if cnt > 0 and cnt <= GpuCandMaxOut:
+        result.cands[i] = newSeqOfCap[(int32, float32)](cnt)
+        for j in 0 ..< cnt:
+          result.cands[i].add((ids[i * GpuCandMaxOut + j], vals[i * GpuCandMaxOut + j]))
+      else:
+        # Overflow fallback: copy this slot's full logit row once so sampling remains lossless.
+        if rowBuf.len != hp.nVocab:
+          rowBuf = newSeq[float32](hp.nVocab)
+        let rowOffBytes = uint(i * hp.nVocab * sizeof(float32))
+        hippoMemcpy(addr rowBuf[0],
+                    cast[pointer](cast[uint](engine.ws.act0.devPtr) + rowOffBytes),
+                    hp.nVocab * sizeof(float32), HippoMemcpyDeviceToHost)
+        let maxVal = rowBuf[int(argmaxHost[i])]
+        let cutoff = maxVal - deltaCutoff
+        result.cands[i] = newSeqOfCap[(int32, float32)](512)
+        for vIdx in 0 ..< hp.nVocab:
+          if rowBuf[vIdx] >= cutoff:
+            result.cands[i].add((int32(vIdx), rowBuf[vIdx]))
     engine.kv.slotCurLen[sl] = int(batchPos[i]) + 1
     if hp.arch == "qwen4exp":
       engine.slotPrevTokens[sl].add(tokens[i])

@@ -3,7 +3,7 @@
 import
   std/[os, strformat, strutils, times],
   mummy, mummy/routers,
-  ./[common, config, handlers, inference, safetensors]
+  ./[common, config, handlers, inference, safetensors, scheduler]
 
 var ctx: InferenceContext
 
@@ -28,12 +28,19 @@ proc runServer*(cfg: ServerConfig) =
     echo &"Loading model: {cfg.modelPath}"
     stdout.flushFile()
     let t0 = epochTime()
-    ctx = loadInferenceContext(cfg.modelPath, cfg.maxContextLen, loadMtp = (cfg.mtpDrafts > 0))
+    let effectiveSlots = when UseHippoEngine: clamp(cfg.parallelSlots, 1, 8) else: 1
+    ctx = loadInferenceContext(cfg.modelPath, cfg.maxContextLen,
+                               loadMtp = (cfg.mtpDrafts > 0),
+                               nSlots = effectiveSlots)
     inferCtx = addr ctx
     inferBaseModelId = extractFilename(cfg.modelPath)
     echo &"Model loaded in {epochTime() - t0:.1f}s: {inferBaseModelId} ({ctx.model.hparams.arch}, {ctx.model.hparams.nLayer} layers, {ctx.model.hparams.nVocab} vocab)"
     if cfg.mtpDrafts > 0:
       echo &"MTP speculative decoding enabled: {cfg.mtpDrafts} draft tokens/step"
+    when UseHippoEngine:
+      if effectiveSlots > 1:
+        inferScheduler = startBatchScheduler(addr ctx, effectiveSlots)
+        echo &"Continuous batching enabled: {effectiveSlots} parallel slots"
 
     if cfg.loraDir.len > 0:
       let discovered = discoverLoraAdapters(cfg.loraDir)

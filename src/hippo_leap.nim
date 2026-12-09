@@ -1,28 +1,80 @@
 import
-  std/[os, strformat],
+  std/[os, strformat, strutils],
   ./hippo_leap/[common, config, server, cmd_chat, cmd_bench, cmd_tokenize]
 
 const
   Usage = """hippo_leap - OpenAI-compatible LLM inference server
 
 Usage:
-  hippo_leap serve           Start the inference server
+  hippo_leap serve [options] Start the inference server
   hippo_leap chat            Interactive chat REPL
   hippo_leap bench           Run inference benchmarks
   hippo_leap tokenize <text> Show tokenization of text
   hippo_leap --version       Print version
   hippo_leap --help          Show this help
 
+Serve Options (override environment):
+  -m, --model <path>         Path to GGUF model file
+  -p, --port <port>          Server port (default: 8080)
+      --address <addr>       Bind address (default: 0.0.0.0)
+  -c, --context <len>        Max context length per slot (default: 2048)
+  -n, --max-tokens <n>       Default max tokens per response (default: 256)
+      --mtp <n>              MTP draft tokens per step (default: 0)
+      --parallel <n>         Continuous-batching slots 1..8 (default: 1)
+      --lora <path[:scale]>  Initial runtime LoRA adapter
+      --lora-dir <dir>       Directory of runtime LoRA adapters
+
 Environment:
   HIPPO_LEAP_MODEL           Path to GGUF model file (required for inference)
   HIPPO_LEAP_PORT            Server port (default: 8080)
   HIPPO_LEAP_ADDRESS         Bind address (default: 0.0.0.0)
   HIPPO_LEAP_MAX_TOKENS      Default max tokens per response (default: 256)
-  HIPPO_LEAP_MAX_CONTEXT     Max context length (default: 2048)"""
+  HIPPO_LEAP_MAX_CONTEXT     Max context length (default: 2048)
+  HIPPO_LEAP_MTP             MTP draft tokens per step (default: 0)
+  HIPPO_LEAP_PARALLEL        Continuous-batching slots 1..8 (default: 1)"""
 
-proc cmdServe() =
-  ## Start the HTTP inference server.
-  let cfg = loadConfig()
+proc cmdServe(args: seq[string]) =
+  ## Start the HTTP inference server, applying CLI flag overrides over environment config.
+  var cfg = loadConfig()
+  var i = 0
+  while i < args.len:
+    case args[i]
+    of "-m", "--model":
+      inc i
+      if i < args.len: cfg.modelPath = args[i]
+    of "-p", "--port":
+      inc i
+      if i < args.len: cfg.port = parseInt(args[i])
+    of "--address":
+      inc i
+      if i < args.len: cfg.address = args[i]
+    of "-c", "--context":
+      inc i
+      if i < args.len: cfg.maxContextLen = parseInt(args[i])
+    of "-n", "--max-tokens":
+      inc i
+      if i < args.len: cfg.maxTokens = parseInt(args[i])
+    of "--mtp":
+      inc i
+      if i < args.len: cfg.mtpDrafts = parseInt(args[i])
+    of "--parallel":
+      inc i
+      if i < args.len: cfg.parallelSlots = clamp(parseInt(args[i]), 1, 8)
+    of "--lora":
+      inc i
+      if i < args.len: cfg.loraPath = args[i]
+    of "--lora-dir":
+      inc i
+      if i < args.len: cfg.loraDir = args[i]
+    of "-h", "--help":
+      echo Usage
+      quit(0)
+    else:
+      echo &"hippo_leap serve: unknown option '{args[i]}'"
+      echo Usage
+      quit(1)
+    inc i
+
   if cfg.modelPath.len == 0:
     echo "WARNING: HIPPO_LEAP_MODEL not set. Server will start without inference."
   elif not fileExists(cfg.modelPath):
@@ -39,7 +91,7 @@ when isMainModule:
 
   case args[0]
   of "serve":
-    cmdServe()
+    cmdServe(args[1..^1])
   of "chat":
     cmdChat(args[1..^1])
   of "bench":
