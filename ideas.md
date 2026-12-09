@@ -8,17 +8,15 @@ verdicts below. Failed experiments remain here as negative evidence.
 
 *Primary Qwen4 benchmark targets going forward: `monofuel/racha-qwen4-35b-a3b-v9/racha-qwen4-35b-a3b-v9-Q6_K.gguf`, `monofuel/racha-qwen4-35b-a3b-v9/racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf`, and `unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` (do not benchmark `OpenUncensored`).*
 
-1. **Register-resident / K-split DeltaNet recurrence + prefill (`kernels_deltanet.nim`):**
-   - Eliminate per-token VRAM RMW of the `[128, 128]` DeltaNet state during prefill (and the redundant second read during decode/MTP verify) by keeping state columns resident in VGPRs across `t = 0 ..< seqLen` (`blockDim = 512`, 4 K-quarters × 32 VGPRs/thread, warp-shuffle RMSNorm).
-2. **Prefix caching (KV + host-RAM DeltaNet/Conv1D/PLE turn checkpoints):**
+1. **Prefix caching (KV + host-RAM DeltaNet/Conv1D/PLE turn checkpoints):**
    - Track `cachedTokens` + LRU ring of host-RAM checkpoints (zero VRAM cost on High Steel) with automatic checkpointing at `<|im_end|>` system-prompt boundary and end of turn to slash multi-turn and agent TTFT by 5–10×.
-3. **Fused quantized `ssm_beta_alpha` / `ssm_alpha+beta` (`Q8_0`/`Q6_K`) + Sparse QSA HIP Graph (`startPos >= 2048`):**
+2. **Fused quantized `ssm_beta_alpha` / `ssm_alpha+beta` (`Q8_0`/`Q6_K`) + Sparse QSA HIP Graph (`startPos >= 2048`):**
    - Fuse `ssm_alpha`/`ssm_beta` + gate/beta for `Q8_0` and `Q6_K` (-60 launches/tok) and capture a second HIP Graph for sparse QSA decode (`startPos >= indexerTopK`).
-4. **GPU-side sampling + lossless stochastic MTP speculative decoding (`temperature > 0`):**
+3. **GPU-side sampling + lossless stochastic MTP speculative decoding (`temperature > 0`):**
    - Move `top_k`/`min_p`/`top_p`/temperature sampling to GPU (avoid 1 MB/tok logits D2H) and add standard rejection sampling (`min(1, p_target/p_draft)`) so `temperature > 0` requests keep the +35–45% MTP speedup.
-5. **FP16 runtime LoRA weights + WMMA grouped MoE prefill:**
+4. **FP16 runtime LoRA weights + WMMA grouped MoE prefill:**
    - Halve LoRA weight bandwidth (`F32 -> FP16` for `A`/`B^T`) and accelerate grouped MoE prefill expert GEMMs with WMMA when expert token counts `>= 16`.
-6. **Multi-slot batched decode (`parallelism = 2..4`) & matched Azem 35B re-benchmark:**
+5. **Multi-slot batched decode (`parallelism = 2..4`) & matched Azem 35B re-benchmark:**
    - Re-benchmark `racha-v9` (`Q4_K_XL`, `Q6_K`) and `UD-Q4_K_XL` vs `llama.cpp` on Azem & High Steel once active GPU jobs free VRAM; evaluate continuous batching across 2–4 concurrent HTTP slots.
 
 ## Experiment log
@@ -164,3 +162,16 @@ For each completed experiment record:
   - Qwen4-shape Q4_K microbenchmark (`64×64` vs `64×32`): `[4096×2048] seq=128` **`0.248 ms` (8.64 TF, 1.96×)**, `seq=512` **`0.541 ms` (15.87 TF, 2.36×)**; `[2048×8192] seq=512` **`1.241 ms` (13.85 TF, 1.66×)**.
   - End-to-end `Qwen3.5-4B-Q4_K_M.gguf` `pp576 + tg64`: **100% bit-exact 64-token greedy parity**, prefill jumped `247.58 tok/s` (`2331 ms`) -> **`1065.07 ± 81.84 tok/s`** (**`1123.6 tok/s` peak, `512.6 ms` = 4.30× speedup**).
 - **Verdict:** `promote` (next: register-resident K-split DeltaNet kernel).
+
+### 2026-12-08 — Phase 5 Opt #4: Register-resident 4-way K-split Gated DeltaNet (`128×128`)
+- **Hypothesis:** Keeping each head's `[128, 128]` recurrent state in 32 scalar VGPRs/thread across `blockDim = 512` (`4` K-quarters × `128` coalesced V-lanes, zero spills), loading `S` once before the token loop and writing `S` once after, and replacing the 7-barrier LDS RMSNorm with a 4-barrier warp-shuffle loop will slash DeltaNet state traffic by 33% on decode, 3× on MTP verify, and >500× on prefill.
+- **Exact change:** Added `deltaNetGated128RegKernel` in `src/hippo_leap/gpu/kernels_deltanet.nim` (dispatched for `headKDim == 128 and headVDim == 128` on wave32 GPUs, preserving exact `snapOut` rollback support) and `testDeltaNet128Reg` in `tests/simple_gpu_kernels.nim`.
+- **Measured evidence (`high-steel` `gfx1100`, competing with background GPU job):**
+  - `make test-kernels` (`SIMPLE`) + HIP `tests/simple_gpu_kernels.nim` (`seqLen = 1, 4+snap, 16+sigmoid` vs FP64 CPU reference): **PASS**.
+  - Exact Qwen4 `[16K/32V, 128×128]` microbenchmark (best of 5):
+    - `seq=1` (decode): `25.5 us -> 10.7 us` (**2.39×**, saves `0.45 ms/tok` across 30 Qwen4 layers on High Steel).
+    - `seq=4` (MTP verify): `148.9 us -> 10.7 us` (**13.90×**, saves `4.15 ms/step` across 30 layers).
+    - `seq=128` (prefill): `5130.3 us -> 402.4 us` (**12.75×**, saves `141.84 ms` across 30 layers).
+    - `seq=512` (prefill): `21717.1 us -> 1925.6 us` (**11.28×**, saves `593.75 ms` across 30 layers).
+  - End-to-end `Qwen3.5-4B-Q4_K_M.gguf` `pp576 + tg64`: **100% bit-exact 64-token greedy parity**, `pp576` jumped `1065.07 -> 1777.78 ± 57.70 tok/s` (**`1838.0 tok/s` peak, `313.4 ms` = +67% over WMMA, 7.18× over baseline**), `tg64` jumped `75.07 -> 90.41 ± 1.35 tok/s` GPU (`45.73 -> 62.48 tok/s` wall).
+- **Verdict:** `promote` (next: prefix caching with host-RAM DeltaNet/Conv1D/PLE checkpoints).

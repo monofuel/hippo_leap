@@ -863,6 +863,105 @@ proc testWmmaQuantPrefill(stream: HippoStream) =
   # 64x64 tile path (mBlocks*nBlocks64 = 17*3 = 51 >= 32, non-multiple edges)
   runSuite(1031, 131)
 
+proc testDeltaNet128Reg(stream: HippoStream) =
+  ## Verify 4-way K-split register-resident 128x128 DeltaNet gated kernel (decode, MTP snapshots, prefill).
+  const
+    NK = 2
+    NV = 4
+    D = 128
+    Eps = 1e-6'f32
+
+  proc checkSeq(seqLen: int, withSnap, useSigmoid: bool) =
+    var qH = newSeq[float32](seqLen * NK * D)
+    var kH = newSeq[float32](seqLen * NK * D)
+    var vH = newSeq[float32](seqLen * NV * D)
+    var zH = newSeq[float32](seqLen * NV * D)
+    var gH = newSeq[float32](seqLen * NV)
+    var bH = newSeq[float32](seqLen * NV)
+    var nwH = newSeq[float32](D)
+    var stInit = newSeq[float32](NV * D * D)
+    for i in 0 ..< qH.len: qH[i] = float32(((i * 7 + 3) mod 19) - 9) * 0.04'f32
+    for i in 0 ..< kH.len: kH[i] = float32(((i * 11 + 5) mod 17) - 8) * 0.04'f32
+    for i in 0 ..< vH.len: vH[i] = float32(((i * 13 + 1) mod 23) - 11) * 0.03'f32
+    for i in 0 ..< zH.len: zH[i] = float32(((i * 5 + 7) mod 21) - 10) * 0.05'f32
+    for i in 0 ..< gH.len: gH[i] = -0.05'f32 * float32((i mod 7) + 1)
+    for i in 0 ..< bH.len: bH[i] = 0.1'f32 * float32((i mod 5) + 1)
+    for i in 0 ..< D: nwH[i] = 0.8'f32 + 0.01'f32 * float32(i mod 13)
+    for i in 0 ..< stInit.len: stInit[i] = float32(((i * 3 + 1) mod 15) - 7) * 0.01'f32
+
+    let stBuf = uploadGpuBuf(addr stInit[0], stInit.len * 4, stream)
+    let qBuf = uploadGpuBuf(addr qH[0], qH.len * 4, stream)
+    let kBuf = uploadGpuBuf(addr kH[0], kH.len * 4, stream)
+    let vBuf = uploadGpuBuf(addr vH[0], vH.len * 4, stream)
+    let zBuf = uploadGpuBuf(addr zH[0], zH.len * 4, stream)
+    let gBuf = uploadGpuBuf(addr gH[0], gH.len * 4, stream)
+    let bBuf = uploadGpuBuf(addr bH[0], bH.len * 4, stream)
+    let nwBuf = uploadGpuBuf(addr nwH[0], nwH.len * 4, stream)
+    let outBuf = allocGpuBuf(seqLen * NV * D * 4)
+    let snapElems = if withSnap and seqLen > 1: (seqLen - 1) * NV * D * D else: 0
+    let snapBuf = if snapElems > 0: allocGpuBuf(snapElems * 4) else: GpuBuf()
+
+    gpuDeltaNetStepGated(stBuf.devPtr, qBuf.devPtr, kBuf.devPtr, vBuf.devPtr,
+                         gBuf.devPtr, bBuf.devPtr, zBuf.devPtr, nwBuf.devPtr, outBuf.devPtr,
+                         NK, NV, D, D, seqLen, Eps, useSigmoid, stream,
+                         snapOut = (if snapElems > 0: snapBuf.devPtr else: nil))
+    hippoStreamSynchronize(stream)
+
+    var gotOut = newSeq[float32](seqLen * NV * D)
+    var gotSt = newSeq[float32](NV * D * D)
+    hippoMemcpy(addr gotOut[0], outBuf.devPtr, gotOut.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr gotSt[0], stBuf.devPtr, gotSt.len * 4, HippoMemcpyDeviceToHost)
+    var gotSnap = newSeq[float32](snapElems)
+    if snapElems > 0:
+      hippoMemcpy(addr gotSnap[0], snapBuf.devPtr, snapElems * 4, HippoMemcpyDeviceToHost)
+
+    # Exact FP64 CPU reference.
+    var refSt = newSeq[float64](NV * D * D)
+    for i in 0 ..< stInit.len: refSt[i] = float64(stInit[i])
+    let qScale = 1.0'f64 / math.sqrt(float64(D))
+    for t in 0 ..< seqLen:
+      for h in 0 ..< NV:
+        let kHead = h mod NK
+        let decay = math.exp(float64(gH[t * NV + h]))
+        let bv = float64(bH[t * NV + h])
+        let sBase = h * D * D
+        var vals = newSeq[float64](D)
+        var sqSum = 0.0'f64
+        for vi in 0 ..< D:
+          var kvMem = 0.0'f64
+          for ki in 0 ..< D:
+            kvMem += refSt[sBase + ki * D + vi] * float64(kH[(t * NK + kHead) * D + ki])
+          kvMem *= decay
+          let delta = bv * (float64(vH[(t * NV + h) * D + vi]) - kvMem)
+          var ov = 0.0'f64
+          for ki in 0 ..< D:
+            let idx = sBase + ki * D + vi
+            let ns = decay * refSt[idx] + float64(kH[(t * NK + kHead) * D + ki]) * delta
+            refSt[idx] = ns
+            ov += float64(qH[(t * NK + kHead) * D + ki]) * ns
+          vals[vi] = qScale * ov
+          sqSum += vals[vi] * vals[vi]
+        let invRms = 1.0'f64 / math.sqrt(sqSum / float64(D) + float64(Eps))
+        for vi in 0 ..< D:
+          let zv = float64(zH[(t * NV + h) * D + vi])
+          let gv = if useSigmoid: 1.0'f64 / (1.0'f64 + math.exp(-zv))
+                   else: zv / (1.0'f64 + math.exp(-zv))
+          let expOut = float32(vals[vi] * invRms * float64(nwH[vi]) * gv)
+          let got = gotOut[(t * NV + h) * D + vi]
+          doAssert approxEq(got, expOut, 2e-4'f32),
+            "DeltaNet128Reg out mismatch seq=" & $seqLen & " t=" & $t & " h=" & $h &
+            " vi=" & $vi & " got=" & $got & " exp=" & $expOut
+      if snapElems > 0 and t < seqLen - 1:
+        let sb = t * NV * D * D
+        for i in 0 ..< refSt.len:
+          doAssert approxEq(gotSnap[sb + i], float32(refSt[i]), 2e-4'f32)
+    for i in 0 ..< refSt.len:
+      doAssert approxEq(gotSt[i], float32(refSt[i]), 2e-4'f32)
+
+  checkSeq(1, false, false)
+  checkSeq(4, true, false)
+  checkSeq(16, false, true)
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -877,6 +976,7 @@ proc main() =
   testFp16KvAttention(stream)
   testFusedQuantHc(stream)
   testWmmaQuantPrefill(stream)
+  testDeltaNet128Reg(stream)
 
 when isMainModule:
   main()

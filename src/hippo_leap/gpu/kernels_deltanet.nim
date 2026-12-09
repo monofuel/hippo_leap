@@ -321,6 +321,133 @@ proc deltaNetRecurrentGatedKernel(
     hippoSyncthreads()
     t = t + 1'i32
 
+when HippoWarpSize >= 32:
+  proc deltaNetGated128RegKernel(
+    stateData, qData, kData, vData, gateData, betaData, zData, normW, outData, snapOut: ptr cfloat,
+    nKHeads, nVHeads, seqLen: cint,
+    qScale, eps: cfloat, useSigmoidFlag: cint
+  ) {.hippoGlobal.} =
+    ## Register-resident 4-way K-split Gated DeltaNet + RMSNorm for 128x128 heads (512 threads/block).
+    ## Loads S once before the token loop and writes S once after (32 scalar VGPRs/thread, zero spills).
+    var sQ {.hippoShared.}: array[128, cfloat]
+    var sK {.hippoShared.}: array[128, cfloat]
+    var sV {.hippoShared.}: array[128, cfloat]
+    var sZ {.hippoShared.}: array[128, cfloat]
+    var sKv {.hippoShared.}: array[512, cfloat]
+    var sOut {.hippoShared.}: array[512, cfloat]
+    var sWarp {.hippoShared.}: array[4, cfloat]
+
+    let h = cint(blockIdx.x)
+    if h >= nVHeads:
+      return
+    let tid = cint(threadIdx.x)
+    let vIdx = tid and 127'i32
+    let kQ = tid shr 7'i32
+    let kBase = kQ * 32'i32
+    let kh = h mod nKHeads
+
+    let S = cast[ptr UncheckedArray[cfloat]](stateData)
+    let snap = cast[ptr UncheckedArray[cfloat]](snapOut)
+    let q = cast[ptr UncheckedArray[cfloat]](qData)
+    let k = cast[ptr UncheckedArray[cfloat]](kData)
+    let v = cast[ptr UncheckedArray[cfloat]](vData)
+    let gate = cast[ptr UncheckedArray[cfloat]](gateData)
+    let beta = cast[ptr UncheckedArray[cfloat]](betaData)
+    let z = cast[ptr UncheckedArray[cfloat]](zData)
+    let nw = cast[ptr UncheckedArray[cfloat]](normW)
+    let o = cast[ptr UncheckedArray[cfloat]](outData)
+
+    let stateBase = int64(h) * 16384'i64
+    let stateTotalElems = int64(nVHeads) * 16384'i64
+    let qTokStride = nKHeads * 128'i32
+    let vTokStride = nVHeads * 128'i32
+    let colBase = stateBase + int64(kBase) * 128'i64 + int64(vIdx)
+    let nwVal = if kQ == 0'i32: nw[vIdx] else: 0.0'f32
+
+    var
+      s0, s1, s2, s3, s4, s5, s6, s7: cfloat
+      s8, s9, s10, s11, s12, s13, s14, s15: cfloat
+      s16, s17, s18, s19, s20, s21, s22, s23: cfloat
+      s24, s25, s26, s27, s28, s29, s30, s31: cfloat
+
+    template forS32(jSym, sSym: untyped, body: untyped) =
+      block:
+        template doOne(jSym: static[int], sSym: var cfloat) =
+          body
+        doOne(0, s0); doOne(1, s1); doOne(2, s2); doOne(3, s3)
+        doOne(4, s4); doOne(5, s5); doOne(6, s6); doOne(7, s7)
+        doOne(8, s8); doOne(9, s9); doOne(10, s10); doOne(11, s11)
+        doOne(12, s12); doOne(13, s13); doOne(14, s14); doOne(15, s15)
+        doOne(16, s16); doOne(17, s17); doOne(18, s18); doOne(19, s19)
+        doOne(20, s20); doOne(21, s21); doOne(22, s22); doOne(23, s23)
+        doOne(24, s24); doOne(25, s25); doOne(26, s26); doOne(27, s27)
+        doOne(28, s28); doOne(29, s29); doOne(30, s30); doOne(31, s31)
+
+    forS32(j, sv):
+      sv = S[colBase + int64(j) * 128'i64]
+
+    var t = 0'i32
+    while t < seqLen:
+      let qBase = t * qTokStride + kh * 128'i32
+      let vBase = t * vTokStride + h * 128'i32
+      if kQ == 0'i32:
+        sQ[vIdx] = q[qBase + vIdx]
+      elif kQ == 1'i32:
+        sK[vIdx] = k[qBase + vIdx]
+      elif kQ == 2'i32:
+        sV[vIdx] = v[vBase + vIdx]
+      else:
+        sZ[vIdx] = z[vBase + vIdx]
+      hippoSyncthreads()
+
+      var kvPart = 0.0'f32
+      forS32(j, sv):
+        kvPart = hippoFmaf(sv, sK[int(kBase) + j], kvPart)
+      sKv[int(tid)] = kvPart
+      hippoSyncthreads()
+
+      let decay = hippoExpf(gate[t * nVHeads + h])
+      let b = beta[t * nVHeads + h]
+      let kvMem = ((sKv[int(vIdx)] + sKv[128 + int(vIdx)]) +
+                   (sKv[256 + int(vIdx)] + sKv[384 + int(vIdx)])) * decay
+      let delta = b * (sV[int(vIdx)] - kvMem)
+
+      var outPart = 0.0'f32
+      forS32(j, sv):
+        sv = hippoFmaf(sK[int(kBase) + j], delta, decay * sv)
+        outPart = hippoFmaf(sQ[int(kBase) + j], sv, outPart)
+      sOut[int(tid)] = outPart
+
+      if snapOut != nil and t < seqLen - 1'i32:
+        let snapBase = int64(t) * stateTotalElems + colBase
+        forS32(j, sv):
+          snap[snapBase + int64(j) * 128'i64] = sv
+      hippoSyncthreads()
+
+      var val = 0.0'f32
+      var zv = 0.0'f32
+      if kQ == 0'i32:
+        val = qScale * ((sOut[int(vIdx)] + sOut[128 + int(vIdx)]) +
+                        (sOut[256 + int(vIdx)] + sOut[384 + int(vIdx)]))
+        zv = sZ[int(vIdx)]
+        let wSum = warpReduceSum(val * val)
+        if (tid and 31'i32) == 0'i32:
+          sWarp[int(tid shr 5'i32)] = wSum
+      hippoSyncthreads()
+
+      if kQ == 0'i32:
+        let sqSum = (sWarp[0] + sWarp[1]) + (sWarp[2] + sWarp[3])
+        let invRms = hippoRsqrtf(sqSum * (1.0'f32 / 128.0'f32) + eps)
+        let gVal = if useSigmoidFlag != 0'i32:
+          1.0'f32 / (1.0'f32 + hippoExpf(-zv))
+        else:
+          zv / (1.0'f32 + hippoExpf(-zv))
+        o[vBase + vIdx] = val * invRms * nwVal * gVal
+      t = t + 1'i32
+
+    forS32(j, sv):
+      S[colBase + int64(j) * 128'i64] = sv
+
 proc gpuDeltaNetStepGated*(state, q, k, v, gate, beta, z, normW, output: pointer,
                            nKHeads, nVHeads, headKDim, headVDim, seqLen: int,
                            eps: float32, useSigmoid: bool, stream: HippoStream,
@@ -328,18 +455,25 @@ proc gpuDeltaNetStepGated*(state, q, k, v, gate, beta, z, normW, output: pointer
   ## Run fused DeltaNet recurrence + per-head gated RMSNorm in a single kernel launch.
   let qScale = cfloat(1.0 / math.sqrt(float(headKDim)))
   let grid = newDim3(nVHeads.uint32)
-  # Round blockDim up to power of two >= headVDim for exact shared reduction.
-  var bSize = 32
-  while bSize < headVDim and bSize < GpuBlockSize:
-    bSize = bSize shl 1
-  let blk = newDim3(bSize.uint32)
   var sPtr = state; var qPtr = q; var kPtr = k; var vPtr = v
   var gPtr = gate; var bPtr = beta; var zPtr = z; var nwPtr = normW; var oPtr = output
   var snPtr = snapOut
   var nkh = nKHeads.cint; var nvh = nVHeads.cint
-  var hkd = headKDim.cint; var hvd = headVDim.cint
   var sl = seqLen.cint; var qs = qScale; var e = eps.cfloat
   var sf = if useSigmoid: 1'i32 else: 0'i32
+  when HippoWarpSize >= 32:
+    if headKDim == 128 and headVDim == 128:
+      hippoLaunchKernel(deltaNetGated128RegKernel, gridDim = grid,
+                        blockDim = newDim3(512'u32), stream = stream,
+                        args = hippoArgs(sPtr, qPtr, kPtr, vPtr, gPtr, bPtr, zPtr, nwPtr, oPtr, snPtr,
+                                         nkh, nvh, sl, qs, e, sf))
+      return
+  # Fallback for non-128x128 head dimensions or SIMPLE CPU runtime.
+  var bSize = 32
+  while bSize < headVDim and bSize < GpuBlockSize:
+    bSize = bSize shl 1
+  let blk = newDim3(bSize.uint32)
+  var hkd = headKDim.cint; var hvd = headVDim.cint
   hippoLaunchKernel(deltaNetRecurrentGatedKernel, gridDim = grid, blockDim = blk,
                     stream = stream,
                     args = hippoArgs(sPtr, qPtr, kPtr, vPtr, gPtr, bPtr, zPtr, nwPtr, oPtr, snPtr,
