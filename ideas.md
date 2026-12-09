@@ -1218,3 +1218,47 @@ For each completed experiment record:
   - `MoE GateUp Q5_K + Q8_0 2Row` (`17L` `UD-Q4_K_XL`): `B=1` regressed `0.338 -> 0.407 ms` (`0.83x`) and `B=4` was noise (`1.106 -> 1.093 ms`, `1.01x`) due to `144 VGPR` vs `119 VGPR` occupancy drop. **Verdict: REJECT.**
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt64MoeDownQ4K512`), `make build-hippo` — all PASS.
 - **Verdict:** **PROMOTE**
+
+---
+
+### Opt #65 (REJECTED) — Single-Launch Atomic Last-Block Fused `Linear/MoEDown + HC Combine + Grouped RMSNorm`
+
+- **Hypothesis:** `gpuHcCombineGroupedRmsNorm` runs 80×/step (`0.421 ms` ungraphed at `B=1`, `0.315 ms` at `B=4` on `high-steel`) with only 4 blocks/launch (`B=1`). Appending an atomic last-block completion epilogue (`gl2AtomicAddAcqRel` + `gl2LoadU64` + `storeF32x4`) onto `Linear` (`ssmOut`/`wo`) and `MoE Down` could eliminate all 80 launches/step.
+- **Measured evidence (`high-steel` `gfx1100`):**
+  - Ungraphed microbenchmark (`bench_opt65_fused_hc_combine.nim`): `Linear Q6_K B=1 40L` `0.690 -> 0.548 ms` (`-0.142 ms`), `MoE Down Q4_K B=1 40L` `0.659 -> 0.552 ms` (`-0.107 ms`), **but** `B=4` regressed on both `Linear Tile4` (`0.773 -> 1.098 ms`) and `MoE Down` (`1.003 -> 1.059 ms`) because standalone `gpuHcCombineGroupedRmsNorm` runs 16 blocks across 16 CUs vs 1–4 fused last-blocks.
+  - Real end-to-end 35B `racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf` (`B=1`, HIP Graph `decodeGraphExec`):
+    - Baseline unfused (`OPT65_MODE=off`): **`180.36 ± 0.03 tok/s` GPU** (`5.544 ms/tok`).
+    - MoE-only fused (`OPT65_MODE=moe`, 100% bit-exact parity): **`178.48 ± 0.06 tok/s` GPU** (`5.603 ms/tok`, **`+0.059 ms` SLOWER**).
+    - Linear-only fused (`OPT65_MODE=attn`): peak `179.1 tok/s` (also slower) plus RDNA3 `GL1` cache-coherence race under HIP Graph execution.
+- **Root cause & lesson:** Inside a HIP Graph (`decodeGraphExec`), standalone `gpuHcCombineGroupedRmsNorm2048Kernel` only pays `~1 us` hardware dispatch latency and executes all 4 HC streams in parallel across 4 CUs with zero atomics and zero `buffer_gl1_inv`. Collapsing it into 1 CU behind a 128–256-block atomic barrier is slower inside a HIP Graph. **Always benchmark `B=1` launch-elimination fusions inside a HIP Graph (`hippoStreamBeginCapture` / `hippoGraphLaunch`), not only ungraphed.**
+- **Verdict:** **REJECT** (reverted cleanly).
+
+---
+
+### Opt #66 — Shared-`sX` 2-Row LDS `Q4_K`/`Q5_K`/`Q8_0` Dual Tile4 (`1.61x` Dual Q4+Q4) + Split-Half Low-VGPR `Q6_K` Tile4_2Row (`161 -> 126 VGPR`, `452.6 tok/s` B=4!)
+
+- **Hypothesis:** Sub-kernel X-ray profiling of `racha-qwen4-35b-a3b-v9-Q4_K_XL` at `B=4` revealed that `DN Dual wqkv+ssmGate (30x)` ran at only `405 GB/s` (`1.188 ms` vs `0.617 ms` at `B=1`) and `FA Triple wq+wk+wv (10x)` ran at `402 GB/s` (`0.278 ms` vs `0.124 ms` at `B=1`). Root-cause inspection found three bottlenecks:
+  1. `gpuLinearDual` for `Q4_K+Q4_K` (`17/30` DeltaNet layers), `Q5_K+Q5_K`, and `Q8_0+Q8_0` still launched 1-row-per-warp `Tile4` (`273 GB/s`), never dispatching `2Row` LDS.
+  2. `q4kTile4_2RowLdsBody` and `linearQ5KPrefill2RowLdsKernel` called `evalRowQ4`/`evalRowQ5` sequentially twice per superblock pair — loading `sX` twice from LDS, recomputing `xLo`/`xHi` twice, and serializing row 0 and row 1's DRAM fetches.
+  3. `q6kTile4_2RowBody` held all `32` dequantized weight floats (`w0..15`, `v0..15`) live simultaneously (`113 VGPR`), causing mixed `DualQ6K_Q4K` and `TripleQ4K_Q6K_Q6K` to explode to **`161 VGPR`** (dropping RDNA3 occupancy from 12 to 8 waves/SIMD).
+- **Changes (`src/hippo_leap/gpu/kernels_quant.nim`, `tests/simple_gpu_kernels.nim`):**
+  - Rewrote `q6kTile4_2RowBody` to **split-half pre-dequantization** (`ql0` 0..3 & 64..67 -> 16 VGPRs, then `ql1` 32..35 & 96..99 reusing the same 16 VGPRs), dropping `linearQ6KPrefill2RowKernel` / `linearDualQ6K_Q6KTile4_2RowKernel` from `113 -> 97 VGPR` and mixed `DualQ6K_Q4K` / `TripleQ4K_Q6K_Q6K` from **`161 -> 128 / 126 VGPR`** (1.5× occupancy, 0 spills).
+  - Rewrote `q4kTile4_2RowLdsBody` and extracted `q5kTile4_2RowLdsBody` to issue both rows' `hippoLoadU64` weight loads upfront and share LDS `sX` loads + `xLo`/`xHi` sums across both rows per token (`109` / `115 VGPR`, 0 spills).
+  - Added `linearDual{Q4K_Q4K,Q5K_Q5K,Q8_0_Q8_0}Tile4_2RowLdsKernel` via `defineLinearDualSameTile4_2RowLdsKernel`, dispatched in `gpuLinearDual` for `seqLen <= 4` and `mA.nRows + mB.nRows >= 2048`.
+  - Added `testOpt66Tile4SharedXAndSplitHalf` verifying Dual `Q4_K+Q4_K`, `Q5_K+Q5_K`, `Q8_0+Q8_0`, `Q6_K+Q4_K` and single `Q4_K`/`Q5_K`/`Q6_K` `2Row` with odd row counts (`1029`, `1035`, `2051`) across `seqLen in [2, 3, 4]` on `SIMPLE` and `HIP`.
+- **Measurements (`high-steel` `gfx1100`):**
+  - Microbenchmarks (HBM-cold `B=4`):
+    - `Dual Q4+Q4 (17L, 240.8 MB)`: **`0.881 -> 0.546 ms` (`1.61x`, `273 -> 441 GB/s`)**
+    - `Triple Q4+Q6+Q6 (10L, 111.6 MB)`: **`0.307 -> 0.263 ms` (`1.17x`, `364 -> 424 GB/s`)**
+    - `Dual Q6+Q4 (13L, 240.2 MB)`: **`0.478 -> 0.462 ms` (`1.03x`, `503 -> 520 GB/s`)**
+    - `LM Head Q6_K [248320×2048] (417.2 MB)`: **`0.603 -> 0.580 ms` (`1.04x`, `692 -> 719 GB/s`)**
+  - Real end-to-end 35B `racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf` (`--context 2048`, `-n 64`, 100% bit-exact greedy parity):
+    - **`B=4`**: `439.78 ± 0.50` -> **`451.96 ± 0.72 tok/s` combined GPU (`452.6` peak, `+12.2 tok/s`, `+2.8%`; `449.90` wall)**
+    - **`MTP=3`** (`50.7%` accept): `199.97 ± 0.18` -> **`204.31 ± 0.30 tok/s` GPU (`204.7` peak, `+4.3 tok/s`, `+2.2%`; `178.77` wall)**
+    - **`B=1`**: `180.51 ± 0.01 tok/s` GPU (unchanged, zero variance)
+- **Rejected side-experiments (`high-steel` `gfx1100`):**
+  - `Q6_K Quad-Stream` (`4` weights/row at a time with runtime `if nTok > t`): regressed `[2048×4096]` `0.550 -> 0.973 ms` (`0.57x`) due to branch overhead. **Verdict: REJECT.**
+  - `Q4_K PreDeq` (pre-unpacking `w0..7, v0..7` into 16 VGPRs): slower than on-the-fly `OnFly LDS 2Row` (`0.554` / `0.617` vs `0.546 ms`) due to extra VGPRs. **Verdict: REJECT.**
+  - `Q4_K 2Row` runtime `while tt < nTok` loop (`91 VGPR`): slower than unbranched `if nTok == 4` (`0.663` vs `0.546 ms`) because it prevented cross-token scheduling. **Verdict: REJECT.**
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt66Tile4SharedXAndSplitHalf`), `make build-hippo` — all PASS.
+- **Verdict:** **PROMOTE**

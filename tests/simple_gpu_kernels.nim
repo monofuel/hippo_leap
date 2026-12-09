@@ -4387,6 +4387,95 @@ proc testOpt64MoeDownQ4K512(stream: HippoStream) =
           md = max(md, abs(hGot[t * OutRows + r] - expV))
       doAssert md <= 1e-4'f32, "opt64 moeDownQ4K512 mismatch sType=" & $sType & " sl=" & $sl & " diff=" & $md
 
+proc testOpt66Tile4SharedXAndSplitHalf(stream: HippoStream) =
+  ## Verify shared-x 2-row LDS Q4_K/Q5_K/Q8_0 Dual Tile4 and split-half Q6_K Tile4 parity across odd rows and seqLen=2..4.
+  proc mkQMat(qt, nRows, nCols, seed: int): GpuQuantMatrix =
+    let (be, bb) =
+      case qt
+      of GgmlTypeQ4K: (256, 144)
+      of GgmlTypeQ5K: (256, 176)
+      of GgmlTypeQ6K: (256, 210)
+      else: (32, 34)
+    let rb = (nCols div be) * bb
+    var data = newSeq[uint8](nRows * rb)
+    for b in 0 ..< (data.len div bb):
+      let o = b * bb
+      case qt
+      of GgmlTypeQ4K:
+        data[o] = 0x00'u8; data[o + 1] = 0x28'u8
+        data[o + 2] = 0x00'u8; data[o + 3] = 0x24'u8
+        for i in 4 ..< 16: data[o + i] = uint8((b * 3 + i + seed) and 0x1F)
+        for i in 16 ..< 144: data[o + i] = uint8((b * 7 + i * 5 + seed) and 0xFF)
+      of GgmlTypeQ5K:
+        data[o] = 0x00'u8; data[o + 1] = 0x28'u8
+        data[o + 2] = 0x00'u8; data[o + 3] = 0x24'u8
+        for i in 4 ..< 16: data[o + i] = uint8((b * 3 + i + seed) and 0x1F)
+        for i in 16 ..< 176: data[o + i] = uint8((b * 11 + i * 5 + seed) and 0xFF)
+      of GgmlTypeQ6K:
+        for i in 0 ..< 192: data[o + i] = uint8((b * 5 + i * 3 + seed) and 0xFF)
+        for i in 192 ..< 208: data[o + i] = uint8(((b + i + seed) and 0x0F) - 8)
+        data[o + 208] = 0x00'u8; data[o + 209] = 0x24'u8
+      else:
+        data[o] = 0x00'u8; data[o + 1] = 0x28'u8
+        for i in 2 ..< 34: data[o + i] = uint8(((b * 5 + i * 7 + seed) and 0x3F) - 32)
+    GpuQuantMatrix(buf: uploadGpuBuf(addr data[0], data.len, stream),
+                   qType: int32(qt), nCols: nCols, nRows: nRows, sliceBytes: data.len)
+
+  const
+    NCols = 512
+    NrA = 1029
+    NrB = 1035
+  var hX = newSeq[float32](4 * NCols)
+  for i in 0 ..< hX.len: hX[i] = float32(((i * 11 + 5) mod 23) - 11) * 0.025'f32
+  let dX = uploadGpuBuf(addr hX[0], hX.len * 4, stream)
+  let dA = allocGpuBuf(4 * NrA * 4); let dB = allocGpuBuf(4 * NrB * 4)
+  let dRefA = allocGpuBuf(4 * NrA * 4); let dRefB = allocGpuBuf(4 * NrB * 4)
+
+  # Test Dual 2Row LDS for Q4_K+Q4_K, Q5_K+Q5_K, Q8_0+Q8_0, and mixed Q6_K+Q4_K.
+  for pair in [(GgmlTypeQ4K, GgmlTypeQ4K), (GgmlTypeQ5K, GgmlTypeQ5K),
+               (GgmlTypeQ8_0, GgmlTypeQ8_0), (GgmlTypeQ6K, GgmlTypeQ4K)]:
+    let mA = mkQMat(pair[0], NrA, NCols, pair[0] * 7 + 1)
+    let mB = mkQMat(pair[1], NrB, NCols, pair[1] * 11 + 3)
+    for sl in [2, 3, 4]:
+      gpuLinearDual(dA.devPtr, dB.devPtr, dX.devPtr, mA, mB, sl, stream)
+      for t in 0 ..< sl:
+        let xOff = cast[pointer](cast[uint](dX.devPtr) + uint(t * NCols * 4))
+        let aOff = cast[pointer](cast[uint](dRefA.devPtr) + uint(t * NrA * 4))
+        let bOff = cast[pointer](cast[uint](dRefB.devPtr) + uint(t * NrB * 4))
+        gpuLinear(aOff, xOff, mA, 1, stream)
+        gpuLinear(bOff, xOff, mB, 1, stream)
+      hippoStreamSynchronize(stream)
+      var gotA = newSeq[float32](sl * NrA); var refA = newSeq[float32](sl * NrA)
+      var gotB = newSeq[float32](sl * NrB); var refB = newSeq[float32](sl * NrB)
+      hippoMemcpy(addr gotA[0], dA.devPtr, gotA.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr refA[0], dRefA.devPtr, refA.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr gotB[0], dB.devPtr, gotB.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr refB[0], dRefB.devPtr, refB.len * 4, HippoMemcpyDeviceToHost)
+      var mdA = 0.0'f32; var mdB = 0.0'f32
+      for i in 0 ..< gotA.len: mdA = max(mdA, abs(gotA[i] - refA[i]))
+      for i in 0 ..< gotB.len: mdB = max(mdB, abs(gotB[i] - refB[i]))
+      doAssert mdA <= 1e-4'f32 and mdB <= 1e-4'f32,
+        "opt66 dual mismatch pair=" & $pair & " sl=" & $sl & " mdA=" & $mdA & " mdB=" & $mdB
+
+  # Test single large 2Row (Q4_K, Q5_K, Q6_K) with odd nRows=2051.
+  const NrBig = 2051
+  let dBig = allocGpuBuf(4 * NrBig * 4); let dBigRef = allocGpuBuf(4 * NrBig * 4)
+  for qt in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K]:
+    let m = mkQMat(qt, NrBig, NCols, qt * 13 + 7)
+    for sl in [2, 3, 4]:
+      gpuLinear(dBig.devPtr, dX.devPtr, m, sl, stream)
+      for t in 0 ..< sl:
+        let xOff = cast[pointer](cast[uint](dX.devPtr) + uint(t * NCols * 4))
+        let oOff = cast[pointer](cast[uint](dBigRef.devPtr) + uint(t * NrBig * 4))
+        gpuLinear(oOff, xOff, m, 1, stream)
+      hippoStreamSynchronize(stream)
+      var got = newSeq[float32](sl * NrBig); var expV = newSeq[float32](sl * NrBig)
+      hippoMemcpy(addr got[0], dBig.devPtr, got.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr expV[0], dBigRef.devPtr, expV.len * 4, HippoMemcpyDeviceToHost)
+      var md = 0.0'f32
+      for i in 0 ..< got.len: md = max(md, abs(got[i] - expV[i]))
+      doAssert md <= 1e-4'f32, "opt66 single 2Row mismatch qt=" & $qt & " sl=" & $sl & " md=" & $md
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -4432,6 +4521,7 @@ proc main() =
   testOpt61HcDown2Row(stream)
   testOpt63Gqa8FlashDecode(stream)
   testOpt64MoeDownQ4K512(stream)
+  testOpt66Tile4SharedXAndSplitHalf(stream)
 
 when isMainModule:
   main()
