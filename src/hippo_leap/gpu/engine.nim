@@ -322,7 +322,8 @@ proc initWorkspace(ws: var GpuWorkspace, hp: HParams, maxSeqLen, maxContextLen: 
     ensureGpuBuf(ws.moeDownBuf, maxSeqLen * hp.nEmb * sizeof(float32))
     ensureGpuBuf(ws.moeExpertCounts, hp.nExperts * sizeof(int32))
     ensureGpuBuf(ws.moeExpertOffsets, hp.nExperts * sizeof(int32))
-    ensureGpuBuf(ws.moeActiveExperts, hp.nExperts * sizeof(int32))
+    let maxTiles32 = hp.nExperts + (maxSeqLen * hp.nExpertsUsed) div 32 + 16
+    ensureGpuBuf(ws.moeActiveExperts, maxTiles32 * sizeof(int32))
     ensureGpuBuf(ws.moeSortedPairs, maxSeqLen * hp.nExpertsUsed * sizeof(int32))
     if ws.moeRouterDone.devPtr == nil:
       ensureGpuBuf(ws.moeRouterDone, 8 * sizeof(int32))
@@ -2359,7 +2360,10 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                             engine.ws.moeExpertCounts.devPtr, engine.ws.moeExpertOffsets.devPtr,
                             engine.ws.moeActiveExperts.devPtr, engine.ws.moeSortedPairs.devPtr,
                             lw.moeGateExps, lw.moeUpExps, lw.moeDownExps,
-                            hp.nExperts, hp.nExpertsUsed, seqLen, stream):
+                            hp.nExperts, hp.nExpertsUsed, seqLen, stream,
+                            pairOutBuf = engine.ws.scratch1.devPtr,
+                            pairOutBytes = engine.ws.scratch1.sizeBytes,
+                            activeBufBytes = engine.ws.moeActiveExperts.sizeBytes):
       if lw.moeShUp.buf.devPtr != nil:
         if hasShLora:
           gpuLinear(engine.ws.scratch1.devPtr, xNorm, lw.moeShGate, seqLen, stream)

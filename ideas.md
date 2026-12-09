@@ -1373,3 +1373,29 @@ For each completed experiment record:
   - `HC wDown+wInject 1MBlk Bn32` (`14.38–16.64 ms`): half the grid blocks and higher LDS (`23 KiB`) vs `Bn16` (`8.88 ms`). **Verdict: REJECT.**
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt70PrefillConv1dAndHcDownWmma`), `make build-hippo` — all PASS.
 - **Verdict:** **PROMOTE**
+
+---
+
+### Opt #71 — Prefill Rocket: Flat-Tile `256T Par-sW SkipN1` MoE WMMA + Non-Atomic Vec4 Down & Fused `HC wUp+GatedMean WMMA64/32` (`pp2000` `3821 -> 4851 tok/s` `+1,026 tok/s`!)
+
+- **Hypothesis:** After Opt #70, `MoE Routed WMMA` (`52.5–58.3 ms` on `pp512`, `>50%` of the remaining chunk!) and `HC wUp + gpuHcGatedMean` (`10.1–12.0 ms`, `81x/chunk`) dominated prefill:
+  1. `defineMoeGateUpWmma32` & `defineMoeDownWmma32` had four compounding bottlenecks: (a) serial `while pStart < cnt:` loops per active expert caused severe Zipfian tail stalls on hot experts; (b) uncoalesced `wLocalRow = tid and 63` weight loads touched 32 cache lines per warp; (c) `GateUp` ran 4 barriers per `kBase=64` tile and wasted `warpN == 1` on cold experts (`cnt <= 16`); and (d) `Down` hammered FP32 `hippoAtomicAdd` on the same `[512×2048]` buffer across all 8 experts/token. Building a flat `(eidx, pStart)` tile list (`Bn = 32`) inside `moeBuildTilesKernel`, upgrading `GateUp` to `256T` (`4M × 2N`) where warps `0..3` load `sWg` and warps `4..7` load `sWu` simultaneously (`Coal2`, 2 barriers/tile, `SkipN1` skipping `warpN == 1` whenever `pLen <= 16`), and writing `Down` non-atomically into `ws.scratch1` (`32 MiB`) followed by a `0.67 ms` vectorized `float4` reduction (`moeReduceTopKF32Vec4Kernel`, eliminating `hippoMemsetAsync` + all atomic contention) attacks all four bottlenecks simultaneously across `Q4_K`, `Q5_K`, and `Q6_K`.
+  2. `HC wUp [8192×256]` + `gpuHcGatedMean` (`81x/chunk`) wrote `16 MiB` to `s1` and immediately read `16 MiB` back = `2.60 GiB/chunk` of wasted global traffic plus 81 launches. Fusing `sigmoid(wUp * lo) * xn` + stream mean directly into `hcUpGatedMeanWmma64` (`64×64`, `17.4 KiB` LDS) and `hcUpGatedMeanWmma32` (`64×32`, keeping all `K=256` `lo` in LDS across all `hc` streams) across `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0` eliminates the entire `2.60 GiB` round-trip and all 81 launches.
+- **Changes (`src/hippo_leap/gpu/kernels_qwen4.nim`, `src/hippo_leap/gpu/kernels_moe.nim`, `src/hippo_leap/gpu/engine.nim`, `tests/simple_gpu_kernels.nim`):**
+  - Added `defineHcUpGatedMeanWmma32Kernel` & `defineHcUpGatedMeanWmma64Kernel` (`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`), dispatched inside `gpuHcUpGatedMeanQuant` for `seqLen >= 16`.
+  - Added `moeBuildTilesKernel`, `defineMoeGateUpFlat32ParSkip` (`256T`, `Q4_K`/`Q5_K`/`Q6_K`), `defineMoeDownFlat32Pair` (`128T Coal2 SkipN1`, `Q4_K`/`Q5_K`/`Q6_K`), and `moeReduceTopKF32Vec4Kernel`, wired into `gpuMoePrefillGrouped`.
+  - Sized `ws.moeActiveExperts` in `engine.nim` for flat tile storage (`nExperts + (maxSeqLen * nExpertsUsed) div 32 + 16`) and passed `ws.scratch1` as `pairOutBuf` to `gpuMoePrefillGrouped`.
+  - Added `testOpt71HcUpWmmaAndMoeFlat32` verifying all 4 `HC wUp` quants (`sl=35` WMMA32 & `sl=128` WMMA64) and all 3 `MoE` quants (`Q4_K`/`Q5_K`/`Q6_K`) under skewed Zipfian routing with non-64-aligned output rows on `SIMPLE` and `HIP`.
+- **Measurements (`high-steel` `gfx1100`, warm clocks):**
+  - Microbenchmarks (`S = 512`):
+    - `HC wUp + GatedMean (81L)`: `Q4_K` **`11.96 -> 7.17 ms` (`1.67×`, `-4.79 ms`, `0.00e+00`)**; `Q6_K` **`10.13 -> 6.57 ms` (`1.54×`, `-3.56 ms`, `0.00e+00`)**; `Q8_0` **`8.66 -> 6.00 ms` (`1.44×`, `-2.66 ms`, `0.00e+00`)**
+    - `MoE Routed Zipfian (40L)`: `Q4_K` **`58.29 -> 42.21 ms` (`1.38×`, `-16.08 ms`, `0.00e+00`)**; `Q5_K` **`66.41 -> 51.58 ms` (`1.29×`, `-14.83 ms`, `0.00e+00`)**; `Q6_K` **`81.95 -> 65.32 ms` (`1.25×`, `-16.63 ms`)**
+  - Real end-to-end 35B `racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf` (`--context 4096 --raw -n 16`, 100% bit-exact greedy parity):
+    - **`pp2000` (`2001` toks)**: `522.5 ms` (`3820.6 tok/s`) -> **`412.5–413.2 ms` (`4847.1 ± 3.7 tok/s`, peak `4851.3 tok/s`, `+1,026.5 tok/s` / `+26.9%`, `-110.0 ms`!!)** (`+40.6%` / `+1,399 tok/s` cumulative with Opt #70!)
+    - **`pp512` (`521` toks)**: `155.1 ms` (`3359 tok/s`) -> **`122.8–128.3 ms` (`4129.6 tok/s`, peak `4242.1 tok/s`, `+883 tok/s` peak!)**
+- **Rejected side-experiments (`high-steel` `gfx1100`):**
+  - `MoE Down` FP16 non-atomic `pairOut`: risked FP16 overflow (`maxDiff=inf` on large synthetic values) and matched FP32 (`17.71` vs `17.51 ms`); kept bit-exact FP32 `pairOut` + `Vec4` reduce (`0.67 ms`). **Verdict: REJECT.**
+  - `MoE GateUp` `256T Dyn32` (dual inner loops for `pLen <= 16` vs `> 16`): spilled VGPRs (`123–151 ms`); single-loop `SkipN1` achieved `42.21 ms`. **Verdict: REJECT.**
+  - `MoE Down` swizzled grid `(maxTiles, mBlocks)`: broke `interArr` L2 locality across `mBlocks` (`15.03 -> 25.87 ms`). **Verdict: REJECT.**
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt71HcUpWmmaAndMoeFlat32`), `make build-hippo` — all PASS.
+- **Verdict:** **PROMOTE**
