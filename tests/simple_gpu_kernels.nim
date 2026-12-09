@@ -1587,26 +1587,32 @@ proc testMixedQuantMoeAndFusedGateUp(stream: HippoStream) =
   for i in 0 ..< hX.len: hX[i] = float32(((i * 13 + 7) mod 25) - 12) * 0.03'f32
   let xBuf = uploadGpuBuf(addr hX[0], hX.len * 4, stream)
 
-  # 1. Verify gpuFusedGateUpSilu for Q5_K, Q6_K, Q8_0 vs unfused gpuLinear + gpuSiluMul.
-  let outFus = allocGpuBuf(SeqLen * ExpFfn * 4)
-  let outRef = allocGpuBuf(SeqLen * ExpFfn * 4)
-  let tmpUp = allocGpuBuf(SeqLen * ExpFfn * 4)
-  for qt in [GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeQ8_0]:
+  # 1. Verify gpuFusedGateUpSilu for Q4_K, Q5_K, Q6_K, Q8_0 (both decode seq=4 and WMMA prefill seq=64).
+  var hX64 = newSeq[float32](64 * NEmb)
+  for i in 0 ..< hX64.len: hX64[i] = float32(((i * 13 + 7) mod 25) - 12) * 0.03'f32
+  let xBuf64 = uploadGpuBuf(addr hX64[0], hX64.len * 4, stream)
+  let outFus = allocGpuBuf(64 * ExpFfn * 4)
+  let outRef = allocGpuBuf(64 * ExpFfn * 4)
+  let tmpUp = allocGpuBuf(64 * ExpFfn * 4)
+  for qt in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeQ8_0]:
     let wG = makeQBuf(int32(qt), ExpFfn, NEmb, 1, 3)
     let wU = makeQBuf(int32(qt), ExpFfn, NEmb, 1, 9)
-    gpuFusedGateUpSilu(outFus.devPtr, xBuf.devPtr, tmpUp.devPtr, wG, wU, SeqLen, stream)
-    gpuLinear(outRef.devPtr, xBuf.devPtr, wG, SeqLen, stream)
-    gpuLinear(tmpUp.devPtr, xBuf.devPtr, wU, SeqLen, stream)
-    gpuSiluMul(outRef.devPtr, outRef.devPtr, tmpUp.devPtr, SeqLen * ExpFfn, stream)
-    hippoStreamSynchronize(stream)
-    var hf = newSeq[float32](SeqLen * ExpFfn)
-    var hr = newSeq[float32](SeqLen * ExpFfn)
-    hippoMemcpy(addr hf[0], outFus.devPtr, hf.len * 4, HippoMemcpyDeviceToHost)
-    hippoMemcpy(addr hr[0], outRef.devPtr, hr.len * 4, HippoMemcpyDeviceToHost)
-    for i in 0 ..< hf.len:
-      let tol = max(1e-4'f32, abs(hr[i]) * 1e-4'f32)
-      doAssert approxEq(hf[i], hr[i], tol),
-        "fusedGateUpSilu mismatch qType=" & $qt & " idx=" & $i & " got=" & $hf[i] & " exp=" & $hr[i]
+    for testSeq in [SeqLen, 64]:
+      let xb = if testSeq == 64: xBuf64 else: xBuf
+      gpuFusedGateUpSilu(outFus.devPtr, xb.devPtr, tmpUp.devPtr, wG, wU, testSeq, stream)
+      gpuLinear(outRef.devPtr, xb.devPtr, wG, testSeq, stream)
+      gpuLinear(tmpUp.devPtr, xb.devPtr, wU, testSeq, stream)
+      gpuSiluMul(outRef.devPtr, outRef.devPtr, tmpUp.devPtr, testSeq * ExpFfn, stream)
+      hippoStreamSynchronize(stream)
+      var hf = newSeq[float32](testSeq * ExpFfn)
+      var hr = newSeq[float32](testSeq * ExpFfn)
+      hippoMemcpy(addr hf[0], outFus.devPtr, hf.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hr[0], outRef.devPtr, hr.len * 4, HippoMemcpyDeviceToHost)
+      for i in 0 ..< hf.len:
+        let tol = max(1e-4'f32, abs(hr[i]) * 1e-4'f32)
+        doAssert approxEq(hf[i], hr[i], tol),
+          "fusedGateUpSilu mismatch qType=" & $qt & " seq=" & $testSeq & " idx=" & $i &
+          " got=" & $hf[i] & " exp=" & $hr[i]
 
   # 2. Verify mixed-quant fused MoE+shared (UD-Q4_K_XL and Q4_K/Q5_K/Q6_K + Q8_0/Q6_K combos).
   var hLogits = newSeq[float32](SeqLen * NExperts)

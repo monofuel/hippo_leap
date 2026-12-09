@@ -2132,6 +2132,288 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
                         blockDim = newDim3(WmmaThreads.uint32), stream = stream,
                         args = hippoArgs(dP, xP, wP, nc, nr, sl))
 
+  template defineWmmaFusedGateUp32Kernel(procName: untyped, loadWTile: untyped) =
+    proc procName(dstData, xData: ptr cfloat, gateW, upW: ptr uint8,
+                  nCols, nRows, seqLen: cint) {.hippoGlobal.} =
+      ## Fused WMMA 64x32 Gate+Up+SiLU: loads sX once, reuses sW across gate & up, fuses epilogue.
+      var sW {.hippoShared.}: array[WmmaBm * WmmaStride, uint16]
+      var sX {.hippoShared.}: array[WmmaBn32 * WmmaStride, uint16]
+      let tid = cint(threadIdx.x)
+      let warpId = tid shr 5'i32
+      let lane = tid and 31'i32
+      let warpM = warpId shr 1'i32
+      let warpN = warpId and 1'i32
+      let lane16 = lane and 15'i32
+      let laneHi = lane shr 4'i32
+
+      let rowBase = cint(blockIdx.x) * WmmaBm.cint
+      let tokBase = cint(blockIdx.y) * WmmaBn32.cint
+      let wLocalRow = tid and 63'i32
+      let wHalf = tid shr 6'i32
+      let gRow = rowBase + wLocalRow
+      let xLocalTok = tid shr 2'i32
+      let xColOff = (tid and 3'i32) * 8'i32
+      let gTok = tokBase + xLocalTok
+
+      let wg = cast[ptr UncheckedArray[uint8]](gateW)
+      let wu = cast[ptr UncheckedArray[uint8]](upW)
+      let x = cast[ptr UncheckedArray[cfloat]](xData)
+      let dst = cast[ptr UncheckedArray[cfloat]](dstData)
+
+      var g0 = hippoWmmaZeroF32(); var g1 = hippoWmmaZeroF32()
+      var u0 = hippoWmmaZeroF32(); var u1 = hippoWmmaZeroF32()
+
+      let bRowBase = int(warpN * 16'i32 + lane16) * WmmaStride
+      let a0RowBase = int(warpM * 32'i32 + lane16) * WmmaStride
+      let a1RowBase = int(warpM * 32'i32 + 16'i32 + lane16) * WmmaStride
+
+      var kBase = 0'i32
+      while kBase < nCols:
+        let xDstBase = int(xLocalTok) * WmmaStride + int(xColOff)
+        if gTok < seqLen:
+          let xSrcBase = gTok * nCols + kBase + xColOff
+          var x0, x1, x2, x3, x4, x5, x6, x7: cfloat
+          loadX4(x, xSrcBase, x0, x1, x2, x3)
+          loadX4(x, xSrcBase + 4'i32, x4, x5, x6, x7)
+          sX[xDstBase + 0] = hippoFloatToHalf(x0); sX[xDstBase + 1] = hippoFloatToHalf(x1)
+          sX[xDstBase + 2] = hippoFloatToHalf(x2); sX[xDstBase + 3] = hippoFloatToHalf(x3)
+          sX[xDstBase + 4] = hippoFloatToHalf(x4); sX[xDstBase + 5] = hippoFloatToHalf(x5)
+          sX[xDstBase + 6] = hippoFloatToHalf(x6); sX[xDstBase + 7] = hippoFloatToHalf(x7)
+        else:
+          for j in 0 ..< 8: sX[xDstBase + j] = 0'u16
+
+        if gRow < nRows:
+          loadWTile(wg, sW, gRow, wLocalRow, wHalf, nCols, kBase)
+        else:
+          let dstBase = int(wLocalRow) * WmmaStride + int(wHalf) * 16
+          for j in 0 ..< 16: sW[dstBase + j] = 0'u16
+        hippoSyncthreads()
+
+        var fragB0 {.noinit.}: HippoWmmaHalf16
+        var fragB1 {.noinit.}: HippoWmmaHalf16
+        for i in 0 ..< 16:
+          hippoWmmaSetF16(fragB0, i, sX[bRowBase + i])
+          hippoWmmaSetF16(fragB1, i, sX[bRowBase + 16 + i])
+
+        block:
+          var a0 {.noinit.}: HippoWmmaHalf16; var a1 {.noinit.}: HippoWmmaHalf16
+          for i in 0 ..< 16:
+            hippoWmmaSetF16(a0, i, sW[a0RowBase + i])
+            hippoWmmaSetF16(a1, i, sW[a1RowBase + i])
+          g0 = hippoWmmaF32_16x16x16_f16(a0, fragB0, g0)
+          g1 = hippoWmmaF32_16x16x16_f16(a1, fragB0, g1)
+          for i in 0 ..< 16:
+            hippoWmmaSetF16(a0, i, sW[a0RowBase + 16 + i])
+            hippoWmmaSetF16(a1, i, sW[a1RowBase + 16 + i])
+          g0 = hippoWmmaF32_16x16x16_f16(a0, fragB1, g0)
+          g1 = hippoWmmaF32_16x16x16_f16(a1, fragB1, g1)
+        hippoSyncthreads()
+
+        if gRow < nRows:
+          loadWTile(wu, sW, gRow, wLocalRow, wHalf, nCols, kBase)
+        else:
+          let dstBase = int(wLocalRow) * WmmaStride + int(wHalf) * 16
+          for j in 0 ..< 16: sW[dstBase + j] = 0'u16
+        hippoSyncthreads()
+
+        block:
+          var a0 {.noinit.}: HippoWmmaHalf16; var a1 {.noinit.}: HippoWmmaHalf16
+          for i in 0 ..< 16:
+            hippoWmmaSetF16(a0, i, sW[a0RowBase + i])
+            hippoWmmaSetF16(a1, i, sW[a1RowBase + i])
+          u0 = hippoWmmaF32_16x16x16_f16(a0, fragB0, u0)
+          u1 = hippoWmmaF32_16x16x16_f16(a1, fragB0, u1)
+          for i in 0 ..< 16:
+            hippoWmmaSetF16(a0, i, sW[a0RowBase + 16 + i])
+            hippoWmmaSetF16(a1, i, sW[a1RowBase + 16 + i])
+          u0 = hippoWmmaF32_16x16x16_f16(a0, fragB1, u0)
+          u1 = hippoWmmaF32_16x16x16_f16(a1, fragB1, u1)
+        hippoSyncthreads()
+        kBase = kBase + WmmaBk.cint
+
+      let outTok = tokBase + warpN * 16'i32 + lane16
+      if outTok < seqLen:
+        let outBase = outTok * nRows
+        let mBase0 = rowBase + warpM * 32'i32 + laneHi
+        let mBase1 = mBase0 + 16'i32
+        for i in 0 ..< 8:
+          let r0 = mBase0 + cint(i * 2)
+          if r0 < nRows:
+            let gv = hippoWmmaGetF32(g0, i)
+            dst[outBase + r0] = (gv / (1.0'f32 + hippoExpf(-gv))) * hippoWmmaGetF32(u0, i)
+          let r1 = mBase1 + cint(i * 2)
+          if r1 < nRows:
+            let gv = hippoWmmaGetF32(g1, i)
+            dst[outBase + r1] = (gv / (1.0'f32 + hippoExpf(-gv))) * hippoWmmaGetF32(u1, i)
+
+  template defineWmmaFusedGateUp64Kernel(procName: untyped, loadWTile: untyped) =
+    proc procName(dstData, xData: ptr cfloat, gateW, upW: ptr uint8,
+                  nCols, nRows, seqLen: cint) {.hippoGlobal.} =
+      ## Fused WMMA 64x64 Gate+Up+SiLU: loads sX once, reuses sW across gate & up, fuses epilogue.
+      var sW {.hippoShared.}: array[WmmaBm * WmmaStride, uint16]
+      var sX {.hippoShared.}: array[WmmaBn64 * WmmaStride, uint16]
+      let tid = cint(threadIdx.x)
+      let warpId = tid shr 5'i32
+      let lane = tid and 31'i32
+      let warpM = warpId shr 1'i32
+      let warpN = warpId and 1'i32
+      let lane16 = lane and 15'i32
+      let laneHi = lane shr 4'i32
+
+      let rowBase = cint(blockIdx.x) * WmmaBm.cint
+      let tokBase = cint(blockIdx.y) * WmmaBn64.cint
+      let wLocalRow = tid and 63'i32
+      let wHalf = tid shr 6'i32
+      let gRow = rowBase + wLocalRow
+      let xLocalTok = tid and 63'i32
+      let xHalf = tid shr 6'i32
+      let gTok = tokBase + xLocalTok
+
+      let wg = cast[ptr UncheckedArray[uint8]](gateW)
+      let wu = cast[ptr UncheckedArray[uint8]](upW)
+      let x = cast[ptr UncheckedArray[cfloat]](xData)
+      let dst = cast[ptr UncheckedArray[cfloat]](dstData)
+
+      var g00 = hippoWmmaZeroF32(); var g10 = hippoWmmaZeroF32()
+      var g01 = hippoWmmaZeroF32(); var g11 = hippoWmmaZeroF32()
+      var u00 = hippoWmmaZeroF32(); var u10 = hippoWmmaZeroF32()
+      var u01 = hippoWmmaZeroF32(); var u11 = hippoWmmaZeroF32()
+
+      let b0Base = int(warpN * 32'i32 + lane16) * WmmaStride
+      let b1Base = int(warpN * 32'i32 + 16'i32 + lane16) * WmmaStride
+      let a0Base = int(warpM * 32'i32 + lane16) * WmmaStride
+      let a1Base = int(warpM * 32'i32 + 16'i32 + lane16) * WmmaStride
+
+      var kBase = 0'i32
+      while kBase < nCols:
+        let xDstBase = int(xLocalTok) * WmmaStride + int(xHalf) * 16
+        if gTok < seqLen:
+          let xSrcBase = gTok * nCols + kBase + xHalf * 16'i32
+          var j = 0'i32
+          while j < 16'i32:
+            var x0, x1, x2, x3: cfloat
+            loadX4(x, xSrcBase + j, x0, x1, x2, x3)
+            sX[xDstBase + int(j) + 0] = hippoFloatToHalf(x0)
+            sX[xDstBase + int(j) + 1] = hippoFloatToHalf(x1)
+            sX[xDstBase + int(j) + 2] = hippoFloatToHalf(x2)
+            sX[xDstBase + int(j) + 3] = hippoFloatToHalf(x3)
+            j = j + 4'i32
+        else:
+          for j in 0 ..< 16: sX[xDstBase + j] = 0'u16
+
+        if gRow < nRows:
+          loadWTile(wg, sW, gRow, wLocalRow, wHalf, nCols, kBase)
+        else:
+          let dstBase = int(wLocalRow) * WmmaStride + int(wHalf) * 16
+          for j in 0 ..< 16: sW[dstBase + j] = 0'u16
+        hippoSyncthreads()
+
+        var b0_0 {.noinit.}: HippoWmmaHalf16; var b1_0 {.noinit.}: HippoWmmaHalf16
+        var b0_1 {.noinit.}: HippoWmmaHalf16; var b1_1 {.noinit.}: HippoWmmaHalf16
+        for i in 0 ..< 16:
+          hippoWmmaSetF16(b0_0, i, sX[b0Base + i])
+          hippoWmmaSetF16(b1_0, i, sX[b1Base + i])
+          hippoWmmaSetF16(b0_1, i, sX[b0Base + 16 + i])
+          hippoWmmaSetF16(b1_1, i, sX[b1Base + 16 + i])
+
+        block:
+          var a0 {.noinit.}: HippoWmmaHalf16; var a1 {.noinit.}: HippoWmmaHalf16
+          for i in 0 ..< 16:
+            hippoWmmaSetF16(a0, i, sW[a0Base + i])
+            hippoWmmaSetF16(a1, i, sW[a1Base + i])
+          g00 = hippoWmmaF32_16x16x16_f16(a0, b0_0, g00)
+          g10 = hippoWmmaF32_16x16x16_f16(a1, b0_0, g10)
+          g01 = hippoWmmaF32_16x16x16_f16(a0, b1_0, g01)
+          g11 = hippoWmmaF32_16x16x16_f16(a1, b1_0, g11)
+          for i in 0 ..< 16:
+            hippoWmmaSetF16(a0, i, sW[a0Base + 16 + i])
+            hippoWmmaSetF16(a1, i, sW[a1Base + 16 + i])
+          g00 = hippoWmmaF32_16x16x16_f16(a0, b0_1, g00)
+          g10 = hippoWmmaF32_16x16x16_f16(a1, b0_1, g10)
+          g01 = hippoWmmaF32_16x16x16_f16(a0, b1_1, g01)
+          g11 = hippoWmmaF32_16x16x16_f16(a1, b1_1, g11)
+        hippoSyncthreads()
+
+        if gRow < nRows:
+          loadWTile(wu, sW, gRow, wLocalRow, wHalf, nCols, kBase)
+        else:
+          let dstBase = int(wLocalRow) * WmmaStride + int(wHalf) * 16
+          for j in 0 ..< 16: sW[dstBase + j] = 0'u16
+        hippoSyncthreads()
+
+        block:
+          var a0 {.noinit.}: HippoWmmaHalf16; var a1 {.noinit.}: HippoWmmaHalf16
+          for i in 0 ..< 16:
+            hippoWmmaSetF16(a0, i, sW[a0Base + i])
+            hippoWmmaSetF16(a1, i, sW[a1Base + i])
+          u00 = hippoWmmaF32_16x16x16_f16(a0, b0_0, u00)
+          u10 = hippoWmmaF32_16x16x16_f16(a1, b0_0, u10)
+          u01 = hippoWmmaF32_16x16x16_f16(a0, b1_0, u01)
+          u11 = hippoWmmaF32_16x16x16_f16(a1, b1_0, u11)
+          for i in 0 ..< 16:
+            hippoWmmaSetF16(a0, i, sW[a0Base + 16 + i])
+            hippoWmmaSetF16(a1, i, sW[a1Base + 16 + i])
+          u00 = hippoWmmaF32_16x16x16_f16(a0, b0_1, u00)
+          u10 = hippoWmmaF32_16x16x16_f16(a1, b0_1, u10)
+          u01 = hippoWmmaF32_16x16x16_f16(a0, b1_1, u01)
+          u11 = hippoWmmaF32_16x16x16_f16(a1, b1_1, u11)
+        hippoSyncthreads()
+        kBase = kBase + WmmaBk.cint
+
+      let mBase0 = rowBase + warpM * 32'i32 + laneHi
+      let mBase1 = mBase0 + 16'i32
+      let outTok0 = tokBase + warpN * 32'i32 + lane16
+      if outTok0 < seqLen:
+        let outBase = outTok0 * nRows
+        for i in 0 ..< 8:
+          let r0 = mBase0 + cint(i * 2)
+          if r0 < nRows:
+            let gv = hippoWmmaGetF32(g00, i)
+            dst[outBase + r0] = (gv / (1.0'f32 + hippoExpf(-gv))) * hippoWmmaGetF32(u00, i)
+          let r1 = mBase1 + cint(i * 2)
+          if r1 < nRows:
+            let gv = hippoWmmaGetF32(g10, i)
+            dst[outBase + r1] = (gv / (1.0'f32 + hippoExpf(-gv))) * hippoWmmaGetF32(u10, i)
+      let outTok1 = outTok0 + 16'i32
+      if outTok1 < seqLen:
+        let outBase = outTok1 * nRows
+        for i in 0 ..< 8:
+          let r0 = mBase0 + cint(i * 2)
+          if r0 < nRows:
+            let gv = hippoWmmaGetF32(g01, i)
+            dst[outBase + r0] = (gv / (1.0'f32 + hippoExpf(-gv))) * hippoWmmaGetF32(u01, i)
+          let r1 = mBase1 + cint(i * 2)
+          if r1 < nRows:
+            let gv = hippoWmmaGetF32(g11, i)
+            dst[outBase + r1] = (gv / (1.0'f32 + hippoExpf(-gv))) * hippoWmmaGetF32(u11, i)
+
+  defineWmmaFusedGateUp32Kernel(fusedGateUpQ4KWmma32Kernel, wmmaLoadTileQ4K)
+  defineWmmaFusedGateUp64Kernel(fusedGateUpQ4KWmma64Kernel, wmmaLoadTileQ4K)
+  defineWmmaFusedGateUp32Kernel(fusedGateUpQ5KWmma32Kernel, wmmaLoadTileQ5K)
+  defineWmmaFusedGateUp64Kernel(fusedGateUpQ5KWmma64Kernel, wmmaLoadTileQ5K)
+  defineWmmaFusedGateUp32Kernel(fusedGateUpQ6KWmma32Kernel, wmmaLoadTileQ6K)
+  defineWmmaFusedGateUp64Kernel(fusedGateUpQ6KWmma64Kernel, wmmaLoadTileQ6K)
+  defineWmmaFusedGateUp32Kernel(fusedGateUpQ8_0Wmma32Kernel, wmmaLoadTileQ8_0)
+  defineWmmaFusedGateUp64Kernel(fusedGateUpQ8_0Wmma64Kernel, wmmaLoadTileQ8_0)
+  defineWmmaFusedGateUp32Kernel(fusedGateUpBF16Wmma32Kernel, wmmaLoadTileBF16)
+  defineWmmaFusedGateUp64Kernel(fusedGateUpBF16Wmma64Kernel, wmmaLoadTileBF16)
+
+  template launchWmmaFusedGateUp(k32, k64: untyped, dPtr, xPtr, gPtr, uPtr: pointer,
+                                 nCols, nRows, seqLen: int, stream: HippoStream) =
+    var dP = dPtr; var xP = xPtr; var gP = gPtr; var uP = uPtr
+    var nc = nCols.cint; var nr = nRows.cint; var sl = seqLen.cint
+    let mBlocks = (nRows + WmmaBm - 1) div WmmaBm
+    let nBlocks64 = (seqLen + WmmaBn64 - 1) div WmmaBn64
+    if seqLen >= 64 and mBlocks * nBlocks64 >= 32:
+      hippoLaunchKernel(k64, gridDim = newDim3(mBlocks.uint32, nBlocks64.uint32),
+                        blockDim = newDim3(WmmaThreads.uint32), stream = stream,
+                        args = hippoArgs(dP, xP, gP, uP, nc, nr, sl))
+    else:
+      let nBlocks32 = (seqLen + WmmaBn32 - 1) div WmmaBn32
+      hippoLaunchKernel(k32, gridDim = newDim3(mBlocks.uint32, nBlocks32.uint32),
+                        blockDim = newDim3(WmmaThreads.uint32), stream = stream,
+                        args = hippoArgs(dP, xP, gP, uP, nc, nr, sl))
+
 # ---------------------------------------------------------------------------
 # Public host dispatch helpers
 # ---------------------------------------------------------------------------
@@ -2324,7 +2606,42 @@ proc gpuLinear*(dst, x: pointer, w: GpuQuantMatrix, seqLen: int,
 
 proc gpuFusedGateUpSilu*(dst, x, tmpUp: pointer, wGate, wUp: GpuQuantMatrix,
                          seqLen: int, stream: HippoStream) =
-  ## Compute dst = silu(wGate * x) * (wUp * x), using WMMA prefill for seqLen>=16 and fused kernels for decode.
+  ## Compute dst = silu(wGate * x) * (wUp * x), using fused WMMA for seqLen>=16 and fused GEMV for decode.
+  when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+    if seqLen >= 16 and wGate.qType == wUp.qType:
+      case wGate.qType
+      of GgmlTypeQ4K:
+        if (wGate.nCols and 255) == 0:
+          launchWmmaFusedGateUp(fusedGateUpQ4KWmma32Kernel, fusedGateUpQ4KWmma64Kernel,
+                                dst, x, wGate.buf.devPtr, wUp.buf.devPtr,
+                                wGate.nCols, wGate.nRows, seqLen, stream)
+          return
+      of GgmlTypeQ5K:
+        if (wGate.nCols and 255) == 0:
+          launchWmmaFusedGateUp(fusedGateUpQ5KWmma32Kernel, fusedGateUpQ5KWmma64Kernel,
+                                dst, x, wGate.buf.devPtr, wUp.buf.devPtr,
+                                wGate.nCols, wGate.nRows, seqLen, stream)
+          return
+      of GgmlTypeQ6K:
+        if (wGate.nCols and 255) == 0:
+          launchWmmaFusedGateUp(fusedGateUpQ6KWmma32Kernel, fusedGateUpQ6KWmma64Kernel,
+                                dst, x, wGate.buf.devPtr, wUp.buf.devPtr,
+                                wGate.nCols, wGate.nRows, seqLen, stream)
+          return
+      of GgmlTypeQ8_0:
+        if (wGate.nCols and 31) == 0:
+          launchWmmaFusedGateUp(fusedGateUpQ8_0Wmma32Kernel, fusedGateUpQ8_0Wmma64Kernel,
+                                dst, x, wGate.buf.devPtr, wUp.buf.devPtr,
+                                wGate.nCols, wGate.nRows, seqLen, stream)
+          return
+      of GgmlTypeBF16:
+        if (wGate.nCols and 31) == 0:
+          launchWmmaFusedGateUp(fusedGateUpBF16Wmma32Kernel, fusedGateUpBF16Wmma64Kernel,
+                                dst, x, wGate.buf.devPtr, wUp.buf.devPtr,
+                                wGate.nCols, wGate.nRows, seqLen, stream)
+          return
+      else:
+        discard
   if seqLen < 16 and wGate.qType == wUp.qType and
      wGate.qType in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeQ8_0]:
     let grid = newDim3(((wGate.nRows + RowsPerBlock - 1) div RowsPerBlock).uint32, seqLen.uint32)
