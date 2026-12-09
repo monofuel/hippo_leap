@@ -742,4 +742,45 @@ For each completed experiment record:
   - `F32 Router [256×2048] B=1 (40L, 84 MB)`: **`0.325 -> 0.311 ms` (`1.04×`, `maxDiff=0.00e+00`)**.
   - `DeltaNet BetaAlpha Q8_0 B=1 (30L)`: **`0.151 -> 0.145 ms` (`1.04×`, `maxDiff=0.00e+00`)**.
   - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make test`, `make build-hippo`: **PASS**.
-- **Verdict:** `promote` (next: pull on `azem` and submit queued 3-model benchmark + full `-d:profileHippo` subsystem breakdown covering Opt #39 + #40, while preparing Opt #41 — `2Blk` grouped MoE prefill kernels `moeGateUpGroupedQ4K`/`Q5K` + `moeDownGroupedQ4K`/`Q5K` & `fusedGateUpSilu{Q4K,Q5K}Tiled`!).
+- **Verdict:** `promote`.
+
+### 2026-12-09 — Azem (`gfx1151`, Framework Desktop) Queued 3-Model Verification for Opt #39 + #40 (`5b32fad`)
+- **Queued GPU job:** `hippo-leap-phase5-bench-5b32fad` (`218s`, `succeeded`, `HIP_KERNELS_OK` on `gfx1151`).
+- **3-model live results on `azem` (`cbd2d2d -> 5b32fad`):**
+  - **`racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf` (32 GB):**
+    - `BST B=1 --mtp 0`: `66.61` -> **`66.90 ± 0.05 tok/s` GPU (`+51.7%` over `44.1` baseline; `63.10` wall)**.
+    - `BST B=1 --mtp 3`: `97.37` -> **`100.63 ± 0.12 tok/s` GPU (peak `100.8`, `91.85` wall — broke 100 tok/s on BST!)**.
+    - `BST B=4 --mtp 0`: `154.90` -> **`161.17 ± 0.77 tok/s` combined GPU (peak `161.9`, `+14.7%` over `d63fd3f`)**.
+    - `pp2000` tg: **`64.47 tok/s`** (`543.2` pp); `pp3200 QSA` tg: **`62.89 tok/s`** (`519.0` pp); `pp3200 --mtp 3`: `104.64` -> **`108.11 ± 0.08 tok/s` GPU (`100%` accept)**.
+    - `-d:profileHippo` `B=4` step sum: `30.24` (`d63fd3f`) -> `27.23` (`cbd2d2d`) -> **`25.20 ms` (`-5.04 ms / -16.7%`)**: `MoE+Sh 8.90 ms (35.3%)`, `DeltaNet 7.60 ms (30.1%)`, `HC 4.20 ms (16.6%)`, `LM Head 2.20 ms (8.7%)`, `FullAttn 2.07 ms (8.2%)`, `PLE 0.24 ms`.
+  - **`racha-qwen4-35b-a3b-v9-Q6_K.gguf` (39 GB):**
+    - `BST B=1 --mtp 0`: **`62.01 tok/s`**; `--mtp 3`: `85.88` -> **`89.82 ± 0.20 tok/s` GPU (peak `90.0`, `+4.6%`)**; `B=4`: `143.10` -> **`154.47 ± 0.03 tok/s` GPU (`+7.9%`!)**; `pp2000` tg: **`60.17`**; `pp3200 QSA` tg: **`58.68`**.
+    - `-d:profileHippo` `B=4` step sum: `29.20` -> **`26.36 ms`**: `MoE+Sh 10.53 ms`, `DeltaNet 7.22 ms`, `HC 4.09 ms`, `LM Head 2.34 ms`, `FullAttn 1.95 ms`, `PLE 0.23 ms`.
+  - **`Qwen4-35B-A3B-UD-Q4_K_XL` (35 GB 2-shard):**
+    - `BST B=1 --mtp 0`: **`56.1` R2** (R1 had a brief OS blip); `--mtp 3`: `61.96` -> **`68.35 ± 0.02 tok/s` GPU (`+10.3%` over `cbd2d2d`, `+33.0%` over `d63fd3f`!)**; `B=4`: `131.31` -> **`141.31 ± 1.38 tok/s` GPU (peak `142.7`, `+26.3%` over `d63fd3f`!)**; `pp3200 QSA` tg: **`53.40`**.
+    - `-d:profileHippo` `B=4` step sum: `37.02` -> `31.53` -> **`28.68 ms` (`-8.34 ms / -22.5%`!)**: `MoE+Sh 10.25 ms`, `DeltaNet 9.02 ms`, `HC 4.33 ms`, `FullAttn 2.33 ms`, `LM Head 2.18 ms`, `PLE 0.57 ms` (was `0.97 ms`!).
+
+### 2026-12-09 — Rejected Micro-Experiments (Logged Before Opt #41)
+- **A) `moeGateUpGroupedWmma32 Bk64` (`bench_opt41_prefill.nim`):**
+  - Doubling `Bk=32 -> 64` in grouped MoE Gate+Up WMMA doubled LDS (`sW` + `sX`) and halved occupancy while losing register reuse of `fragB` across Gate & Up, regressing `Q4_K` (`1.373 -> 3.088 ms`, `0.44×`) and `Q6_K` (`2.015 -> 3.240 ms`, `0.62×`). **Verdict:** `reject`.
+- **B) `hcUp` `B=1` `2Str` / `LDS` variants (`bench_opt41_hc_all.nim`, `bench_hc_up_q4_diag.nim` on `azem`):**
+  - At `B=1`, existing 4-stream-hoisted `hcUpGatedMean*DecodeKernel` overlaps all 4 streams' DRAM fetches without a barrier and beat `2Str`/`LDS` on `azem`: `Q4_K` (`0.693 vs 0.844 ms`, `0.82×`), `Q5_K` (`0.778 vs 0.807 ms`, `0.96×`), `Q6_K` (`1.011 vs 1.102 ms`, `0.92×`). **Verdict:** `reject` for `B=1`; keep hoisted 4-stream Decode kernels.
+- **C) `hcDown` `Q4_K` `Tile4` `preDeq` & `2Row` (`bench_opt41_hc_all.nim` on `high-steel` & `azem`):**
+  - Pre-dequantizing `w0..w15` regressed `hcDown Q4_K B=4` (`0.896 -> 0.941 ms`, `0.95×` on `azem`; `0.251 -> 0.257 ms`, `0.98×` on `high-steel`) and `2Row` (`130` blocks) regressed `high-steel` (`0.92×` Q4_K, `0.87×` Q6_K) due to wave-tail under-occupancy on 96 CUs. **Verdict:** `reject`.
+- **D) `hcUp Q8_0` `Tile4` `2Str` (`bench_opt41_hc_all.nim`):**
+  - Splitting 8 Q8_0 blocks across 16 lanes (2 lanes/block, 16 bytes/lane) broke coalescing and regressed `0.74×` (`0.350 -> 0.469 ms`) vs 1-stream 8Blk (4 lanes/block) with bank-conflict-free LDS (`1.06×`). **Verdict:** `reject` `2Str` for `Q8_0`; use 1-stream `8Blk` + padded LDS.
+
+### 2026-12-09 — Phase 5 Opt #41: Zero-Bank-Conflict LDS + 2-Stream Half-Warp (`2Str`) + Parallel-Lane Sigmoid `HC Up` `Tile4` Kernels (`1.52×–1.95×` on `azem`!)
+- **Hypothesis:** `hippo-leap-hc-dn-diag` on `azem` revealed that `HC Up (80L)` jumped from `1.003 ms` at `B=1` to **`1.785 ms` at `B=4`** (`67 GB/s` on `119 MB`!) despite zero extra weight bytes. Profiling showed three causes in `hcUpGatedMean*Tile4HoistKernel`: (1) holding `32` floats of `lo` (`l00..l37`) in VGPRs across the serial `while s < hc` loop, (2) 4 serial `warpReduceSum` + 4 serial lane-0 `hippoExpf` + division per stream, and (3) scalar byte-by-byte Q6_K loads + 6× `uint32` Q4_K/Q5_K loads. Moving `lo[4×256]` into **bank-conflict-free padded LDS** (`4×264` for Q4_K/Q5_K/Q8_0, `4×260` for Q6_K — eliminating 4-way/8-way LDS bank conflicts!), processing **2 HC streams in parallel per warp** (`16` lanes/stream, `hcUpWarpHalfReduceSum` = 4 `shflXor`s, `hippoLoadU64` headers/quants for Q4_K/Q5_K, `hippoLoadU32` for Q6_K), and computing all 4 tokens' `hippoExpf` + division **in parallel across lanes `0..3`** eliminates all three bottlenecks.
+- **Exact change:**
+  - `src/hippo_leap/gpu/kernels_qwen4.nim`:
+    - Replaced `hcUpGatedMean{Q4K,Q5K,Q6K}Tile4HoistKernel` with bank-conflict-free LDS + 2-stream half-warp `hcUpGatedMean{Q4K,Q5K,Q6K}Tile4Lds2StrKernel` (dispatched for `seqLen >= 2`, `hcLowRank == 256`, even `hc`; odd `hc` falls back to `hcUpGatedMean*Kernel`).
+    - Replaced `hcUpGatedMeanQ8_0Tile4HoistKernel` with bank-conflict-free padded-LDS 8Blk `hcUpGatedMeanQ8_0Tile4LdsKernel` (`+1` float pad per 32-elem block eliminates 8-way LDS bank conflict, parallel lane-`0..3` sigmoid).
+  - `tests/simple_gpu_kernels.nim`: Added `testOpt41HcUpLds2Str` verifying all 4 quant types (`Q4_K/Q5_K/Q6_K/Q8_0`) across `hc in [2, 3, 4]` (including odd `hc=3` fallback) and `seqLen in [2, 3, 4, 5]` (partial & multi-tile) on both `SIMPLE` and `HIP`.
+- **Measured evidence (`azem` `gfx1151` queued `hippo-leap-hc-q4-diag` & `hippo-leap-hc-opt41-micro-r2`, 40L HBM-cold `B=4`):**
+  - `HC Up Q4_K B=4 (40L)`: **`1.583 -> 0.811 ms` (`1.95×`!! `-0.772 ms` per 40L, `maxDiff=5.2e-09`)**.
+  - `HC Up Q6_K B=4 (40L)`: **`1.310 -> 0.864 ms` (`1.52×`!! `-0.446 ms` per 40L, `maxDiff=4.4e-09`; `1.70×` on `high-steel`)**.
+  - `HC Up Q5_K B=4 (40L)`: **`1.770 -> 1.442 ms` (`1.23×` before zero-BC padding + `U64`, `maxDiff=4.7e-09`)**.
+  - `HC Up Q8_0 B=4 (40L)`: **`1.298 -> 1.220 ms` (`1.06×` before 8-way BC pad, `maxDiff=0.0e+00`)**.
+  - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make test`, `make build-hippo`: **PASS**.
+- **Verdict:** `promote` (next: Opt #42 — investigate **grouped MoE + shared-expert weight reuse at `seqLen >= 4` (`B=4` & `MTP=3`!)** + `2Blk` `moeGateUpGrouped{Q4K,Q5K}` & `moeDownGrouped{Q4K,Q5K}`, which cuts `MoE+Sh (40x)` `8.90–10.53 ms` (`35–40%` of `B=4`!) by eliminating 3× redundant reads of the `81 MB` shared expert + colliding routed experts!).

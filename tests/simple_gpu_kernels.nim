@@ -3052,6 +3052,70 @@ proc testOpt40F32RouterAndSmallRow(stream: HippoStream) =
       doAssert approxEq(hGF[i], hGR[i], max(5e-4'f32, abs(hGR[i]) * 5e-4'f32)), "betaAlpha Q8_0 gate mismatch sl=" & $sl
       doAssert approxEq(hBF[i], hBR[i], 5e-4'f32), "betaAlpha Q8_0 beta mismatch sl=" & $sl
 
+proc testOpt41HcUpLds2Str(stream: HippoStream) =
+  ## Verify zero-bank-conflict LDS 2-stream half-warp HC Up Tile4 kernels (even hc + odd hc fallback + partial tiles).
+  const
+    HcLR = 256
+    NEmb = 128
+  for qt in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeQ8_0]:
+    let (be, bb) =
+      case qt
+      of GgmlTypeQ4K: (256, 144)
+      of GgmlTypeQ5K: (256, 176)
+      of GgmlTypeQ6K: (256, 210)
+      else: (32, 34)
+    for hc in [2, 3, 4]:
+      let nRows = hc * NEmb
+      let rowBytes = (HcLR div be) * bb
+      var data = newSeq[uint8](nRows * rowBytes)
+      for b in 0 ..< (data.len div bb):
+        let o = b * bb
+        case qt
+        of GgmlTypeQ4K:
+          data[o] = 0x00'u8; data[o + 1] = 0x28'u8
+          data[o + 2] = 0x00'u8; data[o + 3] = 0x24'u8
+          for i in 4 ..< 16: data[o + i] = uint8((b * 3 + i + hc) and 0x1F)
+          for i in 16 ..< 144: data[o + i] = uint8((b * 7 + i * 5 + hc) and 0xFF)
+        of GgmlTypeQ5K:
+          data[o] = 0x00'u8; data[o + 1] = 0x28'u8
+          data[o + 2] = 0x00'u8; data[o + 3] = 0x24'u8
+          for i in 4 ..< 16: data[o + i] = uint8((b * 3 + i + hc) and 0x1F)
+          for i in 16 ..< 176: data[o + i] = uint8((b * 11 + i * 5 + hc) and 0xFF)
+        of GgmlTypeQ6K:
+          for i in 0 ..< 192: data[o + i] = uint8((b * 5 + i * 3 + hc) and 0xFF)
+          for i in 192 ..< 208: data[o + i] = uint8(((b + i + hc) and 0x0F) - 8)
+          data[o + 208] = 0x00'u8; data[o + 209] = 0x24'u8
+        else:
+          data[o] = 0x00'u8; data[o + 1] = 0x28'u8
+          for i in 2 ..< 34: data[o + i] = uint8(((b * 5 + i * 7 + hc) and 0x3F) - 32)
+      let wU = GpuQuantMatrix(buf: uploadGpuBuf(addr data[0], data.len, stream),
+                              qType: int32(qt), nCols: HcLR, nRows: nRows, sliceBytes: data.len)
+      for sl in [2, 3, 4, 5]:
+        var xH = newSeq[float32](sl * hc * NEmb)
+        var loH = newSeq[float32](sl * HcLR)
+        for i in 0 ..< xH.len: xH[i] = float32(((i * 11 + 3 + hc) mod 23) - 11) * 0.03'f32
+        for i in 0 ..< loH.len: loH[i] = float32(((i * 17 + 5 + hc) mod 21) - 10) * 0.03'f32
+        let xB = uploadGpuBuf(addr xH[0], xH.len * 4, stream)
+        let loB = uploadGpuBuf(addr loH[0], loH.len * 4, stream)
+        let mixF = allocGpuBuf(sl * NEmb * 4)
+        let gateR = allocGpuBuf(sl * hc * NEmb * 4)
+        let mixR = allocGpuBuf(sl * NEmb * 4)
+        let ok = gpuHcUpGatedMeanQuant(mixF.devPtr, xB.devPtr, loB.devPtr, wU.buf.devPtr,
+                                       int32(qt), hc, NEmb, HcLR, sl, stream)
+        when HippoWarpSize >= 32:
+          doAssert ok
+        if not ok:
+          continue
+        gpuLinear(gateR.devPtr, loB.devPtr, wU, sl, stream)
+        gpuHcGatedMean(mixR.devPtr, xB.devPtr, gateR.devPtr, hc, NEmb, sl, stream)
+        hippoStreamSynchronize(stream)
+        var hF = newSeq[float32](sl * NEmb); var hR = newSeq[float32](sl * NEmb)
+        hippoMemcpy(addr hF[0], mixF.devPtr, hF.len * 4, HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr hR[0], mixR.devPtr, hR.len * 4, HippoMemcpyDeviceToHost)
+        for i in 0 ..< hF.len:
+          doAssert approxEq(hF[i], hR[i], max(5e-4'f32, abs(hR[i]) * 5e-4'f32)),
+            "opt41 hcUp mismatch qt=" & $qt & " hc=" & $hc & " sl=" & $sl
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -3083,6 +3147,7 @@ proc main() =
   testTwoBlkQ4Q5EightBlkQ8AndMixedDual(stream)
   testOpt39Hc2BlkHoistAndBf16Tile(stream)
   testOpt40F32RouterAndSmallRow(stream)
+  testOpt41HcUpLds2Str(stream)
 
 when isMainModule:
   main()
