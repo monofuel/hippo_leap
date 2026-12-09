@@ -190,6 +190,13 @@ template q4kDualRowDot*(wA, wB: ptr UncheckedArray[uint8], xRow: ptr UncheckedAr
       let curBlk = blkIdx + blkPar
       let blkOff = int64(curBlk) * 144'i64
       let xb = curBlk * 256'i32 + xOff2
+      when declared(hippoLoadU64):
+        let bsA = rowBaseA + blkOff
+        let bsB = rowBaseB + blkOff
+        let ah0 = hippoLoadU64(addr wA[bsA]); let ah1 = hippoLoadU64(addr wA[bsA + 8'i64])
+        let aq64 = hippoLoadU64(addr wA[bsA + 16'i64 + int64(qOff2)])
+        let bh0 = hippoLoadU64(addr wB[bsB]); let bh1 = hippoLoadU64(addr wB[bsB + 8'i64])
+        let bq64 = hippoLoadU64(addr wB[bsB + 16'i64 + int64(qOff2)])
       var x0, x1, x2, x3, x4, x5, x6, x7: cfloat
       var x8, x9, x10, x11, x12, x13, x14, x15: cfloat
       loadX4(xRow, xb, x0, x1, x2, x3)
@@ -199,22 +206,8 @@ template q4kDualRowDot*(wA, wB: ptr UncheckedArray[uint8], xRow: ptr UncheckedAr
       let xLo = ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7))
       let xHi = ((x8 + x9) + (x10 + x11)) + ((x12 + x13) + (x14 + x15))
 
-      template doQ4Row2(wPtr: ptr UncheckedArray[uint8], rb: int64, accOut: var cfloat) =
+      template finishQ4Row2(ddm, sw0, sw1, sw2, qa, qb: uint32, accOut: var cfloat) =
         block:
-          let bs = rb + blkOff
-          when declared(hippoLoadU64):
-            let hdr0 = hippoLoadU64(addr wPtr[bs]); let hdr1 = hippoLoadU64(addr wPtr[bs + 8'i64])
-            let q64 = hippoLoadU64(addr wPtr[bs + 16'i64 + int64(qOff2)])
-            let ddm = uint32(hdr0 and 0xFFFFFFFF'u64); let sw0 = uint32(hdr0 shr 32'u64)
-            let sw1 = uint32(hdr1 and 0xFFFFFFFF'u64); let sw2 = uint32(hdr1 shr 32'u64)
-            let qa = uint32(q64 and 0xFFFFFFFF'u64); let qb = uint32(q64 shr 32'u64)
-          else:
-            let ddm = hippoLoadU32(addr wPtr[bs])
-            let sw0 = hippoLoadU32(addr wPtr[bs + 4'i64])
-            let sw1 = hippoLoadU32(addr wPtr[bs + 8'i64])
-            let sw2 = hippoLoadU32(addr wPtr[bs + 12'i64])
-            let qa = hippoLoadU32(addr wPtr[bs + 16'i64 + int64(qOff2)])
-            let qb = hippoLoadU32(addr wPtr[bs + 20'i64 + int64(qOff2)])
           let dAll = hippoHalfToFloat(uint16(ddm and 0xFFFF'u32))
           let dMin = hippoHalfToFloat(uint16(ddm shr 16))
           var sc0, mn0, sc1, mn1: uint32
@@ -238,8 +231,24 @@ template q4kDualRowDot*(wA, wB: ptr UncheckedArray[uint8], xRow: ptr UncheckedAr
                    hippoFmaf(dAll * cfloat(sc1), sHi,
                    hippoFmaf(-(dMin * cfloat(mn1)), xHi, accOut))))
 
-      doQ4Row2(wA, rowBaseA, accA)
-      doQ4Row2(wB, rowBaseB, accB)
+      when declared(hippoLoadU64):
+        finishQ4Row2(uint32(ah0 and 0xFFFFFFFF'u64), uint32(ah0 shr 32'u64),
+                     uint32(ah1 and 0xFFFFFFFF'u64), uint32(ah1 shr 32'u64),
+                     uint32(aq64 and 0xFFFFFFFF'u64), uint32(aq64 shr 32'u64), accA)
+        finishQ4Row2(uint32(bh0 and 0xFFFFFFFF'u64), uint32(bh0 shr 32'u64),
+                     uint32(bh1 and 0xFFFFFFFF'u64), uint32(bh1 shr 32'u64),
+                     uint32(bq64 and 0xFFFFFFFF'u64), uint32(bq64 shr 32'u64), accB)
+      else:
+        template doQ4Row2Fallback(wPtr: ptr UncheckedArray[uint8], rb: int64, accOut: var cfloat) =
+          let bs = rb + blkOff
+          finishQ4Row2(hippoLoadU32(addr wPtr[bs]),
+                       hippoLoadU32(addr wPtr[bs + 4'i64]),
+                       hippoLoadU32(addr wPtr[bs + 8'i64]),
+                       hippoLoadU32(addr wPtr[bs + 12'i64]),
+                       hippoLoadU32(addr wPtr[bs + 16'i64 + int64(qOff2)]),
+                       hippoLoadU32(addr wPtr[bs + 20'i64 + int64(qOff2)]), accOut)
+        doQ4Row2Fallback(wA, rowBaseA, accA)
+        doQ4Row2Fallback(wB, rowBaseB, accB)
       blkIdx = blkIdx + 2'i32
     if blkIdx < nBlocks:
       let sub = lane shr 3'i32

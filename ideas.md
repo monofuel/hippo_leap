@@ -896,3 +896,20 @@ For each completed experiment record:
   - Lowered WMMA cutoff (`avg >= 3` vs `avg >= 6`, `Q4_K+Q6_K`): `seq=96` **`1.10×`**, `seq=128` **`1.27×`**, `seq=160` **`1.47×`**.
   - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim` (`testMoeWmmaPrefill` `seqLen in [4, 24, 52]`, odd `nBlocks = 3`), `make test`, `make build-hippo`: **PASS**.
 - **Verdict:** `promote`.
+
+### 2026-12-09 — Rejected Micro-Experiments (Logged Before Opt #47)
+- **A) Overlapped `gw`/`uw` loads in `q5kDualRowDot` (`bench_opt47b.nim` on `high-steel`):**
+  - Issuing both `gw` and `uw` `hippoLoadU64` loads upfront for Q5_K (`8 × 64-bit` = 16 VGPRs live simultaneously) won at `B=1` (`0.877 -> 0.828 ms`, `1.06×`) but slightly regressed `B=4` (`2.528 -> 2.568 ms`, `0.98×`) due to pushing `moeGateUpSiluWithShQ5KKernel` past the 96-VGPR occupancy cliff. **Verdict:** `reject` upfront `gw`/`uw` overlap for `Q5_K` (keep branchless `getScaleMinK4PairWords` for Q5_K, apply upfront overlap only to `Q4_K` which stays well under 96 VGPRs).
+- **B) LDS-cached `sX` for `LM Head Q6_K` `[248320×2048]` `B=4` (`bench_opt47.nim` on `high-steel`):**
+  - Caching `4×512` floats of `x` in LDS inside `Q6_K Tile4` regressed `LM Head B=4` badly (`0.732 -> 1.289 ms`, `0.57×`, `323.5 GB/s` vs `569.6 GB/s` baseline) due to barrier/occupancy overhead on high-VGPR Q6_K decode. **Verdict:** `reject`.
+
+### 2026-12-09 — Phase 5 Opt #47: Branchless `getScaleMinK4PairWords` (44 Call Sites) + Overlapped `gw`/`uw` DRAM Loads in `q4kDualRowDot` (`1.12×` MoE GateUp `Q4_K B=1`!)
+- **Hypothesis:** Disassembling `moeGateUpSiluWithShQ4KKernel` (`gfx1100`) revealed 4 divergent `s_cbranch_execz` branches inside every superblock-pair iteration caused by `if sub < 2:` in `getScaleMinK4PairWords` (lanes `0..7, 16..23` vs `8..15, 24..31` diverge in every warp). Those divergent branches forced LLVM to emit `s_waitcnt vmcnt(1)` and stall on `gw` before issuing `uw`'s DRAM fetches. Rewriting `getScaleMinK4PairWords` branchlessly (pure shifts + `xor/and` mask via `cast[uint32](0'i32 - (sub shr 1'i32))` -> `v_bfi_b32`, eliminating all 4 divergent branches across all 44 Q4_K/Q5_K call sites) and issuing both `wA` and `wB` `hippoLoadU64` fetches upfront in `q4kDualRowDot` overlaps both matrices' DRAM latency in flight simultaneously.
+- **Exact change:**
+  - `src/hippo_leap/gpu/kernels_norm.nim`: Replaced `if sub < 2:` in `getScaleMinK4PairWords` with branchless bitmask selection (`sh = (sub and 1) shl 4`, `mask = cast[uint32](0'i32 - (sub shr 1'i32))`, `lo xor ((lo xor hi) and mask)`).
+  - `src/hippo_leap/gpu/kernels_quant.nim`: Updated `q4kDualRowDot` (`when declared(hippoLoadU64)`) to issue all 6 `hippoLoadU64` weight loads (`wA` + `wB`) upfront alongside `xRow` loads before computing `accA` and `accB`.
+- **Measured evidence (`bench_opt47.nim` on `high-steel` `gfx1100`, 40L HBM-cold, bit-exact `maxDiff = 0.00e+00`):**
+  - `MoE GateUp Q4_K (40L) B=1`: **`0.743 -> 0.673 ms` (`1.10×` branchless) -> `0.663 ms` (`1.12×` branchless+overlap, `maxDiff = 0.00e+00`)**.
+  - `MoE GateUp Q4_K (40L) B=4`: **`1.806 -> 1.783 ms` (`1.01×`, `maxDiff = 0.00e+00`)**.
+  - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make test`, `make build-hippo`: **PASS**.
+- **Verdict:** `promote`.

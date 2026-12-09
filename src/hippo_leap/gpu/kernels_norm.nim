@@ -85,19 +85,24 @@ proc getScaleMinK4Device*(j: cint, scales: ptr UncheckedArray[uint8],
 
 proc getScaleMinK4PairWords*(sub: cint, w0, w1, w2: uint32,
                              sc0, mn0, sc1, mn1: var uint32) {.hippoDeviceInline.} =
-  ## Unpack sub-group scale/min pair directly from 3 uniform uint32 scale words (zero byte loads).
-  if sub < 2'i32:
-    let sh = uint32(sub) * 16'u32
-    sc0 = (w0 shr sh) and 63'u32
-    mn0 = (w1 shr sh) and 63'u32
-    sc1 = (w0 shr (sh + 8'u32)) and 63'u32
-    mn1 = (w1 shr (sh + 8'u32)) and 63'u32
-  else:
-    let sh = uint32(sub - 2'i32) * 16'u32
-    sc0 = ((w2 shr sh) and 0x0F'u32) or (((w0 shr (sh + 6'u32)) and 3'u32) shl 4'u32)
-    mn0 = ((w2 shr (sh + 4'u32)) and 0x0F'u32) or (((w1 shr (sh + 6'u32)) and 3'u32) shl 4'u32)
-    sc1 = ((w2 shr (sh + 8'u32)) and 0x0F'u32) or (((w0 shr (sh + 14'u32)) and 3'u32) shl 4'u32)
-    mn1 = ((w2 shr (sh + 12'u32)) and 0x0F'u32) or (((w1 shr (sh + 14'u32)) and 3'u32) shl 4'u32)
+  ## Branchlessly unpack sub-group scale/min pair from 3 uniform uint32 scale words (zero warp divergence).
+  let sh = uint32(sub and 1'i32) shl 4'u32
+  let p0 = w0 shr sh
+  let p1 = w1 shr sh
+  let p2 = w2 shr sh
+  let mask = cast[uint32](0'i32 - (sub shr 1'i32))
+  let sc0Lo = p0 and 63'u32
+  let mn0Lo = p1 and 63'u32
+  let sc1Lo = (p0 shr 8'u32) and 63'u32
+  let mn1Lo = (p1 shr 8'u32) and 63'u32
+  let sc0Hi = (p2 and 0x0F'u32) or ((p0 shr 2'u32) and 0x30'u32)
+  let mn0Hi = ((p2 shr 4'u32) and 0x0F'u32) or ((p1 shr 2'u32) and 0x30'u32)
+  let sc1Hi = ((p2 shr 8'u32) and 0x0F'u32) or ((p0 shr 10'u32) and 0x30'u32)
+  let mn1Hi = ((p2 shr 12'u32) and 0x0F'u32) or ((p1 shr 10'u32) and 0x30'u32)
+  sc0 = sc0Lo xor ((sc0Lo xor sc0Hi) and mask)
+  mn0 = mn0Lo xor ((mn0Lo xor mn0Hi) and mask)
+  sc1 = sc1Lo xor ((sc1Lo xor sc1Hi) and mask)
+  mn1 = mn1Lo xor ((mn1Lo xor mn1Hi) and mask)
 
 # ---------------------------------------------------------------------------
 # Quantized / F32 / F16 / BF16 embedding lookup (no 2 GB F32 expansion!)
