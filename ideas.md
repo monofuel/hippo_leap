@@ -885,3 +885,14 @@ For each completed experiment record:
   - `MoE Down Q6K+Q8_0 (40L) B=1`: **`0.518 -> 0.421 ms` (`1.23×`, `maxDiff = 0.0e+00`)**; `Q5K+Q8_0 B=1`: **`0.543 -> 0.520 ms` (`1.04×`)** (keeping `2Row` at `B >= 2` where `2Row` is `1.04×` faster).
   - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim` (`testOpt45FusedAttnPrep`), `make test`, `make build-hippo`: **PASS**.
 - **Verdict:** `promote`.
+
+### 2026-12-09 — Phase 5 Opt #46: `2Blk + hippoLoadU64` Non-WMMA Grouped `Q4_K`/`Q5_K` MoE + Quant-Aware WMMA Cutoff (`avg >= 3`)
+- **Hypothesis:** After Opt #44 sped up WMMA MoE prefill by `2.19×`, the existing `MoeWmmaMinAvg16 = 6` (`seqLen >= 192` for 256E/top-8) left medium-length prefills (`seqLen = 96..191`) on the slower non-WMMA grouped kernel, while short prompt prefills below the WMMA cutoff (`seqLen = 32..95`, e.g. BST prompt prefill) still ran legacy `1Blk + hippoLoadU32` `moe{GateUp,Down}Grouped{Q4K,Q5K}Kernel` kernels with simultaneous Gate+Up decode (`16` VGPRs) and half the memory width. Upgrading non-WMMA grouped `Q4_K`/`Q5_K` GateUp & Down to `2Blk + hippoLoadU64` (sequential Gate-then-Up with odd-`nBlocks` remainder tail) and lowering the WMMA cutoff for `Q4_K`/`Q5_K` to `avg >= 3` (`seqLen >= 96`, keeping `avg >= 6` for `Q6_K` where crossover stays at `seq=192`) accelerates the entire `seqLen = 32..191` prefill band.
+- **Exact change:**
+  - `src/hippo_leap/gpu/kernels_moe.nim`: Upgraded `moeGateUpGrouped{Q4K,Q5K}Kernel` and `moeDownGrouped{Q4K,Q5K}Kernel` from `1Blk + U32` to `2Blk + hippoLoadU64` (guarded by `when declared(hippoLoadU64)`, sequential Gate-then-Up, odd-`nBlocks` remainder tail), and set `minWmmaAvg = if gateExps.qType == GgmlTypeQ6K: MoeWmmaMinAvg16 else: 3` in `gpuMoePrefillGrouped`.
+  - `tests/simple_gpu_kernels.nim`: Extended `testMoeWmmaPrefill` to cover `seqLen = 4` (non-WMMA grouped path) and `nEmb = expFfn = 768` (`nBlocks = 3` odd, exercising both `2Blk+U64` and remainder tail) for `Q4_K`/`Q5_K` alongside `Q6_K` (`512`) and WMMA `64x16`/`64x32` vs FP64 CPU reference.
+- **Measured evidence (`bench_opt46_prefill_diag.nim` on `high-steel` `gfx1100`, 256E/top-8 skew):**
+  - Non-WMMA grouped `Q4_K+Q6_K` (`2Blk+U64` vs `1Blk+U32`): `seq=32` **`0.871 -> 0.635 ms` (`1.37×`!)**, `seq=64` **`1.032 -> 0.956 ms` (`1.08×`)**.
+  - Lowered WMMA cutoff (`avg >= 3` vs `avg >= 6`, `Q4_K+Q6_K`): `seq=96` **`1.10×`**, `seq=128` **`1.27×`**, `seq=160` **`1.47×`**.
+  - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim` (`testMoeWmmaPrefill` `seqLen in [4, 24, 52]`, odd `nBlocks = 3`), `make test`, `make build-hippo`: **PASS**.
+- **Verdict:** `promote`.

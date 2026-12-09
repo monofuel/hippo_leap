@@ -1286,18 +1286,19 @@ proc testMoeWmmaPrefill(stream: HippoStream) =
     const
       NExperts = 4
       TopK = 2
-      NEmb = 512
-      ExpFfn = 512
       OutRows = 131 # non-multiple of 64 to exercise WMMA M-tail masking
     for qType in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K]:
+      # Use 768 (3 superblocks, odd) for Q4_K/Q5_K to test both 2Blk+U64 and remainder tail; Q6_K grouped requires even superblocks.
+      let nEmb = if qType == GgmlTypeQ6K: 512 else: 768
+      let expFfn = if qType == GgmlTypeQ6K: 512 else: 768
       let blkBytes = case qType
         of GgmlTypeQ4K: 144
         of GgmlTypeQ5K: 176
         of GgmlTypeQ6K: 210
         else: 0
-      let guRowBytes = (NEmb div 256) * blkBytes
-      let dnRowBytes = (ExpFfn div 256) * blkBytes
-      let guSlice = ExpFfn * guRowBytes
+      let guRowBytes = (nEmb div 256) * blkBytes
+      let dnRowBytes = (expFfn div 256) * blkBytes
+      let guSlice = expFfn * guRowBytes
       let dnSlice = OutRows * dnRowBytes
 
       proc makeFakeQuant(nBytes, seed: int): seq[uint8] =
@@ -1327,13 +1328,13 @@ proc testMoeWmmaPrefill(stream: HippoStream) =
       let gBuf = uploadGpuBuf(addr hG[0], hG.len, stream)
       let uBuf = uploadGpuBuf(addr hU[0], hU.len, stream)
       let dBuf = uploadGpuBuf(addr hD[0], hD.len, stream)
-      let gateM = GpuQuantMatrix(buf: gBuf, qType: int32(qType), nCols: NEmb, nRows: ExpFfn, sliceBytes: guSlice)
-      let upM = GpuQuantMatrix(buf: uBuf, qType: int32(qType), nCols: NEmb, nRows: ExpFfn, sliceBytes: guSlice)
-      let dnM = GpuQuantMatrix(buf: dBuf, qType: int32(qType), nCols: ExpFfn, nRows: OutRows, sliceBytes: dnSlice)
+      let gateM = GpuQuantMatrix(buf: gBuf, qType: int32(qType), nCols: nEmb, nRows: expFfn, sliceBytes: guSlice)
+      let upM = GpuQuantMatrix(buf: uBuf, qType: int32(qType), nCols: nEmb, nRows: expFfn, sliceBytes: guSlice)
+      let dnM = GpuQuantMatrix(buf: dBuf, qType: int32(qType), nCols: expFfn, nRows: OutRows, sliceBytes: dnSlice)
 
-      # Test both WMMA 64x16 (seqLen=24 -> avg 12 tok/E) and WMMA 64x32 (seqLen=52 -> avg 26 tok/E).
-      for seqLen in [24, 52]:
-        var hX = newSeq[float32](seqLen * NEmb)
+      # Test non-WMMA grouped (seqLen=4 -> avg 2), WMMA 64x16 (seqLen=24 -> avg 12), and WMMA 64x32 (seqLen=52 -> avg 26).
+      for seqLen in [4, 24, 52]:
+        var hX = newSeq[float32](seqLen * nEmb)
         for i in 0 ..< hX.len:
           hX[i] = float32(((i * 13 + 5) mod 29) - 14) * 0.03'f32
         var hIdx = newSeq[int32](seqLen * TopK)
@@ -1349,7 +1350,7 @@ proc testMoeWmmaPrefill(stream: HippoStream) =
         let xBuf = uploadGpuBuf(addr hX[0], hX.len * 4, stream)
         let idxBuf = uploadGpuBuf(addr hIdx[0], hIdx.len * 4, stream)
         let wBuf = uploadGpuBuf(addr hW[0], hW.len * 4, stream)
-        let interBuf = allocGpuBuf(seqLen * TopK * ExpFfn * 4)
+        let interBuf = allocGpuBuf(seqLen * TopK * expFfn * 4)
         let outBuf = allocGpuBuf(seqLen * OutRows * 4)
         let cBuf = allocGpuBuf(NExperts * 4)
         let oBuf = allocGpuBuf(NExperts * 4)
@@ -1366,7 +1367,7 @@ proc testMoeWmmaPrefill(stream: HippoStream) =
         hippoMemcpy(addr got[0], outBuf.devPtr, got.len * 4, HippoMemcpyDeviceToHost)
 
         # Spot-check tokens 0, seqLen div 2, and seqLen - 1 against FP64 CPU dequant reference.
-        var rowTmp = newSeq[float32](max(NEmb, ExpFfn))
+        var rowTmp = newSeq[float32](max(nEmb, expFfn))
         proc deqRow(src: var seq[uint8], byteOff, nCols: int) =
           let sp = cast[ptr UncheckedArray[byte]](addr src[byteOff])
           let dp = cast[ptr UncheckedArray[float32]](addr rowTmp[0])
@@ -1381,19 +1382,19 @@ proc testMoeWmmaPrefill(stream: HippoStream) =
           for sl in 0 ..< TopK:
             let e = int(hIdx[tok * TopK + sl])
             let ew = float64(hW[tok * TopK + sl])
-            var inter = newSeq[float64](ExpFfn)
-            for r in 0 ..< ExpFfn:
-              deqRow(hG, e * guSlice + r * guRowBytes, NEmb)
+            var inter = newSeq[float64](expFfn)
+            for r in 0 ..< expFfn:
+              deqRow(hG, e * guSlice + r * guRowBytes, nEmb)
               var gs = 0.0'f64
-              for c in 0 ..< NEmb: gs += float64(rowTmp[c]) * float64(hX[tok * NEmb + c])
-              deqRow(hU, e * guSlice + r * guRowBytes, NEmb)
+              for c in 0 ..< nEmb: gs += float64(rowTmp[c]) * float64(hX[tok * nEmb + c])
+              deqRow(hU, e * guSlice + r * guRowBytes, nEmb)
               var us = 0.0'f64
-              for c in 0 ..< NEmb: us += float64(rowTmp[c]) * float64(hX[tok * NEmb + c])
+              for c in 0 ..< nEmb: us += float64(rowTmp[c]) * float64(hX[tok * nEmb + c])
               inter[r] = (gs / (1.0'f64 + math.exp(-gs))) * us
             for r in 0 ..< OutRows:
-              deqRow(hD, e * dnSlice + r * dnRowBytes, ExpFfn)
+              deqRow(hD, e * dnSlice + r * dnRowBytes, expFfn)
               var ds = 0.0'f64
-              for c in 0 ..< ExpFfn: ds += float64(rowTmp[c]) * inter[c]
+              for c in 0 ..< expFfn: ds += float64(rowTmp[c]) * inter[c]
               expected[r] += ew * ds
 
           var maxRef = 1e-4'f64
