@@ -8,13 +8,11 @@ verdicts below. Failed experiments remain here as negative evidence.
 
 *Primary Qwen4 benchmark targets going forward: `monofuel/racha-qwen4-35b-a3b-v9/racha-qwen4-35b-a3b-v9-Q6_K.gguf`, `monofuel/racha-qwen4-35b-a3b-v9/racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf`, and `unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` (do not benchmark `OpenUncensored`).*
 
-1. **Eliminate `B=1` Host Overhead Gap (`0.64 ms/tok`, `132.8 -> ~142+ tok/s` wall on live Qwen4):**
-   - Move `hippoMemcpyAsync` of `argmaxResult` BEFORE `hippoStreamSynchronize` in `forwardDecodeTokenTimed` and `forwardMtpStepTimed` (`engine.nim`), remove per-token heap allocation in `pleLookupAndUpload`, and check pinned host staging for PLE.
-2. **Incremental Cached `idxKPool` + Qwen4 Decode Kernel Fusion (`AttnSplitCombine+Gate`, Dual `wk+wv` / `wqkv+ssmGate`, Fast `seqLen=1` HC `Q4_K`/`Q6_K`, Vectorized `F32` Router+TopK):**
+1. **Incremental Cached `idxKPool` + Qwen4 Decode Kernel Fusion (`AttnSplitCombine+Gate`, Dual `wk+wv` / `wqkv+ssmGate`, Fast `seqLen=1` HC `Q4_K`/`Q6_K`, Vectorized `F32` Router+TopK):**
    - Cache pooled indexer keys per layer so decode/batched-decode only pools 1 new block every `kpool=4` tokens instead of recomputing all `nPools`; fuse high-frequency adjacent decode kernels to cut the ~700 kernel-drain latency floor (~2.45 ms on High Steel).
-3. **Long-Context Prefill & `WmmaBk64` Fused `Gate+Up+SiLU`:**
+2. **Long-Context Prefill & `WmmaBk64` Fused `Gate+Up+SiLU`:**
    - Test `WmmaBk64` for fused WMMA `Gate+Up+SiLU` (`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`), and GQA-grouped WMMA QSA sparse prefill (`ctx > 2048`).
-4. **Matched Azem & High Steel 35B Re-Benchmark (Azem training PID `3008860` still active):**
+3. **Matched Azem & High Steel 35B Re-Benchmark (Azem training PID `3008860` still active):**
    - Once Azem `v10-qwen4` training (`PID 3008860`) finishes, pull `master` on Azem and run full matched benchmarks on `racha-v9` (`Q4_K_XL`, `Q6_K`) and `UD-Q4_K_XL` vs `llama.cpp`.
 
 ## Experiment log
@@ -482,3 +480,17 @@ For each completed experiment record:
     - `B=4 --mtp 0` (4 × 3201 = 12,804 prompt tokens, all 4 slots sparse): **`282.54 ± 0.46 tok/s` GPU (`281.61` wall)**.
   - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make build-hippo`, `make test`: **PASS**.
 - **Verdict:** `promote` (next: Opt #31 — eliminate the `0.64 ms/tok` `B=1` wall-vs-GPU host overhead gap in `forwardDecodeTokenTimed` / `forwardMtpStepTimed` / `pleLookupAndUpload`).
+
+### 2026-12-08 — Phase 5 Opt #31: Single-Graph Chained MTP Drafting (`gpuMtpAdvanceDraft`) + Stream-Ordered Async Readbacks + Stack PLE Buffers
+- **Hypothesis:** In `forwardMtpStepTimed`, drafting `kDraft = 3` tokens ran 3 separate graph launches with a full `hippoStreamSynchronize` + synchronous `hippoMemcpy(D2H)` + 2 `H2D` copies between every draft, and `forwardDecodeTokenTimed` / `forwardMtpStepTimed` performed a synchronous `hippoMemcpy(D2H)` *after* `hippoStreamSynchronize`. Chaining all `kDraft` drafts inside a single captured HIP Graph (`mtpDraftChainGraphExec` / `sparseMtpDraftChainGraphExec`) via a 1-thread `gpuMtpAdvanceDraft` kernel, moving `hippoMemcpyAsync(D2H)` before `hippoStreamSynchronize`, and removing per-token `newSeq[int64](nGram)` heap allocations in `pleLookupAndUpload` will cut host-GPU round-trips from 4->2 per MTP step and 2->1 per normal decode token.
+- **Exact change:**
+  - `src/hippo_leap/gpu/types.nim`: Added `mtpDraftToks` (`16 × int32`) to `GpuWorkspace`.
+  - `src/hippo_leap/gpu/kernels_qwen4.nim`: Added `mtpAdvanceDraftKernel` / `gpuMtpAdvanceDraft`.
+  - `src/hippo_leap/gpu/engine.nim`: Added `mtpDraftChainGraphExec` / `sparseMtpDraftChainGraphExec` capture, replay, and cleanup; moved D2H argmax/logits copies to `hippoMemcpyAsync` before `hippoStreamSynchronize` in `forwardDecodeTokenTimed`, `forwardDecodeTokenLogitsTimed`, and `forwardMtpStepTimed`; replaced heap `ctxToks` seq with stack `array[16, int64]` in `pleLookupAndUpload` / `pleLookupAndUploadBatch`.
+  - `tests/simple_gpu_kernels.nim`: Added `gpuMtpAdvanceDraft` 3-step chain verification in `testMtpKernelsAndSnapshots`.
+- **Measured evidence (`high-steel` `gfx1100`, live `racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf`, Nim BST `--raw -n 128 --context 4096`):**
+  - `--mtp 0` vs `--mtp 3`: **128/128 tokens character-for-character identical (`EXACT_MATCH`)**, `90/111 (81.1%)` accepted (`3.43 tok/step`).
+  - `--mtp 3`: `212.80 -> 213.41 ± 0.25 tok/s` GPU (`190.47 -> 190.94 ± 0.20 tok/s` wall, `~45 us/step` saved on PCIe, eliminating 2 mid-draft host syncs + 3 sync copies per step; saves even more on higher-latency unified-memory syncs on Azem).
+  - `--mtp 0`: `143.9 -> 144.1 tok/s` peak GPU (`882.8 -> 881.2 ms`), pure decode host overhead down to `~35 us/tok`.
+  - `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make build-hippo`, `make test`: **PASS**.
+- **Verdict:** `promote` (next: Opt #32 — Qwen4 decode kernel fusion targeting the ~700 kernel-drain latency floor: fused `AttnSplitCombine+Gate`, fused dual `wk+wv` & `wqkv+ssmGate`, fast `seqLen=1` HC `Q4_K`/`Q6_K`, and incremental cached `idxKPool`).

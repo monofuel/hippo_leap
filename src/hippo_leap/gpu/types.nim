@@ -198,6 +198,7 @@ type
     mtpPendingH*: GpuBuf
     mtpDraftH*: GpuBuf
     mtpHIn*: GpuBuf
+    mtpDraftToks*: GpuBuf
     pleEmb*: GpuBuf
     qsaPoolK*: GpuBuf
     qsaScores*: GpuBuf

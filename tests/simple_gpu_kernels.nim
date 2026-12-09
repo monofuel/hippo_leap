@@ -440,6 +440,29 @@ proc testMtpKernelsAndSnapshots(stream: HippoStream) =
         doAssert approxEq(gotEh[base + d], eNorm[t * Emb + d], 1e-6'f32)
         doAssert approxEq(gotEh[base + Emb + d], hNorm[(t * Hc + s) * Emb + d], 1e-6'f32)
 
+  # 2b. gpuMtpAdvanceDraft: chains 3 draft tokens and position increments purely on device.
+  block:
+    var tokInit = 7'i32
+    var posInit = 42'i32
+    let tokB = uploadGpuBuf(addr tokInit, sizeof(cint), stream)
+    let posB = uploadGpuBuf(addr posInit, sizeof(cint), stream)
+    let draftB = allocGpuBuf(4 * sizeof(cint))
+    let expectedDrafts = [101'i32, 202'i32, 303'i32]
+    for d in 0 ..< 3:
+      var aVal = cint(expectedDrafts[d])
+      hippoMemcpyAsync(argBuf.devPtr, addr aVal, sizeof(cint), HippoMemcpyHostToDevice, stream)
+      gpuMtpAdvanceDraft(tokB.devPtr, posB.devPtr, argBuf.devPtr, draftB.devPtr, d, stream)
+    hippoStreamSynchronize(stream)
+    var gotDrafts: array[3, cint]
+    var gotTok, gotPos: cint
+    hippoMemcpy(addr gotDrafts[0], draftB.devPtr, 3 * sizeof(cint), HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr gotTok, tokB.devPtr, sizeof(cint), HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr gotPos, posB.devPtr, sizeof(cint), HippoMemcpyDeviceToHost)
+    for d in 0 ..< 3:
+      doAssert int32(gotDrafts[d]) == expectedDrafts[d]
+    doAssert int32(gotTok) == 303'i32
+    doAssert int32(gotPos) == 45'i32
+
   # 3. Conv1D + DeltaNet rollback snapshot parity: snapshot[1] of 4-token run == 2-token run state.
   const ConvDim = 8
   const ConvK = 4

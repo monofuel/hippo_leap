@@ -3250,3 +3250,21 @@ proc gpuQsaSparseAttentionBatched*(dst, q, kCache, vCache, idxQ, pooledK, scores
                     stream = stream,
                     args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, selPtr, pb, sb,
                                      nh, nhk, hd, mcl, kp, mtp, tk, attnScale))
+
+proc mtpAdvanceDraftKernel(tokenIdBuf, posBuf, argmaxBuf, draftOutBuf: ptr cint,
+                           draftIdx: cint) {.hippoGlobal.} =
+  ## Chain one MTP draft step on GPU: store argmax token into draftOutBuf[draftIdx], feed tokenIdBuf[0], bump posBuf[0].
+  if threadIdx.x == 0'u32 and blockIdx.x == 0'u32:
+    let tok = cast[ptr UncheckedArray[cint]](argmaxBuf)[0]
+    cast[ptr UncheckedArray[cint]](draftOutBuf)[draftIdx] = tok
+    cast[ptr UncheckedArray[cint]](tokenIdBuf)[0] = tok
+    let posArr = cast[ptr UncheckedArray[cint]](posBuf)
+    posArr[0] = posArr[0] + 1'i32
+
+proc gpuMtpAdvanceDraft*(tokenIdBuf, posBuf, argmaxBuf, draftOutBuf: pointer,
+                         draftIdx: int, stream: HippoStream) =
+  ## Advance MTP draft token and position on GPU so multi-step drafting runs inside one HIP Graph.
+  var tb = tokenIdBuf; var pb = posBuf; var ab = argmaxBuf; var db = draftOutBuf
+  var di = draftIdx.cint
+  hippoLaunchKernel(mtpAdvanceDraftKernel, gridDim = newDim3(1'u32), blockDim = newDim3(1'u32),
+                    stream = stream, args = hippoArgs(tb, pb, ab, db, di))
