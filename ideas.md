@@ -1291,3 +1291,28 @@ For each completed experiment record:
   - `HC Up Q6_K B=1 Ovl 64T`: `0.096 -> 0.099 ms` (overlapping 6 `U32`s + 16 `x` floats hurt occupancy slightly; kept existing `256T` Q6_K B=1 kernel). **Verdict: REJECT.**
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt67HcAndDualPlusBa`), `make build-hippo` — all PASS.
 - **Verdict:** **PROMOTE**
+
+---
+
+### Opt #68 — Small-Batch (`seqLen in 2..4`) Inline-Grouped `Tile4` `MoE+Sh Gate+Up+SiLU` (`486.7` B=4 `+33.8 tok/s`, `208.9` MTP=3 `+4.1 tok/s`!)
+
+- **Hypothesis:** Live `-d:profileHippo` on `racha-v9-Q4_K_XL` at `B=4` showed `MoE+Sh (40x)` is the #1 subsystem (`3.49 ms`, `34.0%` of total step time). At `seqLen in 2..4` (`MTP=3` verify = 4 tokens, `B=4` batched decode = 4 tokens), the existing ungrouped `moeGateUpSiluWithSh*` kernels launched `seqLen * (topK + 1) = 36` independent expert slices per layer — loading the shared expert (`ffn_{gate,up}_shexp`) 4× and every overlapping routed expert (`37.5%` overlap in `MTP=3`, up to `75%` in `B=4`) multiple times from HBM/LPDDR5X. Grouping active experts inline inside the last-finishing block of `moeRouterTopKWithShGateF32Tile4Kernel` (`O(1)` 256-thread parallel `sHas[256]` + warp-prefix compaction, zero extra launches, static grid, HIP-Graph safe) and reading each unique expert's gate+up weights once across all `1..4` tokens in zero-LDS `1Row/warp` `<= 128 VGPR` kernels (using `__builtin_amdgcn_sched_barrier(0)` between Tile4 tokens to keep RDNA3 occupancy at 12 waves/SIMD) cuts MoE GateUp weight traffic by up to `1.76x` while also speeding up 0%-overlap disjoint batches (`1.02x-1.05x`).
+- **Changes (`src/hippo_leap/gpu/types.nim`, `src/hippo_leap/gpu/kernels_moe.nim`, `src/hippo_leap/gpu/engine.nim`, `tests/simple_gpu_kernels.nim`):**
+  - Added `moeGrpMeta*: GpuBuf` (`(1 + 65 * 6) * sizeof(int32)` = `1.56 KiB`) to `GpuWorkspace`.
+  - Updated `moeRouterTopKWithShGateF32Tile4Kernel` (`37 VGPR`, 0 spills) and `gpuMoeRouterTopKWithShGate(..., grpMeta)` to populate `grpMeta` inline via `O(1)` 256-thread parallel `sHas[256]` byte-packing + 8-warp `hippoShfl` prefix scan (~30 cycles, zero extra launches).
+  - Added 4 zero-LDS `1Row/warp` grouped Tile4 GateUp+SiLU kernels covering all 3 Qwen4 models (`moeGateUpSiluGroupedTile4Q4KKernel` `112 VGPR`, `moeGateUpSiluGroupedTile4Q6KKernel` `125 VGPR`, `moeGateUpSiluGroupedTile4Q4K_Q8_0Kernel` `113 VGPR`, `moeGateUpSiluGroupedTile4Q5K_Q8_0Kernel` `127 VGPR` — all `<= 128 VGPR`, 0 spills), exported via `canMoeGateUpGroupedTile4WithSh` / `gpuMoeGateUpSiluGroupedTile4WithSh`.
+  - Wired into `engine.nim` (`runMoeFfn`) when `seqLen in 2..4` and `canMoeGateUpGroupedTile4WithSh(...)`.
+  - Added `testOpt68MoeGroupedTile4` verifying inline router grouping + all 4 quant combos (`Q4K+Q4K`, `Q6K+Q6K`, `Q4K+Q8_0`, `Q5K+Q8_0`) with odd `nRows = 65` across `seqLen in [2, 3, 4]` on `SIMPLE` and `HIP`.
+- **Measurements (`high-steel` `gfx1100`):**
+  - Microbenchmarks (40L HBM-cold pools, `Cur ungrouped 2Row` -> `Grouped 1Row NoLDS`):
+    - `Q4_K GateUp (40L)`: Disjoint 0% overlap **`2.049 -> 1.951 ms` (`1.05x`)**; `MTP=3` 37.5% overlap **`1.746 -> 1.519 ms` (`1.15x`)**; Shared-prefix 62.5% **`1.929 -> 1.119 ms` (`1.72x`)**; Identical 75% **`1.700 -> 1.000 ms` (`1.70x`)**
+    - `Q6_K GateUp (40L)`: Disjoint **`3.055 -> 2.995 ms` (`1.02x`)**; `MTP=3` **`2.337 -> 1.926 ms` (`1.21x`)**; Shared-prefix **`2.194 -> 1.424 ms` (`1.54x`)**; Identical **`1.988 -> 1.127 ms` (`1.76x`)**
+  - Real end-to-end 35B `racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf` (`--context 2048`, `-n 64`, 100% bit-exact greedy parity):
+    - **`B=4`**: `452.92 ± 0.42` -> **`486.67 ± 0.61 tok/s` combined GPU (`487.2` peak, `+33.8 tok/s`, `+7.5%`; `484.34` wall)**
+    - **`MTP=3`** (`50.7%` accept): `204.71 ± 0.30` -> **`208.85 ± 0.36 tok/s` GPU (`209.2` peak, `+4.1 tok/s`, `+2.0%`; `182.18` wall)**
+- **Rejected side-experiments (`high-steel` `gfx1100`):**
+  - Grouped `MoE Down` (`downTmp` + `moeDownTmpReduceKernel`): regressed disjoint (`0.510 -> 0.652 ms`) and `MTP=3` (`0.445 -> 0.514 ms`) due to extra write + launch overhead; kept existing `moeDownSumWithSh`. **Verdict: REJECT.**
+  - Grouped `GateUp 1Row LDS sX`: slower than `1Row NoLDS` on `MTP=3` (`1.596` vs `1.519 ms`), Prefix (`1.227` vs `1.119 ms`), and Identical (`1.041` vs `1.000 ms`). **Verdict: REJECT.**
+  - Scalar `tid == 0` `O(N^2)` grouping + unbarriered `154 VGPR` Q4_K kernel: regressed `MTP=3` (`204.7 -> 202.7 tok/s`) until upgraded to `O(1)` 256T parallel grouping + `sched_barrier` (`112 VGPR`), which flipped `MTP=3` to `+4.1 tok/s` (`208.9 tok/s`) and lifted `B=4` from `474.8 -> 486.7 tok/s`. **Verdict: SUPERSEDED.**
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt68MoeGroupedTile4`), `make build-hippo` — all PASS.
+- **Verdict:** **PROMOTE**

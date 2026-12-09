@@ -4668,6 +4668,103 @@ proc testOpt67HcAndDualPlusBa(stream: HippoStream) =
       for i in 0 ..< hGF.len: doAssert approxEq(hGF[i], hGR[i], max(5e-4'f32, abs(hGR[i]) * 5e-4'f32)), "opt67 single+BA gate sl=" & $sl
       for i in 0 ..< hBtF.len: doAssert approxEq(hBtF[i], hBtR[i], 5e-4'f32), "opt67 single+BA beta sl=" & $sl
 
+proc testOpt68MoeGroupedTile4(stream: HippoStream) =
+  ## Verify Opt #68 inline router expert-grouping + Grouped Tile4 MoE+Sh Gate+Up+SiLU across all 4 quant combos and seqLen=2..4.
+  const
+    NExperts = 64
+    TopK = 8
+    NCols = 512
+    NRows = 65 # odd row count to exercise tail guard
+  proc mkExp(qt, nSlices, nRows, nCols, seed: int): GpuQuantMatrix =
+    let (be, bb) =
+      case qt
+      of GgmlTypeQ4K: (256, 144)
+      of GgmlTypeQ5K: (256, 176)
+      of GgmlTypeQ6K: (256, 210)
+      else: (32, 34)
+    let rb = (nCols div be) * bb
+    let sb = nRows * rb
+    var data = newSeq[uint8](nSlices * sb)
+    for b in 0 ..< (data.len div bb):
+      let o = b * bb
+      case qt
+      of GgmlTypeQ4K:
+        data[o] = 0x00'u8; data[o + 1] = 0x28'u8
+        data[o + 2] = 0x00'u8; data[o + 3] = 0x24'u8
+        for i in 4 ..< 16: data[o + i] = uint8((b * 3 + i + seed) and 0x1F)
+        for i in 16 ..< 144: data[o + i] = uint8((b * 7 + i * 5 + seed) and 0xFF)
+      of GgmlTypeQ5K:
+        data[o] = 0x00'u8; data[o + 1] = 0x28'u8
+        data[o + 2] = 0x00'u8; data[o + 3] = 0x24'u8
+        for i in 4 ..< 16: data[o + i] = uint8((b * 3 + i + seed) and 0x1F)
+        for i in 16 ..< 176: data[o + i] = uint8((b * 11 + i * 5 + seed) and 0xFF)
+      of GgmlTypeQ6K:
+        for i in 0 ..< 192: data[o + i] = uint8((b * 5 + i * 3 + seed) and 0xFF)
+        for i in 192 ..< 208: data[o + i] = uint8(((b + i + seed) and 0x0F) - 8)
+        data[o + 208] = 0x00'u8; data[o + 209] = 0x24'u8
+      else:
+        data[o] = 0x00'u8; data[o + 1] = 0x28'u8
+        for i in 2 ..< 34: data[o + i] = uint8(((b * 5 + i * 7 + seed) and 0x3F) - 32)
+    GpuQuantMatrix(buf: uploadGpuBuf(addr data[0], data.len, stream),
+                   qType: int32(qt), nCols: nCols, nRows: nRows, sliceBytes: sb, nSlices: nSlices)
+
+  # Build F32 router weights designed so tokens share some experts (cnt=1,2,3,4 all exercised!).
+  var rwH = newSeq[float32](NExperts * NCols)
+  for e in 0 ..< NExperts:
+    for c in 0 ..< NCols:
+      rwH[e * NCols + c] = float32(((e * 17 + c * 3) mod 19) - 9) * 0.01'f32
+  var shGScH = newSeq[float32](NCols)
+  for c in 0 ..< NCols: shGScH[c] = float32((c mod 11) - 5) * 0.02'f32
+  let routerM = GpuQuantMatrix(buf: uploadGpuBuf(addr rwH[0], rwH.len * 4, stream),
+                               qType: int32(GgmlTypeF32), nCols: NCols, nRows: NExperts)
+  let shGScB = uploadGpuBuf(addr shGScH[0], shGScH.len * 4, stream)
+  let doneB = allocGpuBuf(8 * 4); zeroGpuBuf(doneB, stream)
+  let metaB = allocGpuBuf((1 + 65 * 6) * 4)
+  let idxB = allocGpuBuf(4 * TopK * 4)
+  let wtsB = allocGpuBuf(4 * (TopK + 1) * 4)
+  let logB = allocGpuBuf(4 * NExperts * 4)
+  let interNew = allocGpuBuf(4 * (TopK + 1) * NRows * 4)
+  let interRef = allocGpuBuf(4 * (TopK + 1) * NRows * 4)
+
+  # Token 0 and 1 identical (guaranteed overlap), token 2 and 3 distinct!
+  var xH = newSeq[float32](4 * NCols)
+  for c in 0 ..< NCols:
+    xH[0 * NCols + c] = float32(((c * 7 + 1) mod 23) - 11) * 0.02'f32
+    xH[1 * NCols + c] = xH[0 * NCols + c]
+    xH[2 * NCols + c] = float32(((c * 13 + 5) mod 23) - 11) * 0.02'f32
+    xH[3 * NCols + c] = float32(((c * 19 + 9) mod 23) - 11) * 0.02'f32
+  let xB = uploadGpuBuf(addr xH[0], xH.len * 4, stream)
+
+  for (rQt, sQt) in [
+    (GgmlTypeQ4K, GgmlTypeQ4K),
+    (GgmlTypeQ6K, GgmlTypeQ6K),
+    (GgmlTypeQ4K, GgmlTypeQ8_0),
+    (GgmlTypeQ5K, GgmlTypeQ8_0)
+  ]:
+    let gExps = mkExp(rQt, NExperts, NRows, NCols, rQt * 13 + 1)
+    let uExps = mkExp(rQt, NExperts, NRows, NCols, rQt * 13 + 2)
+    let shG = mkExp(sQt, 1, NRows, NCols, sQt * 17 + 3)
+    let shU = mkExp(sQt, 1, NRows, NCols, sQt * 17 + 4)
+    for sl in [2, 3, 4]:
+      let ok = canMoeGateUpGroupedTile4WithSh(gExps, uExps, shG, shU, TopK, sl)
+      when HippoWarpSize >= 32: doAssert ok
+      if not ok: continue
+      gpuMoeRouterTopKWithShGate(idxB.devPtr, wtsB.devPtr, logB.devPtr, xB.devPtr,
+                                 routerM, shGScB.devPtr, doneB.devPtr,
+                                 NExperts, TopK, NCols, sl, stream, grpMeta = metaB.devPtr)
+      gpuMoeGateUpSiluGroupedTile4WithSh(interNew.devPtr, xB.devPtr, metaB.devPtr,
+                                         gExps, uExps, shG, shU, TopK, sl, stream)
+      gpuMoeGateUpSiluWithSh(interRef.devPtr, xB.devPtr, idxB.devPtr,
+                             gExps, uExps, shG, shU, TopK, sl, stream)
+      hippoStreamSynchronize(stream)
+      let nOut = sl * (TopK + 1) * NRows
+      var hN = newSeq[float32](nOut); var hR = newSeq[float32](nOut)
+      hippoMemcpy(addr hN[0], interNew.devPtr, nOut * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hR[0], interRef.devPtr, nOut * 4, HippoMemcpyDeviceToHost)
+      for i in 0 ..< nOut:
+        doAssert approxEq(hN[i], hR[i], max(5e-4'f32, abs(hR[i]) * 5e-4'f32)),
+          "opt68 grouped MoE GateUp mismatch rQt=" & $rQt & " sQt=" & $sQt & " sl=" & $sl
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -4715,6 +4812,7 @@ proc main() =
   testOpt64MoeDownQ4K512(stream)
   testOpt66Tile4SharedXAndSplitHalf(stream)
   testOpt67HcAndDualPlusBa(stream)
+  testOpt68MoeGroupedTile4(stream)
 
 when isMainModule:
   main()

@@ -327,6 +327,7 @@ proc initWorkspace(ws: var GpuWorkspace, hp: HParams, maxSeqLen, maxContextLen: 
     if ws.moeRouterDone.devPtr == nil:
       ensureGpuBuf(ws.moeRouterDone, 8 * sizeof(int32))
       zeroGpuBuf(ws.moeRouterDone, ws.stream)
+    ensureGpuBuf(ws.moeGrpMeta, (1 + 65 * 6) * sizeof(int32))
 
   if hp.hcMult > 0:
     ensureGpuBuf(ws.hcState, maxSeqLen * hcDim * sizeof(float32))
@@ -2302,14 +2303,27 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                      lw.moeShGate, lw.moeShUp, lw.moeShDown)
 
   if seqLen < 8 and canFuseShared:
-    # Single-launch fused F32 router + shared gate + top-K, followed by fused Gate+Up+SiLU and Down+Reduce.
+    # Single-launch fused F32 router + shared gate + top-K (+ inline grouping for seqLen=2..4).
+    let useGroupedTile4 = seqLen >= 2 and seqLen <= 4 and
+      lw.moeRouterW.qType == int32(GgmlTypeF32) and
+      hp.nExperts > 0 and hp.nExperts <= 256 and
+      engine.ws.moeRouterDone.devPtr != nil and engine.ws.moeGrpMeta.devPtr != nil and
+      canMoeGateUpGroupedTile4WithSh(lw.moeGateExps, lw.moeUpExps, lw.moeShGate, lw.moeShUp,
+                                     hp.nExpertsUsed, seqLen)
+    let grpMetaPtr = if useGroupedTile4: engine.ws.moeGrpMeta.devPtr else: nil
     gpuMoeRouterTopKWithShGate(engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
                                engine.ws.scratch1.devPtr, xNorm, lw.moeRouterW,
                                lw.moeShGateScalar.devPtr, engine.ws.moeRouterDone.devPtr,
-                               hp.nExperts, hp.nExpertsUsed, hp.nEmb, seqLen, stream)
-    gpuMoeGateUpSiluWithSh(engine.ws.moeInter.devPtr, xNorm, engine.ws.moeIndices.devPtr,
-                           lw.moeGateExps, lw.moeUpExps, lw.moeShGate, lw.moeShUp,
-                           hp.nExpertsUsed, seqLen, stream)
+                               hp.nExperts, hp.nExpertsUsed, hp.nEmb, seqLen, stream,
+                               grpMeta = grpMetaPtr)
+    if useGroupedTile4:
+      gpuMoeGateUpSiluGroupedTile4WithSh(engine.ws.moeInter.devPtr, xNorm, grpMetaPtr,
+                                         lw.moeGateExps, lw.moeUpExps, lw.moeShGate, lw.moeShUp,
+                                         hp.nExpertsUsed, seqLen, stream)
+    else:
+      gpuMoeGateUpSiluWithSh(engine.ws.moeInter.devPtr, xNorm, engine.ws.moeIndices.devPtr,
+                             lw.moeGateExps, lw.moeUpExps, lw.moeShGate, lw.moeShUp,
+                             hp.nExpertsUsed, seqLen, stream)
     gpuMoeDownSumWithSh(engine.ws.scratch0.devPtr, engine.ws.moeInter.devPtr,
                         engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
                         lw.moeDownExps, lw.moeShDown, hp.nExpertsUsed, seqLen, stream)
