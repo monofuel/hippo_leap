@@ -269,6 +269,101 @@ proc conv1dSiluSplitL2NormKernel(convState, qOut, kOut, vOut, zOut, input, convW
     st[convDim + ch] = h1
     st[2'i32 * convDim + ch] = h2
 
+when HippoWarpSize >= 32:
+  proc conv1dSiluSplitL2NormPrefill4Kernel(
+      convState, qOut, kOut, vOut, zOut, input, convW: ptr cfloat,
+      inStride, nKHeads, headDim, vDim, seqLen: cint,
+      eps: cfloat) {.hippoGlobal.} =
+    ## Token-parallel causal convK=4 depthwise conv1d + SiLU + Q/K/V/Z split + Q/K L2 norm for prefill.
+    ## Grid: (totalBlocks, (seqLen + 3) div 4), Block: headDim threads.
+    var sSq {.hippoShared.}: array[16, cfloat]
+    let blk = cint(blockIdx.x)
+    let tBase = cint(blockIdx.y) * 4'i32
+    let d = cint(threadIdx.x)
+    let qDim = nKHeads * headDim
+    let convDim = 2'i32 * qDim + vDim
+    let convBlocks = 2'i32 * nKHeads + (vDim div headDim)
+    let inp = cast[ptr UncheckedArray[cfloat]](input)
+
+    if blk >= convBlocks:
+      if zOut != nil:
+        let zArr = cast[ptr UncheckedArray[cfloat]](zOut)
+        let zCh = (blk - convBlocks) * headDim + d
+        var ti = 0'i32
+        while ti < 4'i32:
+          let t = tBase + ti
+          if t < seqLen:
+            zArr[t * vDim + zCh] = inp[t * inStride + convDim + zCh]
+          ti = ti + 1'i32
+      return
+
+    let ch = blk * headDim + d
+    let isQK = blk < 2'i32 * nKHeads
+    let st = cast[ptr UncheckedArray[cfloat]](convState)
+    let w = cast[ptr UncheckedArray[cfloat]](convW)
+    let qArr = cast[ptr UncheckedArray[cfloat]](qOut)
+    let kArr = cast[ptr UncheckedArray[cfloat]](kOut)
+    let vArr = cast[ptr UncheckedArray[cfloat]](vOut)
+
+    let wBase = ch * 4'i32
+    var w0, w1, w2, w3: cfloat
+    when declared(hippoLoadF32x4):
+      hippoLoadF32x4(addr w[wBase], w0, w1, w2, w3)
+    else:
+      w0 = w[wBase]; w1 = w[wBase + 1'i32]; w2 = w[wBase + 2'i32]; w3 = w[wBase + 3'i32]
+
+    template loadHist(tIdx: cint): cfloat =
+      if tIdx < 0'i32: st[(tIdx + 3'i32) * convDim + ch]
+      else: inp[tIdx * inStride + ch]
+
+    var h0 = loadHist(tBase - 3'i32)
+    var h1 = loadHist(tBase - 2'i32)
+    var h2 = loadHist(tBase - 1'i32)
+
+    let nWarps = headDim shr 5'i32
+    let warpId = d shr 5'i32
+    let lane = d and 31'i32
+
+    var ti = 0'i32
+    while ti < 4'i32:
+      let t = tBase + ti
+      if t >= seqLen:
+        break
+      let xNew = inp[t * inStride + ch]
+      let sum = hippoFmaf(h0, w0, hippoFmaf(h1, w1, hippoFmaf(h2, w2, xNew * w3)))
+      h0 = h1; h1 = h2; h2 = xNew
+      let val = sum / (1.0'f32 + hippoExpf(-sum))
+      if isQK:
+        let slot = (ti and 1'i32) * 8'i32
+        let wSum = warpReduceSum(val * val)
+        if lane == 0'i32:
+          sSq[slot + warpId] = wSum
+        hippoSyncthreads()
+        var totalSq = 0.0'f32
+        var wi = 0'i32
+        while wi < nWarps:
+          totalSq = totalSq + sSq[slot + wi]
+          wi = wi + 1'i32
+        let normVal = val * hippoRsqrtf(totalSq + eps)
+        if blk < nKHeads:
+          qArr[t * qDim + blk * headDim + d] = normVal
+        else:
+          kArr[t * qDim + (blk - nKHeads) * headDim + d] = normVal
+      else:
+        vArr[t * vDim + (blk - 2'i32 * nKHeads) * headDim + d] = val
+      ti = ti + 1'i32
+
+  proc conv1dUpdateState4Kernel(convState, input: ptr cfloat, inStride, convDim, seqLen: cint) {.hippoGlobal.} =
+    ## Copy the final 3 tokens of input into convState after token-parallel convK=4 prefill.
+    let ch = cint(blockIdx.x) * 256'i32 + cint(threadIdx.x)
+    if ch >= convDim:
+      return
+    let st = cast[ptr UncheckedArray[cfloat]](convState)
+    let inp = cast[ptr UncheckedArray[cfloat]](input)
+    st[ch] = inp[(seqLen - 3'i32) * inStride + ch]
+    st[convDim + ch] = inp[(seqLen - 2'i32) * inStride + ch]
+    st[2'i32 * convDim + ch] = inp[(seqLen - 1'i32) * inStride + ch]
+
 proc gpuConv1dSiluSplitL2Norm*(convState, qOut, kOut, vOut, zOut, input, convW: pointer,
                                inStride, nKHeads, headDim, vDim, convK, seqLen: int,
                                eps: float32, stream: HippoStream,
@@ -276,12 +371,26 @@ proc gpuConv1dSiluSplitL2Norm*(convState, qOut, kOut, vOut, zOut, input, convW: 
   ## Run fused conv1d + SiLU + optional Z split + QKV split + per-head Q/K L2 norm.
   let convBlocks = 2 * nKHeads + (vDim div headDim)
   let totalBlocks = if zOut != nil: convBlocks + (vDim div headDim) else: convBlocks
-  let grid = newDim3(totalBlocks.uint32)
-  let blk = newDim3(headDim.uint32)
   var stP = convState; var qP = qOut; var kP = kOut; var vP = vOut; var zP = zOut
   var iP = input; var wP = convW; var snP = snapOut
   var ins = inStride.cint; var nkh = nKHeads.cint; var hd = headDim.cint
   var vd = vDim.cint; var ck = convK.cint; var sl = seqLen.cint; var e = eps.cfloat
+  when HippoWarpSize >= 32:
+    if convK == 4 and seqLen >= 16 and snapOut == nil and headDim <= 256 and (headDim and 31) == 0:
+      let gridP = newDim3(totalBlocks.uint32, ((seqLen + 3) div 4).uint32)
+      let blkP = newDim3(headDim.uint32)
+      hippoLaunchKernel(conv1dSiluSplitL2NormPrefill4Kernel, gridDim = gridP, blockDim = blkP,
+                        stream = stream,
+                        args = hippoArgs(stP, qP, kP, vP, zP, iP, wP, ins, nkh, hd, vd, sl, e))
+      let convDim = 2 * nKHeads * headDim + vDim
+      var cd = convDim.cint
+      hippoLaunchKernel(conv1dUpdateState4Kernel,
+                        gridDim = newDim3(((convDim + 255) div 256).uint32),
+                        blockDim = newDim3(256'u32), stream = stream,
+                        args = hippoArgs(stP, iP, ins, cd, sl))
+      return
+  let grid = newDim3(totalBlocks.uint32)
+  let blk = newDim3(headDim.uint32)
   hippoLaunchKernel(conv1dSiluSplitL2NormKernel, gridDim = grid, blockDim = blk,
                     stream = stream,
                     args = hippoArgs(stP, qP, kP, vP, zP, iP, wP, snP, ins, nkh, hd, vd, ck, sl, e))

@@ -4880,6 +4880,145 @@ proc testOpt69FaTriplePlusIdxAndQ6K(stream: HippoStream) =
       doAssert approxEq(hF[i], hR[i], max(1e-3'f32, abs(hR[i]) * 5e-4'f32)),
         "opt69 Q6K mid-row mismatch sl=" & $sl
 
+proc testOpt70PrefillConv1dAndHcDownWmma(stream: HippoStream) =
+  ## Verify Opt #70 token-parallel Conv1D+Split+L2Norm prefill and fused 1MBlk Split-K WMMA HC Down+Inject.
+  # 1. Token-parallel Conv1D+SiLU+Split+L2Norm (with and without Z, non-multiple-of-4 seqLen=17 & 64).
+  const
+    NK = 4
+    HD = 64
+    VD = 256
+    QDim = NK * HD
+    ConvDim = 2 * QDim + VD
+  for withZ in [false, true]:
+    let inStride = if withZ: ConvDim + VD else: ConvDim
+    for sl in [17, 64]:
+      var inpH = newSeq[float32](sl * inStride)
+      for i in 0 ..< inpH.len: inpH[i] = float32(((i * 19 + 7) mod 31) - 15) * 0.03'f32
+      var wH = newSeq[float32](ConvDim * 4)
+      for i in 0 ..< wH.len: wH[i] = float32(((i * 11 + 3) mod 23) - 11) * 0.02'f32
+      var stInit = newSeq[float32](3 * ConvDim)
+      for i in 0 ..< stInit.len: stInit[i] = float32(((i * 7 + 5) mod 19) - 9) * 0.02'f32
+      let inpB = uploadGpuBuf(addr inpH[0], inpH.len * 4, stream)
+      let wB = uploadGpuBuf(addr wH[0], wH.len * 4, stream)
+      let stF = uploadGpuBuf(addr stInit[0], stInit.len * 4, stream)
+      let stR = uploadGpuBuf(addr stInit[0], stInit.len * 4, stream)
+      let qF = allocGpuBuf(sl * QDim * 4); let kF = allocGpuBuf(sl * QDim * 4); let vF = allocGpuBuf(sl * VD * 4)
+      let qR = allocGpuBuf(sl * QDim * 4); let kR = allocGpuBuf(sl * QDim * 4); let vR = allocGpuBuf(sl * VD * 4)
+      let zF = allocGpuBuf(sl * VD * 4); let zR = allocGpuBuf(sl * VD * 4)
+      let zFPtr = if withZ: zF.devPtr else: nil
+      let zRPtr = if withZ: zR.devPtr else: nil
+
+      gpuConv1dSiluSplitL2Norm(stF.devPtr, qF.devPtr, kF.devPtr, vF.devPtr, zFPtr,
+                               inpB.devPtr, wB.devPtr, inStride, NK, HD, VD, 4, sl, 1e-6'f32, stream)
+      for t in 0 ..< sl:
+        let ip = cast[pointer](cast[uint](inpB.devPtr) + uint(t * inStride * 4))
+        let qp = cast[pointer](cast[uint](qR.devPtr) + uint(t * QDim * 4))
+        let kp = cast[pointer](cast[uint](kR.devPtr) + uint(t * QDim * 4))
+        let vp = cast[pointer](cast[uint](vR.devPtr) + uint(t * VD * 4))
+        let zp = if withZ: cast[pointer](cast[uint](zRPtr) + uint(t * VD * 4)) else: nil
+        gpuConv1dSiluSplitL2Norm(stR.devPtr, qp, kp, vp, zp, ip, wB.devPtr,
+                                 inStride, NK, HD, VD, 4, 1, 1e-6'f32, stream)
+      hippoStreamSynchronize(stream)
+      template chkC(a, b: GpuBuf, n: int, tag: string) =
+        var ha = newSeq[float32](n); var hb = newSeq[float32](n)
+        hippoMemcpy(addr ha[0], a.devPtr, n * 4, HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr hb[0], b.devPtr, n * 4, HippoMemcpyDeviceToHost)
+        for i in 0 ..< n:
+          doAssert approxEq(ha[i], hb[i], 1e-5'f32), "opt70 conv1d mismatch " & tag & " sl=" & $sl
+      chkC(qF, qR, sl * QDim, "Q")
+      chkC(kF, kR, sl * QDim, "K")
+      chkC(vF, vR, sl * VD, "V")
+      chkC(stF, stR, 3 * ConvDim, "state")
+      if withZ: chkC(zF, zR, sl * VD, "Z")
+
+  # 2. Fused 1MBlk Split-K WMMA HC Down+Inject across Q4_K, Q6_K, Q8_0 (packed & separate, with & without inject).
+  const
+    HcDim = 1024
+    Lr = 256
+    Hc = 4
+  proc mkHcMat(qt, nRows, nCols, seed: int): GpuQuantMatrix =
+    let (be, bb) =
+      case qt
+      of GgmlTypeQ4K: (256, 144)
+      of GgmlTypeQ5K: (256, 176)
+      of GgmlTypeQ6K: (256, 210)
+      else: (32, 34)
+    let rb = (nCols div be) * bb
+    var data = newSeq[uint8](nRows * rb)
+    for b in 0 ..< (data.len div bb):
+      let o = b * bb
+      case qt
+      of GgmlTypeQ4K:
+        data[o] = 0x00'u8; data[o + 1] = 0x28'u8
+        data[o + 2] = 0x00'u8; data[o + 3] = 0x24'u8
+        for i in 4 ..< 16: data[o + i] = uint8((b * 3 + i + seed) and 0x1F)
+        for i in 16 ..< 144: data[o + i] = uint8((b * 7 + i * 5 + seed) and 0xFF)
+      of GgmlTypeQ5K:
+        data[o] = 0x00'u8; data[o + 1] = 0x28'u8
+        data[o + 2] = 0x00'u8; data[o + 3] = 0x24'u8
+        for i in 4 ..< 16: data[o + i] = uint8((b * 3 + i + seed) and 0x1F)
+        for i in 16 ..< 176: data[o + i] = uint8((b * 11 + i * 5 + seed) and 0xFF)
+      of GgmlTypeQ6K:
+        data[o + 208] = 0x00'u8; data[o + 209] = 0x28'u8
+        for i in 0 ..< 192: data[o + i] = uint8((b * 13 + i * 3 + seed) and 0xFF)
+        for i in 192 ..< 208: data[o + i] = uint8(((b + i + seed) mod 15) - 7)
+      else:
+        data[o] = 0x00'u8; data[o + 1] = 0x28'u8
+        for i in 2 ..< 34: data[o + i] = uint8(((b * 5 + i + seed) mod 25) - 12)
+    result = GpuQuantMatrix(buf: uploadGpuBuf(addr data[0], data.len, stream),
+                            nRows: nRows, nCols: nCols, qType: int32(qt))
+
+  for sl in [35, 128]:
+    var xnH = newSeq[float32](sl * HcDim)
+    for i in 0 ..< xnH.len: xnH[i] = float32(((i * 13 + 5) mod 29) - 14) * 0.02'f32
+    let xnB = uploadGpuBuf(addr xnH[0], xnH.len * 4, stream)
+    let partB = allocGpuBuf(16 * sl * (Lr + Hc) * 4)
+    let loF = allocGpuBuf(sl * Lr * 4); let injF = allocGpuBuf(sl * Hc * 4)
+    let loR = allocGpuBuf(sl * Lr * 4); let injR = allocGpuBuf(sl * Hc * 4)
+    for combo in [(GgmlTypeQ4K, GgmlTypeQ4K), (GgmlTypeQ5K, GgmlTypeQ5K),
+                  (GgmlTypeQ6K, GgmlTypeQ4K), (GgmlTypeQ6K, GgmlTypeQ6K),
+                  (GgmlTypeQ8_0, GgmlTypeQ8_0)]:
+      let (qtD, qtI) = combo
+      let wPacked = mkHcMat(qtD, Lr + Hc, HcDim, 40 + qtD)
+      let wDown = mkHcMat(qtD, Lr, HcDim, 50 + qtD)
+      let wInj = mkHcMat(qtI, Hc, HcDim, 60 + qtI)
+      let sepList = if qtD == qtI: @[false, true] else: @[true]
+      for sep in sepList:
+        for wantInj in [false, true]:
+          let wD = if sep or not wantInj: wDown else: wPacked
+          let wI = if sep: wInj else: wPacked
+          let ok = gpuHcDownInjectSiluPrefillWmma(
+            loF.devPtr, (if wantInj: injF.devPtr else: nil), partB.devPtr,
+            xnB.devPtr, wD.buf.devPtr, (if sep: wI.buf.devPtr else: nil),
+            int32(qtD), int32(qtI), HcDim, Lr, Hc, sl, partB.sizeBytes, wantInj, sep, stream)
+          when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+            doAssert ok
+          if not ok: continue
+          if not sep:
+            gpuLinear(partB.devPtr, xnB.devPtr, wD, sl, stream)
+            gpuHcScaleSiluSplit(loR.devPtr, (if wantInj: injR.devPtr else: nil),
+                                partB.devPtr, Lr, Hc, sl, stream)
+          else:
+            gpuLinear(partB.devPtr, xnB.devPtr, wDown, sl, stream)
+            gpuHcScaleSiluSplit(loR.devPtr, nil, partB.devPtr, Lr, Hc, sl, stream)
+            if wantInj:
+              gpuLinear(partB.devPtr, xnB.devPtr, wInj, sl, stream)
+              gpuHcScaleSiluSplit(partB.devPtr, injR.devPtr, partB.devPtr, 0, Hc, sl, stream)
+          hippoStreamSynchronize(stream)
+          var hLoF = newSeq[float32](sl * Lr); var hLoR = newSeq[float32](sl * Lr)
+          hippoMemcpy(addr hLoF[0], loF.devPtr, hLoF.len * 4, HippoMemcpyDeviceToHost)
+          hippoMemcpy(addr hLoR[0], loR.devPtr, hLoR.len * 4, HippoMemcpyDeviceToHost)
+          for i in 0 ..< hLoF.len:
+            doAssert approxEq(hLoF[i], hLoR[i], max(5e-3'f32, abs(hLoR[i]) * 5e-3'f32)),
+              "opt70 hcDownWmma lo mismatch qtD=" & $qtD & " qtI=" & $qtI & " sep=" & $sep & " sl=" & $sl
+          if wantInj:
+            var hIF = newSeq[float32](sl * Hc); var hIR = newSeq[float32](sl * Hc)
+            hippoMemcpy(addr hIF[0], injF.devPtr, hIF.len * 4, HippoMemcpyDeviceToHost)
+            hippoMemcpy(addr hIR[0], injR.devPtr, hIR.len * 4, HippoMemcpyDeviceToHost)
+            for i in 0 ..< hIF.len:
+              doAssert approxEq(hIF[i], hIR[i], max(5e-3'f32, abs(hIR[i]) * 5e-3'f32)),
+                "opt70 hcDownWmma inj mismatch qtD=" & $qtD & " qtI=" & $qtI & " sep=" & $sep & " sl=" & $sl
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -4929,6 +5068,7 @@ proc main() =
   testOpt67HcAndDualPlusBa(stream)
   testOpt68MoeGroupedTile4(stream)
   testOpt69FaTriplePlusIdxAndQ6K(stream)
+  testOpt70PrefillConv1dAndHcDownWmma(stream)
 
 when isMainModule:
   main()

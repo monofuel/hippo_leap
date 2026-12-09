@@ -1448,7 +1448,11 @@ proc runHcMix(engine: var HippoEngine, hcStatePtr: pointer,
                               hcDim, lr, hc, wDownInject.nRows, seqLen, stream)
     elif not gpuHcDownInjectSiluQuant(s2, injPtr, xn, wDownInject.buf.devPtr, nil,
                                       wDownInject.qType, wDownInject.qType,
-                                      hcDim, lr, hc, seqLen, wantInject, false, stream):
+                                      hcDim, lr, hc, seqLen, wantInject, false, stream) and
+         not gpuHcDownInjectSiluPrefillWmma(s2, injPtr, s1, xn, wDownInject.buf.devPtr, nil,
+                                            wDownInject.qType, wDownInject.qType,
+                                            hcDim, lr, hc, seqLen, engine.ws.scratch1.sizeBytes,
+                                            wantInject, false, stream):
       gpuLinear(s1, xn, wDownInject, seqLen, stream)
       gpuHcScaleSiluSplit(s2, injPtr, s1, lr, hc, seqLen, stream)
   else:
@@ -1462,7 +1466,12 @@ proc runHcMix(engine: var HippoEngine, hcStatePtr: pointer,
                                       wDown.qType, wInject.qType,
                                       hcDim, lr, hc, seqLen,
                                       wantInject and wInject.buf.devPtr != nil,
-                                      true, stream):
+                                      true, stream) and
+         not gpuHcDownInjectSiluPrefillWmma(s2, injPtr, s1, xn, wDown.buf.devPtr, wInject.buf.devPtr,
+                                            wDown.qType, wInject.qType,
+                                            hcDim, lr, hc, seqLen, engine.ws.scratch1.sizeBytes,
+                                            wantInject and wInject.buf.devPtr != nil,
+                                            true, stream):
       gpuLinear(s1, xn, wDown, seqLen, stream)
       gpuHcScaleSiluSplit(s2, nil, s1, lr, hc, seqLen, stream)
       if wantInject and wInject.buf.devPtr != nil:

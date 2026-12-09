@@ -1348,3 +1348,28 @@ For each completed experiment record:
   - `sched_barrier` inside `Q6_K 2R` (`256T`/`128T`/`64T`): regressed `0.725 -> 0.826–0.835 ms` (`0.87x`) because `q6kTile4_2RowBody` is already `97 VGPR`. **Verdict: REJECT.**
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt69FaTriplePlusIdxAndQ6K`), `make build-hippo` — all PASS.
 - **Verdict:** **PROMOTE**
+
+---
+
+### Opt #70 — Prefill Breakthrough: Token-Parallel `Conv1D+SiLU+Split+L2Norm` (`8.0×`) & Fused `1MBlk Split-K` WMMA `HC wDown+wInject` (`+372 tok/s` `pp2000` -> `3829.5 tok/s`!)
+
+- **Hypothesis:** Profiling a full Qwen4 `pp512` prefill chunk on `high-steel` (`bench_opt70_pp512.nim`, `125.79 ms` estimated sum) revealed two massive, low-hanging prefill bottlenecks outside MoE:
+  1. `DeltaNet Conv1D+SiLU+Split+L2Norm` (`30x/chunk`, `7.64–8.18 ms`): launched only `64` blocks (`2*nKHeads + vDim/headDim`), each looping sequentially over all `512` tokens with `512` barriers per block, wasting >33% of CUs on `high-steel` and stalling on sequential dependency. Launching a token-parallel grid `(totalBlocks, ceil(seqLen / 4))` with 4 tokens/block (and a tiny `conv1dUpdateState4Kernel` tail for the final 3 state tokens) exposes `8,192` parallel blocks for `8.0×` speedup with `0.00e+00` bit-exact parity.
+  2. `HC wDown [256×8192]` + `HC wInject [4×8192]` (`81x/chunk`, `19.70–21.52 ms`): `wDown` (`4` M-blocks) and `wInject` (`1` M-block) each launched separately and read the entire `16 MiB` `xn` tensor `[512×8192]` **5 times** per layer (`4` M-blocks for `wDown` + `1` M-block for `wInject` = `6.5 GiB/chunk` of redundant `xn` reads!) plus 161 `gpuHcScaleSiluSplit` launches. A fused `1MBlk Split-K` WMMA kernel (`hcDownInj1MBlk16*`, `256T`, `16` tokens/block, `sW[132 * WmmaStride64]` loading all `0..127` + `4` inject rows in Pass 0 with **zero extra barriers**, then `128..255` in Pass 1 reusing the exact same `sX` tile!) reads `xn` **ONCE** across all `256 + 4` rows, followed by a fused Split-K reduce + `1/hc` scale + SiLU/split kernel.
+- **Changes (`src/hippo_leap/gpu/kernels_deltanet.nim`, `src/hippo_leap/gpu/kernels_qwen4.nim`, `src/hippo_leap/gpu/engine.nim`, `tests/simple_gpu_kernels.nim`):**
+  - Added `conv1dSiluSplitL2NormPrefill4Kernel` + `conv1dUpdateState4Kernel`, dispatched in `gpuConv1dSiluSplitL2Norm` for `convK == 4 and seqLen >= 16 and snapOut == nil and headDim <= 256 and (headDim and 31) == 0`.
+  - Added `defineHcDownInj1MBlk16Kernel` (parameterized by `(loadDown64, loadInj64)` covering all 5 Qwen4 HC combos across all 3 models: `Q4K_Q4K`, `Q5K_Q5K`, `Q6K_Q4K`, `Q6K_Q6K`, `Q8_0_Q8_0`, both packed `wDownInject` and separate `wDown+wInject`), `hcDownInjSplitReduceKernel`, and `gpuHcDownInjectSiluPrefillWmma`.
+  - Wired `gpuHcDownInjectSiluPrefillWmma` into `runHcMix` in `engine.nim` using `ws.scratch1` (`32 MiB`) as the Split-K partial buffer.
+  - Added `testOpt70PrefillConv1dAndHcDownWmma` verifying token-parallel Conv1D (`sl in [17, 64]`, `withZ in [false, true]`) and fused HC Down+Inject WMMA across all 5 quant combos, packed & separate, with & without inject (`sl in [35, 128]`) on `SIMPLE` and `HIP`.
+- **Measurements (`high-steel` `gfx1100`, warm clocks):**
+  - Microbenchmarks (`S = 512`):
+    - `Conv1D+SiLU+Split+L2Norm (30L)`: **`8.182 -> 1.024 ms` (`7.99×`, `-7.16 ms`, `0.00e+00` bit-exact)**
+    - `HC wDown+wInject Q4_K (80L)`: **`21.517 -> 8.882 ms` (`2.42×`, `-12.64 ms`, before zero-barrier `sW[132]` refinement)**
+  - Real end-to-end 35B `racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf` (`--context 4096 --raw -n 16`, 100% bit-exact greedy parity):
+    - **`pp2000` (`2001` toks)**: `580.3 ms` (`3448.3 tok/s`) -> **`522.5–524.6 ms` (`3820.6 ± 6.5 tok/s`, peak `3829.5 tok/s`, `+372 tok/s` / `+10.8%`, `-57.8 ms`!)**
+    - **`pp512` (`521` toks)**: `168.9 ms` (`3085.1 tok/s`) -> **`154.1–156.2 ms` (`3359–3382 tok/s`, `+275–297 tok/s` / `+9.0%`)**
+- **Rejected side-experiments (`high-steel` `gfx1100`):**
+  - `Q6_K LM Head [248320×2048] B=4` `Chunk1024 LDS` (`0.706 ms`), `2R OnFly` (`0.637 ms`), `2R 128T` (`0.609 ms`): all lost to existing `2R 256T` (`0.592 ms`, `704 GB/s`). **Verdict: REJECT.**
+  - `HC wDown+wInject 1MBlk Bn32` (`14.38–16.64 ms`): half the grid blocks and higher LDS (`23 KiB`) vs `Bn16` (`8.88 ms`). **Verdict: REJECT.**
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt70PrefillConv1dAndHcDownWmma`), `make build-hippo` — all PASS.
+- **Verdict:** **PROMOTE**

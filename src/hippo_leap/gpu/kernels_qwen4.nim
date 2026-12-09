@@ -10,7 +10,7 @@ import
   std/math,
   hippo,
   ../model,
-  ./[types, kernels_norm, kernels_attn]
+  ./[types, kernels_norm, kernels_quant, kernels_attn]
 
 # ---------------------------------------------------------------------------
 # Hyper-Connections (HC): wide residual state [seqLen, hc, nEmb]
@@ -6652,3 +6652,205 @@ proc gpuPrepAttnQkvIdxDevPos*(qOut, gateOut, qSrc, qNormW,
                     args = hippoArgs(qo, go, qs, qn, kc, vc, ks, vs, kn, ikc, ikp, iks, ikn,
                                      iqo, iqs, iqn, pb, nh, nhk, hd, rd, hqg, hikC, dip,
                                      id, kp, niq, e, fb, nf))
+
+# ---------------------------------------------------------------------------
+# Opt #70: Fused 1MBlk Split-K WMMA HC Down + Inject prefill (reads xn 1x!).
+# Covers all 3 Qwen4 quant types (Q4_K, Q6_K, Q8_0), both fused and separate
+# wInject, with zero extra barriers for the 4 inject rows (sW[128..131]).
+# ---------------------------------------------------------------------------
+
+when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+  template defineHcDownInj1MBlk16Kernel(procName: untyped, loadDown64, loadInj64: untyped) =
+    proc procName(
+        partOut, xnData: ptr cfloat, wDownData, wInjData: ptr uint8,
+        hcDim, hcLowRank, hc, seqLen, kSplits, wantInject, separateInj: cint) {.hippoGlobal.} =
+      ## 1MBlk Split-K WMMA (256r + 4 inj rows x 16t/block) reading xn ONCE across all rows.
+      var sW {.hippoShared.}: array[132 * WmmaStride64, uint16]
+      var sX {.hippoShared.}: array[16 * WmmaStride64, uint16]
+      let tid = cint(threadIdx.x)
+      let warpId = tid shr 5'i32
+      let lane = tid and 31'i32
+      let lane16 = lane and 15'i32
+      let laneHi = lane shr 4'i32
+      let tokBase = cint(blockIdx.x) * 16'i32
+      let kSplitId = cint(blockIdx.y)
+      let wD = cast[ptr UncheckedArray[uint8]](wDownData)
+      let wI = cast[ptr UncheckedArray[uint8]](if separateInj != 0'i32: wInjData else: wDownData)
+      let x = cast[ptr UncheckedArray[cfloat]](xnData)
+      let dst = cast[ptr UncheckedArray[cfloat]](partOut)
+      let outCols = if wantInject != 0'i32: hcLowRank + hc else: hcLowRank
+      let wLocalRow = tid shr 1'i32 # 0..127
+      let wHalf = tid and 1'i32
+      let xLocalTok = tid shr 4'i32 # 0..15
+      let xCol = (tid and 15'i32) * 4'i32
+
+      let kTilesTotal = hcDim div 64'i32
+      let kTilesPerSplit = (kTilesTotal + kSplits - 1'i32) div kSplits
+      let kStart = kSplitId * kTilesPerSplit * 64'i32
+      let kEnd = min(hcDim, (kSplitId + 1'i32) * kTilesPerSplit * 64'i32)
+
+      var acc0 = hippoWmmaZeroF32()
+      var acc1 = hippoWmmaZeroF32()
+      var accInj = hippoWmmaZeroF32()
+
+      let mRow = warpId * 16'i32 + lane16
+      let injRow = 128'i32 + (if lane16 < hc: lane16 else: 0'i32)
+
+      var kTile = kStart
+      while kTile < kEnd:
+        let tok = tokBase + xLocalTok
+        let sxb = xLocalTok * WmmaStride64.cint + xCol
+        if tok < seqLen:
+          var v0, v1, v2, v3: cfloat
+          loadX4(x, tok * hcDim + kTile + xCol, v0, v1, v2, v3)
+          sX[sxb + 0] = hippoFloatToHalf(v0); sX[sxb + 1] = hippoFloatToHalf(v1)
+          sX[sxb + 2] = hippoFloatToHalf(v2); sX[sxb + 3] = hippoFloatToHalf(v3)
+        else:
+          sX[sxb + 0] = 0'u16; sX[sxb + 1] = 0'u16; sX[sxb + 2] = 0'u16; sX[sxb + 3] = 0'u16
+
+        # Pass 0: rows 0..127 + optional 4 inject rows in sW[128..131] (ZERO extra barriers!).
+        if wLocalRow < hcLowRank:
+          loadDown64(wD, sW, wLocalRow, wLocalRow, wHalf, hcDim, kTile)
+        if wantInject != 0'i32 and wLocalRow < hc:
+          let gInjRow = if separateInj != 0'i32: wLocalRow else: hcLowRank + wLocalRow
+          loadInj64(wI, sW, gInjRow, 128'i32 + wLocalRow, wHalf, hcDim, kTile)
+        hippoSyncthreads()
+
+        template stepK0(ko: static int) =
+          var fragA {.noinit.}: HippoWmmaHalf16
+          var fragB {.noinit.}: HippoWmmaHalf16
+          for i in 0 ..< 16:
+            hippoWmmaSetF16(fragA, i, sW[mRow * WmmaStride64.cint + ko.cint + i.cint])
+            hippoWmmaSetF16(fragB, i, sX[lane16 * WmmaStride64.cint + ko.cint + i.cint])
+          acc0 = hippoWmmaF32_16x16x16_f16(fragA, fragB, acc0)
+          if wantInject != 0'i32 and warpId == 0'i32:
+            for i in 0 ..< 16:
+              hippoWmmaSetF16(fragA, i, sW[injRow * WmmaStride64.cint + ko.cint + i.cint])
+            accInj = hippoWmmaF32_16x16x16_f16(fragA, fragB, accInj)
+        stepK0(0); stepK0(16); stepK0(32); stepK0(48)
+        hippoSyncthreads()
+
+        # Pass 1: rows 128..255 reusing the exact same sX.
+        if 128'i32 + wLocalRow < hcLowRank:
+          loadDown64(wD, sW, 128'i32 + wLocalRow, wLocalRow, wHalf, hcDim, kTile)
+        hippoSyncthreads()
+
+        template stepK1(ko: static int) =
+          var fragA {.noinit.}: HippoWmmaHalf16
+          var fragB {.noinit.}: HippoWmmaHalf16
+          for i in 0 ..< 16:
+            hippoWmmaSetF16(fragA, i, sW[mRow * WmmaStride64.cint + ko.cint + i.cint])
+            hippoWmmaSetF16(fragB, i, sX[lane16 * WmmaStride64.cint + ko.cint + i.cint])
+          acc1 = hippoWmmaF32_16x16x16_f16(fragA, fragB, acc1)
+        stepK1(0); stepK1(16); stepK1(32); stepK1(48)
+        hippoSyncthreads()
+        kTile = kTile + 64'i32
+
+      let outTok = tokBase + lane16
+      if outTok < seqLen:
+        let sliceBase = int64(kSplitId) * int64(seqLen) * int64(outCols)
+        let outBase = sliceBase + int64(outTok) * int64(outCols)
+        let rBase0 = warpId * 16'i32 + laneHi
+        let rBase1 = 128'i32 + rBase0
+        for i in 0 ..< 8:
+          let r0 = rBase0 + cint(i * 2)
+          if r0 < hcLowRank:
+            dst[outBase + r0] = hippoWmmaGetF32(acc0, i)
+          let r1 = rBase1 + cint(i * 2)
+          if r1 < hcLowRank:
+            dst[outBase + r1] = hippoWmmaGetF32(acc1, i)
+        if wantInject != 0'i32 and warpId == 0'i32:
+          for i in 0 ..< 8:
+            let ri = laneHi + cint(i * 2)
+            if ri < hc:
+              dst[outBase + hcLowRank + ri] = hippoWmmaGetF32(accInj, i)
+
+  defineHcDownInj1MBlk16Kernel(hcDownInj1MBlk16Q4KKernel, wmmaLoadTile64Q4K, wmmaLoadTile64Q4K)
+  defineHcDownInj1MBlk16Kernel(hcDownInj1MBlk16Q5KKernel, wmmaLoadTile64Q5K, wmmaLoadTile64Q5K)
+  defineHcDownInj1MBlk16Kernel(hcDownInj1MBlk16Q6K_Q4KKernel, wmmaLoadTile64Q6K, wmmaLoadTile64Q4K)
+  defineHcDownInj1MBlk16Kernel(hcDownInj1MBlk16Q6KKernel, wmmaLoadTile64Q6K, wmmaLoadTile64Q6K)
+  defineHcDownInj1MBlk16Kernel(hcDownInj1MBlk16Q8_0Kernel, wmmaLoadTile64Q8_0, wmmaLoadTile64Q8_0)
+
+  proc hcDownInjSplitReduceKernel(
+      loOut, injOut, partIn: ptr cfloat,
+      hcLowRank, hc, seqLen, kSplits, wantInject: cint, invHc: cfloat) {.hippoGlobal.} =
+    ## Reduce Split-K partial slices, scale by 1/hc, apply SiLU to loOut, and split injOut.
+    let outCols = if wantInject != 0'i32: hcLowRank + hc else: hcLowRank
+    let total = seqLen * outCols
+    let idx = cint(blockIdx.x) * 256'i32 + cint(threadIdx.x)
+    if idx >= total:
+      return
+    let p = cast[ptr UncheckedArray[cfloat]](partIn)
+    var sum = 0.0'f32
+    var ks = 0'i32
+    while ks < kSplits:
+      sum = sum + p[int64(ks) * int64(total) + int64(idx)]
+      ks = ks + 1'i32
+    let val = sum * invHc
+    let tok = idx div outCols
+    let col = idx mod outCols
+    if col < hcLowRank:
+      cast[ptr UncheckedArray[cfloat]](loOut)[tok * hcLowRank + col] = val / (1.0'f32 + hippoExpf(-val))
+    elif wantInject != 0'i32:
+      cast[ptr UncheckedArray[cfloat]](injOut)[tok * hc + (col - hcLowRank)] = val
+
+proc gpuHcDownInjectSiluPrefillWmma*(loOut, injectOut, partBuf, xn, wDownData, wInjData: pointer,
+                                     qDownType, qInjType: int32,
+                                     hcDim, hcLowRank, hc, seqLen, partBufBytes: int,
+                                     wantInject, separateInj: bool,
+                                     stream: HippoStream): bool =
+  ## Fused 1MBlk Split-K WMMA HC down+inject+scale+SiLU for prefill (seqLen >= 16), reading xn once.
+  when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+    let effInjType = if wantInject and separateInj: qInjType else: qDownType
+    let supported =
+      (qDownType == GgmlTypeQ4K and effInjType == GgmlTypeQ4K) or
+      (qDownType == GgmlTypeQ5K and effInjType == GgmlTypeQ5K) or
+      (qDownType == GgmlTypeQ6K and effInjType in [GgmlTypeQ4K, GgmlTypeQ6K]) or
+      (qDownType == GgmlTypeQ8_0 and effInjType == GgmlTypeQ8_0)
+    if seqLen < 16 or hcLowRank <= 0 or hcLowRank > 256 or hc <= 0 or hc > 4 or
+       hcDim < 256 or (hcDim and 255) != 0 or not supported or partBuf == nil:
+      return false
+    let outCols = if wantInject: hcLowRank + hc else: hcLowRank
+    let tBlks = (seqLen + 15) div 16
+    let kTiles = hcDim div 64
+    var kSplits = 16
+    while kSplits > 1 and (kSplits > kTiles or kSplits * seqLen * outCols * sizeof(float32) > partBufBytes):
+      kSplits = kSplits shr 1
+    if kSplits == 1 and seqLen * outCols * sizeof(float32) > partBufBytes:
+      return false
+    # Cap total grid near ~256-512 blocks so reduction stays tiny when seqLen is large.
+    while kSplits > 4 and tBlks * kSplits > 512:
+      kSplits = kSplits shr 1
+    var pp = partBuf; var xp = xn; var wd = wDownData
+    var wi = if separateInj: wInjData else: wDownData
+    var hd = hcDim.cint; var lr = hcLowRank.cint; var c = hc.cint
+    var sl = seqLen.cint; var ksp = kSplits.cint
+    var wInjF = if wantInject: 1'i32 else: 0'i32
+    var sepF = if separateInj: 1'i32 else: 0'i32
+    let grid = newDim3(tBlks.uint32, kSplits.uint32)
+    let blk = newDim3(256'u32)
+    if qDownType == GgmlTypeQ4K:
+      hippoLaunchKernel(hcDownInj1MBlk16Q4KKernel, gridDim = grid, blockDim = blk, stream = stream,
+                        args = hippoArgs(pp, xp, wd, wi, hd, lr, c, sl, ksp, wInjF, sepF))
+    elif qDownType == GgmlTypeQ5K:
+      hippoLaunchKernel(hcDownInj1MBlk16Q5KKernel, gridDim = grid, blockDim = blk, stream = stream,
+                        args = hippoArgs(pp, xp, wd, wi, hd, lr, c, sl, ksp, wInjF, sepF))
+    elif qDownType == GgmlTypeQ6K and effInjType == GgmlTypeQ4K:
+      hippoLaunchKernel(hcDownInj1MBlk16Q6K_Q4KKernel, gridDim = grid, blockDim = blk, stream = stream,
+                        args = hippoArgs(pp, xp, wd, wi, hd, lr, c, sl, ksp, wInjF, sepF))
+    elif qDownType == GgmlTypeQ6K:
+      hippoLaunchKernel(hcDownInj1MBlk16Q6KKernel, gridDim = grid, blockDim = blk, stream = stream,
+                        args = hippoArgs(pp, xp, wd, wi, hd, lr, c, sl, ksp, wInjF, sepF))
+    else:
+      hippoLaunchKernel(hcDownInj1MBlk16Q8_0Kernel, gridDim = grid, blockDim = blk, stream = stream,
+                        args = hippoArgs(pp, xp, wd, wi, hd, lr, c, sl, ksp, wInjF, sepF))
+    var lp = loOut; var ip = injectOut; var inv = cfloat(1.0 / float(hc))
+    let redBlks = ((seqLen * outCols + 255) div 256).uint32
+    hippoLaunchKernel(hcDownInjSplitReduceKernel, gridDim = newDim3(redBlks), blockDim = blk,
+                      stream = stream, args = hippoArgs(lp, ip, pp, lr, c, sl, ksp, wInjF, inv))
+    return true
+  else:
+    discard loOut; discard injectOut; discard partBuf; discard xn; discard wDownData; discard wInjData
+    discard qDownType; discard qInjType; discard hcDim; discard hcLowRank; discard hc
+    discard seqLen; discard partBufBytes; discard wantInject; discard separateInj; discard stream
+    false
