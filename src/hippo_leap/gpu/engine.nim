@@ -951,13 +951,19 @@ proc parsePeftLoraKey(key: string): tuple[ok: bool, layerIdx: int, modulePath: s
   let modPath = key[dotAfterNum + 1 ..< modEnd]
   result = (true, layerIdx, modPath, isA)
 
-proc transposeF32(src: seq[float32], rows, cols: int): seq[float32] =
-  ## Transpose a [rows, cols] row-major float32 matrix into [cols, rows].
-  result = newSeq[float32](rows * cols)
+proc packF16(src: seq[float32]): seq[uint16] =
+  ## Pack a float32 tensor into IEEE 754 FP16 (uint16) for halved GPU bandwidth and VRAM.
+  result = newSeq[uint16](src.len)
+  for i in 0 ..< src.len:
+    result[i] = quant.floatToHalf(src[i])
+
+proc transposePackF16(src: seq[float32], rows, cols: int): seq[uint16] =
+  ## Transpose a [rows, cols] row-major float32 matrix into [cols, rows] FP16 (uint16).
+  result = newSeq[uint16](rows * cols)
   for r in 0 ..< rows:
     let rOff = r * cols
     for c in 0 ..< cols:
-      result[c * rows + r] = src[rOff + c]
+      result[c * rows + r] = quant.floatToHalf(src[rOff + c])
 
 proc loadLoraAdapter*(engine: var HippoEngine, hp: HParams, path: string,
                       userScale: float32 = 1.0'f32, adapterName = "") =
@@ -1067,12 +1073,11 @@ proc loadLoraAdapter*(engine: var HippoEngine, hp: HParams, path: string,
       raise newException(ValueError,
         &"LoRA shape mismatch at layer {pk.layerIdx} {pk.modPath}: adapter=[{outDim}, {inDim}], model=[{expectedOut}, {expectedIn}]")
 
-    let aHost = sf.readTensorF32(aInfo)
-    let bHost = sf.readTensorF32(bInfo)
-    let bTHost = transposeF32(bHost, outDim, rank)
+    let aHost = packF16(sf.readTensorF32(aInfo))
+    let bTHost = transposePackF16(sf.readTensorF32(bInfo), outDim, rank)
     let pair = GpuLoraPair(
-      a: uploadGpuBuf(unsafeAddr aHost[0], aHost.len * sizeof(float32)),
-      bT: uploadGpuBuf(unsafeAddr bTHost[0], bTHost.len * sizeof(float32)),
+      a: uploadGpuBuf(unsafeAddr aHost[0], aHost.len * sizeof(uint16)),
+      bT: uploadGpuBuf(unsafeAddr bTHost[0], bTHost.len * sizeof(uint16)),
       inDim: inDim,
       outDim: outDim,
       rank: rank,

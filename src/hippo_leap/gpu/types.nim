@@ -111,8 +111,8 @@ type
     hcHeadUp*: GpuQuantMatrix
 
   GpuLoraPair* = object
-    a*: GpuBuf     ## [rank, inDim] row-major F32
-    bT*: GpuBuf    ## [rank, outDim] transposed B for coalesced GPU loads
+    a*: GpuBuf     ## [rank, inDim] row-major FP16
+    bT*: GpuBuf    ## [rank, outDim] transposed B in FP16 for coalesced GPU loads
     inDim*: int
     outDim*: int
     rank*: int

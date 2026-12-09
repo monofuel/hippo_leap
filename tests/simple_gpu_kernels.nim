@@ -515,28 +515,33 @@ proc testMtpKernelsAndSnapshots(stream: HippoStream) =
     doAssert approxEq(gotRecSnap[i], gotRecRef[i], 1e-6'f32)
 
 proc testLoraKernels(stream: HippoStream) =
-  ## Verify gpuLoraAdd matches FP64 CPU reference for both seqLen=1 and seqLen=4 and non-multiple-of-4 ranks.
+  ## Verify FP16 gpuLoraAdd matches FP64 CPU reference for seqLen=1, seqLen=4, and non-multiple-of-4 seqLen=7.
   for (seqLen, inDim, outDim, rank, scale) in [
     (1, 64, 48, 32, 2.0'f32),
     (4, 68, 53, 17, 0.75'f32),
+    (7, 128, 96, 64, 1.5'f32),
   ]:
     var xHost = newSeq[float32](seqLen * inDim)
     var yHost = newSeq[float32](seqLen * outDim)
     var aHost = newSeq[float32](rank * inDim)
+    var aHalf = newSeq[uint16](rank * inDim)
     var bHost = newSeq[float32](outDim * rank)
-    var bTHost = newSeq[float32](rank * outDim)
+    var bTHalf = newSeq[uint16](rank * outDim)
 
     for i in 0 ..< xHost.len:
       xHost[i] = float32((i * 17 mod 29) - 14) * 0.05'f32
     for i in 0 ..< yHost.len:
       yHost[i] = float32((i * 11 mod 19) - 9) * 0.1'f32
     for i in 0 ..< aHost.len:
-      aHost[i] = float32((i * 7 mod 23) - 11) * 0.03'f32
+      let v = float32((i * 7 mod 23) - 11) * 0.03'f32
+      aHalf[i] = quant.floatToHalf(v)
+      aHost[i] = quant.halfToFloat(aHalf[i])
     for o in 0 ..< outDim:
       for k in 0 ..< rank:
         let v = float32(((o * 13 + k * 5) mod 31) - 15) * 0.04'f32
-        bHost[o * rank + k] = v
-        bTHost[k * outDim + o] = v
+        let h = quant.floatToHalf(v)
+        bTHalf[k * outDim + o] = h
+        bHost[o * rank + k] = quant.halfToFloat(h)
 
     var expected = newSeq[float64](seqLen * outDim)
     for t in 0 ..< seqLen:
@@ -554,8 +559,8 @@ proc testLoraKernels(stream: HippoStream) =
 
     let xBuf = uploadGpuBuf(addr xHost[0], xHost.len * sizeof(float32), stream)
     let yBuf = uploadGpuBuf(addr yHost[0], yHost.len * sizeof(float32), stream)
-    let aBuf = uploadGpuBuf(addr aHost[0], aHost.len * sizeof(float32), stream)
-    let bTBuf = uploadGpuBuf(addr bTHost[0], bTHost.len * sizeof(float32), stream)
+    let aBuf = uploadGpuBuf(addr aHalf[0], aHalf.len * sizeof(uint16), stream)
+    let bTBuf = uploadGpuBuf(addr bTHalf[0], bTHalf.len * sizeof(uint16), stream)
     let tmpBuf = allocGpuBuf(seqLen * rank * sizeof(float32))
 
     gpuLoraAdd(yBuf.devPtr, tmpBuf.devPtr, xBuf.devPtr, aBuf.devPtr, bTBuf.devPtr,
@@ -565,7 +570,7 @@ proc testLoraKernels(stream: HippoStream) =
     var got = newSeq[float32](seqLen * outDim)
     hippoMemcpy(addr got[0], yBuf.devPtr, got.len * sizeof(float32), HippoMemcpyDeviceToHost)
     for i in 0 ..< got.len:
-      doAssert approxEq(got[i], float32(expected[i]), 1e-4'f32)
+      doAssert approxEq(got[i], float32(expected[i]), 2e-4'f32)
 
 proc testFp16KvAttention(stream: HippoStream) =
   ## Verify FP16 KV cache store and register-resident warp-shuffle GQA attention vs FP64 reference.

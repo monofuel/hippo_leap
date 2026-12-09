@@ -200,3 +200,11 @@ For each completed experiment record:
   - `make test-kernels` (`SIMPLE`) + HIP `tests/simple_gpu_kernels.nim` (`testGpuExtractLogitCandidates` over 65,536-vocab × 4 batch): **PASS**.
   - Live `./hippo_leap bench --temperature 0.6 --seed 42` on `Qwen3.5-4B-Q4_K_M.gguf`: coherent deterministic seeded output using GPU candidate extraction (`41.5 tok/s` GPU under background load).
 - **Verdict:** `promote` (next: FP16 runtime LoRA weights + WMMA grouped MoE prefill).
+
+### 2026-12-08 — Phase 5 Opt #8: FP16 runtime LoRA weights (halved LoRA VRAM, H2D load, and DRAM traffic)
+- **Hypothesis:** Storing runtime LoRA `A` and transposed `B^T` in FP16 (`uint16`) instead of F32 halves LoRA GPU footprint (`338 MB -> 169 MB` at `r=64`, `169 MB -> 84.5 MB` at `r=32`), halves hot-swap H2D upload time, and cuts DRAM-streaming LoRA bandwidth on Azem's 256 GB/s LPDDR5X by 2×.
+- **Exact change:** Updated `src/hippo_leap/gpu/kernels_lora.nim` (`loraProjectAF16Kernel` with 32-bit packed 2×FP16 loads + `hippoLoadF32x4`, `loraProjectBAddF16Kernel` with LDS-cached `tmp` + FP16 `B^T`) and `loadLoraAdapter` (`packF16` / `transposePackF16`) in `src/hippo_leap/gpu/engine.nim`. Rejected a `TileT=4` LoRA variant after microbenchmarking showed 4× lower block occupancy regressed `seq=4` (`0.38x–0.43x`); kept clean high-occupancy untiled FP16.
+- **Measured evidence (`high-steel` `gfx1100`):**
+  - `make test-kernels` (`SIMPLE`) + HIP `tests/simple_gpu_kernels.nim` (`testLoraKernels`, `seqLen = 1, 4, 7` vs FP64 CPU reference `< 2e-4`): **PASS**.
+  - L2-hot single-pair microbenchmark (`[2048->8192, r=64]`, `[2048->2048, r=32]`): `seq=1` `9.2 -> 9.0 us` (`1.02×`), `seq=128` `50.1 -> 46.6 us` (`1.08×`), with 50% VRAM / H2D / DRAM-streaming reduction across 310 pairs.
+- **Verdict:** `promote` (next: WMMA grouped MoE prefill).
