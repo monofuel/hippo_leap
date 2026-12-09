@@ -958,3 +958,21 @@ For each completed experiment record:
   - `MoE Down Q6_K+Q8_0 (40L)`: `B=1` **`0.643 -> 0.530 ms` (`1.21×`!!)**; `B=2` **`0.735 -> 0.704 ms` (`1.04×`)**; `B=4` **`1.128 -> 1.069 ms` (`1.06×`)**.
   - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim` (`testOpt50MoeDown512`), `make test`, `make build-hippo`: **PASS**.
 - **Verdict:** `promote`.
+
+
+### 2026-12-09 — Rejected Micro-Experiments (Logged Before Opt #51)
+- **A) Unrolled 1-row `nCols == 2048` `MoE GateUp Q4_K` (`bench_opt51.nim` on `high-steel`):**
+  - Unrolling all 4 `nPairs` iterations of `1Row` `MoE GateUp Q4_K` was flat (`B=1`: `0.743 -> 0.749 ms`; `B=4`: `1.824 -> 1.828 ms`) because the bottleneck was redundant `xRow` loads per row rather than loop overhead. **Verdict:** `reject`.
+- **B) `2Row` `MoE GateUp Q6_K` at `B=1` (`bench_opt51.nim` on `high-steel`):**
+  - At `B=1`, `2Row` `Q6_K` regressed slightly (`0.862 -> 0.894 ms`, `0.96×`) due to Q6_K VGPR pressure at 288 blocks, whereas at `B >= 2` (`1152` blocks at `B=4`) `2Row` won `1.04×` (`2.210 -> 2.124 ms`). **Verdict:** `reject` for `B=1`; dispatch `Q6_K 2Row` only for `seqLen >= 2`.
+
+### 2026-12-09 — Phase 5 Opt #51: 2-Row-Per-Warp `MoE Gate+Up+SiLU` (`Q4_K+Q4_K`, `Q4_K+Q8_0`, and `Q6_K+Q6_K B>=2`) (`1.08×` Q4_K B=1/B=4, `1.04×` Q6_K B=4!)
+- **Hypothesis:** In `moeGateUpSiluWithSh{Q4K,Q6K}Kernel`, each warp loaded `16` floats of `xRow` (`4 × global_load_b128` + `14` FP32 adds for `xLo`/`xHi`) to evaluate only 2 dot products (`gw`, `uw`) for 1 output row, while launching `576` blocks at `B=1` and `2304` blocks at `B=4`. Processing **2 output rows per warp** (`288` blocks at `B=1` = 3.0 blocks/CU on `high-steel` / 7.2 blocks/CU on `azem`; `1152` blocks at `B=4`) reuses each `xRow` load and `xLo`/`xHi` reduction across **4 dot products (`gw0, uw0, gw1, uw1`)**, halving `xRow` loads and activation sums with zero LDS/sync and zero odd-block remainder overhead for even `nBlocks`.
+- **Exact change:**
+  - `src/hippo_leap/gpu/kernels_moe.nim`: Added `defineMoeGateUpQ4K2RowKernel` (instantiated as `moeGateUpSiluWithShQ4K2RowKernel` and `moeGateUpWithShQ4K_Q8_0_2RowKernel`, dispatched for all `seqLen >= 1` when `nBlocks` is even) and `moeGateUpSiluWithShQ6K2RowKernel` (dispatched for `seqLen >= 2` when `nBlocks` is even, keeping 1-row for `B=1`).
+  - `tests/simple_gpu_kernels.nim`: Added `testOpt51MoeGateUp2Row` verifying `Q4_K+Q4_K`, `Q4_K+Q8_0`, and `Q6_K+Q6_K` with odd `expertRows = 131` and `seqLen in [1, 4]` vs FP64 CPU reference on `SIMPLE` and `HIP`.
+- **Measured evidence (`bench_opt51.nim` on `high-steel` `gfx1100`, 40L HBM-cold, bit-exact `diff = 0.0`):**
+  - `MoE GateUp Q4_K (40L)`: `B=1` **`0.743 -> 0.691 ms` (`1.08×`!!)**; `B=4` **`1.824 -> 1.694 ms` (`1.08×`!!)** (on top of Opt #43 + #47!).
+  - `MoE GateUp Q6_K (40L)`: `B=4` **`2.210 -> 2.124 ms` (`1.04×`!!)** (keeping `1Row` at `B=1`).
+  - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim` (`testOpt51MoeGateUp2Row`), `make test`, `make build-hippo`: **PASS**.
+- **Verdict:** `promote`.

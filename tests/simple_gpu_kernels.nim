@@ -3587,6 +3587,131 @@ proc testOpt50MoeDown512(stream: HippoStream) =
     doAssert md6 <= 1e-3'f32, "opt50 Q6K+Q6K 512 s=" & $seqLen & " maxDiff=" & $md6
     doAssert md8 <= 1e-3'f32, "opt50 Q6K+Q8_0 512 s=" & $seqLen & " maxDiff=" & $md8
 
+proc testOpt51MoeGateUp2Row(stream: HippoStream) =
+  ## Verify 2-rows-per-warp MoE Gate+Up+SiLU (Q4_K+Q4_K, Q4_K+Q8_0, Q6_K+Q6_K) with odd expertRows.
+  const
+    NExp = 6
+    TopK = 3
+    NEmb = 512 # even superblocks (2) -> exercises 2Row path
+    ExpRows = 131 # odd row count -> exercises hasR1 edge row
+    Q4RowBytes = 2 * 144
+    Q6RowBytes = 2 * 210
+    Q8RowBytes = 16 * 34
+    Q4Slice = ExpRows * Q4RowBytes
+    Q6Slice = ExpRows * Q6RowBytes
+    Q8Slice = ExpRows * Q8RowBytes
+
+  proc makeQ4(nBytes, seed: int): seq[uint8] =
+    result = newSeq[uint8](nBytes)
+    for b in 0 ..< (nBytes div 144):
+      let o = b * 144
+      result[o] = 0x00'u8; result[o + 1] = 0x28'u8; result[o + 2] = 0x00'u8; result[o + 3] = 0x24'u8
+      for i in 4 ..< 16: result[o + i] = uint8((b + i + seed) and 0x1F)
+      for i in 16 ..< 144: result[o + i] = uint8((b * 7 + i * 3 + seed) and 0xFF)
+  proc makeQ6(nBytes, seed: int): seq[uint8] =
+    result = newSeq[uint8](nBytes)
+    for b in 0 ..< (nBytes div 210):
+      let o = b * 210
+      for i in 0 ..< 192: result[o + i] = uint8((b * 5 + i * 3 + seed) and 0xFF)
+      for i in 192 ..< 208: result[o + i] = uint8(((b + i + seed) and 0x0F) - 8)
+      result[o + 208] = 0x00'u8; result[o + 209] = 0x24'u8
+  proc makeQ8(nBytes, seed: int): seq[uint8] =
+    result = newSeq[uint8](nBytes)
+    for b in 0 ..< (nBytes div 34):
+      let o = b * 34
+      result[o] = 0x00'u8; result[o + 1] = 0x28'u8
+      for i in 2 ..< 34: result[o + i] = uint8(((b * 3 + i * 5 + seed) and 0x3F) - 32)
+
+  var hG4 = makeQ4(NExp * Q4Slice, 1); var hU4 = makeQ4(NExp * Q4Slice, 7)
+  var hShG4 = makeQ4(Q4Slice, 13); var hShU4 = makeQ4(Q4Slice, 19)
+  var hShG8 = makeQ8(Q8Slice, 23); var hShU8 = makeQ8(Q8Slice, 29)
+  var hG6 = makeQ6(NExp * Q6Slice, 31); var hU6 = makeQ6(NExp * Q6Slice, 37)
+  var hShG6 = makeQ6(Q6Slice, 41); var hShU6 = makeQ6(Q6Slice, 43)
+
+  var bG4 = uploadGpuBuf(addr hG4[0], hG4.len, stream); var bU4 = uploadGpuBuf(addr hU4[0], hU4.len, stream)
+  var bSG4 = uploadGpuBuf(addr hShG4[0], hShG4.len, stream); var bSU4 = uploadGpuBuf(addr hShU4[0], hShU4.len, stream)
+  var bSG8 = uploadGpuBuf(addr hShG8[0], hShG8.len, stream); var bSU8 = uploadGpuBuf(addr hShU8[0], hShU8.len, stream)
+  var bG6 = uploadGpuBuf(addr hG6[0], hG6.len, stream); var bU6 = uploadGpuBuf(addr hU6[0], hU6.len, stream)
+  var bSG6 = uploadGpuBuf(addr hShG6[0], hShG6.len, stream); var bSU6 = uploadGpuBuf(addr hShU6[0], hShU6.len, stream)
+  defer:
+    freeGpuBuf(bG4); freeGpuBuf(bU4); freeGpuBuf(bSG4); freeGpuBuf(bSU4)
+    freeGpuBuf(bSG8); freeGpuBuf(bSU8); freeGpuBuf(bG6); freeGpuBuf(bU6); freeGpuBuf(bSG6); freeGpuBuf(bSU6)
+
+  let mG4 = GpuQuantMatrix(buf: bG4, qType: int32(GgmlTypeQ4K), nCols: NEmb, nRows: ExpRows, sliceBytes: Q4Slice)
+  let mU4 = GpuQuantMatrix(buf: bU4, qType: int32(GgmlTypeQ4K), nCols: NEmb, nRows: ExpRows, sliceBytes: Q4Slice)
+  let mSG4 = GpuQuantMatrix(buf: bSG4, qType: int32(GgmlTypeQ4K), nCols: NEmb, nRows: ExpRows, sliceBytes: Q4Slice)
+  let mSU4 = GpuQuantMatrix(buf: bSU4, qType: int32(GgmlTypeQ4K), nCols: NEmb, nRows: ExpRows, sliceBytes: Q4Slice)
+  let mSG8 = GpuQuantMatrix(buf: bSG8, qType: int32(GgmlTypeQ8_0), nCols: NEmb, nRows: ExpRows, sliceBytes: Q8Slice)
+  let mSU8 = GpuQuantMatrix(buf: bSU8, qType: int32(GgmlTypeQ8_0), nCols: NEmb, nRows: ExpRows, sliceBytes: Q8Slice)
+  let mG6 = GpuQuantMatrix(buf: bG6, qType: int32(GgmlTypeQ6K), nCols: NEmb, nRows: ExpRows, sliceBytes: Q6Slice)
+  let mU6 = GpuQuantMatrix(buf: bU6, qType: int32(GgmlTypeQ6K), nCols: NEmb, nRows: ExpRows, sliceBytes: Q6Slice)
+  let mSG6 = GpuQuantMatrix(buf: bSG6, qType: int32(GgmlTypeQ6K), nCols: NEmb, nRows: ExpRows, sliceBytes: Q6Slice)
+  let mSU6 = GpuQuantMatrix(buf: bSU6, qType: int32(GgmlTypeQ6K), nCols: NEmb, nRows: ExpRows, sliceBytes: Q6Slice)
+
+  var rowF = newSeq[float32](NEmb)
+  for seqLen in [1, 4]:
+    let totalSlots = TopK + 1
+    var hX = newSeq[float32](seqLen * NEmb)
+    for i in 0 ..< hX.len: hX[i] = float32(((i * 11 + 5) mod 23) - 11) * 0.03'f32
+    var hIdx = newSeq[int32](seqLen * TopK)
+    for t in 0 ..< seqLen:
+      for s in 0 ..< TopK: hIdx[t * TopK + s] = int32((t * 2 + s) mod NExp)
+    var xBuf = uploadGpuBuf(addr hX[0], hX.len * 4, stream)
+    var idxBuf = uploadGpuBuf(addr hIdx[0], hIdx.len * 4, stream)
+    var o44 = allocGpuBuf(seqLen * totalSlots * ExpRows * 4)
+    var o48 = allocGpuBuf(seqLen * totalSlots * ExpRows * 4)
+    var o66 = allocGpuBuf(seqLen * totalSlots * ExpRows * 4)
+    defer:
+      freeGpuBuf(xBuf); freeGpuBuf(idxBuf); freeGpuBuf(o44); freeGpuBuf(o48); freeGpuBuf(o66)
+
+    gpuMoeGateUpSiluWithSh(o44.devPtr, xBuf.devPtr, idxBuf.devPtr, mG4, mU4, mSG4, mSU4, TopK, seqLen, stream)
+    gpuMoeGateUpSiluWithSh(o48.devPtr, xBuf.devPtr, idxBuf.devPtr, mG4, mU4, mSG8, mSU8, TopK, seqLen, stream)
+    gpuMoeGateUpSiluWithSh(o66.devPtr, xBuf.devPtr, idxBuf.devPtr, mG6, mU6, mSG6, mSU6, TopK, seqLen, stream)
+    hippoStreamSynchronize(stream)
+
+    let nOut = seqLen * totalSlots * ExpRows
+    var g44 = newSeq[float32](nOut); var g48 = newSeq[float32](nOut); var g66 = newSeq[float32](nOut)
+    hippoMemcpy(addr g44[0], o44.devPtr, nOut * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr g48[0], o48.devPtr, nOut * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr g66[0], o66.devPtr, nOut * 4, HippoMemcpyDeviceToHost)
+
+    proc refDot(src: var seq[uint8], off, qType: int, xTok: int): float64 =
+      let sp = cast[ptr UncheckedArray[byte]](addr src[off])
+      let dp = cast[ptr UncheckedArray[float32]](addr rowF[0])
+      if qType == GgmlTypeQ4K: quant.dequantRowQ4K(sp, dp, NEmb)
+      elif qType == GgmlTypeQ6K: quant.dequantRowQ6K(sp, dp, NEmb)
+      else: quant.dequantRowQ8_0(sp, dp, NEmb)
+      for c in 0 ..< NEmb: result += float64(rowF[c]) * float64(hX[xTok * NEmb + c])
+
+    var md44 = 0.0'f32; var md48 = 0.0'f32; var md66 = 0.0'f32
+    for t in 0 ..< seqLen:
+      for s in 0 ..< totalSlots:
+        for r in 0 ..< ExpRows:
+          let idx = (t * totalSlots + s) * ExpRows + r
+          if s < TopK:
+            let e = int(hIdx[t * TopK + s])
+            let gs4 = refDot(hG4, e * Q4Slice + r * Q4RowBytes, GgmlTypeQ4K, t)
+            let us4 = refDot(hU4, e * Q4Slice + r * Q4RowBytes, GgmlTypeQ4K, t)
+            let w4 = float32((gs4 / (1.0'f64 + math.exp(-gs4))) * us4)
+            md44 = max(md44, abs(g44[idx] - w4))
+            md48 = max(md48, abs(g48[idx] - w4))
+            let gs6 = refDot(hG6, e * Q6Slice + r * Q6RowBytes, GgmlTypeQ6K, t)
+            let us6 = refDot(hU6, e * Q6Slice + r * Q6RowBytes, GgmlTypeQ6K, t)
+            md66 = max(md66, abs(g66[idx] - float32((gs6 / (1.0'f64 + math.exp(-gs6))) * us6)))
+          else:
+            let gs4 = refDot(hShG4, r * Q4RowBytes, GgmlTypeQ4K, t)
+            let us4 = refDot(hShU4, r * Q4RowBytes, GgmlTypeQ4K, t)
+            md44 = max(md44, abs(g44[idx] - float32((gs4 / (1.0'f64 + math.exp(-gs4))) * us4)))
+            let gs8 = refDot(hShG8, r * Q8RowBytes, GgmlTypeQ8_0, t)
+            let us8 = refDot(hShU8, r * Q8RowBytes, GgmlTypeQ8_0, t)
+            md48 = max(md48, abs(g48[idx] - float32((gs8 / (1.0'f64 + math.exp(-gs8))) * us8)))
+            let gs6 = refDot(hShG6, r * Q6RowBytes, GgmlTypeQ6K, t)
+            let us6 = refDot(hShU6, r * Q6RowBytes, GgmlTypeQ6K, t)
+            md66 = max(md66, abs(g66[idx] - float32((gs6 / (1.0'f64 + math.exp(-gs6))) * us6)))
+    doAssert md44 <= 1e-3'f32, "opt51 Q4K+Q4K 2Row s=" & $seqLen & " maxDiff=" & $md44
+    doAssert md48 <= 1e-3'f32, "opt51 Q4K+Q8_0 2Row s=" & $seqLen & " maxDiff=" & $md48
+    doAssert md66 <= 1e-3'f32, "opt51 Q6K+Q6K 2Row s=" & $seqLen & " maxDiff=" & $md66
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -3623,6 +3748,7 @@ proc main() =
   testOpt45FusedAttnPrep(stream)
   testOpt48Q6KTile4_2Row(stream)
   testOpt50MoeDown512(stream)
+  testOpt51MoeGateUp2Row(stream)
 
 when isMainModule:
   main()
