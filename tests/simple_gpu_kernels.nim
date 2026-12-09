@@ -1892,6 +1892,90 @@ proc testFlashWmmaPrefillAttention(stream: HippoStream) =
   checkCase(4, 2, 256, 0, 130)
   checkCase(4, 2, 256, 96, 270)
 
+proc testTile8LinearAndFusedGateUp(stream: HippoStream) =
+  ## Verify TileT=8 linear and fused Gate+Up+SiLU kernels (Q4_K, Q5_K, Q6_K, Q8_0) at seqLen=7 and 11.
+  const
+    NCols = 512
+    NRows = 320 # > 260 so Q4K/Q6K/Q8_0 take the main Tile8 path instead of SmallRow
+  for seqLen in [7, 11]:
+    var xH = newSeq[float32](seqLen * NCols)
+    for i in 0 ..< xH.len:
+      xH[i] = float32(((i * 13 + 7) mod 23) - 11) * 0.04'f32
+    let xB = uploadGpuBuf(addr xH[0], xH.len * 4, stream)
+    let dstLinB = allocGpuBuf(seqLen * NRows * 4)
+    let dstRefB = allocGpuBuf(seqLen * NRows * 4)
+    let dstGuB = allocGpuBuf(seqLen * NRows * 4)
+    let tmpUpB = allocGpuBuf(seqLen * NRows * 4)
+
+    for qType in [GgmlTypeQ4K.int32, GgmlTypeQ5K.int32, GgmlTypeQ6K.int32, GgmlTypeQ8_0.int32]:
+      let rb = rowSizeForType(qType, NCols)
+      var wgBytes = newSeq[uint8](NRows * rb)
+      var wuBytes = newSeq[uint8](NRows * rb)
+      for i in 0 ..< wgBytes.len:
+        wgBytes[i] = uint8((i * 29 + 11) and 0xFF)
+        wuBytes[i] = uint8((i * 41 + 7) and 0xFF)
+      # Pin FP16 superblock scales to small finite values so all outputs are well-conditioned.
+      let h1 = quant.floatToHalf(0.015'f32)
+      let h2 = quant.floatToHalf(0.012'f32)
+      if qType == GgmlTypeQ4K or qType == GgmlTypeQ5K:
+        let bsBytes = if qType == GgmlTypeQ4K: 144 else: 176
+        for r in 0 ..< NRows:
+          for b in 0 ..< (NCols div 256):
+            let off = r * rb + b * bsBytes
+            wgBytes[off] = uint8(h1 and 0xFF'u16); wgBytes[off + 1] = uint8(h1 shr 8)
+            wgBytes[off + 2] = uint8(h2 and 0xFF'u16); wgBytes[off + 3] = uint8(h2 shr 8)
+            wuBytes[off] = uint8(h2 and 0xFF'u16); wuBytes[off + 1] = uint8(h2 shr 8)
+            wuBytes[off + 2] = uint8(h1 and 0xFF'u16); wuBytes[off + 3] = uint8(h1 shr 8)
+      elif qType == GgmlTypeQ6K:
+        for r in 0 ..< NRows:
+          for b in 0 ..< (NCols div 256):
+            let off = r * rb + b * 210 + 208
+            wgBytes[off] = uint8(h1 and 0xFF'u16); wgBytes[off + 1] = uint8(h1 shr 8)
+            wuBytes[off] = uint8(h2 and 0xFF'u16); wuBytes[off + 1] = uint8(h2 shr 8)
+      elif qType == GgmlTypeQ8_0:
+        for r in 0 ..< NRows:
+          for b in 0 ..< (NCols div 32):
+            let off = r * rb + b * 34
+            wgBytes[off] = uint8(h1 and 0xFF'u16); wgBytes[off + 1] = uint8(h1 shr 8)
+            wuBytes[off] = uint8(h2 and 0xFF'u16); wuBytes[off + 1] = uint8(h2 shr 8)
+
+      let wg = GpuQuantMatrix(buf: uploadGpuBuf(addr wgBytes[0], wgBytes.len, stream),
+                              nCols: NCols, nRows: NRows, qType: qType)
+      let wu = GpuQuantMatrix(buf: uploadGpuBuf(addr wuBytes[0], wuBytes.len, stream),
+                              nCols: NCols, nRows: NRows, qType: qType)
+
+      # Compare Tile8 gpuLinear against single-token seqLen=1 calls.
+      gpuLinear(dstLinB.devPtr, xB.devPtr, wg, seqLen, stream)
+      for t in 0 ..< seqLen:
+        let xSub = cast[pointer](cast[uint](xB.devPtr) + uint(t * NCols * 4))
+        let dSub = cast[pointer](cast[uint](dstRefB.devPtr) + uint(t * NRows * 4))
+        gpuLinear(dSub, xSub, wg, 1, stream)
+      hippoStreamSynchronize(stream)
+
+      var hGot = newSeq[float32](seqLen * NRows)
+      var hRef = newSeq[float32](seqLen * NRows)
+      hippoMemcpy(addr hGot[0], dstLinB.devPtr, hGot.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hRef[0], dstRefB.devPtr, hRef.len * 4, HippoMemcpyDeviceToHost)
+      for i in 0 ..< hGot.len:
+        let tol = max(2e-4'f32, abs(hRef[i]) * 1e-4'f32)
+        doAssert approxEq(hGot[i], hRef[i], tol),
+          "Tile8 linear mismatch qType=" & $qType & " sl=" & $seqLen & " i=" & $i &
+          " got=" & $hGot[i] & " exp=" & $hRef[i]
+
+      # Compare Tile8 gpuFusedGateUpSilu against unfused linear + siluMul.
+      gpuFusedGateUpSilu(dstGuB.devPtr, xB.devPtr, tmpUpB.devPtr, wg, wu, seqLen, stream)
+      gpuLinear(dstRefB.devPtr, xB.devPtr, wg, seqLen, stream)
+      gpuLinear(tmpUpB.devPtr, xB.devPtr, wu, seqLen, stream)
+      gpuSiluMul(dstRefB.devPtr, dstRefB.devPtr, tmpUpB.devPtr, seqLen * NRows, stream)
+      hippoStreamSynchronize(stream)
+      hippoMemcpy(addr hGot[0], dstGuB.devPtr, hGot.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hRef[0], dstRefB.devPtr, hRef.len * 4, HippoMemcpyDeviceToHost)
+      for i in 0 ..< hGot.len:
+        let tol = max(2e-4'f32, abs(hRef[i]) * 1e-4'f32)
+        doAssert approxEq(hGot[i], hRef[i], tol),
+          "Tile8 fusedGateUp mismatch qType=" & $qType & " sl=" & $seqLen & " i=" & $i &
+          " got=" & $hGot[i] & " exp=" & $hRef[i]
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -1914,6 +1998,7 @@ proc main() =
   testMixedQuantMoeAndFusedGateUp(stream)
   testBatchedMixedQsaSparse(stream)
   testFlashWmmaPrefillAttention(stream)
+  testTile8LinearAndFusedGateUp(stream)
 
 when isMainModule:
   main()

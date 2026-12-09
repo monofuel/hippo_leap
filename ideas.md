@@ -432,3 +432,22 @@ For each completed experiment record:
   - End-to-end `tests/integration_chunked_prefill.nim` (`Qwen3.5-4B-Q4_K_M`, 1,280 tok): full prefill dropped **`492.4 -> 457.6 ms` (`2,797 tok/s`, `-34.8 ms`, `+7.6%` end-to-end)**, **`0.00e+00` max logit diff (chunk vs full & slot1 vs slot0)**, **16/16 greedy tokens bit-exact**!
   - `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make build-hippo`, `make test`: **PASS**.
 - **Verdict:** `promote` (next: investigate `TileT = 8` for `B = 5..8` batched decode on `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`, and check WMMA FlashAttention-2 for Qwen4 QSA sparse prefill at `ctx > 2048`).
+
+### 2026-12-08 — Phase 5 Opt #29: `TileT = 8` (`PrefillTileT8 = 8`) Quantized Linear & Fused `Gate+Up+SiLU` for `B = 5..8` Batched Decode (`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`)
+- **Hypothesis:** Previously `PrefillTileT = 4`, so `--parallel 5..8` (`B = 5..8` batched decode) launched `grid.y = 2` and read every quantized weight matrix (`wqkv`, `ssmGate`, `ssmOut`, `wq/wk/wv/wo`, `ffn_gate/up/down`, `shexp_*`, `lm_head`) TWICE from memory — doubling DRAM bandwidth traffic on Azem (`256 GB/s`) and adding extra HBM/L2 passes on High Steel (`960 GB/s`). Adding a zero-spill `TileT = 8` (`forTile8` / `forTile8Pair`, keeping 8 accumulators strictly in VGPRs) for `seqLen in 5..15` halves weight reads for `B = 5..8` and cuts `seqLen = 9..15` reads by `1.5–2.0×`.
+- **Exact change:**
+  - `src/hippo_leap/gpu/kernels_quant.nim`: Added `PrefillTileT8* = 8`, `forTile8`, `forTileN`, `forTile8Pair`, `forTileNPair`, and instantiated `Tile8` variants alongside `Tile4` via zero-duplication templates for `linear{Q4K,Q5K,Q6K,Q8_0}Tile8Kernel` and `fusedGateUpSilu{Q4K,Q5K,Q6K,Q8_0}Tile8Kernel`, dispatched in `gpuLinear` and `gpuFusedGateUpSilu` when `seqLen >= 5` (and `< 16` for WMMA-eligible shapes).
+  - `tests/simple_gpu_kernels.nim`: Added `testTile8LinearAndFusedGateUp` checking `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0` at `seqLen = 7` (partial tail) and `seqLen = 11` (`8 + 3` multi-tile) for both `gpuLinear` and `gpuFusedGateUpSilu` vs single-token/unfused references on `SIMPLE` and `HIP`.
+- **Measured evidence (`high-steel` `gfx1100`):**
+  - Isolated microbenchmarks (`bench_tile8.nim`, 2 runs best of 4, **`0.00e+00` bit-exact across 9/9 cases**):
+    - `Q4_K QKVGate [12288×2048]`: `B=8` `88.6–102.6 -> 69.5–82.8 us` (**1.24–1.27×**); `B=6` `77.2–86.8 -> 58.7–66.1 us` (**1.31–1.32×**).
+    - `Q4_K Qwen3.5 [9216×2560] B=8`: `79.2–86.8 -> 65.4–74.7 us` (**1.16–1.21×**).
+    - `Q6_K QKVGate [12288×2048] B=8`: `69.5–73.3 -> 63.8 us` (**1.09–1.15×**); `Q6_K LMHead [248320×2048] B=8`: `1603–1645 -> 1395–1418 us` (**1.13–1.18×**).
+    - `Q8_0 QKVGate [12288×2048] B=8`: `123.5–123.6 -> 109.9–111.4 us` (**1.11–1.12×**); `Q8_0 AttnQ [8192×2048] B=8`: `88.1–88.7 -> 77.1–78.9 us` (**1.12–1.15×**).
+    - `Q4_K FusedGU [9216×2560]`: `B=8` `144.2–146.4 -> 124.7–125.0 us` (**1.15–1.17×**); `B=6` `126.2–127.8 -> 102.1–103.2 us` (**1.22–1.25×**).
+  - End-to-end `Qwen3.5-4B-Q4_K_M` `B=8` steady-state HIP-Graph decode (`bench_b8_e2e.nim`, 3 back-to-back A/B rounds, bit-exact token ID `15628`):
+    - Round 1: `18.68 -> 17.08 ms/step` (**`428.4 -> 468.3 tok/s` wall, `429.6 -> 470.2 tok/s` GPU, `1.094×`**).
+    - Round 2: `18.81 -> 17.11 ms/step` (**`425.3 -> 467.7 tok/s` wall, `426.4 -> 469.2 tok/s` GPU, `1.100×`**).
+    - Round 3: `18.83 -> 17.17 ms/step` (**`424.8 -> 466.0 tok/s` wall, `426.0 -> 467.4 tok/s` GPU, `1.097×`**).
+  - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make build-hippo`, `make test`: **PASS**.
+- **Verdict:** `promote` (next: investigate WMMA FlashAttention-2 for Qwen4 QSA sparse prefill at `ctx > 2048`, plus check `WmmaBk64` for Fused WMMA `Gate+Up+SiLU` and `Fused Dual Linear` for `wk+wv` / `wqkv+ssmGate` decode).
