@@ -494,3 +494,21 @@ For each completed experiment record:
   - `--mtp 0`: `143.9 -> 144.1 tok/s` peak GPU (`882.8 -> 881.2 ms`), pure decode host overhead down to `~35 us/tok`.
   - `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make build-hippo`, `make test`: **PASS**.
 - **Verdict:** `promote` (next: Opt #32 — Qwen4 decode kernel fusion targeting the ~700 kernel-drain latency floor: fused `AttnSplitCombine+Gate`, fused dual `wk+wv` & `wqkv+ssmGate`, fast `seqLen=1` HC `Q4_K`/`Q6_K`, and incremental cached `idxKPool`).
+
+### 2026-12-08 — Phase 5 Opt #32: Zero-LDS VGPR-Resident `seqLen == 1` HC Decode (`Q4_K`/`Q6_K`/`Q8_0`) + L1-Direct `HcUp`
+- **Hypothesis:** `gpuHcDownInjectSiluQuant` and `gpuHcUpGatedMeanQuant` run `81×` per Qwen4 decode token, yet previously used the `TileT=4` kernels on `seqLen == 1` (paying 12 wasted `warpReduceSum` calls per warp, `4 KB` LDS + `__syncthreads()` with 4-way bank conflicts on `sLo`, and runtime `nTok` branches inside the inner loops). Adding zero-LDS single-token `hcUpGatedMean{Q4K,Q6K,Q8_0}DecodeKernel` (keeping all 8 `lo` floats per lane in VGPRs across all `hc = 4` streams, factoring `sumLo` for `Q4_K` and `dScale` once per block for `Q6_K`), dedicated single-token `hcDownInject*Decode` kernels, and replacing bank-conflicted `sLo` LDS with direct L1 `float4` reads in `TileT=4` `hcUpGatedMean*Kernel` will accelerate all 81 HC calls for `B=1`, `--mtp 3`, and `--batch 4..8`.
+- **Exact change:**
+  - `src/hippo_leap/gpu/kernels_qwen4.nim`: Added `hcDownRowDot{Q4K,Q6K,Q8_0}Decode`, `hcDownInject{Q4K_Q4K,Q6K_Q4K,Q6K_Q6K,Q8_0_Q8_0}Decode`, and zero-LDS VGPR-resident `hcUpGatedMean{Q4K,Q6K,Q8_0}DecodeKernel` (`hcLowRank == 256`); eliminated `sLo` LDS + barrier from `defineHcUpGatedMeanQuantKernel` (`seqLen == 2..8`) in favor of direct L1 `hippoLoadF32x4` loads.
+- **Measured evidence (`high-steel` `gfx1100`):**
+  - Isolated Qwen4 80× HC microbenchmarks (`bench_hc_qwen4.nim`):
+    - `HcDown Q4K+Q4K (40x, B=1)`: `0.221 -> 0.196 ms` (**1.13×**).
+    - `HcDown Q6K+Q4K (40x, B=1)`: `0.280 -> 0.236 ms` (**1.19×**).
+    - `HcUp Q4K (80x, B=1)`: `0.545 -> 0.451 ms` (**1.21×**, `-94 us/tok`).
+    - `HcUp Q6K (80x, B=1)`: `0.628 -> 0.445 ms` (**1.41×**, `-183 us/tok`, huge win for `v9-Q6_K`!).
+    - `HcUp Q4K (80x, B=4)`: `1.017 -> 0.870 ms` (**1.17×**, `-147 us/step`).
+  - Live `racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf` (`--context 4096`, Nim BST `--raw -n 128`):
+    - `B=1 --mtp 0`: **`143.77 -> 147.47 ± 0.11 tok/s` GPU (`133.33 -> 136.48 ± 0.09 tok/s` wall, `+2.6%` live end-to-end, `-173 us/tok`!)**.
+    - `B=1 --mtp 3`: **`213.41 -> 215.26 ± 0.27 tok/s` GPU (`190.94 -> 192.40 ± 0.21 tok/s` wall)**, exact `90/111 (81.1%)` acceptance.
+    - `B=4 --mtp 0`: **`322.3 -> 325.56 ± 0.18 tok/s` GPU (`321.2 -> 324.43 ± 0.17 tok/s` wall)**.
+  - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make build-hippo`, `make test`: **PASS**.
+- **Verdict:** `promote` (next: Opt #33 — Qwen4 decode kernel launch fusions: fused `AttnSplitCombine+Gate` (`-10` launches/tok), fused dual `wk+wv` (`-10` launches/tok), and mixed-quant dual `wqkv (Q6_K) + ssmGate (Q4_K)` (`-30` launches/tok)).
