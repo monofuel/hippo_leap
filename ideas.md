@@ -353,3 +353,13 @@ For each completed experiment record:
   - `tests/integration_batch_decode.nim`: **100% bit-exact** across all 4 prompts (`B=4->3->2->1` dynamic graph transitions).
   - `tests/e2e_continuous_batching.nim` (Wave 1 4 mixed sync+SSE+temp+Responses, Wave 2 6 concurrent on 4 slots), `make build-hippo`, `make test`: **PASS**.
 - **Verdict:** `promote` (next: weight-reusing `TileT=4` `fusedGateUpSilu` for `seqLen = 2..15` — discovered `fusedGateUpSilu` currently launches `grid.y = seqLen` and re-reads `wGate`+`wUp` `B` times on `B=2..8` & `MTP=3` verify!).
+
+### 2026-12-08 — Phase 5 Opt #23: Weight-Reusing `TileT=4` Fused `Gate+Up+SiLU` (`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0` for `seqLen = 2..15`)
+- **Hypothesis:** Auditing why `B=4` decode on `Qwen3.5-4B` took `12.5 ms/step` vs `6.4 ms/step` at `B=1` revealed that while `gpuLinear` uses weight-reusing `PrefillTileT=4` kernels for `seqLen = 2..15`, `gpuFusedGateUpSilu` still launched `grid.y = seqLen` — re-reading and re-dequantizing `wGate` + `wUp` `B` separate times (`4×` on `B=4` and `MTP=3` verify, `8×` on `B=8`!). Adding `TileT=4` weight-reusing `fusedGateUpSilu{Q4K,Q5K,Q6K,Q8_0}TiledKernel`s cuts weight traffic & dequant ALU by up to `4×` on every batched decode & MTP verify step (especially huge on dense FFNs and bandwidth-bound Azem without Infinity Cache).
+- **Exact change:** Added `forTile4Pair` and `fusedGateUpSilu{Q4K,Q5K,Q6K,Q8_0}TiledKernel` in `src/hippo_leap/gpu/kernels_quant.nim` and dispatched them in `gpuFusedGateUpSilu` for `seqLen in 2..15`.
+- **Measured evidence (`high-steel` `gfx1100`):**
+  - End-to-end **`Qwen3.5-4B-Q4_K_M` `B=4` steady-state (`bench_batch_graph.nim`)**: `12.53 ms/step` (`319.3 tok/s` wall / `320.4 tok/s` GPU) -> **`11.77 ms/step` (`339.8 tok/s` wall / `341.0 tok/s` GPU, `+20.5 tok/s` = `1.065×` end-to-end**; even larger on Azem without Infinity Cache).
+  - Microbenchmark `Qwen3.5 FFN Q4_K [9216×2560]` (32L): `seq=2` `80.3 -> 64.9 us` (**1.24×**); `seq=4` `185.7 -> 83.3 us` (**2.23–2.55×**, `5.94 -> 2.67 ms/32L`); `seq=8` `413.3 -> 161.8 us` (**2.56×**, `13.23 -> 5.18 ms/32L`).
+  - Microbenchmark `Qwen4 ShExp [512×2048]` (40L, `seq=4`): `Q4_K` `18.1 us` (`2.78×`), `Q5_K` `26.7 us` (`2.40×`), `Q6_K` `11.3 us` (`2.14×`), `Q8_0` `15.0 us` (`2.90×`).
+  - Parity: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim` (`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0` at `seq=4`), `tests/integration_batch_decode.nim` (100% bit-exact across 4 prompts), `make build-hippo`, `make test`: **PASS**.
+- **Verdict:** `promote` (next: test `WmmaBk64` on Dense WMMA `64×32`/`64×64` + audit `Q8_0` / `B=1..4` decode bandwidth hotspots).
