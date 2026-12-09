@@ -221,3 +221,13 @@ For each completed experiment record:
   - `pos=0, seq=512` (prefill): `3946.4 -> 645.6 us` (**6.11×**, `err = 1.19e-7` — saves **33.0 ms** across 10 layers).
   - `make test`, `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim` (causal + QSA sparse + DevPos + Split-K), and `tests/integration_prefix_cache.nim`: **PASS**.
 - **Verdict:** `promote` (next: WMMA grouped MoE prefill).
+
+### 2026-12-08 — Phase 5 Opt #10: RDNA3 / RDNA3.5 WMMA (`16×16×16` FP16→FP32) Grouped MoE Prefill (`64×16` + `64×32`)
+- **Hypothesis:** Replacing the scalar `TileT=4` VALU grouped MoE prefill loops (which re-read and re-dequantize every active expert matrix `ceil(cnt / 4)` times) with RDNA3/3.5 WMMA (`64×16` when `6 <= avgTokPerExpert < 20` and `64×32` when `avgTokPerExpert >= 20`) caching packed `(tok, slot)` pairs in LDS and reusing `sX` across fused Gate+Up+SiLU will cut expert weight reads by 4×–8× and double Qwen4 MoE prefill throughput on both High Steel and bandwidth-bound Azem.
+- **Exact change:** Exported `wmmaLoadTile{Q4K,Q5K,Q6K}` from `src/hippo_leap/gpu/kernels_quant.nim`; added `moeGateUpGroupedWmma{16,32}{Q4K,Q5K,Q6K}Kernel` and `moeDownGroupedWmma{16,32}{Q4K,Q5K,Q6K}Kernel` with density-aware dispatch (`MoeWmmaMinAvg16 = 6`, `MoeWmmaMinAvg32 = 20`) in `src/hippo_leap/gpu/kernels_moe.nim`; added `testMoeWmmaPrefill` (`Q4_K`/`Q5_K`/`Q6_K`, `64×16` + `64×32`, non-multiple `outRows=131` vs FP64 CPU ref) in `tests/simple_gpu_kernels.nim`.
+- **Measured evidence (`high-steel` `gfx1100`, exact Qwen4 `256E, topK=8, emb=2048, ffn=512` microbenchmark, best of 5):**
+  - `Q4_K`: `seq=256 (avg 8/E)` `3.529 -> 3.096 ms` (**1.14×**, `64×16`), `seq=512 (avg 16/E)` `7.369 -> 4.297 ms` (**1.71×**, saves `123 ms` across 40 Qwen4 layers), `seq=1024 (avg 32/E)` `13.413 -> 6.392 ms` (**2.10×**, saves `281 ms` across 40 layers, `rel = 2.16e-4`).
+  - `Q6_K`: `seq=256 (avg 8/E)` `4.182 -> 3.438 ms` (**1.22×**, `64×16`), `seq=512 (avg 16/E)` `8.206 -> 4.544 ms` (**1.81×**, saves `147 ms` across 40 layers), `seq=1024 (avg 32/E)` `14.504 -> 6.759 ms` (**2.15×**, saves `310 ms` across 40 layers, `rel = 8.92e-4`).
+  - `seq <= 128 (avg <= 4/E)` stays on scalar `TileT=4` (zero regression on short prompts).
+  - `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim` (`testMoeWmmaPrefill`) + `make build-hippo`: **PASS**.
+- **Verdict:** `promote` (next: fused `conv1d + silu + splitQKV + L2Norm` and fused `QGate/QK-Norm + RoPE + FP16 KV-Store`).

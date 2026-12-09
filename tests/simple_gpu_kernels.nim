@@ -1256,6 +1256,130 @@ proc testGpuExtractLogitCandidates(stream: HippoStream) =
         doAssert approxEq(v, 6.2'f32, 1e-6'f32); found40000 = true
     doAssert found100 and found5000 and found40000
 
+proc testMoeWmmaPrefill(stream: HippoStream) =
+  ## Verify WMMA 64x16 and 64x32 grouped MoE prefill (Q4_K, Q5_K, Q6_K) vs FP64 CPU reference.
+  when HippoWarpSize >= 32:
+    const
+      NExperts = 4
+      TopK = 2
+      NEmb = 512
+      ExpFfn = 512
+      OutRows = 131 # non-multiple of 64 to exercise WMMA M-tail masking
+    for qType in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K]:
+      let blkBytes = case qType
+        of GgmlTypeQ4K: 144
+        of GgmlTypeQ5K: 176
+        of GgmlTypeQ6K: 210
+        else: 0
+      let guRowBytes = (NEmb div 256) * blkBytes
+      let dnRowBytes = (ExpFfn div 256) * blkBytes
+      let guSlice = ExpFfn * guRowBytes
+      let dnSlice = OutRows * dnRowBytes
+
+      proc makeFakeQuant(nBytes, seed: int): seq[uint8] =
+        result = newSeq[uint8](nBytes)
+        for b in 0 ..< (nBytes div blkBytes):
+          let o = b * blkBytes
+          case qType
+          of GgmlTypeQ4K:
+            result[o] = 0x00'u8; result[o + 1] = 0x28'u8
+            result[o + 2] = 0x00'u8; result[o + 3] = 0x24'u8
+            for i in 4 ..< 16: result[o + i] = uint8((b + i + seed) and 0x1F)
+            for i in 16 ..< 144: result[o + i] = uint8((b * 7 + i * 3 + seed) and 0xFF)
+          of GgmlTypeQ5K:
+            result[o] = 0x00'u8; result[o + 1] = 0x28'u8
+            result[o + 2] = 0x00'u8; result[o + 3] = 0x24'u8
+            for i in 4 ..< 16: result[o + i] = uint8((b + i + seed) and 0x1F)
+            for i in 16 ..< 176: result[o + i] = uint8((b * 11 + i * 5 + seed) and 0xFF)
+          of GgmlTypeQ6K:
+            for i in 0 ..< 192: result[o + i] = uint8((b * 5 + i * 3 + seed) and 0xFF)
+            for i in 192 ..< 208: result[o + i] = uint8(((b + i + seed) and 0x0F) - 8)
+            result[o + 208] = 0x00'u8; result[o + 209] = 0x24'u8
+          else: discard
+
+      var hG = makeFakeQuant(NExperts * guSlice, 1)
+      var hU = makeFakeQuant(NExperts * guSlice, 7)
+      var hD = makeFakeQuant(NExperts * dnSlice, 13)
+      let gBuf = uploadGpuBuf(addr hG[0], hG.len, stream)
+      let uBuf = uploadGpuBuf(addr hU[0], hU.len, stream)
+      let dBuf = uploadGpuBuf(addr hD[0], hD.len, stream)
+      let gateM = GpuQuantMatrix(buf: gBuf, qType: int32(qType), nCols: NEmb, nRows: ExpFfn, sliceBytes: guSlice)
+      let upM = GpuQuantMatrix(buf: uBuf, qType: int32(qType), nCols: NEmb, nRows: ExpFfn, sliceBytes: guSlice)
+      let dnM = GpuQuantMatrix(buf: dBuf, qType: int32(qType), nCols: ExpFfn, nRows: OutRows, sliceBytes: dnSlice)
+
+      # Test both WMMA 64x16 (seqLen=24 -> avg 12 tok/E) and WMMA 64x32 (seqLen=52 -> avg 26 tok/E).
+      for seqLen in [24, 52]:
+        var hX = newSeq[float32](seqLen * NEmb)
+        for i in 0 ..< hX.len:
+          hX[i] = float32(((i * 13 + 5) mod 29) - 14) * 0.03'f32
+        var hIdx = newSeq[int32](seqLen * TopK)
+        var hW = newSeq[float32](seqLen * TopK)
+        for t in 0 ..< seqLen:
+          let e0 = (t * 3) mod NExperts
+          let e1 = (e0 + 1 + (t mod (NExperts - 1))) mod NExperts
+          hIdx[t * TopK + 0] = int32(e0)
+          hIdx[t * TopK + 1] = int32(e1)
+          hW[t * TopK + 0] = 0.65'f32
+          hW[t * TopK + 1] = 0.35'f32
+
+        let xBuf = uploadGpuBuf(addr hX[0], hX.len * 4, stream)
+        let idxBuf = uploadGpuBuf(addr hIdx[0], hIdx.len * 4, stream)
+        let wBuf = uploadGpuBuf(addr hW[0], hW.len * 4, stream)
+        let interBuf = allocGpuBuf(seqLen * TopK * ExpFfn * 4)
+        let outBuf = allocGpuBuf(seqLen * OutRows * 4)
+        let cBuf = allocGpuBuf(NExperts * 4)
+        let oBuf = allocGpuBuf(NExperts * 4)
+        let aBuf = allocGpuBuf(NExperts * 4)
+        let pBuf = allocGpuBuf(seqLen * TopK * 4)
+
+        doAssert gpuMoePrefillGrouped(outBuf.devPtr, interBuf.devPtr, xBuf.devPtr,
+                                      idxBuf.devPtr, wBuf.devPtr,
+                                      cBuf.devPtr, oBuf.devPtr, aBuf.devPtr, pBuf.devPtr,
+                                      gateM, upM, dnM, NExperts, TopK, seqLen, stream)
+        hippoStreamSynchronize(stream)
+
+        var got = newSeq[float32](seqLen * OutRows)
+        hippoMemcpy(addr got[0], outBuf.devPtr, got.len * 4, HippoMemcpyDeviceToHost)
+
+        # Spot-check tokens 0, seqLen div 2, and seqLen - 1 against FP64 CPU dequant reference.
+        var rowTmp = newSeq[float32](max(NEmb, ExpFfn))
+        proc deqRow(src: var seq[uint8], byteOff, nCols: int) =
+          let sp = cast[ptr UncheckedArray[byte]](addr src[byteOff])
+          let dp = cast[ptr UncheckedArray[float32]](addr rowTmp[0])
+          case qType
+          of GgmlTypeQ4K: quant.dequantRowQ4K(sp, dp, nCols)
+          of GgmlTypeQ5K: quant.dequantRowQ5K(sp, dp, nCols)
+          of GgmlTypeQ6K: quant.dequantRowQ6K(sp, dp, nCols)
+          else: discard
+
+        for tok in [0, seqLen div 2, seqLen - 1]:
+          var expected = newSeq[float64](OutRows)
+          for sl in 0 ..< TopK:
+            let e = int(hIdx[tok * TopK + sl])
+            let ew = float64(hW[tok * TopK + sl])
+            var inter = newSeq[float64](ExpFfn)
+            for r in 0 ..< ExpFfn:
+              deqRow(hG, e * guSlice + r * guRowBytes, NEmb)
+              var gs = 0.0'f64
+              for c in 0 ..< NEmb: gs += float64(rowTmp[c]) * float64(hX[tok * NEmb + c])
+              deqRow(hU, e * guSlice + r * guRowBytes, NEmb)
+              var us = 0.0'f64
+              for c in 0 ..< NEmb: us += float64(rowTmp[c]) * float64(hX[tok * NEmb + c])
+              inter[r] = (gs / (1.0'f64 + math.exp(-gs))) * us
+            for r in 0 ..< OutRows:
+              deqRow(hD, e * dnSlice + r * dnRowBytes, ExpFfn)
+              var ds = 0.0'f64
+              for c in 0 ..< ExpFfn: ds += float64(rowTmp[c]) * inter[c]
+              expected[r] += ew * ds
+
+          var maxRef = 1e-4'f64
+          for r in 0 ..< OutRows: maxRef = max(maxRef, abs(expected[r]))
+          for r in 0 ..< OutRows:
+            let err = abs(float64(got[tok * OutRows + r]) - expected[r])
+            doAssert err <= maxRef * 5e-3'f64 + 2e-3'f64,
+              "WMMA MoE mismatch qType=" & $qType & " seqLen=" & $seqLen &
+              " tok=" & $tok & " r=" & $r & ": got=" & $got[tok * OutRows + r] & " exp=" & $expected[r]
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -1273,6 +1397,7 @@ proc main() =
   testDeltaNet128Reg(stream)
   testFusedQuantBetaAlphaAndQsaDevPos(stream)
   testGpuExtractLogitCandidates(stream)
+  testMoeWmmaPrefill(stream)
 
 when isMainModule:
   main()

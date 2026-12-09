@@ -1581,15 +1581,15 @@ when HippoWarpSize >= 32:
 
 when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
   const
-    WmmaBm = 64
-    WmmaBn32 = 32
-    WmmaBn64 = 64
-    WmmaBk = 32
-    WmmaStride = 36
-    WmmaThreads = 128
+    WmmaBm* = 64
+    WmmaBn32* = 32
+    WmmaBn64* = 64
+    WmmaBk* = 32
+    WmmaStride* = 36
+    WmmaThreads* = 128
 
-  template wmmaLoadTileQ4K(w: ptr UncheckedArray[uint8], sW: untyped,
-                           gRow, wLocalRow, wHalf, nCols, kBase: cint) =
+  template wmmaLoadTileQ4K*(w: ptr UncheckedArray[uint8], sW: untyped,
+                            gRow, wLocalRow, wHalf, nCols, kBase: cint) =
     let nBlocks = nCols div 256'i32
     let blk = kBase shr 8'i32
     let kSub = (kBase shr 5'i32) and 7'i32
@@ -1622,8 +1622,8 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       sW[outOff + 3] = hippoFloatToHalf(hippoFmaf(d, cfloat((b3 shr sh) and 0x0F'u32), -m))
       qIdx = qIdx + 1'i32
 
-  template wmmaLoadTileQ5K(w: ptr UncheckedArray[uint8], sW: untyped,
-                           gRow, wLocalRow, wHalf, nCols, kBase: cint) =
+  template wmmaLoadTileQ5K*(w: ptr UncheckedArray[uint8], sW: untyped,
+                            gRow, wLocalRow, wHalf, nCols, kBase: cint) =
     let nBlocks = nCols div 256'i32
     let blk = kBase shr 8'i32
     let kSub = (kBase shr 5'i32) and 7'i32
@@ -1660,8 +1660,8 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       unpackQ5(24'u32, 3)
       qIdx = qIdx + 1'i32
 
-  template wmmaLoadTileQ6K(w: ptr UncheckedArray[uint8], sW: untyped,
-                           gRow, wLocalRow, wHalf, nCols, kBase: cint) =
+  template wmmaLoadTileQ6K*(w: ptr UncheckedArray[uint8], sW: untyped,
+                            gRow, wLocalRow, wHalf, nCols, kBase: cint) =
     let nBlocks = nCols div 256'i32
     let blk = kBase shr 8'i32
     let kSub = (kBase shr 5'i32) and 7'i32
