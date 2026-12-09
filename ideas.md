@@ -1053,3 +1053,22 @@ For each completed experiment record:
   - `HC Up Q8_0 (80L) B=1`: **`0.538 -> 0.484 ms` (`1.11x`**, `maxDiff = 5.96e-8`)
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt41HcUp` covers `Q8_0, sl=1, hc=4` & `hc!=4`), `make build-hippo` — all PASS.
 - **Verdict:** **PROMOTE**
+
+---
+
+### Opt #57 — 2-Row-Per-Warp LDS-Tiled `Tile4` (`2RLds`) for `Q4_K`, `Q5_K`, `Q8_0` & Dual `Q6_K+Q4_K` (`1.06x-1.45x` at `B=2..4`)
+
+- **Hypothesis:** In `linear{Q4K,Q5K,Q8_0}PrefillKernel` (`seqLen in 2..4`), every 256-thread block cooperatively loaded `4 × 256` (Q8_0) or `4 × 512` (Q4_K/Q5_K) input floats into `sX` LDS with 2 `hippoSyncthreads()` barriers per tile, but only multiplied `sX` against 8 rows (`1Row/warp`). Doubling to 16 rows per block (`2Row/warp`) halves total global `x` traffic, halves `sX` LDS writes, halves block barriers, and doubles `sX` LDS reuse + weight ILP with an unbranched `nTok == 4` fast path. For `Q4_K`/`Q5_K`, evaluating `row0` then `row1` sequentially against `sX` keeps VGPR pressure minimal (+4 accumulators only).
+- **Changes (`src/hippo_leap/gpu/kernels_quant.nim`, `tests/simple_gpu_kernels.nim`):**
+  - Added `q4kTile4_2RowLdsBody`, `linearQ4KPrefill2RowLdsKernel` (`w.nRows >= 2048 and (w.nCols and 511) == 0`), `linearQ5KPrefill2RowLdsKernel` (`w.nRows >= 2048 and (w.nCols and 511) == 0`), and `linearQ8_0Prefill2RowLdsKernel` (`w.nRows >= 2048 and (w.nCols and 255) == 0`), with `when declared(hippoLoadU64)` fallback.
+  - Upgraded the `Q4_K` half of `linearDualQ6K_Q4KTile4_2RowKernel` to `q4kTile4_2RowLdsBody` (guarded by `mA.nRows >= 2048 and (mA.nCols and 511) == 0`) so both `Q6_K` and `Q4_K` halves of `racha-v9-Q4_K_XL`'s 30L `wqkv+ssmGate` run `2Row`.
+  - Added `testOpt57Tile4_2RowLds` verifying `Q4_K`, `Q5_K`, and `Q8_0` at `seqLen in [2, 3, 4]` with odd `NRows = 2051`, `NCols = 512` against per-token `seqLen = 1` reference.
+- **Measurements (`high-steel` `gfx1100`, HBM-cold `B=4`):**
+  - `Q8_0 [12288×2048] ×30L (UD-Q4_K_XL attn_qkv_gate)`: **`1.383 -> 1.106 ms` (`1.25x`**, `diff = 0.0`)
+  - `Q8_0 [2048×4096] ×40L (UD-Q4_K_XL ssm_out+wo)`: **`0.748 -> 0.704 ms` (`1.06x`**, `diff = 0.0`)
+  - `Q8_0 [8192×2048] ×10L (UD-Q4_K_XL attn_q)`: **`0.405 -> 0.280 ms` (`1.45x`**, `diff = 0.0`)
+  - `Q4_K [8192×2048] ×10L (racha Q4_K_XL attn_q)`: **`0.504 -> 0.357 ms` (`1.41x`**, `diff = 1.22e-4`)
+  - `Q4_K [4096×2048] ×30L (racha Q4_K_XL attn_gate)`: **`0.563 -> 0.479 ms` (`1.18x`**, `diff = 1.22e-4`)
+  - `Q5_K [8192×2048] ×10L`: **`0.363 -> 0.306 ms` (`1.19x`**, `diff = 4.12e-4`)
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`HIP_KERNELS_OK`), `make build-hippo` — all PASS.
+- **Verdict:** **PROMOTE**

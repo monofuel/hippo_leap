@@ -3858,6 +3858,53 @@ proc testOpt54Dual2Row(stream: HippoStream) =
         doAssert md <= 2e-3'f32,
           "opt54 dual 2Row mismatch qA=" & $qA & " qB=" & $qB & " nA=" & $nA & " nCols=" & $nCols & " sl=" & $sl & " diff=" & $md
 
+proc testOpt57Tile4_2RowLds(stream: HippoStream) =
+  ## Verify 2-rows-per-warp LDS-tiled Tile4 Q4_K, Q5_K, Q8_0 GEMM at seqLen=2..4 with odd nRows >= 2048.
+  const
+    NRows = 2051
+    NCols = 512
+  for (qType, blkElems, blkBytes) in [
+    (GgmlTypeQ4K, 256, 144),
+    (GgmlTypeQ5K, 256, 176),
+    (GgmlTypeQ8_0, 32, 34),
+  ]:
+    let nBlocks = NCols div blkElems
+    let bytes = NRows * nBlocks * blkBytes
+    var wH = newSeq[uint8](bytes)
+    for b in 0 ..< (NRows * nBlocks):
+      let o = b * blkBytes
+      if qType == GgmlTypeQ8_0:
+        wH[o] = 0x00'u8; wH[o + 1] = 0x28'u8
+        for i in 2 ..< 34: wH[o + i] = uint8(((b * 5 + i * 3) and 0x3F) - 32)
+      else:
+        wH[o] = 0x00'u8; wH[o + 1] = 0x28'u8
+        wH[o + 2] = 0x00'u8; wH[o + 3] = 0x24'u8
+        for i in 4 ..< 16: wH[o + i] = uint8((b * 3 + i) and 0x1F)
+        for i in 16 ..< blkBytes: wH[o + i] = uint8((b * 13 + i * 7) and 0xFF)
+    var wMat = GpuQuantMatrix(buf: uploadGpuBuf(addr wH[0], bytes, stream),
+                              qType: int32(qType), nCols: NCols, nRows: NRows, sliceBytes: bytes)
+    defer: freeGpuBuf(wMat.buf)
+    for sl in [2, 3, 4]:
+      var xH = newSeq[float32](sl * NCols)
+      for i in 0 ..< xH.len: xH[i] = float32(((i * 19 + 3 + sl) mod 29) - 14) * 0.03'f32
+      var xB = uploadGpuBuf(addr xH[0], xH.len * 4, stream)
+      var dRef = allocGpuBuf(sl * NRows * 4)
+      var dGot = allocGpuBuf(sl * NRows * 4)
+      defer:
+        freeGpuBuf(xB); freeGpuBuf(dRef); freeGpuBuf(dGot)
+      for t in 0 ..< sl:
+        let xOff = cast[pointer](cast[uint](xB.devPtr) + uint(t * NCols * 4))
+        let dOff = cast[pointer](cast[uint](dRef.devPtr) + uint(t * NRows * 4))
+        gpuLinear(dOff, xOff, wMat, 1, stream)
+      gpuLinear(dGot.devPtr, xB.devPtr, wMat, sl, stream)
+      hippoStreamSynchronize(stream)
+      var hR = newSeq[float32](sl * NRows); var hG = newSeq[float32](sl * NRows)
+      hippoMemcpy(addr hR[0], dRef.devPtr, hR.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hG[0], dGot.devPtr, hG.len * 4, HippoMemcpyDeviceToHost)
+      var md = 0.0'f32
+      for i in 0 ..< hR.len: md = max(md, abs(hG[i] - hR[i]))
+      doAssert md <= 2e-3'f32, "opt57 Tile4 2RowLds mismatch qt=" & $qType & " sl=" & $sl & " diff=" & $md
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -3897,6 +3944,7 @@ proc main() =
   testOpt51MoeGateUp2Row(stream)
   testOpt53Linear2RowDecode(stream)
   testOpt54Dual2Row(stream)
+  testOpt57Tile4_2RowLds(stream)
 
 when isMainModule:
   main()
