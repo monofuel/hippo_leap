@@ -632,6 +632,56 @@ proc testFp16KvAttention(stream: HippoStream) =
         doAssert approxEq(got[idx], float32(acc), 2e-3'f32),
           "FP16 KV attention mismatch at idx " & $idx & ": got=" & $got[idx] & " exp=" & $acc
 
+  # Also verify Split-K + DevPos Flash-Decoding at longer context (pos=92, seqLen=1 and seqLen=4).
+  const
+    LongCtx = 96
+  var kLong = newSeq[float32](LongCtx * KvDim)
+  var vLong = newSeq[float32](LongCtx * KvDim)
+  for i in 0 ..< kLong.len:
+    kLong[i] = float32(((i * 13 + 5) mod 23) - 11) * 0.05'f32
+    vLong[i] = float32(((i * 17 + 7) mod 31) - 15) * 0.04'f32
+  let kLongSrc = uploadGpuBuf(addr kLong[0], kLong.len * sizeof(float32), stream)
+  let vLongSrc = uploadGpuBuf(addr vLong[0], vLong.len * sizeof(float32), stream)
+  let kLongCache = allocGpuBuf(LongCtx * KvDim * sizeof(uint16))
+  let vLongCache = allocGpuBuf(LongCtx * KvDim * sizeof(uint16))
+  gpuStoreKv(kLongCache.devPtr, vLongCache.devPtr, kLongSrc.devPtr, vLongSrc.devPtr,
+             KvDim, 0, LongCtx, stream)
+
+  let splitSlots = AttnSplitMaxSeq * NHead * AttnSplitMaxK
+  let pAcc = allocGpuBuf(splitSlots * HeadDim * sizeof(float32))
+  let pMax = allocGpuBuf(splitSlots * sizeof(float32))
+  let pSum = allocGpuBuf(splitSlots * sizeof(float32))
+
+  for testSeq in [1, 4]:
+    let startPos = LongCtx - testSeq
+    var posVal = startPos.cint
+    let posBuf = uploadGpuBuf(addr posVal, sizeof(cint), stream)
+    let out8w = allocGpuBuf(testSeq * QDim * sizeof(float32))
+    let outSp = allocGpuBuf(testSeq * QDim * sizeof(float32))
+    let outDp = allocGpuBuf(testSeq * QDim * sizeof(float32))
+
+    gpuAttention(out8w.devPtr, qBuf.devPtr, kLongCache.devPtr, vLongCache.devPtr,
+                 NHead, NHeadKv, HeadDim, startPos, testSeq, stream)
+    gpuAttention(outSp.devPtr, qBuf.devPtr, kLongCache.devPtr, vLongCache.devPtr,
+                 NHead, NHeadKv, HeadDim, startPos, testSeq, stream,
+                 pAcc.devPtr, pMax.devPtr, pSum.devPtr)
+    gpuAttentionDevPos(outDp.devPtr, qBuf.devPtr, kLongCache.devPtr, vLongCache.devPtr,
+                       posBuf.devPtr, NHead, NHeadKv, HeadDim, testSeq, stream,
+                       pAcc.devPtr, pMax.devPtr, pSum.devPtr)
+    hippoStreamSynchronize(stream)
+
+    var h8w = newSeq[float32](testSeq * QDim)
+    var hSp = newSeq[float32](testSeq * QDim)
+    var hDp = newSeq[float32](testSeq * QDim)
+    hippoMemcpy(addr h8w[0], out8w.devPtr, h8w.len * sizeof(float32), HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr hSp[0], outSp.devPtr, hSp.len * sizeof(float32), HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr hDp[0], outDp.devPtr, hDp.len * sizeof(float32), HippoMemcpyDeviceToHost)
+    for i in 0 ..< h8w.len:
+      doAssert approxEq(h8w[i], hSp[i], 1e-5'f32),
+        "Split-K attention mismatch at " & $i & ": " & $h8w[i] & " vs " & $hSp[i]
+      doAssert approxEq(h8w[i], hDp[i], 1e-5'f32),
+        "Split-K DevPos attention mismatch at " & $i & ": " & $h8w[i] & " vs " & $hDp[i]
+
 proc testFusedQuantHc(stream: HippoStream) =
   ## Verify fused quantized HC down+inject and up+gatedMean kernels match unfused gpuLinear + ops.
   when HippoWarpSize >= 32:
@@ -1130,6 +1180,10 @@ proc testFusedQuantBetaAlphaAndQsaDevPos(stream: HippoStream) =
     let sel2 = allocGpuBuf(QSeq * maxTopPools * 4)
     let out1 = allocGpuBuf(QSeq * NHead * HeadDim * 4)
     let out2 = allocGpuBuf(QSeq * NHead * HeadDim * 4)
+    let qsaSplitSlots = AttnSplitMaxSeq * NHead * AttnSplitMaxK
+    let qsaPAcc = allocGpuBuf(qsaSplitSlots * HeadDim * 4)
+    let qsaPMax = allocGpuBuf(qsaSplitSlots * 4)
+    let qsaPSum = allocGpuBuf(qsaSplitSlots * 4)
 
     gpuQsaPoolKeys(pool1.devPtr, idxKB.devPtr, nwB.devPtr, IdxDim, KPool, IdxDim, nPools, 1e-6'f32, 10000.0'f32, stream)
     gpuQsaSparseAttention(out1.devPtr, qB.devPtr, kB.devPtr, vB.devPtr, idxQB.devPtr, pool1.devPtr,
@@ -1139,7 +1193,8 @@ proc testFusedQuantBetaAlphaAndQsaDevPos(stream: HippoStream) =
     gpuQsaPoolKeysDevPos(pool2.devPtr, idxKB.devPtr, nwB.devPtr, posB.devPtr, IdxDim, KPool, IdxDim, maxPools, QSeq, 1e-6'f32, 10000.0'f32, stream)
     gpuQsaSparseAttentionDevPos(out2.devPtr, qB.devPtr, kB.devPtr, vB.devPtr, idxQB.devPtr, pool2.devPtr,
                                 sc2.devPtr, sel2.devPtr, posB.devPtr, NHead, NHeadKv, HeadDim, NIdxHead, IdxDim,
-                                QSeq, KPool, maxPools, maxTopPools, stream)
+                                QSeq, KPool, maxPools, maxTopPools, stream,
+                                qsaPAcc.devPtr, qsaPMax.devPtr, qsaPSum.devPtr)
     hippoStreamSynchronize(stream)
 
     var h1 = newSeq[float32](QSeq * NHead * HeadDim)

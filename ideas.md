@@ -207,4 +207,17 @@ For each completed experiment record:
 - **Measured evidence (`high-steel` `gfx1100`):**
   - `make test-kernels` (`SIMPLE`) + HIP `tests/simple_gpu_kernels.nim` (`testLoraKernels`, `seqLen = 1, 4, 7` vs FP64 CPU reference `< 2e-4`): **PASS**.
   - L2-hot single-pair microbenchmark (`[2048->8192, r=64]`, `[2048->2048, r=32]`): `seq=1` `9.2 -> 9.0 us` (`1.02×`), `seq=128` `50.1 -> 46.6 us` (`1.08×`), with 50% VRAM / H2D / DRAM-streaming reduction across 310 pairs.
+- **Verdict:** `promote` (next: zero-inner-barrier 8-warp + Split-K Flash-Decoding GQA & sparse QSA attention).
+
+### 2026-12-08 — Phase 5 Opt #9: Zero-inner-barrier 8-warp + Split-K Flash-Decoding GQA & QSA Sparse Attention
+- **Hypothesis:** Replacing the per-key 2-barrier `attnStepFp16` loop (up to 4,096 serial barriers/layer at `pos=2048` across only `16` blocks) with an 8-warp strided-key loop using coalesced 64-bit FP16 loads (`hippoLoadU64`) and wave32 butterfly reductions (`shflXor`, zero barriers inside the KV loop, 1 LDS merge barrier at the end) plus Split-K across CUs (`nSplits = 8` for `seqLen = 1`, `nSplits = 4` for `seqLen in 2..8`) will eliminate the attention bottleneck for both dense causal and QSA sparse attention on Azem and High Steel.
+- **Exact change:** Added `warpAllReduceSum`, `attnWarpStepFp16`, `attnWarpMergeLds`, `attentionCausal{,Pos}{8Warp,Split}Kernel`, and `attentionSplitCombineKernel` in `src/hippo_leap/gpu/kernels_attn.nim`; applied the exact same 8-warp + Split-K architecture to `attentionQsaSparse{,DevPos}{8Warp,Split}Kernel` in `src/hippo_leap/gpu/kernels_qwen4.nim`; added reusable ~1 MB `attnSplitAcc`/`attnSplitMax`/`attnSplitSum` workspace buffers in `src/hippo_leap/gpu/types.nim` & `engine.nim`; extended `testFp16KvAttention` and `testFusedQuantBetaAlphaAndQsaDevPos` in `tests/simple_gpu_kernels.nim`.
+- **Measured evidence (`high-steel` `gfx1100`, exact Qwen4 `nHead=16, nHeadKv=4, headDim=256` microbenchmark, best of 5):**
+  - `pos=127, seq=1`: `82.3 -> 9.5 us` (**8.67×**, `err = 3.28e-8`).
+  - `pos=575, seq=1`: `339.5 -> 13.8 us` (**24.55×**, `err = 1.44e-8`).
+  - `pos=2047, seq=1`: `1524.1 -> 32.9 us` (**46.33×**, `err = 8.61e-9` — saves **14.9 ms/tok** across 10 Qwen4 attention layers).
+  - `pos=575, seq=4` (MTP=3 verify): `342.5 -> 19.7 us` (**17.43×**, `err = 1.51e-8`).
+  - `pos=2047, seq=4` (MTP=3 verify): `1534.5 -> 60.0 us` (**25.57×**, `err = 1.02e-8` — saves **14.7 ms/step** across 10 layers).
+  - `pos=0, seq=512` (prefill): `3946.4 -> 645.6 us` (**6.11×**, `err = 1.19e-7` — saves **33.0 ms** across 10 layers).
+  - `make test`, `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim` (causal + QSA sparse + DevPos + Split-K), and `tests/integration_prefix_cache.nim`: **PASS**.
 - **Verdict:** `promote` (next: WMMA grouped MoE prefill).

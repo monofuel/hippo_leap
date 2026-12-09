@@ -286,6 +286,11 @@ proc initWorkspace(ws: var GpuWorkspace, hp: HParams, maxSeqLen, maxContextLen: 
   ensureGpuBuf(ws.candCounts, GpuCandMaxBatch * sizeof(int32))
   ensureGpuBuf(ws.candIds, GpuCandMaxBatch * GpuCandMaxOut * sizeof(int32))
   ensureGpuBuf(ws.candVals, GpuCandMaxBatch * GpuCandMaxOut * sizeof(float32))
+  if hp.headDim > 0 and hp.headDim <= AttnFlashMaxHeadDim and (hp.headDim and 3) == 0:
+    let splitSlots = AttnSplitMaxSeq * hp.nHead * AttnSplitMaxK
+    ensureGpuBuf(ws.attnSplitAcc, splitSlots * hp.headDim * sizeof(float32))
+    ensureGpuBuf(ws.attnSplitMax, splitSlots * sizeof(float32))
+    ensureGpuBuf(ws.attnSplitSum, splitSlots * sizeof(float32))
 
   if hp.nExperts > 0:
     let moeSlots = hp.nExpertsUsed + 1
@@ -1337,7 +1342,9 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                                       engine.ws.qsaSelPools.devPtr, posPtr,
                                       hp.nHead, hp.nHeadKv, hp.headDim,
                                       hp.indexerNHead, hp.indexerHeadSize,
-                                      seqLen, lw.compressRatio, maxPools, maxTopPools, stream)
+                                      seqLen, lw.compressRatio, maxPools, maxTopPools, stream,
+                                      engine.ws.attnSplitAcc.devPtr, engine.ws.attnSplitMax.devPtr,
+                                      engine.ws.attnSplitSum.devPtr)
           usedSparse = true
     else:
       gpuStoreIdxKRaw(engine.kv.idxK[kvSlot].devPtr, s3, hp.indexerHeadSize, startPos, seqLen, stream)
@@ -1359,16 +1366,22 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                                 engine.ws.qsaSelPools.devPtr,
                                 hp.nHead, hp.nHeadKv, hp.headDim,
                                 hp.indexerNHead, hp.indexerHeadSize,
-                                startPos, seqLen, lw.compressRatio, nPools, nTopPools, stream)
+                                startPos, seqLen, lw.compressRatio, nPools, nTopPools, stream,
+                                engine.ws.attnSplitAcc.devPtr, engine.ws.attnSplitMax.devPtr,
+                                engine.ws.attnSplitSum.devPtr)
           usedSparse = true
 
   if not usedSparse:
     if useDevPos:
       gpuAttentionDevPos(s1, s0, engine.kv.k[kvSlot].devPtr, engine.kv.v[kvSlot].devPtr,
-                         posPtr, hp.nHead, hp.nHeadKv, hp.headDim, seqLen, stream)
+                         posPtr, hp.nHead, hp.nHeadKv, hp.headDim, seqLen, stream,
+                         engine.ws.attnSplitAcc.devPtr, engine.ws.attnSplitMax.devPtr,
+                         engine.ws.attnSplitSum.devPtr)
     else:
       gpuAttention(s1, s0, engine.kv.k[kvSlot].devPtr, engine.kv.v[kvSlot].devPtr,
-                   hp.nHead, hp.nHeadKv, hp.headDim, startPos, seqLen, stream)
+                   hp.nHead, hp.nHeadKv, hp.headDim, startPos, seqLen, stream,
+                   engine.ws.attnSplitAcc.devPtr, engine.ws.attnSplitMax.devPtr,
+                   engine.ws.attnSplitSum.devPtr)
 
   if hasQGate:
     gpuAttnGate(s1, s2, qDim * seqLen, stream)

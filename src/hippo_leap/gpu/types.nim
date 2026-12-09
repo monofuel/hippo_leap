@@ -207,6 +207,9 @@ type
     moeSortedPairs*: GpuBuf
     loraTmp*: GpuBuf
     attnScores*: GpuBuf
+    attnSplitAcc*: GpuBuf
+    attnSplitMax*: GpuBuf
+    attnSplitSum*: GpuBuf
     tokenIdBuf*: GpuBuf
     posBuf*: GpuBuf
     argmaxResult*: GpuBuf
