@@ -1029,7 +1029,7 @@ proc gpuHcDownInjectSiluQuant*(loOut, injectOut, xn, wDownData, wInjData: pointe
                                stream: HippoStream): bool =
   ## Launch fused quantized HC down+inject+scale+SiLU kernel when supported, returning false otherwise.
   when HippoWarpSize >= 32:
-    if (hcDim and 255) != 0:
+    if seqLen > 8 or (hcDim and 255) != 0:
       return false
     let nRows = if wantInject: hcLowRank + hc else: hcLowRank
     let grid = newDim3(nRows.uint32, ((seqLen + HcPrefillTileT - 1) div HcPrefillTileT).uint32)
@@ -1063,7 +1063,7 @@ proc gpuHcUpGatedMeanQuant*(mixedOut, xn, lo, wUpData: pointer,
                             stream: HippoStream): bool =
   ## Launch fused quantized HC wUp+sigmoid+streamMean kernel when supported, returning false otherwise.
   when HippoWarpSize >= 32:
-    if hcLowRank > 256 or (hcLowRank and 255) != 0:
+    if seqLen > 8 or hcLowRank > 256 or (hcLowRank and 255) != 0:
       return false
     let grid = newDim3(((nEmb + GpuWarpsPerBlock - 1) div GpuWarpsPerBlock).uint32,
                        ((seqLen + HcPrefillTileT - 1) div HcPrefillTileT).uint32)
