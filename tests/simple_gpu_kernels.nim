@@ -3407,6 +3407,90 @@ proc testOpt45FusedAttnPrep(stream: HippoStream) =
   hippoStreamSynchronize(stream)
   doAssert hKCA[0 ..< maxCtx * nHeadKv * headDim] == hKCB[0 ..< maxCtx * nHeadKv * headDim], "opt45 devpos K cache mismatch"
 
+proc testOpt48Q6KTile4_2Row(stream: HippoStream) =
+  ## Verify 2-row Q6_K Tile4 single and dual GEMM across even/odd nBlocks, odd nRows, and seqLen 2..4.
+  proc dlF32(b: GpuBuf, n: int, s: HippoStream): seq[float32] =
+    result = newSeq[float32](n)
+    hippoMemcpyAsync(addr result[0], b.devPtr, n * 4, HippoMemcpyDeviceToHost, s)
+    hippoStreamSynchronize(s)
+  proc chkClose(label: string, got, want: seq[float32], tol: float32) =
+    doAssert got.len == want.len, label & ": len mismatch"
+    var md = 0.0'f32
+    for i in 0 ..< got.len:
+      md = max(md, abs(got[i] - want[i]))
+    doAssert md <= tol, label & ": maxDiff=" & $md & " > " & $tol
+  proc makeQ6(nRows, nCols, seed: int): seq[uint8] =
+    let nBlocks = nCols div 256
+    result = newSeq[uint8](nRows * nBlocks * 210)
+    for b in 0 ..< (nRows * nBlocks):
+      let o = b * 210
+      for i in 0 ..< 192: result[o + i] = uint8((b * 5 + i * 3 + seed) and 0xFF)
+      for i in 192 ..< 208: result[o + i] = uint8(((b + i + seed) and 0x0F) - 8)
+      result[o + 208] = 0x00'u8; result[o + 209] = 0x24'u8
+
+  proc refMatMulQ6(wBytes: var seq[uint8], x: seq[float32], nRows, nCols, seqLen: int): seq[float32] =
+    result = newSeq[float32](seqLen * nRows)
+    let rowBytes = (nCols div 256) * 210
+    var rowF = newSeq[float32](nCols)
+    for r in 0 ..< nRows:
+      quant.dequantRowQ6K(cast[ptr UncheckedArray[byte]](addr wBytes[r * rowBytes]),
+                          cast[ptr UncheckedArray[float32]](addr rowF[0]), nCols)
+      for t in 0 ..< seqLen:
+        var acc = 0.0'f64
+        for c in 0 ..< nCols:
+          acc += float64(rowF[c]) * float64(x[t * nCols + c])
+        result[t * nRows + r] = float32(acc)
+
+  for nCols in [512, 768]:
+    let nRows = 2051 # odd, >= 2048 -> exercises 2Row kernel + odd edge row + odd nBlocks at 768
+    var hW = makeQ6(nRows, nCols, 17 + nCols)
+    var wBuf = uploadGpuBuf(addr hW[0], hW.len, stream)
+    defer: freeGpuBuf(wBuf)
+    let wMat = GpuQuantMatrix(buf: wBuf, qType: int32(GgmlTypeQ6K), nCols: nCols, nRows: nRows, sliceBytes: hW.len)
+    for seqLen in [2, 3, 4]:
+      var hX = newSeq[float32](seqLen * nCols)
+      for i in 0 ..< hX.len: hX[i] = float32(((i * 11 + 3) mod 23) - 11) * 0.04'f32
+      var xBuf = uploadGpuBuf(addr hX[0], hX.len * 4, stream)
+      var dOut = allocGpuBuf(seqLen * nRows * 4)
+      defer:
+        freeGpuBuf(xBuf)
+        freeGpuBuf(dOut)
+      gpuLinear(dOut.devPtr, xBuf.devPtr, wMat, seqLen, stream)
+      hippoStreamSynchronize(stream)
+      let got = dlF32(dOut, seqLen * nRows, stream)
+      let want = refMatMulQ6(hW, hX, nRows, nCols, seqLen)
+      chkClose("opt48 single Q6K 2Row c=" & $nCols & " s=" & $seqLen, got, want, 1e-3'f32)
+
+  # Dual Q6_K + Q6_K with nRowsA + nRowsB >= 2048 (both odd) and odd nBlocks (nCols=768).
+  let nColsD = 768
+  let nRowsA = 1029
+  let nRowsB = 1035
+  var hWA = makeQ6(nRowsA, nColsD, 31)
+  var hWB = makeQ6(nRowsB, nColsD, 59)
+  var wABuf = uploadGpuBuf(addr hWA[0], hWA.len, stream)
+  var wBBuf = uploadGpuBuf(addr hWB[0], hWB.len, stream)
+  defer:
+    freeGpuBuf(wABuf)
+    freeGpuBuf(wBBuf)
+  let mA = GpuQuantMatrix(buf: wABuf, qType: int32(GgmlTypeQ6K), nCols: nColsD, nRows: nRowsA, sliceBytes: hWA.len)
+  let mB = GpuQuantMatrix(buf: wBBuf, qType: int32(GgmlTypeQ6K), nCols: nColsD, nRows: nRowsB, sliceBytes: hWB.len)
+  for seqLen in [2, 3, 4]:
+    var hX = newSeq[float32](seqLen * nColsD)
+    for i in 0 ..< hX.len: hX[i] = float32(((i * 7 + 5) mod 19) - 9) * 0.05'f32
+    var xBuf = uploadGpuBuf(addr hX[0], hX.len * 4, stream)
+    var dA = allocGpuBuf(seqLen * nRowsA * 4)
+    var dB = allocGpuBuf(seqLen * nRowsB * 4)
+    defer:
+      freeGpuBuf(xBuf)
+      freeGpuBuf(dA)
+      freeGpuBuf(dB)
+    gpuLinearDual(dA.devPtr, dB.devPtr, xBuf.devPtr, mA, mB, seqLen, stream)
+    hippoStreamSynchronize(stream)
+    chkClose("opt48 dual Q6K 2Row A s=" & $seqLen, dlF32(dA, seqLen * nRowsA, stream),
+             refMatMulQ6(hWA, hX, nRowsA, nColsD, seqLen), 1e-3'f32)
+    chkClose("opt48 dual Q6K 2Row B s=" & $seqLen, dlF32(dB, seqLen * nRowsB, stream),
+             refMatMulQ6(hWB, hX, nRowsB, nColsD, seqLen), 1e-3'f32)
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -3441,6 +3525,7 @@ proc main() =
   testOpt41HcUpLds2Str(stream)
   testOpt42Tile4LdsX(stream)
   testOpt45FusedAttnPrep(stream)
+  testOpt48Q6KTile4_2Row(stream)
 
 when isMainModule:
   main()
