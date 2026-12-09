@@ -8,11 +8,9 @@ verdicts below. Failed experiments remain here as negative evidence.
 
 *Primary Qwen4 benchmark targets going forward: `monofuel/racha-qwen4-35b-a3b-v9/racha-qwen4-35b-a3b-v9-Q6_K.gguf`, `monofuel/racha-qwen4-35b-a3b-v9/racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf`, and `unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` (do not benchmark `OpenUncensored`).*
 
-1. **Multi-slot Prefix-Cache Sharing across `--parallel` Slots:**
-   - Extend `savePrefixCheckpoint` / `restorePrefixCheckpoint` to support any slot `0 ..< nSlots` (using per-slot byte sizes `convSlotBytes`/`recSlotBytes`/`pleSlotBytes`) and wire turn-boundary checkpointing + restore into `forwardPrefillSlot` & `scheduler.nim` so concurrent multi-agent requests sharing a system prompt skip 90%+ of prefill.
-2. **Decode-path Fusions (`RmsNorm + Linear` / `FusedGateUpSilu` for `Q5_K`/`Q6_K` / `MoE` `Q4_K`/`Q6_K` decode tuning for Azem & High Steel):**
-   - Profile Qwen3.5-4B and Qwen4-35B decode + prefill with `-d:profileHippo` to target remaining launch/memory hotspots.
-3. **Matched Azem & High Steel 35B Re-Benchmark (waiting on active host GPU jobs):**
+1. **Decode & Prefill Quantized Kernel Fusions (`FusedGateUpSilu` for `Q5_K`/`Q6_K`/`Q8_0`, `Q8_0` WMMA prefill, & `racha-v9` tensor-quant audit):**
+   - Inspect exact tensor quantization distribution across `racha-v9-Q4_K_XL.gguf`, `racha-v9-Q6_K.gguf`, and `Qwen4-35B-A3B-UD-Q4_K_XL`; add any missing WMMA prefill / fused `GateUpSilu` / fused MoE kernels for the exact quant types present in our primary Qwen4 targets.
+2. **Matched Azem & High Steel 35B Re-Benchmark (waiting on active host GPU jobs):**
    - Once Azem `v10-qwen4` training (`PID 3008860`) and/or High Steel ComfyUI (`PID 3977642`) complete, run matched full benchmarks on `racha-v9` (`Q4_K_XL`, `Q6_K`) and `UD-Q4_K_XL` (`pp128`/`pp512`/`pp2048` + `tg128`, `MTP=0`/`MTP=3` greedy & stochastic, `--batch 4`, sparse QSA HIP Graph at `ctx=4096`, runtime FP16 LoRA) vs `llama.cpp`.
 
 ## Experiment log
@@ -279,3 +277,12 @@ For each completed experiment record:
   - `scratch0` VRAM: `62.9 MB -> 25.2 MB` (**2.50× smaller** at 1,280 tok; scales to **8× smaller** at 4,096 tok and **16× smaller** at 8,192 tok; `qsaScores` an extra **16× smaller** on Qwen4).
   - `tests/integration_prefix_cache.nim`, `make build-hippo`, `make test`: **PASS**.
 - **Verdict:** `promote` (next: multi-slot prefix-cache sharing across `--parallel` slots).
+
+### 2026-12-08 — Phase 5 Opt #16: Multi-Slot Prefix-Cache Sharing across Concurrent `--parallel` Slots
+- **Hypothesis:** Extending `savePrefixCheckpoint`/`restorePrefixCheckpoint` to operate on any sequence slot `0 ..< nSlots` (using per-slot byte sizes `convSlotBytes`/`recSlotBytes`/`pleConvSlotBytes` and skipping single-slot MTP KV for `slot > 0`) and wiring turn-boundary auto-checkpointing + restore into `forwardPrefillSlot` and `scheduler.nim` lets concurrent multi-agent requests sharing a system prompt/tools reuse the first slot's checkpoint immediately — eliminating ~75–98% of redundant prefill work.
+- **Exact change:** Added per-slot `slotCachedTokens` / `slotCachedLoraKey` tracking, fixed `savePrefixCheckpoint` to copy single-slot `convSlotBytes`/`recSlotBytes`/`pleConvSlotBytes` (fixing a latent multi-slot buffer-size bug), added `slot` parameter to `savePrefixCheckpoint` and `restorePrefixCheckpoint`, wired prefix matching/restore/auto-checkpointing into `forwardPrefillSlot` (`src/hippo_leap/gpu/engine.nim`), exported `findCheckpointSplits*` (`inference.nim`), wired `checkpointSplits` + `cachedPromptTokens` into `scheduler.nim`, and added `tests/integration_multislot_prefix_cache.nim`.
+- **Measured evidence (`high-steel` `gfx1100`, `Qwen3.5-4B-Q4_K_M.gguf` 24-DeltaNet + 8-FullAttn, 4 simultaneous concurrent requests sharing a ~1,178-token system prompt):**
+  - `tests/integration_multislot_prefix_cache.nim`: **4/4 bit-exact greedy parity** vs cold uncached ground truth!
+  - Even on a **100% cold start** wave: **3/4 slots hit** Slot 0's newly auto-saved system-prompt checkpoint (`3,534 / 4,790` prompt tokens reused = **73.8%** on cold wave 1; **~98%** on subsequent waves), cutting aggregate prefill time `5,540.5 -> 2,171.2 ms` (**2.55×** on cold wave 1).
+  - `make build-hippo`, `tests/e2e_continuous_batching.nim`, `make test`: **PASS**.
+- **Verdict:** `promote` (next: audit exact tensor quant distribution of `racha-v9-Q4_K_XL`, `racha-v9-Q6_K`, and `UD-Q4_K_XL` and add missing WMMA/fused kernels).

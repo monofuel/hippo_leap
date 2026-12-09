@@ -155,7 +155,7 @@ proc clearPrefixCache*(ctx: var InferenceContext) =
   when UseHippoEngine:
     clearPrefixCache(ctx.engine)
 
-proc findCheckpointSplits(vocab: Vocab, tokens: openArray[int32]): seq[int] =
+proc findCheckpointSplits*(vocab: Vocab, tokens: openArray[int32]): seq[int] =
   ## Return up to two turn-end (<|im_end|>/EOS) boundaries: system prompt end and last turn end.
   if tokens.len < 40:
     return @[]

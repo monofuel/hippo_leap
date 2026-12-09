@@ -18,6 +18,7 @@ type
   BatchJob = ref object
     loraOnly: bool
     promptTokens: seq[int32]
+    checkpointSplits: seq[int]
     maxTokens: int
     sampling: SamplingParams
     loraReq: BatchLoraReq
@@ -33,6 +34,7 @@ type
     job: BatchJob
     curToken: int32
     maxGen: int
+    cachedPromptTokens: int
     generated: seq[int32]
     emittedTextLen: int
     seenCounts: Table[int32, int]
@@ -193,8 +195,12 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
 
         try:
           acquire(ctx[].lock)
+          var cachedToks = 0
           var logits = try:
-            forwardPrefillSlot(ctx[].engine, hp, slot = s, job.promptTokens)
+            let l = forwardPrefillSlot(ctx[].engine, hp, slot = s, job.promptTokens,
+                                       checkpointSplits = job.checkpointSplits)
+            cachedToks = ctx[].engine.lastPrefixReused
+            l
           finally:
             release(ctx[].lock)
           let prefillMs = (epochTime() - t0) * 1000.0
@@ -214,6 +220,7 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
             job: job,
             curToken: tok0,
             maxGen: maxGen,
+            cachedPromptTokens: cachedToks,
             generated: @[tok0],
             emittedTextLen: 0,
             seenCounts: seen,
@@ -229,6 +236,7 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
             let res = GenerateResult(
               text: genText,
               promptTokens: job.promptTokens.len,
+              cachedPromptTokens: cachedToks,
               completionTokens: slots[s].generated.len,
               totalTokens: job.promptTokens.len + slots[s].generated.len,
               prefillMs: prefillMs,
@@ -325,6 +333,7 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
             let res = GenerateResult(
               text: genText,
               promptTokens: job.promptTokens.len,
+              cachedPromptTokens: slots[s].cachedPromptTokens,
               completionTokens: slots[s].generated.len,
               totalTokens: job.promptTokens.len + slots[s].generated.len,
               prefillMs: slots[s].prefillMs,
@@ -380,8 +389,10 @@ proc generateTurnsBatched*(sched: BatchScheduler, turns: seq[ChatTurn], maxToken
                            onToken: TokenCallback = nil): GenerateResult =
   ## Submit a chat generation request to the continuous-batching scheduler and stream deltas as they arrive.
   let promptTokens = encodeChatTokens(sched[].ctx[].vocab, turns, chatOpts)
+  let ckptSplits = findCheckpointSplits(sched[].ctx[].vocab, promptTokens)
   var job = BatchJob(
     promptTokens: promptTokens,
+    checkpointSplits: ckptSplits,
     maxTokens: maxTokens,
     sampling: sampling,
     loraReq: loraReq,
