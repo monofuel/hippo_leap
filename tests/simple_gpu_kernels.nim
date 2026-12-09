@@ -2405,6 +2405,136 @@ proc testQsaIncrementalPoolKeys(stream: HippoStream) =
     doAssert approxEq(h1[i], h2[i], 1e-6'f32),
       "Batched pooledBySlot QSA mismatch at " & $i & ": " & $h1[i] & " vs " & $h2[i]
 
+proc testHcCombine2048AndQ5KHc(stream: HippoStream) =
+  ## Verify single-pass nEmb=2048 Combine+RmsNorm and Q5_K/hoisted-4S quantized HC decode & batch parity.
+  const
+    Hc = 4
+    NEmb2048 = 2048
+    HcDim2048 = Hc * NEmb2048
+  for sl in [1, 4]:
+    var resH = newSeq[float32](sl * HcDim2048)
+    var blkH = newSeq[float32](sl * NEmb2048)
+    var injH = newSeq[float32](sl * Hc)
+    var nwH = newSeq[float32](HcDim2048)
+    for i in 0 ..< resH.len: resH[i] = float32(((i * 13 + 7) mod 31) - 15) * 0.05'f32
+    for i in 0 ..< blkH.len: blkH[i] = float32(((i * 17 + 3) mod 29) - 14) * 0.04'f32
+    for i in 0 ..< injH.len: injH[i] = float32(((i * 7 + 2) mod 15) - 7) * 0.2'f32
+    for i in 0 ..< nwH.len: nwH[i] = 0.8'f32 + float32((i * 5) mod 11) * 0.04'f32
+
+    var resCpu = resH
+    var xnCpu = newSeq[float32](sl * HcDim2048)
+    for t in 0 ..< sl:
+      for c in 0 ..< Hc:
+        let wInj = 2.0'f64 / (1.0'f64 + math.exp(-float64(injH[t * Hc + c])))
+        let base = (t * Hc + c) * NEmb2048
+        var sq = 0.0'f64
+        for d in 0 ..< NEmb2048:
+          let v = float64(resCpu[base + d]) + wInj * float64(blkH[t * NEmb2048 + d])
+          resCpu[base + d] = float32(v)
+          sq += v * v
+        let invRms = 1.0'f64 / math.sqrt(sq / float64(NEmb2048) + 1e-6'f64)
+        for d in 0 ..< NEmb2048:
+          xnCpu[base + d] = float32(float64(resCpu[base + d]) * invRms * float64(nwH[c * NEmb2048 + d]))
+
+    let resB = uploadGpuBuf(addr resH[0], resH.len * 4, stream)
+    let blkB = uploadGpuBuf(addr blkH[0], blkH.len * 4, stream)
+    let injB = uploadGpuBuf(addr injH[0], injH.len * 4, stream)
+    let nwB = uploadGpuBuf(addr nwH[0], nwH.len * 4, stream)
+    let xnB = allocGpuBuf(sl * HcDim2048 * 4)
+    gpuHcCombineGroupedRmsNorm(xnB.devPtr, resB.devPtr, blkB.devPtr, injB.devPtr,
+                               nwB.devPtr, Hc, NEmb2048, sl, 1e-6'f32, stream)
+    hippoStreamSynchronize(stream)
+    var resGot = newSeq[float32](resH.len)
+    var xnGot = newSeq[float32](xnCpu.len)
+    hippoMemcpy(addr resGot[0], resB.devPtr, resGot.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr xnGot[0], xnB.devPtr, xnGot.len * 4, HippoMemcpyDeviceToHost)
+    for i in 0 ..< resGot.len:
+      doAssert approxEq(resGot[i], resCpu[i], 1e-5'f32),
+        "HC combine 2048 res mismatch sl=" & $sl & " i=" & $i
+      doAssert approxEq(xnGot[i], xnCpu[i], 1e-4'f32),
+        "HC combine 2048 xn mismatch sl=" & $sl & " i=" & $i
+
+  when HippoWarpSize >= 32:
+    const
+      NEmb = 64
+      HcDim = Hc * NEmb
+      Lr = 256
+    for qTypeInt in [GgmlTypeQ4_K, GgmlTypeQ5_K, GgmlTypeQ6_K, GgmlTypeQ8_0]:
+      let qType = qTypeInt.int32
+      let downRows = Lr + Hc
+      let downRb = rowSizeForType(qType, HcDim)
+      var wDownBytes = newSeq[uint8](downRows * downRb)
+      for i in 0 ..< wDownBytes.len: wDownBytes[i] = uint8((i * 29 + 13) and 0xFF)
+      let upRb = rowSizeForType(qType, Lr)
+      var wUpBytes = newSeq[uint8](HcDim * upRb)
+      for i in 0 ..< wUpBytes.len: wUpBytes[i] = uint8((i * 37 + 19) and 0xFF)
+      let h1 = quant.floatToHalf(0.015'f32)
+      proc fixScales(buf: var seq[uint8], nRows, nCols: int, qt: int32) =
+        let rb = rowSizeForType(qt, nCols)
+        if qt == GgmlTypeQ4_K or qt == GgmlTypeQ5_K:
+          let bb = if qt == GgmlTypeQ4_K: 144 else: 176
+          for r in 0 ..< nRows:
+            for b in 0 ..< (nCols div 256):
+              let o = r * rb + b * bb
+              buf[o] = uint8(h1 and 0xFF'u16); buf[o + 1] = uint8(h1 shr 8)
+              buf[o + 2] = uint8(h1 and 0xFF'u16); buf[o + 3] = uint8(h1 shr 8)
+        elif qt == GgmlTypeQ6_K:
+          for r in 0 ..< nRows:
+            for b in 0 ..< (nCols div 256):
+              let o = r * rb + b * 210 + 208
+              buf[o] = uint8(h1 and 0xFF'u16); buf[o + 1] = uint8(h1 shr 8)
+        elif qt == GgmlTypeQ8_0:
+          for r in 0 ..< nRows:
+            for b in 0 ..< (nCols div 32):
+              let o = r * rb + b * 34
+              buf[o] = uint8(h1 and 0xFF'u16); buf[o + 1] = uint8(h1 shr 8)
+      fixScales(wDownBytes, downRows, HcDim, qType)
+      fixScales(wUpBytes, HcDim, Lr, qType)
+      let wDownMat = GpuQuantMatrix(buf: uploadGpuBuf(addr wDownBytes[0], wDownBytes.len, stream),
+                                    nCols: HcDim, nRows: downRows, qType: qType)
+      let wUpMat = GpuQuantMatrix(buf: uploadGpuBuf(addr wUpBytes[0], wUpBytes.len, stream),
+                                  nCols: Lr, nRows: HcDim, qType: qType)
+
+      for sl in [1, 4]:
+        var xnH = newSeq[float32](sl * HcDim)
+        for i in 0 ..< xnH.len: xnH[i] = float32(((i * 11 + 5) mod 23) - 11) * 0.04'f32
+        let xnB = uploadGpuBuf(addr xnH[0], xnH.len * 4, stream)
+        let loF = allocGpuBuf(sl * Lr * 4); let injF = allocGpuBuf(sl * Hc * 4)
+        let mixF = allocGpuBuf(sl * NEmb * 4)
+        let tmp1 = allocGpuBuf(sl * downRows * 4); let loR = allocGpuBuf(sl * Lr * 4)
+        let injR = allocGpuBuf(sl * Hc * 4); let upR = allocGpuBuf(sl * HcDim * 4)
+        let mixR = allocGpuBuf(sl * NEmb * 4)
+
+        let okD = gpuHcDownInjectSiluQuant(loF.devPtr, injF.devPtr, xnB.devPtr,
+                                           wDownMat.buf.devPtr, nil, qType, qType,
+                                           HcDim, Lr, Hc, sl, true, false, stream)
+        doAssert okD, "expected fused HC down for qType=" & $qType
+        let okU = gpuHcUpGatedMeanQuant(mixF.devPtr, xnB.devPtr, loF.devPtr,
+                                        wUpMat.buf.devPtr, qType, Hc, NEmb, Lr, sl, stream)
+        doAssert okU, "expected fused HC up for qType=" & $qType
+
+        gpuLinear(tmp1.devPtr, xnB.devPtr, wDownMat, sl, stream)
+        gpuHcScaleSiluSplit(loR.devPtr, injR.devPtr, tmp1.devPtr, Lr, Hc, sl, stream)
+        gpuLinear(upR.devPtr, loR.devPtr, wUpMat, sl, stream)
+        gpuHcGatedMean(mixR.devPtr, xnB.devPtr, upR.devPtr, Hc, NEmb, sl, stream)
+        hippoStreamSynchronize(stream)
+
+        var hLoF = newSeq[float32](sl * Lr); var hLoR = newSeq[float32](sl * Lr)
+        var hInjF = newSeq[float32](sl * Hc); var hInjR = newSeq[float32](sl * Hc)
+        var hMixF = newSeq[float32](sl * NEmb); var hMixR = newSeq[float32](sl * NEmb)
+        hippoMemcpy(addr hLoF[0], loF.devPtr, hLoF.len * 4, HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr hLoR[0], loR.devPtr, hLoR.len * 4, HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr hInjF[0], injF.devPtr, hInjF.len * 4, HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr hInjR[0], injR.devPtr, hInjR.len * 4, HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr hMixF[0], mixF.devPtr, hMixF.len * 4, HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr hMixR[0], mixR.devPtr, hMixR.len * 4, HippoMemcpyDeviceToHost)
+        for i in 0 ..< hLoF.len:
+          doAssert approxEq(hLoF[i], hLoR[i], 1e-4'f32), "HC lo mismatch qType=" & $qType & " sl=" & $sl
+        for i in 0 ..< hInjF.len:
+          doAssert approxEq(hInjF[i], hInjR[i], 1e-4'f32), "HC inj mismatch qType=" & $qType & " sl=" & $sl
+        for i in 0 ..< hMixF.len:
+          doAssert approxEq(hMixF[i], hMixR[i], 1e-4'f32), "HC mix mismatch qType=" & $qType & " sl=" & $sl
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -2431,6 +2561,7 @@ proc main() =
   testQsaRadixTopKAndScorePools(stream)
   testLinearDualAndFusedAttnGate(stream)
   testQsaIncrementalPoolKeys(stream)
+  testHcCombine2048AndQ5KHc(stream)
 
 when isMainModule:
   main()

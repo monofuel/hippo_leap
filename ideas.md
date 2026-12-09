@@ -572,3 +572,27 @@ For each completed experiment record:
   - Short-ctx BST (`B=1 --mtp 0`): **`149.78 ± 0.63 tok/s` (peak `150.6` GPU, `146.2` wall)** — zero regression on dense context.
   - `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make test`, `make build-hippo`: **PASS**.
 - **Verdict:** `promote` (next: Opt #36 — Attack `Q4_K` MoE Gate+Up+SiLU throughput (`451 GB/s` vs `670 GB/s` on `Q6_K` Down, explaining why `v9-Q6_K` matched `v9-Q4_K_XL` on `azem`!) AND add `Q5_K` fused HC kernels for `UD-Q4_K_XL` MTP).
+
+### 2026-12-08 — Rejected Micro-Experiments (Logged Before Opt #36)
+- **A) `Q4_K` 2-blocks-per-iter `hippoLoadU64` + hoisted/2-row `moeGateUpSiluWithShQ4K`:**
+  - HBM-cold 40L microbenchmark (`bench_moe_q4k.nim`, rotating across 256 experts > 96 MB Infinity Cache): current `Q4K 1row U32` (`49` VGPRs, `Occ=16`) hit `0.904 ms/40L`, beating `U64(2blk)` (`1.727 ms`, split 144B cache lines), `hoistAB` (`1.169 ms`), `pipe2` (`1.147 ms`), and `2row hoist` (`1.082 ms`, VGPR occupancy drop). **Verdict:** `reject`.
+- **B) Lowering existing `gpuMoePrefillGrouped` threshold from `seqLen >= 8` to `seqLen >= 4` (`B=4` / `MTP=3` verify):**
+  - Live `racha-v9-Q4_K_XL` (`high-steel`): `BST MTP=3` `174.68 -> 167.33 tok/s` (`-4.2%`), `BST B=4` `321.7 -> 313.64 tok/s` (`-2.5%`). The `+4` extra launches/layer (`moeGroupByExpert`, `memset`, separate `shGate/Up`, `shDown`, `shGateAdd` = `+160` launches/step) + 1-row atomicAdd Down outweighed expert reuse at `seqLen=4` on 960 GB/s HBM. **Verdict:** `reject` (if revisiting `seqLen=4` grouped MoE later, must fuse shared expert directly into grouped kernels and use 2-row Down).
+
+### 2026-12-08 — Phase 5 Opt #36: Single-Pass VGPR `Combine+RmsNorm` (`nEmb=2048`), 4-Stream Hoisted `HcUpDecode`, & Full Fused `Q5_K` HC Kernels
+- **Hypothesis:** Post-Opt #35 `-d:profileHippo` revealed `HC (81x)` is still `2.39 ms` (`29%` of `B=1`) and `3.18 ms` (`23%` of `B=4`). Isolated HIP-Graph profiling (`bench_hc_opt.nim`) identified three clean wins across all 3 Qwen4 models:
+  1. `hcCombineGroupedRmsNormKernel` (`80×/tok`) re-read `resHc` a second time after updating it and ran an 8-step `blockReduceSumShared` LDS tree (9 barriers) instead of keeping `v0..v7` in 8 VGPRs with a 1-barrier 8-warp `warpReduceSum`.
+  2. `hcUpGatedMean*DecodeKernel` (`81×/tok`) serially executed `load -> warpReduceSum -> expf` per stream `s=0..3`, preventing HBM fetches across the 4 streams from overlapping in flight.
+  3. `UD-Q4_K_XL` `blk.40` (MTP) uses `Q5_K` for all 6 HC matrices and fell back to slow unfused `gpuLinear + gpuHcScaleSiluSplit` / `gpuHcGatedMean`.
+- **Exact change:**
+  - `src/hippo_leap/gpu/kernels_qwen4.nim`:
+    - Added `hcCombineGroupedRmsNorm2048Kernel` (single-pass `v0..v7` VGPR + 1-barrier 8-warp `warpReduceSum`, dispatched in `gpuHcCombineGroupedRmsNorm` when `HippoWarpSize >= 32 and nEmb == 2048`).
+    - Upgraded `hcUpGatedMean{Q4K,Q5K,Q6K,Q8_0}DecodeKernel` with an `hc == 4` 4-stream hoisted path evaluating `g0..g3` across all 4 streams before `warpReduceSum` + `expf` (generic loop preserved for `hc != 4`).
+    - Added full fused `Q5_K` HC kernels (`hcDownRowDotQ5K`, `hcDownInjectQ5K_Q5K`, `hcDownRowDotQ5KDecode`, `hcDownInjectQ5K_Q5KDecode`, `hcUpStreamDotQ5K`, `hcUpGatedMeanQ5KKernel`, `hcUpGatedMeanQ5KDecodeKernel`) and wired them into `gpuHcDownInjectSiluQuant` and `gpuHcUpGatedMeanQuant`.
+  - `tests/simple_gpu_kernels.nim`: Added `testHcCombine2048AndQ5KHc` verifying `nEmb=2048` single-pass `Combine+RmsNorm` (`seqLen=1, 4`) against FP64 CPU reference and fused `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0` HC decode & batch kernels against unfused `gpuLinear + ops` on both `SIMPLE` and `HIP`.
+- **Measured evidence (`high-steel` `gfx1100`, interleaved hot-clock A/B/A/B HIP-Graph microbenchmark `bench_hc_opt.nim`):**
+  - `Combine+RmsNorm (80x, B=1)`: **`0.246 -> 0.197 ms` (`1.25×`, `-49 us/tok`)**.
+  - `Combine+RmsNorm (80x, B=4)`: **`0.248 -> 0.204 ms` (`1.22×`, `-44 us/step`)**.
+  - `HcUp Q4K (80x, B=1)`: **`0.420 -> 0.346 ms` (`1.21×`, `-74 us/tok`)** (combined **`-123 us/tok`** on `HC (81x)` at `B=1`!).
+  - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make test`, `make build-hippo`: **PASS** (full live 35B Qwen4 run on `high-steel` temporarily deferred because another user `python3` process holds 12.5 GB VRAM; will run live end-to-end on `azem` via `~/queue/queue` and on `high-steel` once VRAM is free).
+- **Verdict:** `promote` (next: Opt #37 — Attack remaining high-leverage kernels for both `high-steel` and `azem`: (1) fused dual BF16 `indexerKProj + indexerQProj` (`-10` sparse QSA launches/tok!), (2) 1-barrier 8-warp single-pass `rmsNormKernel` / `hcGroupedRmsNormKernel`, (3) `WmmaBk64` for Fused WMMA `Gate+Up+SiLU` & MoE Gate+Up prefill (`pp2000`/`pp3200`), and (4) queued `azem` re-benchmark covering Opt #35 + #36 + #37!).
