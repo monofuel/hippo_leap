@@ -512,3 +512,16 @@ For each completed experiment record:
     - `B=4 --mtp 0`: **`322.3 -> 325.56 ± 0.18 tok/s` GPU (`321.2 -> 324.43 ± 0.17 tok/s` wall)**.
   - Parity & tests: `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make build-hippo`, `make test`: **PASS**.
 - **Verdict:** `promote` (next: Opt #33 — Qwen4 decode kernel launch fusions: fused `AttnSplitCombine+Gate` (`-10` launches/tok), fused dual `wk+wv` (`-10` launches/tok), and mixed-quant dual `wqkv (Q6_K) + ssmGate (Q4_K)` (`-30` launches/tok)).
+
+### 2026-12-08 — Phase 5 Opt #33: Fused Dual-Output Quantized Linear (`gpuLinearDual`) + Fused `attentionSplitCombine + AttnGate` (`-50` Kernel Drains/Tok)
+- **Hypothesis:** In Qwen4 (`racha-v9-Q4_K_XL` and `UD-Q4_K_XL`), `attn_qkv` (`Q6_K`) and `attn_gate` (`Q4_K`) have different quant types so `wqkvGate` is not fused (`30` extra launches/tok), `wk` + `wv` (`512+512` rows) run as two under-occupied sequential launches (`10` extra launches/tok), and `gpuAttnGate` runs as a separate launch + full read/write of `s1` after `attentionSplitCombineKernel` (`10` extra launches/tok). Fusing `gpuLinearDual` (for `seqLen == 1` mixed/same quant and `seqLen in 2..8` same-quant small pairs like `wk+wv` with zero-VGPR-duplication `isB` dispatch) and fusing optional `gateData` directly into `attentionSplitCombineKernel` eliminates `50` kernel-drain barriers per Qwen4 decode token.
+- **Exact change:**
+  - `src/hippo_leap/gpu/kernels_quant.nim`: Added `gpuLinearDual` with single-token decode kernels (`Q6K+Q4K`, `Q6K+Q6K`, `Q4K+Q4K`, `Q5K+Q5K`, `Q8_0+Q8_0`, `Q8_0+Q4K`, `Q5K+Q4K`) and zero-VGPR-duplication same-quant `Tile4`/`Tile8` kernels (`Q6K` using `hippoLoadU32` + `loadX4`). Negative finding caught during tuning: fusing mixed `Q6K+Q4K` into `Tile4`/`Tile8` (`seqLen = 4`) increased VGPR pressure and moved `ssmGate` away from `DeltaNetStepGated` (hurting L2 reuse of `zPtr`), so mixed `wqkv+ssmGate` dual fusion is restricted to `seqLen == 1`.
+  - `src/hippo_leap/gpu/kernels_attn.nim` & `src/hippo_leap/gpu/kernels_qwen4.nim`: Added optional `gateData: ptr cfloat` directly into `attentionSplitCombineKernel` and `gate: pointer = nil` into `gpuAttention*` and `gpuQsaSparseAttention*` (with automatic `gpuAttnGate` fallback on non-Split-K paths).
+  - `src/hippo_leap/gpu/engine.nim`: Wired `gpuLinearDual` for `wk+wv` (`10×/tok`) and `seqLen == 1` `wqkv+ssmGate` (`30×/tok`), and passed `gate = s2` into `gpuAttention*` / `gpuQsaSparseAttention*` (`-10` launches/tok).
+  - `tests/simple_gpu_kernels.nim`: Added `testLinearDualAndFusedAttnGate` testing 6 quant pairs across `seqLen = 1, 4, 7` and fused Split-K `AttnGate` vs unfused references on `SIMPLE` and `HIP`.
+- **Measured evidence (`high-steel` `gfx1100`, live `racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf`, Nim BST `--raw -n 128 --context 4096`):**
+  - `B=1 --mtp 0`: **`147.47 -> 149.89 ± 0.14 tok/s` GPU (peak `150.1 tok/s` GPU, `138.8` wall, `-109 us/tok`!)**.
+  - `B=1 --mtp 3`: **`214.84 tok/s` avg / `218.8 tok/s` peak GPU (`195.2` peak wall)**, `90/111 (81.1%)` accepted, **128/128 bit-exact (`EXACT_MATCH`)** vs `--mtp 0`.
+  - `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim`, `make build-hippo`, `make test`: **PASS**.
+- **Verdict:** `promote` (next: Opt #34 — Fused `MoE Router (F32 [256×2048]) + MoeTopKWithShGate` (`-40` launches/tok!) and incremental cached `idxKPool`).

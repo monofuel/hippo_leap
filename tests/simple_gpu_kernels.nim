@@ -2128,6 +2128,136 @@ proc testQsaRadixTopKAndScorePools(stream: HippoStream) =
     doAssert gotSel[k] == cpuSel[k],
       "Warp+Radix selPools mismatch k=" & $k & " got=" & $gotSel[k] & " exp=" & $cpuSel[k]
 
+proc testLinearDualAndFusedAttnGate(stream: HippoStream) =
+  ## Verify gpuLinearDual across mixed/same quant pairs (seqLen=1,4,7) and fused Split-K attention gate.
+  const
+    NCols = 512
+    NRowsA = 288
+    NRowsB = 272
+    MaxSeq = 7
+  var xH = newSeq[float32](MaxSeq * NCols)
+  for i in 0 ..< xH.len:
+    xH[i] = float32(((i * 17 + 5) mod 31) - 15) * 0.04'f32
+  let xB = uploadGpuBuf(addr xH[0], xH.len * 4, stream)
+
+  proc makeMat(qType: int32, nRows, seed: int): GpuQuantMatrix =
+    let rb = rowSizeForType(qType, NCols)
+    var raw = newSeq[uint8](nRows * rb)
+    for r in 0 ..< nRows:
+      let base = r * rb
+      for b in 0 ..< rb:
+        raw[base + b] = uint8((r * 13 + b * 7 + seed) and 0xFF)
+      # Keep FP16 scales finite and small so dot products don't overflow/NaN.
+      case qType
+      of GgmlTypeQ4K, GgmlTypeQ5K:
+        let nb = NCols div 256
+        let bs = if qType == GgmlTypeQ4K: 144 else: 176
+        for bi in 0 ..< nb:
+          let off = base + bi * bs
+          let d = quant.floatToHalf(0.02'f32 + 0.003'f32 * float32((r + bi) mod 5))
+          let dm = quant.floatToHalf(0.01'f32 + 0.002'f32 * float32((r + bi) mod 4))
+          raw[off] = uint8(d and 0xFF'u16); raw[off + 1] = uint8(d shr 8)
+          raw[off + 2] = uint8(dm and 0xFF'u16); raw[off + 3] = uint8(dm shr 8)
+      of GgmlTypeQ6K:
+        let nb = NCols div 256
+        for bi in 0 ..< nb:
+          let off = base + bi * 210
+          let d = quant.floatToHalf(0.02'f32 + 0.003'f32 * float32((r + bi) mod 5))
+          raw[off + 208] = uint8(d and 0xFF'u16); raw[off + 209] = uint8(d shr 8)
+      of GgmlTypeQ8_0:
+        let nb = NCols div 32
+        for bi in 0 ..< nb:
+          let off = base + bi * 34
+          let d = quant.floatToHalf(0.015'f32 + 0.002'f32 * float32((r + bi) mod 5))
+          raw[off] = uint8(d and 0xFF'u16); raw[off + 1] = uint8(d shr 8)
+      else:
+        discard
+    GpuQuantMatrix(buf: uploadGpuBuf(addr raw[0], raw.len, stream),
+                   nRows: nRows, nCols: NCols, qType: qType)
+
+  let dstAB = allocGpuBuf(MaxSeq * NRowsA * 4)
+  let dstBB = allocGpuBuf(MaxSeq * NRowsB * 4)
+  let refAB = allocGpuBuf(MaxSeq * NRowsA * 4)
+  let refBB = allocGpuBuf(MaxSeq * NRowsB * 4)
+
+  for pair in [
+    (GgmlTypeQ6K, GgmlTypeQ4K),
+    (GgmlTypeQ4K, GgmlTypeQ6K),
+    (GgmlTypeQ6K, GgmlTypeQ6K),
+    (GgmlTypeQ4K, GgmlTypeQ4K),
+    (GgmlTypeQ5K, GgmlTypeQ5K),
+    (GgmlTypeQ8_0, GgmlTypeQ8_0),
+  ]:
+    let mA = makeMat(int32(pair[0]), NRowsA, 11)
+    let mB = makeMat(int32(pair[1]), NRowsB, 29)
+    for seqLen in [1, 4, 7]:
+      gpuLinearDual(dstAB.devPtr, dstBB.devPtr, xB.devPtr, mA, mB, seqLen, stream)
+      gpuLinear(refAB.devPtr, xB.devPtr, mA, seqLen, stream)
+      gpuLinear(refBB.devPtr, xB.devPtr, mB, seqLen, stream)
+      hippoStreamSynchronize(stream)
+      var gA = newSeq[float32](seqLen * NRowsA)
+      var rA = newSeq[float32](seqLen * NRowsA)
+      var gB = newSeq[float32](seqLen * NRowsB)
+      var rB = newSeq[float32](seqLen * NRowsB)
+      hippoMemcpy(addr gA[0], dstAB.devPtr, gA.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr rA[0], refAB.devPtr, rA.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr gB[0], dstBB.devPtr, gB.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr rB[0], refBB.devPtr, rB.len * 4, HippoMemcpyDeviceToHost)
+      for i in 0 ..< gA.len:
+        let tol = max(1e-4'f32, abs(rA[i]) * 1e-4'f32)
+        doAssert approxEq(gA[i], rA[i], tol),
+          "DualLinear A mismatch pair=" & $pair & " sl=" & $seqLen & " i=" & $i &
+          " got=" & $gA[i] & " exp=" & $rA[i]
+      for i in 0 ..< gB.len:
+        let tol = max(1e-4'f32, abs(rB[i]) * 1e-4'f32)
+        doAssert approxEq(gB[i], rB[i], tol),
+          "DualLinear B mismatch pair=" & $pair & " sl=" & $seqLen & " i=" & $i &
+          " got=" & $gB[i] & " exp=" & $rB[i]
+
+  # Verify fused Split-K attention + sigmoid gate matches unfused gpuAttentionDevPos + gpuAttnGate.
+  const
+    NHead = 8
+    NHeadKv = 2
+    HeadDim = 128
+    StartPos = 95
+    KvDim = NHeadKv * HeadDim
+  var kH = newSeq[uint16]((StartPos + 1) * KvDim)
+  var vH = newSeq[uint16]((StartPos + 1) * KvDim)
+  var qH = newSeq[float32](NHead * HeadDim)
+  var gH = newSeq[float32](NHead * HeadDim)
+  for i in 0 ..< kH.len: kH[i] = quant.floatToHalf(float32(((i * 7 + 3) mod 23) - 11) * 0.05'f32)
+  for i in 0 ..< vH.len: vH[i] = quant.floatToHalf(float32(((i * 5 + 1) mod 19) - 9) * 0.05'f32)
+  for i in 0 ..< qH.len: qH[i] = float32(((i * 11 + 5) mod 21) - 10) * 0.06'f32
+  for i in 0 ..< gH.len: gH[i] = float32(((i * 13 + 7) mod 25) - 12) * 0.15'f32
+  let kB = uploadGpuBuf(addr kH[0], kH.len * 2, stream)
+  let vB = uploadGpuBuf(addr vH[0], vH.len * 2, stream)
+  let qB = uploadGpuBuf(addr qH[0], qH.len * 4, stream)
+  let gateB = uploadGpuBuf(addr gH[0], gH.len * 4, stream)
+  var posVal = StartPos.cint
+  let posB = uploadGpuBuf(addr posVal, 4, stream)
+  let pAcc = allocGpuBuf(NHead * AttnSplitMaxK * HeadDim * 4)
+  let pMax = allocGpuBuf(NHead * AttnSplitMaxK * 4)
+  let pSum = allocGpuBuf(NHead * AttnSplitMaxK * 4)
+  let outFused = allocGpuBuf(NHead * HeadDim * 4)
+  let outRef = allocGpuBuf(NHead * HeadDim * 4)
+
+  gpuAttentionDevPos(outFused.devPtr, qB.devPtr, kB.devPtr, vB.devPtr, posB.devPtr,
+                     NHead, NHeadKv, HeadDim, 1, stream,
+                     pAcc.devPtr, pMax.devPtr, pSum.devPtr, gate = gateB.devPtr)
+  gpuAttentionDevPos(outRef.devPtr, qB.devPtr, kB.devPtr, vB.devPtr, posB.devPtr,
+                     NHead, NHeadKv, HeadDim, 1, stream,
+                     pAcc.devPtr, pMax.devPtr, pSum.devPtr)
+  gpuAttnGate(outRef.devPtr, gateB.devPtr, NHead * HeadDim, stream)
+  hippoStreamSynchronize(stream)
+
+  var hFused = newSeq[float32](NHead * HeadDim)
+  var hRef = newSeq[float32](NHead * HeadDim)
+  hippoMemcpy(addr hFused[0], outFused.devPtr, hFused.len * 4, HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr hRef[0], outRef.devPtr, hRef.len * 4, HippoMemcpyDeviceToHost)
+  for i in 0 ..< hFused.len:
+    doAssert approxEq(hFused[i], hRef[i], 1e-6'f32),
+      "Fused AttnGate mismatch at " & $i & " got=" & $hFused[i] & " exp=" & $hRef[i]
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -2152,6 +2282,7 @@ proc main() =
   testFlashWmmaPrefillAttention(stream)
   testTile8LinearAndFusedGateUp(stream)
   testQsaRadixTopKAndScorePools(stream)
+  testLinearDualAndFusedAttnGate(stream)
 
 when isMainModule:
   main()

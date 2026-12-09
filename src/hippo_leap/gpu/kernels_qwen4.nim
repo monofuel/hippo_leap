@@ -2498,7 +2498,8 @@ proc gpuQsaSparseAttention*(dst, q, kCache, vCache, idxQ, pooledK, scoresBuf, se
                             nHead, nHeadKv, headDim, nIdxHead, idxDim,
                             startPos, seqLen, kpool, nPools, nTopPools: int,
                             stream: HippoStream,
-                            partAcc: pointer = nil, partMax: pointer = nil, partSum: pointer = nil) =
+                            partAcc: pointer = nil, partMax: pointer = nil, partSum: pointer = nil,
+                            gate: pointer = nil) =
   ## Score candidate pools with QSA indexer, pick top nTopPools blocks, and run sparse attention.
   let blk = newDim3(GpuBlockSize.uint32)
   var scOut = scoresBuf; var iq = idxQ; var pk = pooledK
@@ -2535,7 +2536,7 @@ proc gpuQsaSparseAttention*(dst, q, kCache, vCache, idxQ, pooledK, scoresBuf, se
     if headDim <= AttnFlashMaxHeadDim and (headDim and 3) == 0:
       if partAcc != nil and partMax != nil and partSum != nil and seqLen <= AttnSplitMaxSeq:
         var nsp = (if seqLen == 1: 8'i32 else: 4'i32)
-        var pa = partAcc; var pm = partMax; var ps = partSum
+        var pa = partAcc; var pm = partMax; var ps = partSum; var gp = gate
         hippoLaunchKernel(attentionQsaSparseSplitKernel,
                           gridDim = newDim3(nHead.uint32, seqLen.uint32, nsp.uint32),
                           blockDim = blk, stream = stream,
@@ -2543,17 +2544,21 @@ proc gpuQsaSparseAttention*(dst, q, kCache, vCache, idxQ, pooledK, scoresBuf, se
                                            nh, nhk, hd, sp, kp, ntp, nsp, attnScale))
         hippoLaunchKernel(attentionSplitCombineKernel,
                           gridDim = attnGrid, blockDim = blk, stream = stream,
-                          args = hippoArgs(dPtr, pa, pm, ps, nh, hd, nsp))
+                          args = hippoArgs(dPtr, pa, pm, ps, gp, nh, hd, nsp))
         return
       hippoLaunchKernel(attentionQsaSparse8WarpKernel, gridDim = attnGrid, blockDim = blk,
                         stream = stream,
                         args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, selPtr,
                                          nh, nhk, hd, sp, kp, ntp, attnScale))
+      if gate != nil:
+        gpuAttnGate(dst, gate, nHead * headDim * seqLen, stream)
       return
   hippoLaunchKernel(attentionQsaSparseKernel, gridDim = attnGrid, blockDim = blk,
                     stream = stream,
                     args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, selPtr,
                                      nh, nhk, hd, sp, kp, ntp, attnScale))
+  if gate != nil:
+    gpuAttnGate(dst, gate, nHead * headDim * seqLen, stream)
 
 # ---------------------------------------------------------------------------
 # Device-position QSA sparse attention kernels (HIP Graph captureable > 2048)
@@ -2943,7 +2948,8 @@ proc gpuQsaSparseAttentionDevPos*(dst, q, kCache, vCache, idxQ, pooledK, scoresB
                                   nHead, nHeadKv, headDim, nIdxHead, idxDim,
                                   seqLen, kpool, maxPools, maxTopPools: int,
                                   stream: HippoStream,
-                                  partAcc: pointer = nil, partMax: pointer = nil, partSum: pointer = nil) =
+                                  partAcc: pointer = nil, partMax: pointer = nil, partSum: pointer = nil,
+                                  gate: pointer = nil) =
   ## Graph-captureable QSA sparse scoring, radix Top-K, and FP16 KV sparse attention using posBuf[0].
   let blk = newDim3(GpuBlockSize.uint32)
   var scOut = scoresBuf; var iq = idxQ; var pk = pooledK; var pb = posBuf
@@ -2979,7 +2985,7 @@ proc gpuQsaSparseAttentionDevPos*(dst, q, kCache, vCache, idxQ, pooledK, scoresB
     if headDim <= AttnFlashMaxHeadDim and (headDim and 3) == 0:
       if partAcc != nil and partMax != nil and partSum != nil and seqLen <= AttnSplitMaxSeq:
         var nsp = (if seqLen == 1: 8'i32 else: 4'i32)
-        var pa = partAcc; var pm = partMax; var ps = partSum
+        var pa = partAcc; var pm = partMax; var ps = partSum; var gp = gate
         hippoLaunchKernel(attentionQsaSparseDevPosSplitKernel,
                           gridDim = newDim3(nHead.uint32, seqLen.uint32, nsp.uint32),
                           blockDim = blk, stream = stream,
@@ -2987,17 +2993,21 @@ proc gpuQsaSparseAttentionDevPos*(dst, q, kCache, vCache, idxQ, pooledK, scoresB
                                            nh, nhk, hd, sl, kp, mtp, nsp, attnScale))
         hippoLaunchKernel(attentionSplitCombineKernel,
                           gridDim = attnGrid, blockDim = blk, stream = stream,
-                          args = hippoArgs(dPtr, pa, pm, ps, nh, hd, nsp))
+                          args = hippoArgs(dPtr, pa, pm, ps, gp, nh, hd, nsp))
         return
       hippoLaunchKernel(attentionQsaSparseDevPos8WarpKernel, gridDim = attnGrid, blockDim = blk,
                         stream = stream,
                         args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, selPtr, pb,
                                          nh, nhk, hd, sl, kp, mtp, attnScale))
+      if gate != nil:
+        gpuAttnGate(dst, gate, nHead * headDim * seqLen, stream)
       return
   hippoLaunchKernel(attentionQsaSparseDevPosKernel, gridDim = attnGrid, blockDim = blk,
                     stream = stream,
                     args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, selPtr, pb,
                                      nh, nhk, hd, sl, kp, mtp, attnScale))
+  if gate != nil:
+    gpuAttnGate(dst, gate, nHead * headDim * seqLen, stream)
 
 # ---------------------------------------------------------------------------
 # Multi-slot batched PLE conv and QSA raw indexer K store
@@ -3523,7 +3533,7 @@ proc gpuQsaSparseAttentionBatched*(dst, q, kCache, vCache, idxQ, pooledK, scores
                                    maxContextLen, kpool, maxPools, maxTopPools, topK, batchSize: int,
                                    stream: HippoStream,
                                    partAcc: pointer = nil, partMax: pointer = nil,
-                                   partSum: pointer = nil) =
+                                   partSum: pointer = nil, gate: pointer = nil) =
   ## Graph-captureable batched mixed dense/sparse QSA scoring, radix Top-K, and FP16 KV attention.
   let blk = newDim3(GpuBlockSize.uint32)
   var scOut = scoresBuf; var iq = idxQ; var pk = pooledK
@@ -3563,7 +3573,7 @@ proc gpuQsaSparseAttentionBatched*(dst, q, kCache, vCache, idxQ, pooledK, scores
     if headDim <= AttnFlashMaxHeadDim and (headDim and 3) == 0:
       if partAcc != nil and partMax != nil and partSum != nil and batchSize <= AttnSplitMaxSeq:
         var nsp = (if batchSize == 1: 8'i32 else: 4'i32)
-        var pa = partAcc; var pm = partMax; var ps = partSum
+        var pa = partAcc; var pm = partMax; var ps = partSum; var gp = gate
         hippoLaunchKernel(attentionQsaSparseBatchedSplitKernel,
                           gridDim = newDim3(nHead.uint32, batchSize.uint32, nsp.uint32),
                           blockDim = blk, stream = stream,
@@ -3571,17 +3581,21 @@ proc gpuQsaSparseAttentionBatched*(dst, q, kCache, vCache, idxQ, pooledK, scores
                                            nh, nhk, hd, mcl, kp, mtp, tk, nsp, attnScale))
         hippoLaunchKernel(attentionSplitCombineKernel,
                           gridDim = attnGrid, blockDim = blk, stream = stream,
-                          args = hippoArgs(dPtr, pa, pm, ps, nh, hd, nsp))
+                          args = hippoArgs(dPtr, pa, pm, ps, gp, nh, hd, nsp))
         return
       hippoLaunchKernel(attentionQsaSparseBatched8WarpKernel, gridDim = attnGrid, blockDim = blk,
                         stream = stream,
                         args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, selPtr, pb, sb,
                                          nh, nhk, hd, mcl, kp, mtp, tk, attnScale))
+      if gate != nil:
+        gpuAttnGate(dst, gate, nHead * headDim * batchSize, stream)
       return
   hippoLaunchKernel(attentionQsaSparseBatchedKernel, gridDim = attnGrid, blockDim = blk,
                     stream = stream,
                     args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, selPtr, pb, sb,
                                      nh, nhk, hd, mcl, kp, mtp, tk, attnScale))
+  if gate != nil:
+    gpuAttnGate(dst, gate, nHead * headDim * batchSize, stream)
 
 proc mtpAdvanceDraftKernel(tokenIdBuf, posBuf, argmaxBuf, draftOutBuf: ptr cint,
                            draftIdx: cint) {.hippoGlobal.} =

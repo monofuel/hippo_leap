@@ -1477,7 +1477,6 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
   let s2 = engine.ws.scratch2.devPtr
   let s3 = engine.ws.scratch3.devPtr
   let posPtr = engine.ws.posBuf.devPtr
-  let qDim = hp.nHead * hp.headDim
   let kvDim = hp.nHeadKv * hp.headDim
   let ropeDim = if hp.ropeDim > 0: hp.ropeDim else: hp.headDim
   let neox = hp.arch in ["qwen3", "qwen35", "qwen35moe", "qwen4exp"]
@@ -1506,17 +1505,19 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                                  hp.nHead, hp.headDim, ropeDim, seqLen,
                                  hasQGate = false, hp.rmsEps, hp.ropeFreqBase, neox, stream)
 
-    gpuLinear(s1, xNorm, lw.wk, seqLen, stream)
-    if hasLora:
+    if not hasLora:
+      gpuLinearDual(s1, s3, xNorm, lw.wk, lw.wv, seqLen, stream)
+    else:
+      gpuLinear(s1, xNorm, lw.wk, seqLen, stream)
       maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].wk, seqLen)
-    gpuLinear(s3, xNorm, lw.wv, seqLen, stream)
-    if hasLora:
+      gpuLinear(s3, xNorm, lw.wv, seqLen, stream)
       maybeLoraAdd(engine, s3, xNorm, engine.lora.layers[layerIdx].wv, seqLen)
     gpuPrepKvRmsRopeStoreBatched(kvKPtr, kvVPtr, s1, s3, lw.attnKNorm.devPtr,
                                  engine.ws.batchPosBuf.devPtr, engine.ws.batchSlotBuf.devPtr,
                                  hp.nHeadKv, hp.headDim, ropeDim, engine.maxContextLen, seqLen,
                                  hp.rmsEps, hp.ropeFreqBase, neox, stream)
 
+    let gatePtr = if hasQGate: s2 else: nil
     var usedSparse = false
     if isQwen4 and lw.indexerKProj.buf.devPtr != nil and idxKPtr != nil:
       gpuLinear(s3, xNorm, lw.indexerKProj, seqLen, stream)
@@ -1544,7 +1545,7 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                                        engine.maxContextLen, lw.compressRatio,
                                        maxPools, maxTopPools, hp.indexerTopK, seqLen, stream,
                                        engine.ws.attnSplitAcc.devPtr, engine.ws.attnSplitMax.devPtr,
-                                       engine.ws.attnSplitSum.devPtr)
+                                       engine.ws.attnSplitSum.devPtr, gate = gatePtr)
           usedSparse = true
 
     if not usedSparse:
@@ -1552,10 +1553,8 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                           engine.ws.batchPosBuf.devPtr, engine.ws.batchSlotBuf.devPtr,
                           hp.nHead, hp.nHeadKv, hp.headDim, engine.maxContextLen, seqLen, stream,
                           engine.ws.attnSplitAcc.devPtr, engine.ws.attnSplitMax.devPtr,
-                          engine.ws.attnSplitSum.devPtr)
+                          engine.ws.attnSplitSum.devPtr, gate = gatePtr)
 
-    if hasQGate:
-      gpuAttnGate(s1, s2, qDim * seqLen, stream)
     gpuLinear(s0, s1, lw.wo, seqLen, stream)
     if hasLora:
       maybeLoraAdd(engine, s0, s1, engine.lora.layers[layerIdx].wo, seqLen)
@@ -1587,11 +1586,12 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                             hp.nHead, hp.headDim, ropeDim, startPos, seqLen,
                             hasQGate = false, hp.rmsEps, hp.ropeFreqBase, neox, stream)
 
-    gpuLinear(s1, xNorm, lw.wk, seqLen, stream)
-    if hasLora:
+    if not hasLora:
+      gpuLinearDual(s1, s3, xNorm, lw.wk, lw.wv, seqLen, stream)
+    else:
+      gpuLinear(s1, xNorm, lw.wk, seqLen, stream)
       maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].wk, seqLen)
-    gpuLinear(s3, xNorm, lw.wv, seqLen, stream)
-    if hasLora:
+      gpuLinear(s3, xNorm, lw.wv, seqLen, stream)
       maybeLoraAdd(engine, s3, xNorm, engine.lora.layers[layerIdx].wv, seqLen)
     if useDevPos:
       gpuPrepKvRmsRopeStoreDevPos(kvKPtr, kvVPtr,
@@ -1640,6 +1640,7 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
       gpuStoreKv(kvKPtr, kvVPtr, s1, s3, kvDim, startPos, seqLen, stream)
 
   # Qwen4 QSA indexer: always store raw indexer keys; switch to sparse scoring when ctx > topK.
+  let gatePtr = if hasQGate: s2 else: nil
   var usedSparse = false
   if isQwen4 and lw.indexerKProj.buf.devPtr != nil and idxKPtr != nil:
     gpuLinear(s3, xNorm, lw.indexerKProj, seqLen, stream)
@@ -1671,7 +1672,7 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                                       hp.indexerNHead, hp.indexerHeadSize,
                                       seqLen, lw.compressRatio, maxPools, maxTopPools, stream,
                                       engine.ws.attnSplitAcc.devPtr, engine.ws.attnSplitMax.devPtr,
-                                      engine.ws.attnSplitSum.devPtr)
+                                      engine.ws.attnSplitSum.devPtr, gate = gatePtr)
           usedSparse = true
     else:
       gpuStoreIdxKRaw(idxKPtr, s3, hp.indexerHeadSize, startPos, seqLen, stream)
@@ -1700,7 +1701,7 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                                 hp.indexerNHead, hp.indexerHeadSize,
                                 startPos, seqLen, lw.compressRatio, nPools, nTopPools, stream,
                                 engine.ws.attnSplitAcc.devPtr, engine.ws.attnSplitMax.devPtr,
-                                engine.ws.attnSplitSum.devPtr)
+                                engine.ws.attnSplitSum.devPtr, gate = gatePtr)
           usedSparse = true
 
   if not usedSparse:
@@ -1708,15 +1709,12 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
       gpuAttentionDevPos(s1, s0, kvKPtr, kvVPtr,
                          posPtr, hp.nHead, hp.nHeadKv, hp.headDim, seqLen, stream,
                          engine.ws.attnSplitAcc.devPtr, engine.ws.attnSplitMax.devPtr,
-                         engine.ws.attnSplitSum.devPtr)
+                         engine.ws.attnSplitSum.devPtr, gate = gatePtr)
     else:
       gpuAttention(s1, s0, kvKPtr, kvVPtr,
                    hp.nHead, hp.nHeadKv, hp.headDim, startPos, seqLen, stream,
                    engine.ws.attnSplitAcc.devPtr, engine.ws.attnSplitMax.devPtr,
-                   engine.ws.attnSplitSum.devPtr)
-
-  if hasQGate:
-    gpuAttnGate(s1, s2, qDim * seqLen, stream)
+                   engine.ws.attnSplitSum.devPtr, gate = gatePtr)
 
   # Output projection into s0.
   gpuLinear(s0, s1, lw.wo, seqLen, stream)
@@ -1762,6 +1760,8 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
   let vPtr = cast[pointer](cast[uint](s0) + uint(2 * qBytes))
   let hasFusedZ = lw.wqkvGate.buf.devPtr != nil
   let canFuseConv = headDim <= GpuBlockSize and (headDim and 31) == 0 and (vDim mod headDim) == 0
+  let canDualQkvZ = (not hasFusedZ) and (not hasLora) and seqLen == 1 and
+                    engine.ws.hcScratch.devPtr != nil
   var zPtr: pointer
   if isBatch:
     if hasFusedZ:
@@ -1783,9 +1783,13 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                                         convDim, nKHeads, headDim, vDim, hp.ssmConvKernel,
                                         seqLen, hp.rmsEps, stream)
     else:
-      gpuLinear(s1, xNorm, lw.wqkv, seqLen, stream)
-      if hasLora:
-        maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].wqkv, seqLen)
+      if canDualQkvZ:
+        zPtr = engine.ws.hcScratch.devPtr
+        gpuLinearDual(s1, zPtr, xNorm, lw.wqkv, lw.ssmGate, seqLen, stream)
+      else:
+        gpuLinear(s1, xNorm, lw.wqkv, seqLen, stream)
+        if hasLora:
+          maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].wqkv, seqLen)
       gpuConv1dSiluSplitL2NormBatched(convStPtr, qPtr, kPtr, vPtr, nil, s1, lw.ssmConv1dW.devPtr,
                                       engine.ws.batchSlotBuf.devPtr, convSlotElems,
                                       convDim, nKHeads, headDim, vDim, hp.ssmConvKernel,
@@ -1821,9 +1825,13 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                                  convDim, nKHeads, headDim, vDim, hp.ssmConvKernel,
                                  seqLen, hp.rmsEps, stream, snapOut = convSnapPtr)
     else:
-      gpuLinear(s1, xNorm, lw.wqkv, seqLen, stream)
-      if hasLora:
-        maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].wqkv, seqLen)
+      if canDualQkvZ:
+        zPtr = engine.ws.hcScratch.devPtr
+        gpuLinearDual(s1, zPtr, xNorm, lw.wqkv, lw.ssmGate, seqLen, stream)
+      else:
+        gpuLinear(s1, xNorm, lw.wqkv, seqLen, stream)
+        if hasLora:
+          maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].wqkv, seqLen)
       gpuConv1dSiluSplitL2Norm(convStPtr,
                                qPtr, kPtr, vPtr, nil, s1, lw.ssmConv1dW.devPtr,
                                convDim, nKHeads, headDim, vDim, hp.ssmConvKernel,
@@ -1909,7 +1917,7 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                     lw.ssmA.devPtr, betaRawPtr, nVHeads, seqLen, stream)
 
   # Compute Z gate before recurrence when unfused so DeltaNet + Gated RMSNorm fuse in one kernel.
-  if not hasFusedZ:
+  if not hasFusedZ and zPtr == nil:
     zPtr = s1
     gpuLinear(s1, xNorm, lw.ssmGate, seqLen, stream)
     if hasLora:

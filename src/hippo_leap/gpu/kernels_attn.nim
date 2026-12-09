@@ -933,9 +933,9 @@ when HippoWarpSize >= 32:
         pSum[slot] = totalSum
       pAcc[slot * headDim + cint(tid)] = totalAcc
 
-  proc attentionSplitCombineKernel*(dst, partAcc, partMax, partSum: ptr cfloat,
+  proc attentionSplitCombineKernel*(dst, partAcc, partMax, partSum, gateData: ptr cfloat,
                                     nHead, headDim, nSplits: cint) {.hippoGlobal.} =
-    ## Split-K Flash-Decoding phase 2: merge nSplits partial online-softmax states per (h, t).
+    ## Split-K Flash-Decoding phase 2: merge nSplits partial online-softmax states (+ optional sigmoid gate).
     let h = cint(blockIdx.x)
     let t = cint(blockIdx.y)
     let d = cint(threadIdx.x)
@@ -963,7 +963,12 @@ when HippoWarpSize >= 32:
         totalSum = hippoFmaf(ps, sw, totalSum)
         totalAcc = hippoFmaf(pAcc[(slotBase + s) * headDim + d], sw, totalAcc)
       s += 1'i32
-    outArr[(t * nHead + h) * headDim + d] = if totalSum > 0.0'f32: totalAcc / totalSum else: 0.0'f32
+    let outIdx = (t * nHead + h) * headDim + d
+    var val = if totalSum > 0.0'f32: totalAcc / totalSum else: 0.0'f32
+    if gateData != nil:
+      let g = cast[ptr UncheckedArray[cfloat]](gateData)[outIdx]
+      val = val / (1.0'f32 + hippoExpf(-g))
+    outArr[outIdx] = val
 
 when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
   const
@@ -1438,8 +1443,9 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
 proc gpuAttentionDevPos*(dst, q, kCache, vCache, posBuf: pointer,
                          nHead, nHeadKv, headDim, seqLen: int,
                          stream: HippoStream,
-                         partAcc: pointer = nil, partMax: pointer = nil, partSum: pointer = nil) =
-  ## Run causal GQA attention over FP16 KV cache reading startPos from device posBuf.
+                         partAcc: pointer = nil, partMax: pointer = nil, partSum: pointer = nil,
+                         gate: pointer = nil) =
+  ## Run causal GQA attention over FP16 KV cache reading startPos from device posBuf (optional fused gate).
   let blk = newDim3(GpuBlockSize.uint32)
   var dPtr = dst; var qPtr = q; var kcPtr = kCache; var vcPtr = vCache; var pPtr = posBuf
   var nh = nHead.cint; var nhk = nHeadKv.cint; var hd = headDim.cint
@@ -1448,7 +1454,7 @@ proc gpuAttentionDevPos*(dst, q, kCache, vCache, posBuf: pointer,
     if headDim <= AttnFlashMaxHeadDim and (headDim and 3) == 0:
       if partAcc != nil and partMax != nil and partSum != nil and seqLen <= AttnSplitMaxSeq:
         var nsp = (if seqLen == 1: 8'i32 else: 4'i32)
-        var pa = partAcc; var pm = partMax; var ps = partSum
+        var pa = partAcc; var pm = partMax; var ps = partSum; var gp = gate
         hippoLaunchKernel(attentionCausalPosSplitKernel,
                           gridDim = newDim3(nHead.uint32, seqLen.uint32, nsp.uint32),
                           blockDim = blk, stream = stream,
@@ -1456,22 +1462,27 @@ proc gpuAttentionDevPos*(dst, q, kCache, vCache, posBuf: pointer,
         hippoLaunchKernel(attentionSplitCombineKernel,
                           gridDim = newDim3(nHead.uint32, seqLen.uint32),
                           blockDim = blk, stream = stream,
-                          args = hippoArgs(dPtr, pa, pm, ps, nh, hd, nsp))
+                          args = hippoArgs(dPtr, pa, pm, ps, gp, nh, hd, nsp))
         return
       hippoLaunchKernel(attentionCausalPos8WarpKernel,
                         gridDim = newDim3(nHead.uint32, seqLen.uint32),
                         blockDim = blk, stream = stream,
                         args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, pPtr, nh, nhk, hd, sc))
+      if gate != nil:
+        gpuAttnGate(dst, gate, nHead * headDim * seqLen, stream)
       return
   let grid = newDim3(nHead.uint32, seqLen.uint32)
   hippoLaunchKernel(attentionCausalPosKernel, gridDim = grid, blockDim = blk,
                     stream = stream, args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, pPtr, nh, nhk, hd, sc))
+  if gate != nil:
+    gpuAttnGate(dst, gate, nHead * headDim * seqLen, stream)
 
 proc gpuAttention*(dst, q, kCache, vCache: pointer,
                    nHead, nHeadKv, headDim, startPos, seqLen: int,
                    stream: HippoStream,
-                   partAcc: pointer = nil, partMax: pointer = nil, partSum: pointer = nil) =
-  ## Run causal online-softmax GQA attention over FP16 KV cache for seqLen query tokens.
+                   partAcc: pointer = nil, partMax: pointer = nil, partSum: pointer = nil,
+                   gate: pointer = nil) =
+  ## Run causal online-softmax GQA attention over FP16 KV cache for seqLen query tokens (optional fused gate).
   let blk = newDim3(GpuBlockSize.uint32)
   var dPtr = dst; var qPtr = q; var kcPtr = kCache; var vcPtr = vCache
   var nh = nHead.cint; var nhk = nHeadKv.cint; var hd = headDim.cint
@@ -1487,23 +1498,24 @@ proc gpuAttention*(dst, q, kCache, vCache: pointer,
                             gridDim = newDim3(nHead.uint32, ((seqLen + 63) div 64).uint32),
                             blockDim = newDim3(128'u32), stream = stream,
                             args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, nh, nhk, hd, sp, sl, sc))
-          return
-        if seqLen >= 256:
+        elif seqLen >= 256:
           hippoLaunchKernel(attentionFlashWmma64Kernel,
                             gridDim = newDim3(nHead.uint32, ((seqLen + 63) div 64).uint32),
                             blockDim = newDim3(256'u32), stream = stream,
                             args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, nh, nhk, hd, sp, sl, sc))
-          return
-        hippoLaunchKernel(attentionFlashWmma32Kernel,
-                          gridDim = newDim3(nHead.uint32, ((seqLen + 31) div 32).uint32),
-                          blockDim = newDim3(128'u32), stream = stream,
-                          args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, nh, nhk, hd, sp, sl, sc))
+        else:
+          hippoLaunchKernel(attentionFlashWmma32Kernel,
+                            gridDim = newDim3(nHead.uint32, ((seqLen + 31) div 32).uint32),
+                            blockDim = newDim3(128'u32), stream = stream,
+                            args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, nh, nhk, hd, sp, sl, sc))
+        if gate != nil:
+          gpuAttnGate(dst, gate, nHead * headDim * seqLen, stream)
         return
     if headDim <= AttnFlashMaxHeadDim and (headDim and 3) == 0:
       if partAcc != nil and partMax != nil and partSum != nil and
          seqLen <= AttnSplitMaxSeq and (startPos + seqLen) >= 64:
         var nsp = (if seqLen == 1: 8'i32 else: 4'i32)
-        var pa = partAcc; var pm = partMax; var ps = partSum
+        var pa = partAcc; var pm = partMax; var ps = partSum; var gp = gate
         hippoLaunchKernel(attentionCausalSplitKernel,
                           gridDim = newDim3(nHead.uint32, seqLen.uint32, nsp.uint32),
                           blockDim = blk, stream = stream,
@@ -1511,16 +1523,20 @@ proc gpuAttention*(dst, q, kCache, vCache: pointer,
         hippoLaunchKernel(attentionSplitCombineKernel,
                           gridDim = newDim3(nHead.uint32, seqLen.uint32),
                           blockDim = blk, stream = stream,
-                          args = hippoArgs(dPtr, pa, pm, ps, nh, hd, nsp))
+                          args = hippoArgs(dPtr, pa, pm, ps, gp, nh, hd, nsp))
         return
       hippoLaunchKernel(attentionCausal8WarpKernel,
                         gridDim = newDim3(nHead.uint32, seqLen.uint32),
                         blockDim = blk, stream = stream,
                         args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, nh, nhk, hd, sp, sc))
+      if gate != nil:
+        gpuAttnGate(dst, gate, nHead * headDim * seqLen, stream)
       return
   let grid = newDim3(nHead.uint32, seqLen.uint32)
   hippoLaunchKernel(attentionCausalKernel, gridDim = grid, blockDim = blk,
                     stream = stream, args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, nh, nhk, hd, sp, sc))
+  if gate != nil:
+    gpuAttnGate(dst, gate, nHead * headDim * seqLen, stream)
 
 # ---------------------------------------------------------------------------
 # Multi-slot batched decode kernels (independent per-slot pos and KV slices)
@@ -1794,7 +1810,8 @@ proc gpuPrepKvRmsRopeStoreBatched*(kCache, vCache, kSrc, vSrc, kNormW, posBuf, s
 proc gpuAttentionBatched*(dst, q, kCache, vCache, posBuf, slotBuf: pointer,
                           nHead, nHeadKv, headDim, maxContextLen, batchSize: int,
                           stream: HippoStream,
-                          partAcc: pointer = nil, partMax: pointer = nil, partSum: pointer = nil) =
+                          partAcc: pointer = nil, partMax: pointer = nil, partSum: pointer = nil,
+                          gate: pointer = nil) =
   ## Batched multi-slot GQA decode attention over FP16 KV caches with per-item posBuf[t] and slotBuf[t].
   let blk = newDim3(GpuBlockSize.uint32)
   var dPtr = dst; var qPtr = q; var kcPtr = kCache; var vcPtr = vCache
@@ -1805,7 +1822,7 @@ proc gpuAttentionBatched*(dst, q, kCache, vCache, posBuf, slotBuf: pointer,
     if headDim <= AttnFlashMaxHeadDim and (headDim and 3) == 0:
       if partAcc != nil and partMax != nil and partSum != nil and batchSize <= AttnSplitMaxSeq:
         var nsp = (if batchSize == 1: 8'i32 else: 4'i32)
-        var pa = partAcc; var pm = partMax; var ps = partSum
+        var pa = partAcc; var pm = partMax; var ps = partSum; var gp = gate
         hippoLaunchKernel(attentionBatchedSplitKernel,
                           gridDim = newDim3(nHead.uint32, batchSize.uint32, nsp.uint32),
                           blockDim = blk, stream = stream,
@@ -1813,14 +1830,18 @@ proc gpuAttentionBatched*(dst, q, kCache, vCache, posBuf, slotBuf: pointer,
         hippoLaunchKernel(attentionSplitCombineKernel,
                           gridDim = newDim3(nHead.uint32, batchSize.uint32),
                           blockDim = blk, stream = stream,
-                          args = hippoArgs(dPtr, pa, pm, ps, nh, hd, nsp))
+                          args = hippoArgs(dPtr, pa, pm, ps, gp, nh, hd, nsp))
         return
       hippoLaunchKernel(attentionBatched8WarpKernel,
                         gridDim = newDim3(nHead.uint32, batchSize.uint32),
                         blockDim = blk, stream = stream,
                         args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, pPtr, sPtr, nh, nhk, hd, mcl, sc))
+      if gate != nil:
+        gpuAttnGate(dst, gate, nHead * headDim * batchSize, stream)
       return
   hippoLaunchKernel(attentionBatchedFallbackKernel,
                     gridDim = newDim3(nHead.uint32, batchSize.uint32),
                     blockDim = blk, stream = stream,
                     args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, pPtr, sPtr, nh, nhk, hd, mcl, sc))
+  if gate != nil:
+    gpuAttnGate(dst, gate, nHead * headDim * batchSize, stream)
