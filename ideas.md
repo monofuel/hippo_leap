@@ -240,3 +240,14 @@ For each completed experiment record:
   - Attention `QGate+QKNorm+RoPE+StoreKv` (`16H/4KV, D=256, R=64`, 10 layers): `seq=1` `18.1 -> 6.8 us` (**2.68×**, `-0.113 ms`), `seq=4` `18.2 -> 6.8 us` (**2.68×**, `-0.114 ms`), `seq=128` `30.4 -> 15.5 us` (**1.96×**, `-0.149 ms`), `seq=512` `73.6 -> 42.9 us` (**1.71×**, `-0.307 ms`).
   - `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim` (`testFusedConvSplitL2AndAttnPrep`), `make build-hippo`, and `tests/integration_prefix_cache.nim` (100% bit-exact parity): **PASS**.
 - **Verdict:** `promote` (next: multi-slot continuous batching / decode micro-optimizations).
+
+### 2026-12-08 — Phase 5 Opt #12: Parallel 256-Thread `moeTopKKernel` + `O(total/256)` LDS-Atomic `moeGroupByExpertKernel`
+- **Hypothesis:** Replacing the serial `tid == 0` Top-K scan in `moeTopKKernel` with a 256-thread parallel reduction (preserving exact lowest-index tie-breaking) and replacing the `O(total)` double global-scan in `moeGroupByExpertKernel` with an `O(total/256)` LDS-atomic histogram + scatter will eliminate ~13–28 ms of MoE routing/grouping overhead across 40 Qwen4 prefill layers.
+- **Exact change:** Upgraded `moeTopKKernel` and `moeGroupByExpertKernel` in `src/hippo_leap/gpu/kernels_moe.nim`. (Also microbenchmarked 2-row `Q6_K`/`Q8_0` GEMV, parallel-slot `moeDownSumWithSh`, and `seqLen=4` grouped MoE on High Steel; confirmed existing 1-row `lm_head` hits `903 GB/s` / 94% peak and existing `moeDownSumWithSh` hits `438–851 GB/s`, so rejected those regressions.)
+- **Measured evidence (`high-steel` `gfx1100`, exact Qwen4 `256E, topK=8` microbenchmark, best of 5):**
+  - `seq=64`: `topK` `30.7 -> 9.6 us` (**3.21×**), `grp` `47.9 -> 12.3 us` (**3.88×**), `40L save = 2.27 ms`.
+  - `seq=256`: `topK` `33.0 -> 11.0 us` (**3.00×**), `grp` `176.1 -> 14.2 us` (**12.39×**), `40L save = 7.35 ms`.
+  - `seq=512`: `topK` `47.5 -> 17.1 us` (**2.78×**), `grp` `320.2 -> 18.4 us` (**17.44×**), `40L save = 13.29 ms`.
+  - `seq=1024`: `topK` `80.6 -> 27.2 us` (**2.97×**), `grp` `681.3 -> 24.9 us` (**27.41×**), `40L save = 28.39 ms`.
+  - `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim` (`testMoeTopKAndFused` + `testMoeWmmaPrefill`) + `make build-hippo`: **PASS**.
+- **Verdict:** `promote` (next: multi-slot continuous batching for concurrent HTTP serving).

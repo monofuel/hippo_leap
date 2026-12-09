@@ -20,7 +20,9 @@ proc moeTopKKernel(logitsData: ptr cfloat,
                    indicesOut: ptr int32,
                    weightsOut: ptr cfloat,
                    nExperts, topK: cint) {.hippoGlobal.} =
+  ## Parallel 256-thread MoE softmax + top-K expert selection with exact tie-breaking.
   var sdata {.hippoShared.}: array[GpuBlockSize, cfloat]
+  var sIdx {.hippoShared.}: array[GpuBlockSize, int32]
   var sProb {.hippoShared.}: array[512, cfloat] # supports up to 512 experts
   let tok = cint(blockIdx.x)
   let tid = int(threadIdx.x)
@@ -60,26 +62,46 @@ proc moeTopKKernel(logitsData: ptr cfloat,
     e = e + GpuBlockSize.cint
   hippoSyncthreads()
 
-  # Select top-K in thread 0 (K <= 16, nExperts <= 512 -> ~4 us in shared mem)
+  # Parallel 256-thread top-K selection (exact lowest-index tie-breaking)
+  let outBase = tok * topK
+  var topSum = 0.0'f32
+  var k = 0'i32
+  while k < topK:
+    var bestVal = -1e30'f32
+    var bestIdx = -1'i32
+    e = cint(tid)
+    while e < nExperts:
+      let v = sProb[e]
+      if v > bestVal:
+        bestVal = v
+        bestIdx = e
+      e = e + GpuBlockSize.cint
+    sdata[tid] = bestVal
+    sIdx[tid] = bestIdx
+    hippoSyncthreads()
+
+    var stride = GpuBlockSize shr 1
+    while stride > 0:
+      if tid < stride:
+        let ov = sdata[tid + stride]
+        let oi = sIdx[tid + stride]
+        if ov > sdata[tid] or (ov == sdata[tid] and oi >= 0'i32 and (sIdx[tid] < 0'i32 or oi < sIdx[tid])):
+          sdata[tid] = ov
+          sIdx[tid] = oi
+      hippoSyncthreads()
+      stride = stride shr 1
+
+    if tid == 0:
+      let win = sIdx[0]
+      let winVal = sdata[0]
+      indices[outBase + k] = win
+      weights[outBase + k] = winVal
+      sProb[win] = -1e30'f32
+      topSum = topSum + winVal
+    hippoSyncthreads()
+    k = k + 1'i32
+
   if tid == 0:
-    let outBase = tok * topK
-    var topSum = 0.0'f32
-    var k = 0'i32
-    while k < topK:
-      var bestVal = -1e30'f32
-      var bestIdx = 0'i32
-      var j = 0'i32
-      while j < nExperts:
-        let v = sProb[j]
-        if v > bestVal:
-          bestVal = v
-          bestIdx = j
-        j = j + 1'i32
-      indices[outBase + k] = bestIdx
-      weights[outBase + k] = bestVal
-      sProb[bestIdx] = -1e30'f32
-      topSum = topSum + bestVal
-      k = k + 1'i32
     let invTop = 1.0'f32 / topSum
     k = 0'i32
     while k < topK:
@@ -926,9 +948,9 @@ when HippoWarpSize >= 32:
 
   proc moeGroupByExpertKernel(countsOut, offsetsOut, activeOut, pairsOut, indicesData: ptr int32,
                               nExperts, topK, seqLen, maxActive: cint) {.hippoGlobal.} =
-    ## Build CSR mapping expert -> packed (tok << 8 | slot) pairs plus compacted active expert IDs.
+    ## O(total/256) LDS-atomic histogram + scatter CSR builder for grouped MoE prefill.
     var sCount {.hippoShared.}: array[512, int32]
-    var sOff {.hippoShared.}: array[512, int32]
+    var sCursor {.hippoShared.}: array[512, int32]
     let tid = cint(threadIdx.x)
     let total = seqLen * topK
     let indices = cast[ptr UncheckedArray[int32]](indicesData)
@@ -939,15 +961,16 @@ when HippoWarpSize >= 32:
 
     var e = tid
     while e < nExperts:
-      var cnt = 0'i32
-      var i = 0'i32
-      while i < total:
-        if indices[i] == e:
-          cnt = cnt + 1'i32
-        i = i + 1'i32
-      sCount[e] = cnt
-      counts[e] = cnt
+      sCount[e] = 0'i32
       e = e + GpuBlockSize.cint
+    hippoSyncthreads()
+
+    var i = tid
+    while i < total:
+      let ex = indices[i]
+      if ex >= 0'i32 and ex < nExperts:
+        discard hippoAtomicAdd(addr sCount[ex], 1'i32)
+      i = i + GpuBlockSize.cint
     hippoSyncthreads()
 
     if tid == 0'i32:
@@ -955,30 +978,29 @@ when HippoWarpSize >= 32:
       var nAct = 0'i32
       var ex = 0'i32
       while ex < nExperts:
-        sOff[ex] = running
+        let c = sCount[ex]
+        counts[ex] = c
         offsets[ex] = running
-        if sCount[ex] > 0'i32:
+        sCursor[ex] = running
+        if c > 0'i32:
           active[nAct] = ex
           nAct = nAct + 1'i32
-        running = running + sCount[ex]
+        running = running + c
         ex = ex + 1'i32
       while nAct < maxActive:
         active[nAct] = -1'i32
         nAct = nAct + 1'i32
     hippoSyncthreads()
 
-    e = tid
-    while e < nExperts:
-      var pos = sOff[e]
-      var i = 0'i32
-      while i < total:
-        if indices[i] == e:
-          let tok = i div topK
-          let slot = i mod topK
-          pairs[pos] = (tok shl 8'i32) or slot
-          pos = pos + 1'i32
-        i = i + 1'i32
-      e = e + GpuBlockSize.cint
+    i = tid
+    while i < total:
+      let ex = indices[i]
+      if ex >= 0'i32 and ex < nExperts:
+        let pos = hippoAtomicAdd(addr sCursor[ex], 1'i32)
+        let tok = i div topK
+        let slot = i mod topK
+        pairs[pos] = (tok shl 8'i32) or slot
+      i = i + GpuBlockSize.cint
 
   proc moeGateUpGroupedQ4KKernel(interOut, xData: ptr cfloat,
                                  gateExps, upExps: ptr uint8,
