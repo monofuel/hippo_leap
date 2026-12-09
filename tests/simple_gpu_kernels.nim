@@ -3905,6 +3905,80 @@ proc testOpt57Tile4_2RowLds(stream: HippoStream) =
       for i in 0 ..< hR.len: md = max(md, abs(hG[i] - hR[i]))
       doAssert md <= 2e-3'f32, "opt57 Tile4 2RowLds mismatch qt=" & $qType & " sl=" & $sl & " diff=" & $md
 
+proc testOpt58LinearTriple(stream: HippoStream) =
+  ## Verify fused gpuLinearTriple (Q6_K+Q6_K+Q6_K, Q8_0+Q8_0+Q8_0, Q4_K+Q6_K+Q6_K) at seqLen=1..4 with odd rows.
+  proc mkTMat(qType, nRows, nCols, seed: int): GpuQuantMatrix =
+    let (be, bb) =
+      case qType
+      of GgmlTypeQ4K: (256, 144)
+      of GgmlTypeQ8_0: (32, 34)
+      else: (256, 210)
+    let nb = nCols div be
+    let bytes = nRows * nb * bb
+    var wH = newSeq[uint8](bytes)
+    for b in 0 ..< (nRows * nb):
+      let o = b * bb
+      if qType == GgmlTypeQ6K:
+        for i in 0 ..< 192: wH[o + i] = uint8((b * 7 + i * 3 + seed) and 0xFF)
+        for i in 192 ..< 208: wH[o + i] = uint8(((b + i + seed) and 0x0F) - 8)
+        wH[o + 208] = 0x00'u8; wH[o + 209] = 0x24'u8
+      elif qType == GgmlTypeQ8_0:
+        wH[o] = 0x00'u8; wH[o + 1] = 0x28'u8
+        for i in 2 ..< 34: wH[o + i] = uint8(((b * 5 + i * 3 + seed) and 0x3F) - 32)
+      else:
+        wH[o] = 0x00'u8; wH[o + 1] = 0x28'u8
+        wH[o + 2] = 0x00'u8; wH[o + 3] = 0x24'u8
+        for i in 4 ..< 16: wH[o + i] = uint8((b * 3 + i + seed) and 0x1F)
+        for i in 16 ..< 144: wH[o + i] = uint8((b * 11 + i * 5 + seed) and 0xFF)
+    GpuQuantMatrix(buf: uploadGpuBuf(addr wH[0], bytes, stream),
+                   qType: int32(qType), nCols: nCols, nRows: nRows, sliceBytes: bytes)
+
+  const
+    NCols = 512
+    NA = 2051
+    NB = 515
+    NC = 517
+  for (qA, qB, qC) in [
+    (GgmlTypeQ6K, GgmlTypeQ6K, GgmlTypeQ6K),
+    (GgmlTypeQ8_0, GgmlTypeQ8_0, GgmlTypeQ8_0),
+    (GgmlTypeQ4K, GgmlTypeQ6K, GgmlTypeQ6K),
+  ]:
+    var mA = mkTMat(qA, NA, NCols, 3)
+    var mB = mkTMat(qB, NB, NCols, 17)
+    var mC = mkTMat(qC, NC, NCols, 29)
+    defer:
+      freeGpuBuf(mA.buf); freeGpuBuf(mB.buf); freeGpuBuf(mC.buf)
+    for sl in 1 .. 4:
+      var xH = newSeq[float32](sl * NCols)
+      for i in 0 ..< xH.len: xH[i] = float32(((i * 13 + 7 + sl) mod 25) - 12) * 0.03'f32
+      var xB = uploadGpuBuf(addr xH[0], xH.len * 4, stream)
+      var dAR = allocGpuBuf(sl * NA * 4); var dBR = allocGpuBuf(sl * NB * 4); var dCR = allocGpuBuf(sl * NC * 4)
+      var dAG = allocGpuBuf(sl * NA * 4); var dBG = allocGpuBuf(sl * NB * 4); var dCG = allocGpuBuf(sl * NC * 4)
+      defer:
+        freeGpuBuf(xB)
+        freeGpuBuf(dAR); freeGpuBuf(dBR); freeGpuBuf(dCR)
+        freeGpuBuf(dAG); freeGpuBuf(dBG); freeGpuBuf(dCG)
+      gpuLinear(dAR.devPtr, xB.devPtr, mA, sl, stream)
+      gpuLinear(dBR.devPtr, xB.devPtr, mB, sl, stream)
+      gpuLinear(dCR.devPtr, xB.devPtr, mC, sl, stream)
+      gpuLinearTriple(dAG.devPtr, dBG.devPtr, dCG.devPtr, xB.devPtr, mA, mB, mC, sl, stream)
+      hippoStreamSynchronize(stream)
+      var hAR = newSeq[float32](sl * NA); var hAG = newSeq[float32](sl * NA)
+      var hBR = newSeq[float32](sl * NB); var hBG = newSeq[float32](sl * NB)
+      var hCR = newSeq[float32](sl * NC); var hCG = newSeq[float32](sl * NC)
+      hippoMemcpy(addr hAR[0], dAR.devPtr, hAR.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hAG[0], dAG.devPtr, hAG.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hBR[0], dBR.devPtr, hBR.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hBG[0], dBG.devPtr, hBG.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hCR[0], dCR.devPtr, hCR.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hCG[0], dCG.devPtr, hCG.len * 4, HippoMemcpyDeviceToHost)
+      var md = 0.0'f32
+      for i in 0 ..< hAR.len: md = max(md, abs(hAG[i] - hAR[i]))
+      for i in 0 ..< hBR.len: md = max(md, abs(hBG[i] - hBR[i]))
+      for i in 0 ..< hCR.len: md = max(md, abs(hCG[i] - hCR[i]))
+      doAssert md <= 2e-3'f32,
+        "opt58 linearTriple mismatch qA=" & $qA & " qB=" & $qB & " sl=" & $sl & " diff=" & $md
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -3945,6 +4019,7 @@ proc main() =
   testOpt53Linear2RowDecode(stream)
   testOpt54Dual2Row(stream)
   testOpt57Tile4_2RowLds(stream)
+  testOpt58LinearTriple(stream)
 
 when isMainModule:
   main()

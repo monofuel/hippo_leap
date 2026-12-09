@@ -2924,21 +2924,10 @@ when HippoWarpSize >= 32:
       if nTok > 2'i32: emitQ5R(2'i32, a2, b2)
       if nTok > 3'i32: emitQ5R(3'i32, a3, b3)
 
-  proc linearQ8_0Prefill2RowLdsKernel(dstData, xData: ptr cfloat, wData: ptr uint8,
-                                      nCols, nRows, seqLen: cint) {.hippoGlobal.} =
-    ## 2-rows-per-warp LDS-tiled Q8_0 Tile4 GEMM (nCols multiple of 256, nRows >= 2048).
-    var sX {.hippoShared.}: array[4 * 288, cfloat]
-    let tid = cint(threadIdx.x)
-    let warpId = tid shr 5'i32
-    let lane = tid and 31'i32
-    let row0 = (cint(blockIdx.x) * RowsPerBlock.cint + warpId) * 2'i32
+  template q8_0Tile4_2RowLdsBody(dst, x: ptr UncheckedArray[cfloat], w: ptr UncheckedArray[uint8],
+                                 sX: untyped, row0, nRows, nCols, tokBase, nTok, tid, lane: cint) =
     let row1 = row0 + 1'i32
     let hasR1 = row1 < nRows
-    let tokBase = cint(blockIdx.y) * PrefillTileT.cint
-    let nTok = min(PrefillTileT.cint, seqLen - tokBase)
-    let w = cast[ptr UncheckedArray[uint8]](wData)
-    let x = cast[ptr UncheckedArray[cfloat]](xData)
-    let dst = cast[ptr UncheckedArray[cfloat]](dstData)
     let nBlocks = nCols div 32'i32
     let rowStride = int64(nBlocks) * 34'i64
     let r0Base = int64(row0) * rowStride
@@ -3010,6 +2999,21 @@ when HippoWarpSize >= 32:
       if nTok > 1'i32: emitQ8R(1'i32, a1, b1)
       if nTok > 2'i32: emitQ8R(2'i32, a2, b2)
       if nTok > 3'i32: emitQ8R(3'i32, a3, b3)
+
+  proc linearQ8_0Prefill2RowLdsKernel(dstData, xData: ptr cfloat, wData: ptr uint8,
+                                      nCols, nRows, seqLen: cint) {.hippoGlobal.} =
+    ## 2-rows-per-warp LDS-tiled Q8_0 Tile4 GEMM (nCols multiple of 256, nRows >= 2048).
+    var sX {.hippoShared.}: array[4 * 288, cfloat]
+    let tid = cint(threadIdx.x)
+    let warpId = tid shr 5'i32
+    let lane = tid and 31'i32
+    let row0 = (cint(blockIdx.x) * RowsPerBlock.cint + warpId) * 2'i32
+    let tokBase = cint(blockIdx.y) * PrefillTileT.cint
+    let nTok = min(PrefillTileT.cint, seqLen - tokBase)
+    q8_0Tile4_2RowLdsBody(cast[ptr UncheckedArray[cfloat]](dstData),
+                          cast[ptr UncheckedArray[cfloat]](xData),
+                          cast[ptr UncheckedArray[uint8]](wData),
+                          sX, row0, nRows, nCols, tokBase, nTok, tid, lane)
 
   template defineLinearBf16TiledKernel(procName: untyped, tileT: static int) =
     proc procName(dstData, xData: ptr cfloat, wData: ptr uint8,
@@ -6257,3 +6261,165 @@ proc gpuLinearDual*(dstA, dstB, x: pointer, matA, matB: GpuQuantMatrix,
         return
   gpuLinear(dstA, x, matA, seqLen, stream)
   gpuLinear(dstB, x, matB, seqLen, stream)
+
+# ---------------------------------------------------------------------------
+# Fused Triple-Output Quantized Linear (FullAttn wq + wk + wv in 1 launch)
+# ---------------------------------------------------------------------------
+
+when HippoWarpSize >= 32:
+  proc linearTripleQ6KDecode2RowKernel(dstA, dstB, dstC, xData: ptr cfloat,
+                                       wA, wB, wC: ptr uint8,
+                                       nCols, nRowsA, nRowsB, nRowsC, blkA, blkAB: cint) {.hippoGlobal.} =
+    ## Fused single-token 2-row Q6_K triple GEMV (wq+wk+wv).
+    let tid = cint(threadIdx.x); let warpId = tid shr 5'i32; let lane = tid and 31'i32
+    let bx = cint(blockIdx.x)
+    let xRow = cast[ptr UncheckedArray[cfloat]](xData)
+    let dstPtr = if bx < blkA: dstA elif bx < blkAB: dstB else: dstC
+    let wPtr = if bx < blkA: wA elif bx < blkAB: wB else: wC
+    let localBx = if bx < blkA: bx elif bx < blkAB: bx - blkA else: bx - blkAB
+    let nRows = if bx < blkA: nRowsA elif bx < blkAB: nRowsB else: nRowsC
+    dualDecodeQ6K2Row(dstPtr, xRow, wPtr, localBx, nCols, nRows, warpId, lane)
+
+  proc linearTripleQ8_0Decode2RowKernel(dstA, dstB, dstC, xData: ptr cfloat,
+                                        wA, wB, wC: ptr uint8,
+                                        nCols, nRowsA, nRowsB, nRowsC, blkA, blkAB: cint) {.hippoGlobal.} =
+    ## Fused single-token 2-row Q8_0 triple GEMV (wq+wk+wv for UD-Q4_K_XL).
+    let tid = cint(threadIdx.x); let warpId = tid shr 5'i32; let lane = tid and 31'i32
+    let bx = cint(blockIdx.x)
+    let xRow = cast[ptr UncheckedArray[cfloat]](xData)
+    let dstPtr = if bx < blkA: dstA elif bx < blkAB: dstB else: dstC
+    let wPtr = if bx < blkA: wA elif bx < blkAB: wB else: wC
+    let localBx = if bx < blkA: bx elif bx < blkAB: bx - blkA else: bx - blkAB
+    let nRows = if bx < blkA: nRowsA elif bx < blkAB: nRowsB else: nRowsC
+    dualDecodeQ8_0(dstPtr, xRow, wPtr, localBx, nCols, nRows, warpId, lane)
+
+  proc linearTripleQ4K_Q6K_Q6KDecode2RowKernel(dstA, dstB, dstC, xData: ptr cfloat,
+                                               wA, wB, wC: ptr uint8,
+                                               nCols, nRowsA, nRowsB, nRowsC, blkA, blkAB: cint) {.hippoGlobal.} =
+    ## Fused single-token 2-row Q4_K + Q6_K + Q6_K triple GEMV (wq+wk+wv for racha Q4_K_XL).
+    let tid = cint(threadIdx.x); let warpId = tid shr 5'i32; let lane = tid and 31'i32
+    let bx = cint(blockIdx.x)
+    let xRow = cast[ptr UncheckedArray[cfloat]](xData)
+    if bx < blkA:
+      dualDecodeQ4K(dstA, xRow, wA, bx, nCols, nRowsA, warpId, lane)
+    else:
+      let isC = bx >= blkAB
+      let dstPtr = if isC: dstC else: dstB
+      let wPtr = if isC: wC else: wB
+      let localBx = if isC: bx - blkAB else: bx - blkA
+      let nRows = if isC: nRowsC else: nRowsB
+      dualDecodeQ6K2Row(dstPtr, xRow, wPtr, localBx, nCols, nRows, warpId, lane)
+
+  proc linearTripleQ6KTile4_2RowKernel(dstA, dstB, dstC, xData: ptr cfloat,
+                                       wA, wB, wC: ptr uint8,
+                                       nCols, nRowsA, nRowsB, nRowsC, blkA, blkAB, seqLen: cint) {.hippoGlobal.} =
+    ## Fused Tile4 2-row Q6_K triple GEMM (wq+wk+wv at seqLen=2..4).
+    let tid = cint(threadIdx.x); let warpId = tid shr 5'i32; let lane = tid and 31'i32
+    let bx = cint(blockIdx.x)
+    let tokBase = cint(blockIdx.y) * PrefillTileT.cint
+    let nTok = min(PrefillTileT.cint, seqLen - tokBase)
+    let dstPtr = if bx < blkA: dstA elif bx < blkAB: dstB else: dstC
+    let wPtr = if bx < blkA: wA elif bx < blkAB: wB else: wC
+    let localBx = if bx < blkA: bx elif bx < blkAB: bx - blkA else: bx - blkAB
+    let nRows = if bx < blkA: nRowsA elif bx < blkAB: nRowsB else: nRowsC
+    let row0 = (localBx * RowsPerBlock.cint + warpId) * 2'i32
+    if row0 >= nRows:
+      return
+    q6kTile4_2RowBody(cast[ptr UncheckedArray[cfloat]](dstPtr),
+                      cast[ptr UncheckedArray[cfloat]](xData),
+                      cast[ptr UncheckedArray[uint8]](wPtr),
+                      row0, nRows, nCols, tokBase, nTok, lane)
+
+  proc linearTripleQ8_0Tile4_2RowLdsKernel(dstA, dstB, dstC, xData: ptr cfloat,
+                                           wA, wB, wC: ptr uint8,
+                                           nCols, nRowsA, nRowsB, nRowsC, blkA, blkAB, seqLen: cint) {.hippoGlobal.} =
+    ## Fused Tile4 2-row LDS-tiled Q8_0 triple GEMM (wq+wk+wv for UD-Q4_K_XL at seqLen=2..4).
+    var sX {.hippoShared.}: array[4 * 288, cfloat]
+    let tid = cint(threadIdx.x); let warpId = tid shr 5'i32; let lane = tid and 31'i32
+    let bx = cint(blockIdx.x)
+    let tokBase = cint(blockIdx.y) * PrefillTileT.cint
+    let nTok = min(PrefillTileT.cint, seqLen - tokBase)
+    let dstPtr = if bx < blkA: dstA elif bx < blkAB: dstB else: dstC
+    let wPtr = if bx < blkA: wA elif bx < blkAB: wB else: wC
+    let localBx = if bx < blkA: bx elif bx < blkAB: bx - blkA else: bx - blkAB
+    let nRows = if bx < blkA: nRowsA elif bx < blkAB: nRowsB else: nRowsC
+    let row0 = (localBx * RowsPerBlock.cint + warpId) * 2'i32
+    q8_0Tile4_2RowLdsBody(cast[ptr UncheckedArray[cfloat]](dstPtr),
+                          cast[ptr UncheckedArray[cfloat]](xData),
+                          cast[ptr UncheckedArray[uint8]](wPtr),
+                          sX, row0, nRows, nCols, tokBase, nTok, tid, lane)
+
+  proc linearTripleQ4K_Q6K_Q6KTile4_2RowKernel(dstA, dstB, dstC, xData: ptr cfloat,
+                                               wA, wB, wC: ptr uint8,
+                                               nCols, nRowsA, nRowsB, nRowsC, blkA, blkAB, seqLen: cint) {.hippoGlobal.} =
+    ## Fused Tile4 2-row Q4_K (LDS) + Q6_K + Q6_K triple GEMM (wq+wk+wv for racha Q4_K_XL at seqLen=2..4).
+    var sX {.hippoShared.}: array[4 * 544, cfloat]
+    let tid = cint(threadIdx.x); let warpId = tid shr 5'i32; let lane = tid and 31'i32
+    let bx = cint(blockIdx.x)
+    let tokBase = cint(blockIdx.y) * PrefillTileT.cint
+    let nTok = min(PrefillTileT.cint, seqLen - tokBase)
+    let x = cast[ptr UncheckedArray[cfloat]](xData)
+    if bx < blkA:
+      let row0 = (bx * RowsPerBlock.cint + warpId) * 2'i32
+      q4kTile4_2RowLdsBody(cast[ptr UncheckedArray[cfloat]](dstA), x,
+                           cast[ptr UncheckedArray[uint8]](wA),
+                           sX, row0, nRowsA, nCols, tokBase, nTok, tid, lane)
+    else:
+      let isC = bx >= blkAB
+      let dstPtr = if isC: dstC else: dstB
+      let wPtr = if isC: wC else: wB
+      let localBx = if isC: bx - blkAB else: bx - blkA
+      let nRows = if isC: nRowsC else: nRowsB
+      let row0 = (localBx * RowsPerBlock.cint + warpId) * 2'i32
+      if row0 >= nRows:
+        return
+      q6kTile4_2RowBody(cast[ptr UncheckedArray[cfloat]](dstPtr), x,
+                        cast[ptr UncheckedArray[uint8]](wPtr),
+                        row0, nRows, nCols, tokBase, nTok, lane)
+
+proc gpuLinearTriple*(dstA, dstB, dstC, x: pointer, matA, matB, matC: GpuQuantMatrix,
+                      seqLen: int, stream: HippoStream) =
+  ## Compute dstA = matA*x, dstB = matB*x, dstC = matC*x in a single launch for FullAttn wq+wk+wv.
+  when HippoWarpSize >= 32:
+    if seqLen >= 1 and seqLen <= 4 and matA.nCols == matB.nCols and matA.nCols == matC.nCols and
+       (matA.nCols and 511) == 0 and matA.nRows >= 2048 and matB.nRows > 260 and matC.nRows > 260:
+      let qA = matA.qType; let qB = matB.qType; let qC = matC.qType
+      let isQ6 = qA == GgmlTypeQ6K and qB == GgmlTypeQ6K and qC == GgmlTypeQ6K
+      let isQ8 = qA == GgmlTypeQ8_0 and qB == GgmlTypeQ8_0 and qC == GgmlTypeQ8_0
+      let isQ466 = qA == GgmlTypeQ4K and qB == GgmlTypeQ6K and qC == GgmlTypeQ6K
+      if isQ6 or isQ8 or isQ466:
+        let blk = linearBlockDim()
+        var dA = dstA; var dB = dstB; var dC = dstC; var xPtr = x
+        var wA = matA.buf.devPtr; var wB = matB.buf.devPtr; var wC = matC.buf.devPtr
+        var nc = matA.nCols.cint; var nrA = matA.nRows.cint; var nrB = matB.nRows.cint; var nrC = matC.nRows.cint
+        let rpb = RowsPerBlock * 2
+        var bA = cint((matA.nRows + rpb - 1) div rpb)
+        let bB = cint((matB.nRows + rpb - 1) div rpb)
+        let bC = cint((matC.nRows + rpb - 1) div rpb)
+        var bAB = bA + bB
+        if seqLen == 1:
+          let grid1 = newDim3(uint32(bAB + bC))
+          if isQ6:
+            hippoLaunchKernel(linearTripleQ6KDecode2RowKernel, gridDim = grid1, blockDim = blk, stream = stream,
+                              args = hippoArgs(dA, dB, dC, xPtr, wA, wB, wC, nc, nrA, nrB, nrC, bA, bAB))
+          elif isQ8:
+            hippoLaunchKernel(linearTripleQ8_0Decode2RowKernel, gridDim = grid1, blockDim = blk, stream = stream,
+                              args = hippoArgs(dA, dB, dC, xPtr, wA, wB, wC, nc, nrA, nrB, nrC, bA, bAB))
+          else:
+            hippoLaunchKernel(linearTripleQ4K_Q6K_Q6KDecode2RowKernel, gridDim = grid1, blockDim = blk, stream = stream,
+                              args = hippoArgs(dA, dB, dC, xPtr, wA, wB, wC, nc, nrA, nrB, nrC, bA, bAB))
+          return
+        var sl = seqLen.cint
+        let gridT = newDim3(uint32(bAB + bC), 1'u32)
+        if isQ6:
+          hippoLaunchKernel(linearTripleQ6KTile4_2RowKernel, gridDim = gridT, blockDim = blk, stream = stream,
+                            args = hippoArgs(dA, dB, dC, xPtr, wA, wB, wC, nc, nrA, nrB, nrC, bA, bAB, sl))
+        elif isQ8:
+          hippoLaunchKernel(linearTripleQ8_0Tile4_2RowLdsKernel, gridDim = gridT, blockDim = blk, stream = stream,
+                            args = hippoArgs(dA, dB, dC, xPtr, wA, wB, wC, nc, nrA, nrB, nrC, bA, bAB, sl))
+        else:
+          hippoLaunchKernel(linearTripleQ4K_Q6K_Q6KTile4_2RowKernel, gridDim = gridT, blockDim = blk, stream = stream,
+                            args = hippoArgs(dA, dB, dC, xPtr, wA, wB, wC, nc, nrA, nrB, nrC, bA, bAB, sl))
+        return
+  gpuLinear(dstA, x, matA, seqLen, stream)
+  gpuLinearDual(dstB, dstC, x, matB, matC, seqLen, stream)

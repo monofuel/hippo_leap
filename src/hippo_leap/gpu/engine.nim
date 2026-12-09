@@ -1544,14 +1544,12 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
 
   if isBatch:
     let qSrcPtr = if hasQGate: s3 else: s0
-    gpuLinear(qSrcPtr, xNorm, lw.wq, seqLen, stream)
-    if hasLora:
-      maybeLoraAdd(engine, qSrcPtr, xNorm, engine.lora.layers[layerIdx].wq, seqLen)
-
     if canFuseQkv:
       if not hasLora:
-        gpuLinearDual(s1, vTmpPtr, xNorm, lw.wk, lw.wv, seqLen, stream)
+        gpuLinearTriple(qSrcPtr, s1, vTmpPtr, xNorm, lw.wq, lw.wk, lw.wv, seqLen, stream)
       else:
+        gpuLinear(qSrcPtr, xNorm, lw.wq, seqLen, stream)
+        maybeLoraAdd(engine, qSrcPtr, xNorm, engine.lora.layers[layerIdx].wq, seqLen)
         gpuLinear(s1, xNorm, lw.wk, seqLen, stream)
         maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].wk, seqLen)
         gpuLinear(vTmpPtr, xNorm, lw.wv, seqLen, stream)
@@ -1624,6 +1622,10 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
       if hasLora:
         maybeLoraAdd(engine, s0, s1, engine.lora.layers[layerIdx].wo, seqLen)
       return
+
+    gpuLinear(qSrcPtr, xNorm, lw.wq, seqLen, stream)
+    if hasLora:
+      maybeLoraAdd(engine, qSrcPtr, xNorm, engine.lora.layers[layerIdx].wq, seqLen)
 
     if hasQGate:
       gpuPrepQGateRmsRopeBatched(s0, s2, s3, lw.attnQNorm.devPtr, engine.ws.batchPosBuf.devPtr,
@@ -1707,12 +1709,11 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
 
   if useDevPos and canFuseQkv:
     let qSrcPtr = if hasQGate: s3 else: s0
-    gpuLinear(qSrcPtr, xNorm, lw.wq, seqLen, stream)
-    if hasLora:
-      maybeLoraAdd(engine, qSrcPtr, xNorm, engine.lora.layers[layerIdx].wq, seqLen)
     if not hasLora:
-      gpuLinearDual(s1, vTmpPtr, xNorm, lw.wk, lw.wv, seqLen, stream)
+      gpuLinearTriple(qSrcPtr, s1, vTmpPtr, xNorm, lw.wq, lw.wk, lw.wv, seqLen, stream)
     else:
+      gpuLinear(qSrcPtr, xNorm, lw.wq, seqLen, stream)
+      maybeLoraAdd(engine, qSrcPtr, xNorm, engine.lora.layers[layerIdx].wq, seqLen)
       gpuLinear(s1, xNorm, lw.wk, seqLen, stream)
       maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].wk, seqLen)
       gpuLinear(vTmpPtr, xNorm, lw.wv, seqLen, stream)

@@ -1072,3 +1072,18 @@ For each completed experiment record:
   - `Q5_K [8192×2048] ×10L`: **`0.363 -> 0.306 ms` (`1.19x`**, `diff = 4.12e-4`)
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`HIP_KERNELS_OK`), `make build-hippo` — all PASS.
 - **Verdict:** **PROMOTE**
+
+---
+
+### Opt #58 — Fused `gpuLinearTriple` for `FullAttn wq + wk + wv` Across All Three Qwen4 Models (`1.52x` B=1, `1.69x` B=4)
+
+- **Hypothesis:** In Qwen4's 10 FullAttn layers, `wq` (`[8192×2048]`) and `wk + wv` (`[512×2048]` + `[512×2048]`) read the exact same `xNorm` vector, yet launched sequentially (`gpuLinear(wq)` then `gpuLinearDual(wk, wv)`), paying 10 extra kernel-drain barriers per step and exposing the tiny `1024`-row `wk+wv` tail wave. Fusing all three into a single `gpuLinearTriple` launch hides `wk+wv` inside `wq`'s grid, eliminates 10 launches/step, and reuses `xNorm` in L2 across Q/K/V. GGUF inspection showed the three primary Qwen4 targets use `(Q6_K, Q6_K, Q6_K)` (`racha Q6_K`), `(Q4_K, Q6_K, Q6_K)` (`racha Q4_K_XL`), and `(Q8_0, Q8_0, Q8_0)` (`UD-Q4_K_XL`).
+- **Changes (`src/hippo_leap/gpu/kernels_quant.nim`, `src/hippo_leap/gpu/engine.nim`, `tests/simple_gpu_kernels.nim`):**
+  - Extracted `q8_0Tile4_2RowLdsBody` and added `linearTriple{Q6K,Q8_0,Q4K_Q6K_Q6K}Decode2RowKernel` (`seqLen == 1`) and `linearTriple{Q6K,Q8_0,Q4K_Q6K_Q6K}Tile4_2Row*Kernel` (`seqLen in 2..4`), exported via `gpuLinearTriple` (with clean fallback to `gpuLinear + gpuLinearDual` for other shapes/quants).
+  - Wired `gpuLinearTriple` into `engine.nim` for both batched decode (`isBatch and canFuseQkv and not hasLora`) and DevPos/HIP-graph decode (`useDevPos and canFuseQkv and not hasLora`), preserving `not canFuseQkv` fallback.
+  - Added `testOpt58LinearTriple` verifying all three quant combos (`Q6_K+Q6_K+Q6_K`, `Q8_0+Q8_0+Q8_0`, `Q4_K+Q6_K+Q6_K`) across `seqLen in 1..4` with odd rows (`2051, 515, 517`) against separate `gpuLinear` references.
+- **Measurements (`high-steel` `gfx1100`, 10-layer HBM-cold `8192+512+512 x 2048`):**
+  - `Triple Q6_K wq+wk+wv (10L) B=1`: **`0.365 -> 0.240 ms` (`1.52x`**, bit-exact)
+  - `Triple Q6_K wq+wk+wv (10L) B=4`: **`0.540 -> 0.320 ms` (`1.69x`**)
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`HIP_KERNELS_OK`), `make build-hippo` — all PASS.
+- **Verdict:** **PROMOTE**
