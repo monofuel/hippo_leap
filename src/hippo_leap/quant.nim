@@ -429,7 +429,8 @@ proc dequantRowQ5K*(src: ptr UncheckedArray[byte], dst: ptr UncheckedArray[float
     let qs = cast[ptr UncheckedArray[uint8]](addr src[offset + 16 + QK_K div 8])
     var isIdx = 0
     var qOff = 0
-    var qhOff = 0
+    var u1 = 1'u8
+    var u2 = 2'u8
     for j in countup(0, QK_K - 1, 64):
       var sc, mn: uint8
       getScaleMinK4(isIdx, scales, sc, mn)
@@ -439,15 +440,16 @@ proc dequantRowQ5K*(src: ptr UncheckedArray[byte], dst: ptr UncheckedArray[float
       let d2 = d * float32(sc)
       let m2 = dmin * float32(mn)
       for l in 0 ..< 32:
-        let hBit = uint8((qh[qhOff + l] shr uint8(isIdx div 2)) and 1) shl 4
-        dst[outIdx + l] = d1 * float32((qs[qOff + l] and 0x0F) or hBit) - m1
+        let hBit = if (qh[l] and u1) != 0'u8: 16'u8 else: 0'u8
+        dst[outIdx + l] = d1 * float32((qs[qOff + l] and 0x0F'u8) + hBit) - m1
       for l in 0 ..< 32:
-        let hBit = uint8((qh[qhOff + l] shr uint8(isIdx div 2 + 1)) and 1) shl 4
-        dst[outIdx + 32 + l] = d2 * float32((qs[qOff + l] shr 4) or hBit) - m2
+        let hBit = if (qh[l] and u2) != 0'u8: 16'u8 else: 0'u8
+        dst[outIdx + 32 + l] = d2 * float32((qs[qOff + l] shr 4'u8) + hBit) - m2
       outIdx += 64
       qOff += 32
       isIdx += 2
-      if isIdx == 4: qhOff += 32
+      u1 = u1 shl 2
+      u2 = u2 shl 2
     offset += BlockQ5KSize
 
 proc dequantRowIQ4NL*(src: ptr UncheckedArray[byte], dst: ptr UncheckedArray[float32], k: int) =

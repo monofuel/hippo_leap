@@ -719,6 +719,150 @@ proc testFusedQuantHc(stream: HippoStream) =
     for i in 0 ..< rMix.len:
       doAssert approxEq(gMix[i], rMix[i], 1e-4'f32)
 
+proc testWmmaQuantPrefill(stream: HippoStream) =
+  ## Verify WMMA quantized prefill GEMM (Q4_K, Q5_K, Q6_K, Q8_0, BF16; 64x32 & 64x64) against CPU FP64 reference.
+  const
+    NCols = 512
+
+  proc checkQuantType(qType: int32, nRows, seqLen, rowBytes: int,
+                      wBytes: var seq[uint8], xHost: seq[float32],
+                      xBuf, outBuf: GpuBuf, tol: float32) =
+    let wMat = GpuQuantMatrix(
+      buf: uploadGpuBuf(addr wBytes[0], wBytes.len, stream),
+      nCols: NCols, nRows: nRows, qType: qType,
+    )
+    gpuLinear(outBuf.devPtr, xBuf.devPtr, wMat, seqLen, stream)
+    hippoStreamSynchronize(stream)
+
+    var got = newSeq[float32](seqLen * nRows)
+    hippoMemcpy(addr got[0], outBuf.devPtr, got.len * sizeof(float32), HippoMemcpyDeviceToHost)
+
+    var rowF32 = newSeq[float32](NCols)
+    let rowStep = if nRows > 200: 19 else: 1
+    let tokStep = if seqLen > 64: 13 else: 1
+    var r = 0
+    while r < nRows:
+      let srcPtr = cast[ptr UncheckedArray[byte]](addr wBytes[r * rowBytes])
+      let dstPtr = cast[ptr UncheckedArray[float32]](addr rowF32[0])
+      case qType
+      of GgmlTypeQ4K: dequantRowQ4K(srcPtr, dstPtr, NCols)
+      of GgmlTypeQ5K: dequantRowQ5K(srcPtr, dstPtr, NCols)
+      of GgmlTypeQ6K: dequantRowQ6K(srcPtr, dstPtr, NCols)
+      of GgmlTypeQ8_0: dequantRowQ8_0(srcPtr, dstPtr, NCols)
+      of GgmlTypeBF16:
+        for c in 0 ..< NCols:
+          let lo = uint32(wBytes[r * rowBytes + c * 2])
+          let hi = uint32(wBytes[r * rowBytes + c * 2 + 1])
+          rowF32[c] = cast[float32]((lo or (hi shl 8)) shl 16)
+      else: discard
+      var t = 0
+      while t < seqLen:
+        var acc = 0.0'f64
+        for c in 0 ..< NCols:
+          acc += float64(rowF32[c]) * float64(xHost[t * NCols + c])
+        let g = got[t * nRows + r]
+        doAssert approxEq(g, float32(acc), tol),
+          "WMMA quant mismatch qType=" & $qType & " nRows=" & $nRows & " seq=" & $seqLen &
+          " t=" & $t & " r=" & $r & " got=" & $g & " exp=" & $acc
+        if t + tokStep >= seqLen and t != seqLen - 1:
+          t = seqLen - 1
+        else:
+          t += tokStep
+      if r + rowStep >= nRows and r != nRows - 1:
+        r = nRows - 1
+      else:
+        r += rowStep
+
+  proc runSuite(nRows, seqLen: int) =
+    var xHost = newSeq[float32](seqLen * NCols)
+    for i in 0 ..< xHost.len:
+      xHost[i] = float32(((i * 17 + 9) mod 29) - 14) * 0.03'f32
+    let xBuf = uploadGpuBuf(addr xHost[0], xHost.len * sizeof(float32), stream)
+    let outBuf = allocGpuBuf(seqLen * nRows * sizeof(float32))
+
+    # 1. Q8_0
+    block:
+      let rb = (NCols div 32) * 34
+      var wb = newSeq[uint8](nRows * rb)
+      for r in 0 ..< nRows:
+        for b in 0 ..< (NCols div 32):
+          let bs = r * rb + b * 34
+          let h = quant.floatToHalf(float32(0.01 * float((r + b) mod 7 + 1)))
+          wb[bs] = uint8(h and 0xFF'u16); wb[bs + 1] = uint8(h shr 8)
+          for j in 0 ..< 32:
+            wb[bs + 2 + j] = cast[uint8](int8(((r * 5 + b * 11 + j * 3) mod 19) - 9))
+      checkQuantType(GgmlTypeQ8_0, nRows, seqLen, rb, wb, xHost, xBuf, outBuf, 3e-2'f32)
+
+    # 2. Q4_K
+    block:
+      let rb = (NCols div 256) * 144
+      var wb = newSeq[uint8](nRows * rb)
+      for r in 0 ..< nRows:
+        for b in 0 ..< (NCols div 256):
+          let bs = r * rb + b * 144
+          let hd = quant.floatToHalf(float32(0.008 * float((r + b) mod 5 + 1)))
+          let hm = quant.floatToHalf(float32(0.004 * float((r * 2 + b) mod 5 + 1)))
+          wb[bs] = uint8(hd and 0xFF'u16); wb[bs + 1] = uint8(hd shr 8)
+          wb[bs + 2] = uint8(hm and 0xFF'u16); wb[bs + 3] = uint8(hm shr 8)
+          for j in 0 ..< 12:
+            wb[bs + 4 + j] = uint8((r * 7 + b * 13 + j * 5) and 0x3F)
+          for j in 0 ..< 128:
+            wb[bs + 16 + j] = uint8((r * 11 + b * 17 + j * 13) and 0xFF)
+      checkQuantType(GgmlTypeQ4K, nRows, seqLen, rb, wb, xHost, xBuf, outBuf, 5e-2'f32)
+
+    # 3. Q5_K
+    block:
+      let rb = (NCols div 256) * 176
+      var wb = newSeq[uint8](nRows * rb)
+      for r in 0 ..< nRows:
+        for b in 0 ..< (NCols div 256):
+          let bs = r * rb + b * 176
+          let hd = quant.floatToHalf(float32(0.005 * float((r + b) mod 5 + 1)))
+          let hm = quant.floatToHalf(float32(0.003 * float((r * 2 + b) mod 5 + 1)))
+          wb[bs] = uint8(hd and 0xFF'u16); wb[bs + 1] = uint8(hd shr 8)
+          wb[bs + 2] = uint8(hm and 0xFF'u16); wb[bs + 3] = uint8(hm shr 8)
+          for j in 0 ..< 12:
+            wb[bs + 4 + j] = uint8((r * 7 + b * 13 + j * 5) and 0x3F)
+          for j in 0 ..< 32:
+            wb[bs + 16 + j] = uint8((r * 3 + b * 19 + j * 7) and 0xFF)
+          for j in 0 ..< 128:
+            wb[bs + 48 + j] = uint8((r * 11 + b * 17 + j * 13) and 0xFF)
+      checkQuantType(GgmlTypeQ5K, nRows, seqLen, rb, wb, xHost, xBuf, outBuf, 6e-2'f32)
+
+    # 4. Q6_K
+    block:
+      let rb = (NCols div 256) * 210
+      var wb = newSeq[uint8](nRows * rb)
+      for r in 0 ..< nRows:
+        for b in 0 ..< (NCols div 256):
+          let bs = r * rb + b * 210
+          for j in 0 ..< 128:
+            wb[bs + j] = uint8((r * 13 + b * 7 + j * 11) and 0xFF)
+          for j in 0 ..< 64:
+            wb[bs + 128 + j] = uint8((r * 17 + b * 3 + j * 5) and 0xFF)
+          for j in 0 ..< 16:
+            wb[bs + 192 + j] = cast[uint8](int8(((r * 3 + b * 5 + j * 7) mod 15) - 7))
+          let hd = quant.floatToHalf(float32(0.005 * float((r + b) mod 5 + 1)))
+          wb[bs + 208] = uint8(hd and 0xFF'u16); wb[bs + 209] = uint8(hd shr 8)
+      checkQuantType(GgmlTypeQ6K, nRows, seqLen, rb, wb, xHost, xBuf, outBuf, 5e-2'f32)
+
+    # 5. BF16
+    block:
+      let rb = NCols * 2
+      var wb = newSeq[uint8](nRows * rb)
+      for r in 0 ..< nRows:
+        for c in 0 ..< NCols:
+          let fv = float32(((r * 7 + c * 11) mod 23) - 11) * 0.04'f32
+          let bits = cast[uint32](fv) shr 16
+          wb[r * rb + c * 2] = uint8(bits and 0xFF'u32)
+          wb[r * rb + c * 2 + 1] = uint8((bits shr 8) and 0xFF'u32)
+      checkQuantType(GgmlTypeBF16, nRows, seqLen, rb, wb, xHost, xBuf, outBuf, 3e-2'f32)
+
+  # 64x32 tile path (non-multiple edges)
+  runSuite(131, 37)
+  # 64x64 tile path (mBlocks*nBlocks64 = 17*3 = 51 >= 32, non-multiple edges)
+  runSuite(1031, 131)
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -732,6 +876,7 @@ proc main() =
   testLoraKernels(stream)
   testFp16KvAttention(stream)
   testFusedQuantHc(stream)
+  testWmmaQuantPrefill(stream)
 
 when isMainModule:
   main()

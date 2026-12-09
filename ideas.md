@@ -8,15 +8,18 @@ verdicts below. Failed experiments remain here as negative evidence.
 
 *Primary Qwen4 benchmark targets going forward: `monofuel/racha-qwen4-35b-a3b-v9/racha-qwen4-35b-a3b-v9-Q6_K.gguf`, `monofuel/racha-qwen4-35b-a3b-v9/racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf`, and `unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` (do not benchmark `OpenUncensored`).*
 
-1. **Matched `llama.cpp` baselines & parity on `racha-qwen4-35b-a3b-v9` (`Q6_K`, `Q4_K_XL`) and `Qwen4-35B-A3B-UD-Q4_K_XL`:**
-   - Capture `llama-bench` (`pp128` + `tg64`) and greedy parity strings on Azem for stock `UD-Q4_K_XL` and `racha-qwen4-35b-a3b-v9`.
-2. **RDNA3.5 WMMA (`hippoWmmaF32_16x16x16_f16`) tiled GEMM + Chunked WY DeltaNet prefill:**
-   - Dequantize weight tiles to FP16 in LDS and run RDNA3/3.5 matrix cores via `hippoWmmaF32_16x16x16_f16` for `seqLen >= 16` dense + grouped-MoE prefill (supporting `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`).
-   - Replace sequential `t = 0 ..< seqLen` state RMW in `deltaNetRecurrentGatedKernel` with chunked WY-representation prefill.
-3. **Fused HC `Q8_0` / `Q6_K` path for `UD-Q4_K_XL` & `racha-v9`:**
-   - Fuse `hc_down_inject + silu` and `hc_up + gated_mean` for `Q8_0` and `Q6_K` HC tensors (matching the existing BF16 fused HC kernels) to cut remaining HC launch/bandwidth overhead on `UD-Q4_K_XL` and `racha-v9`.
-4. **Tool-call (`<tool_call>`) parsing on `/v1/responses` & `/v1/chat/completions`:**
-   - Parse Qwen4 `<tool_call>` blocks into OpenAI `function_call` output items / `tool_calls` deltas for `openai_leap`'s `createResponseWithTools` and `StreamingToolSession`.
+1. **Register-resident / K-split DeltaNet recurrence + prefill (`kernels_deltanet.nim`):**
+   - Eliminate per-token VRAM RMW of the `[128, 128]` DeltaNet state during prefill (and the redundant second read during decode/MTP verify) by keeping state columns resident in VGPRs across `t = 0 ..< seqLen` (`blockDim = 512`, 4 K-quarters × 32 VGPRs/thread, warp-shuffle RMSNorm).
+2. **Prefix caching (KV + host-RAM DeltaNet/Conv1D/PLE turn checkpoints):**
+   - Track `cachedTokens` + LRU ring of host-RAM checkpoints (zero VRAM cost on High Steel) with automatic checkpointing at `<|im_end|>` system-prompt boundary and end of turn to slash multi-turn and agent TTFT by 5–10×.
+3. **Fused quantized `ssm_beta_alpha` / `ssm_alpha+beta` (`Q8_0`/`Q6_K`) + Sparse QSA HIP Graph (`startPos >= 2048`):**
+   - Fuse `ssm_alpha`/`ssm_beta` + gate/beta for `Q8_0` and `Q6_K` (-60 launches/tok) and capture a second HIP Graph for sparse QSA decode (`startPos >= indexerTopK`).
+4. **GPU-side sampling + lossless stochastic MTP speculative decoding (`temperature > 0`):**
+   - Move `top_k`/`min_p`/`top_p`/temperature sampling to GPU (avoid 1 MB/tok logits D2H) and add standard rejection sampling (`min(1, p_target/p_draft)`) so `temperature > 0` requests keep the +35–45% MTP speedup.
+5. **FP16 runtime LoRA weights + WMMA grouped MoE prefill:**
+   - Halve LoRA weight bandwidth (`F32 -> FP16` for `A`/`B^T`) and accelerate grouped MoE prefill expert GEMMs with WMMA when expert token counts `>= 16`.
+6. **Multi-slot batched decode (`parallelism = 2..4`) & matched Azem 35B re-benchmark:**
+   - Re-benchmark `racha-v9` (`Q4_K_XL`, `Q6_K`) and `UD-Q4_K_XL` vs `llama.cpp` on Azem & High Steel once active GPU jobs free VRAM; evaluate continuous batching across 2–4 concurrent HTTP slots.
 
 ## Experiment log
 
@@ -134,3 +137,30 @@ For each completed experiment record:
     - `POST /v1/responses` (`stream: true`): **36 deltas**, **TTFT `618 ms`**, live delivery span **`6566 ms`**.
     - `POST /v1/chat/completions` (`stream: true`): **21 chunks**, **TTFT `384 ms`**, live delivery span **`2781 ms`**.
 - **Verdict:** `promote`.
+
+### 2026-12-08 — Phase 5 Opt #1 (`dd977c0`): FP16 KV cache + register-resident Q + 2-barrier warp-shuffle attention
+- **Hypothesis:** Storing KV caches in FP16 (`uint16`, halving KV VRAM and KV memory bandwidth), keeping `q0..q3` in VGPRs across keys, and replacing 5-barrier LDS reductions with double-buffered 2-barrier warp-shuffle reductions in dense and QSA sparse attention will unlock larger contexts on High Steel and cut attention latency on both hosts.
+- **Baseline (`0be9806`):** `racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf`, 115-tok Nim BST `--raw -n 128`: High Steel (`--context 512`) `MTP=0` `100.81 tok/s` GPU, `MTP=3` `125.74 tok/s` GPU (peak `132.2`, `81/136 = 59.6%` acc); Azem (`--context 2048`) `MTP=0` `41.28 tok/s` GPU, `MTP=3` `57.50 tok/s` GPU.
+- **Measured evidence:**
+  - `testFp16KvAttention` (`SIMPLE` + `HIP`): PASS.
+  - 100% bit-exact greedy parity (`81/136` MTP acc) on both High Steel and Azem.
+  - High Steel unlocked `--context 2048` (previously capped at `512` in 24 GB VRAM): `MTP=3` **`132.32 ± 0.06 tok/s` GPU**, `MTP=0` **`101.04 tok/s` GPU**.
+  - Azem (`--context 2048`): `MTP=3` **`57.96 tok/s` GPU** (peak `59.1`, wall `46.89` vs `42.64`).
+- **Verdict:** `promote`.
+
+### 2026-12-08 — Phase 5 Opt #2 (`71cc984`, `1c2ec8b`): Fused quantized Hyper-Connection kernels (`Q4_K`, `Q6_K`, `Q8_0`)
+- **Hypothesis:** Fusing `hc_down_inject + silu` (including split `wDown + wInject` with mixed `Q6_K + Q4_K`) and LDS-cached `hc_up + gated_mean` for quantized HC weights will eliminate ~164–324 kernel launches/token on `racha-v9` and `UD-Q4_K_XL`.
+- **Measured evidence (High Steel `gfx1100`, exact Qwen4 `[8192, 260]` / `[256, 8192]` microbenchmark + `testFusedQuantHc` `SIMPLE`/`HIP` `< 1e-4`):**
+  - `seq=1` (decode): `Q4_K` **2.00×** (`27.4 -> 13.7 us`, saving ~`1.10 ms/tok`), `Q6_K` **1.65×** (`24.3 -> 14.7 us`), `Q8_0` **2.10×** (`26.1 -> 12.5 us`).
+  - `seq=4` (MTP=3 verify): `Q4_K` **1.59×**, `Q6_K` **1.51×**, `Q8_0` **1.68×**.
+  - Microbenchmark caught `0.79x–0.88x` regression at `seq=128` prefill; guarded fused HC dispatch to `seqLen <= 8` (`1c2ec8b`) so prefill routes to WMMA.
+- **Verdict:** `promote`.
+
+### 2026-12-08 — Phase 5 Opt #3: RDNA3 / RDNA3.5 WMMA (`16×16×16` FP16→FP32) quantized tiled prefill GEMM (`64×32` + `64×64`)
+- **Hypothesis:** Dequantizing quantized weight tiles (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `BF16`) into padded LDS (`WmmaStride = 36`) and executing `hippoWmmaF32_16x16x16_f16` matrix cores (`64×32` 2×1 tiles/warp for `seqLen 16..63` or small grids; `64×64` 2×2 tiles/warp when `seqLen >= 64` and `mBlocks * nBlocks64 >= 32`) will multiply prefill throughput on both RDNA3 (`gfx1100`) and RDNA3.5 (`gfx1151`).
+- **Exact change:** Added `wmmaLoadTile{Q4K,Q5K,Q6K,Q8_0,BF16}` and `defineWmmaPrefill{32,64}Kernel` in `src/hippo_leap/gpu/kernels_quant.nim`, updated `gpuFusedGateUpSilu` to route `seqLen >= 16` through WMMA, and fixed a latent `qh` offset/shift bug in host `dequantRowQ5K` (`src/hippo_leap/quant.nim`) caught by `testWmmaQuantPrefill`.
+- **Measured evidence (`high-steel` `gfx1100`, competing with background GPU job):**
+  - `make test` + `make test-kernels` (`SIMPLE`) + HIP `tests/simple_gpu_kernels.nim` (`testWmmaQuantPrefill` non-multiple edges `(131, 37)` & `(1031, 131)` across all 5 types): **PASS**.
+  - Qwen4-shape Q4_K microbenchmark (`64×64` vs `64×32`): `[4096×2048] seq=128` **`0.248 ms` (8.64 TF, 1.96×)**, `seq=512` **`0.541 ms` (15.87 TF, 2.36×)**; `[2048×8192] seq=512` **`1.241 ms` (13.85 TF, 1.66×)**.
+  - End-to-end `Qwen3.5-4B-Q4_K_M.gguf` `pp576 + tg64`: **100% bit-exact 64-token greedy parity**, prefill jumped `247.58 tok/s` (`2331 ms`) -> **`1065.07 ± 81.84 tok/s`** (**`1123.6 tok/s` peak, `512.6 ms` = 4.30× speedup**).
+- **Verdict:** `promote` (next: register-resident K-split DeltaNet kernel).
