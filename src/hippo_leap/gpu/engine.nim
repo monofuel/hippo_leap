@@ -1969,28 +1969,27 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                             lw.moeGateExps, lw.moeUpExps, lw.moeDownExps,
                             hp.nExperts, hp.nExpertsUsed, seqLen, stream):
       if lw.moeShUp.buf.devPtr != nil:
-        gpuLinear(engine.ws.scratch1.devPtr, xNorm, lw.moeShGate, seqLen, stream)
         if hasShLora:
+          gpuLinear(engine.ws.scratch1.devPtr, xNorm, lw.moeShGate, seqLen, stream)
           maybeLoraAdd(engine, engine.ws.scratch1.devPtr, xNorm, engine.lora.layers[layerIdx].moeShGate, seqLen)
-        gpuLinear(engine.ws.scratch2.devPtr, xNorm, lw.moeShUp, seqLen, stream)
-        if hasShLora:
+          gpuLinear(engine.ws.scratch2.devPtr, xNorm, lw.moeShUp, seqLen, stream)
           maybeLoraAdd(engine, engine.ws.scratch2.devPtr, xNorm, engine.lora.layers[layerIdx].moeShUp, seqLen)
-        gpuSiluMul(engine.ws.scratch1.devPtr, engine.ws.scratch1.devPtr,
-                   engine.ws.scratch2.devPtr, lw.moeShGate.nRows * seqLen, stream)
-        gpuLinear(engine.ws.moeDownBuf.devPtr, engine.ws.scratch1.devPtr, lw.moeShDown, seqLen, stream)
-        if hasShLora:
+          gpuSiluMul(engine.ws.scratch1.devPtr, engine.ws.scratch1.devPtr,
+                     engine.ws.scratch2.devPtr, lw.moeShGate.nRows * seqLen, stream)
+          gpuLinear(engine.ws.moeDownBuf.devPtr, engine.ws.scratch1.devPtr, lw.moeShDown, seqLen, stream)
           maybeLoraAdd(engine, engine.ws.moeDownBuf.devPtr, engine.ws.scratch1.devPtr,
                        engine.lora.layers[layerIdx].moeShDown, seqLen)
+        else:
+          gpuFusedGateUpSilu(engine.ws.scratch1.devPtr, xNorm, engine.ws.scratch2.devPtr,
+                             lw.moeShGate, lw.moeShUp, seqLen, stream)
+          gpuLinear(engine.ws.moeDownBuf.devPtr, engine.ws.scratch1.devPtr, lw.moeShDown, seqLen, stream)
         gpuSharedExpertGateAdd(engine.ws.scratch0.devPtr, engine.ws.moeDownBuf.devPtr,
                                xNorm, lw.moeShGateScalar.devPtr, hp.nEmb, seqLen, stream)
       return
 
-  let canFuseShared = lw.moeShUp.buf.devPtr != nil and
-    not hasShLora and
-    lw.moeShGate.nRows == lw.moeGateExps.nRows and
-    lw.moeShGate.qType == lw.moeGateExps.qType and
-    lw.moeShUp.qType == lw.moeUpExps.qType and
-    lw.moeShDown.qType == lw.moeDownExps.qType
+  let canFuseShared = (not hasShLora) and
+    canFuseMoeWithSh(lw.moeGateExps, lw.moeUpExps, lw.moeDownExps,
+                     lw.moeShGate, lw.moeShUp, lw.moeShDown)
 
   if canFuseShared:
     # Fuse shared expert as slot topK across TopK+ShGate, Gate+Up+SiLU, and Down+Reduce.

@@ -965,6 +965,77 @@ proc fusedGateUpSiluQ4KKernel(dstData, xData: ptr cfloat,
   if lane == 0'i32:
     dst[tok * nRows + row] = (gAcc / (1.0'f32 + hippoExpf(-gAcc))) * uAcc
 
+proc fusedGateUpSiluQ6KKernel(dstData, xData: ptr cfloat,
+                              gateW, upW: ptr uint8,
+                              nCols, nRows: cint) {.hippoGlobal.} =
+  ## Fused Q6_K Gate+Up+SiLU reading activation x once via q6kDualRowDot.
+  let tid = cint(threadIdx.x)
+  when HippoWarpSize >= 32:
+    let warpId = tid shr 5'i32
+    let lane = tid and 31'i32
+    let laneStride = 32'i32
+    let row = cint(blockIdx.x) * RowsPerBlock.cint + warpId
+  else:
+    let lane = 0'i32
+    let laneStride = 1'i32
+    let row = cint(blockIdx.x) * RowsPerBlock.cint + tid
+    if tid >= RowsPerBlock.cint:
+      return
+  if row >= nRows:
+    return
+  let tok = cint(blockIdx.y)
+  let gw = cast[ptr UncheckedArray[uint8]](gateW)
+  let uw = cast[ptr UncheckedArray[uint8]](upW)
+  let xRow = cast[ptr UncheckedArray[cfloat]](addr cast[ptr UncheckedArray[cfloat]](xData)[tok * nCols])
+  let dst = cast[ptr UncheckedArray[cfloat]](dstData)
+  let nBlocks = nCols div 256'i32
+  let rowBase = int64(row) * int64(nBlocks) * 210'i64
+  var gAcc = 0.0'f32
+  var uAcc = 0.0'f32
+  q6kDualRowDot(gw, uw, xRow, rowBase, rowBase, nBlocks, lane, laneStride, gAcc, uAcc)
+  when HippoWarpSize >= 32:
+    gAcc = warpReduceSum(gAcc)
+    uAcc = warpReduceSum(uAcc)
+  if lane == 0'i32:
+    dst[tok * nRows + row] = (gAcc / (1.0'f32 + hippoExpf(-gAcc))) * uAcc
+
+template defineFusedGateUpSiluKernel(procName: untyped, blockElems: static int,
+                                     blockBytes: static int, dotExpr: untyped) =
+  proc procName(dstData, xData: ptr cfloat,
+                gateW, upW: ptr uint8,
+                nCols, nRows: cint) {.hippoGlobal.} =
+    let tid = cint(threadIdx.x)
+    when HippoWarpSize >= 32:
+      let warpId = tid shr 5'i32
+      let lane = tid and 31'i32
+      let laneStride = 32'i32
+      let row = cint(blockIdx.x) * RowsPerBlock.cint + warpId
+    else:
+      let lane = 0'i32
+      let laneStride = 1'i32
+      let row = cint(blockIdx.x) * RowsPerBlock.cint + tid
+      if tid >= RowsPerBlock.cint:
+        return
+    if row >= nRows:
+      return
+    let tok = cint(blockIdx.y)
+    let gw = cast[ptr UncheckedArray[uint8]](gateW)
+    let uw = cast[ptr UncheckedArray[uint8]](upW)
+    let xRow = cast[ptr UncheckedArray[cfloat]](addr cast[ptr UncheckedArray[cfloat]](xData)[tok * nCols])
+    let dst = cast[ptr UncheckedArray[cfloat]](dstData)
+    let nBlocks = nCols div blockElems.cint
+    let rowBase = int64(row) * int64(nBlocks) * int64(blockBytes)
+    var gAcc = dotExpr(gw, xRow, rowBase, nBlocks, lane, laneStride)
+    var uAcc = dotExpr(uw, xRow, rowBase, nBlocks, lane, laneStride)
+    when HippoWarpSize >= 32:
+      gAcc = warpReduceSum(gAcc)
+      uAcc = warpReduceSum(uAcc)
+    if lane == 0'i32:
+      dst[tok * nRows + row] = (gAcc / (1.0'f32 + hippoExpf(-gAcc))) * uAcc
+
+defineFusedGateUpSiluKernel(fusedGateUpSiluQ5KKernel, 256, 176, q5kRowDot)
+defineFusedGateUpSiluKernel(fusedGateUpSiluQ8_0Kernel, 32, 34, q8_0RowDot)
+
 # ---------------------------------------------------------------------------
 # Weight-reusing 8-token tiled prefill GEMM kernels (8x fewer weight loads!)
 # ---------------------------------------------------------------------------
@@ -2142,15 +2213,29 @@ proc gpuLinear*(dst, x: pointer, w: GpuQuantMatrix, seqLen: int,
 
 proc gpuFusedGateUpSilu*(dst, x, tmpUp: pointer, wGate, wUp: GpuQuantMatrix,
                          seqLen: int, stream: HippoStream) =
-  ## Compute dst = silu(wGate * x) * (wUp * x), using WMMA prefill for seqLen>=16 and fused Q4_K for decode.
-  if seqLen < 16 and wGate.qType == GgmlTypeQ4K and wUp.qType == GgmlTypeQ4K:
+  ## Compute dst = silu(wGate * x) * (wUp * x), using WMMA prefill for seqLen>=16 and fused kernels for decode.
+  if seqLen < 16 and wGate.qType == wUp.qType and
+     wGate.qType in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeQ8_0]:
     let grid = newDim3(((wGate.nRows + RowsPerBlock - 1) div RowsPerBlock).uint32, seqLen.uint32)
     let blk = linearBlockDim()
     var dPtr = dst; var xPtr = x
     var gPtr = wGate.buf.devPtr; var uPtr = wUp.buf.devPtr
     var nc = wGate.nCols.cint; var nr = wGate.nRows.cint
-    hippoLaunchKernel(fusedGateUpSiluQ4KKernel, gridDim = grid, blockDim = blk,
-                      stream = stream, args = hippoArgs(dPtr, xPtr, gPtr, uPtr, nc, nr))
+    case wGate.qType
+    of GgmlTypeQ4K:
+      hippoLaunchKernel(fusedGateUpSiluQ4KKernel, gridDim = grid, blockDim = blk,
+                        stream = stream, args = hippoArgs(dPtr, xPtr, gPtr, uPtr, nc, nr))
+    of GgmlTypeQ5K:
+      hippoLaunchKernel(fusedGateUpSiluQ5KKernel, gridDim = grid, blockDim = blk,
+                        stream = stream, args = hippoArgs(dPtr, xPtr, gPtr, uPtr, nc, nr))
+    of GgmlTypeQ6K:
+      hippoLaunchKernel(fusedGateUpSiluQ6KKernel, gridDim = grid, blockDim = blk,
+                        stream = stream, args = hippoArgs(dPtr, xPtr, gPtr, uPtr, nc, nr))
+    of GgmlTypeQ8_0:
+      hippoLaunchKernel(fusedGateUpSiluQ8_0Kernel, gridDim = grid, blockDim = blk,
+                        stream = stream, args = hippoArgs(dPtr, xPtr, gPtr, uPtr, nc, nr))
+    else:
+      discard
   else:
     gpuLinear(dst, x, wGate, seqLen, stream)
     gpuLinear(tmpUp, x, wUp, seqLen, stream)
