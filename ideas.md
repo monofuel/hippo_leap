@@ -1171,3 +1171,29 @@ For each completed experiment record:
   - `Tile4` shared-expert deduplication inside `moeGateUpSiluWithSh*` at `B=4` (`grid.y = seqLen * topK + 1`): regressed `Q4K+Q4K` (`2.008 -> 2.160 ms`, `0.93x`) and `Q4K+Q8_0` (`2.199 -> 2.294 ms`, `0.96x`) because concurrent `slot == topK` blocks already hit L2 while fusing Tile4 added VGPR pressure to all 1,024 routed blocks + a 2.5x longer tail slice. **Verdict: REJECT.**
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testWmmaQuantPrefill` + `testMoeWmmaPrefill`), `make build-hippo` — all PASS.
 - **Verdict:** **PROMOTE**
+
+---
+
+### Opt #63 — GQA-8 Cooperative `uint64` LDS-T8 Tile-Softmax Split FlashDecoding for Dense & QSA Sparse Attention (`1.45x-2.46x` Dense, `~1.9x-2.9x` QSA Sparse + `8x` Less KV Cache Bandwidth!)
+
+- **Hypothesis:** Qwen4 FullAttn has `nHead = 16, nHeadKv = 2, headDim = 256` (GQA ratio `8`). Existing split-K decode kernels (`attentionCausal*SplitKernel`, `attentionBatchedSplitKernel`, `attentionQsaSparse*SplitKernel`) launched 1 block per query head (`grid.x = nHead`), reading each FP16 KV head **8×** from HBM/LPDDR5X (`160 MiB × 8 = 1.28 GiB` at `B=4, ctx=2048` across 10L!), and rescaled online softmax accumulators on every single key. Grouping all 8 query heads sharing a KV head into 1 block (`grid.x = nHeadKv`, 8 warps = 1 warp/Q-head) with a bank-conflict-free `uint64` cooperative 8-KV LDS tile (`array[8 * 65, uint64]` for `sK` and `sV`, `4×` fewer LDS ops) + deferred tile-level online softmax (`1` rescale per 8 keys instead of `8`, `0` cross-warp LDS merge at split exit) cuts KV cache traffic by **8×** across `B=1`, `MTP=3`, `B=4`, and QSA sparse (`2 pools × kpool=4 = 8 keys/tile`).
+- **Changes (`src/hippo_leap/gpu/kernels_attn.nim`, `src/hippo_leap/gpu/kernels_qwen4.nim`, `tests/simple_gpu_kernels.nim`):**
+  - Bumped `AttnSplitMaxK* = 32` (`4 MiB` total workspace) and added exported `gqa8LdsScoreTile8*`, `gqa8LdsScoreOne*`, and `gqa8LdsDenseLoop*`.
+  - Added `attentionCausalGqa8LdsSplitKernel`, `attentionCausalPosGqa8LdsSplitKernel`, and `attentionBatchedGqa8LdsSplitKernel` in `kernels_attn.nim`, dispatched when `headDim == 256 and nHead == nHeadKv * 8`.
+  - Added `gqa8QsaSparseLoop` and `attentionQsaSparse{,DevPos,Batched}Gqa8LdsSplitKernel` in `kernels_qwen4.nim`, dispatched when `headDim == 256 and kpool == 4 and nHead == nHeadKv * 8`.
+  - Added `testOpt63Gqa8FlashDecode` verifying all 6 dense/QSA entry points across `ctx in [1, 7, 8, 17, 65, 131]`, `seqLen in [1, 4]`, non-sequential `slotArr`, mixed dense+sparse QSA batches with non-zero unpooled tails, and fused sigmoid `gate`.
+- **Measurements (`high-steel` `gfx1100`, 10-layer FullAttn `nHead=16, nHeadKv=2, headDim=256`, `diff <= 4.6e-7`):**
+  - `Dense B=1 ctx=512 (10L)`: **`0.293 -> 0.176 ms` (`1.66x`)**
+  - `Dense B=1 ctx=2048 (10L)`: **`0.378 -> 0.203 ms` (`1.86x`, `206.6 GB/s`)**
+  - `Dense MTP=3 (sl=4) ctx=512 (10L)`: **`0.230 -> 0.159 ms` (`1.45x`)**
+  - `Dense MTP=3 (sl=4) ctx=2048 (10L)`: **`0.711 -> 0.336 ms` (`2.12x`)**
+  - `Dense Batch4 ctx=512 (10L, 4 slots)`: **`0.230 -> 0.150 ms` (`1.53x`, `279.3 GB/s`)**
+  - `Dense Batch4 ctx=2048 (10L, 160 MiB HBM-cold)`: **`0.852 -> 0.347 ms` (`2.46x`, `483.1 GB/s`)**
+  - `QSA Sparse B=1 ctx=3199 (10L, topK=2048)`: Full QSA `0.527 ms` -> GQA8 Attn **`0.218 ms`** (`~1.9x` Attn speedup)
+  - `QSA Sparse Batch4 ctx=3199 (10L, topK=2048)`: Full QSA `1.274 ms` -> GQA8 Attn **`0.389 ms`** (`~2.9x` Attn speedup)
+- **Rejected side-experiments (`high-steel` `gfx1100`, 10-layer):**
+  - `GQA8 Lockstep` (no LDS, L0 broadcast): `ctx=2048 B=1 0.335 ms` vs `LDS-V2 0.203 ms`. **Verdict: REJECT.**
+  - `GQA8 2Q/Warp (128T)` (2 Q-heads per warp in registers): `ctx=2048 B=1 0.376 ms` vs `LDS-V2 0.203 ms`. **Verdict: REJECT.**
+  - `GQA8 MTP4 2Tok/Blk` and `4Tok/Blk` (multi-token register packing per warp): `ctx=2048 sl=4 0.429–0.649 ms` vs `LDS-V2 1Tok/Blk 0.336 ms` (VGPR pressure outweighed shared-KV reuse). **Verdict: REJECT.**
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt63Gqa8FlashDecode`), `make build-hippo` — all PASS.
+- **Verdict:** **PROMOTE**

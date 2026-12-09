@@ -4157,6 +4157,146 @@ proc testOpt61HcDown2Row(stream: HippoStream) =
       else:
         discard ok
 
+proc testOpt63Gqa8FlashDecode(stream: HippoStream) =
+  ## Verify GQA-8 cooperative LDS-T8 split FlashDecoding across dense and QSA sparse paths.
+  const
+    NSlots = 4
+    MaxCtx = 160
+    NHead = 16
+    NHeadKv = 2
+    HeadDim = 256
+    KvDim = NHeadKv * HeadDim
+    QDim = NHead * HeadDim
+    NIdxHead = 4
+    IdxDim = 64
+    KPool = 4
+    TopK = 64
+    MaxPools = MaxCtx div KPool
+    MaxTopPools = TopK div KPool
+
+  var hK = newSeq[uint16](NSlots * MaxCtx * KvDim)
+  var hV = newSeq[uint16](NSlots * MaxCtx * KvDim)
+  for i in 0 ..< hK.len:
+    let h1 = uint32(i) * 2654435761'u32
+    let h2 = uint32(i + 777) * 2246822519'u32
+    hK[i] = quant.floatToHalf(float32(int(h1 shr 24) - 128) * 0.01'f32)
+    hV[i] = quant.floatToHalf(float32(int(h2 shr 24) - 128) * 0.01'f32)
+  let dK = uploadGpuBuf(addr hK[0], hK.len * 2, stream)
+  let dV = uploadGpuBuf(addr hV[0], hV.len * 2, stream)
+
+  var hQ = newSeq[float32](4 * QDim)
+  var hGate = newSeq[float32](4 * QDim)
+  for i in 0 ..< hQ.len:
+    hQ[i] = float32(int((uint32(i) * 2654435761'u32) shr 24) - 128) * 0.01'f32
+    hGate[i] = float32(int((uint32(i + 131) * 2246822519'u32) shr 24) - 128) * 0.02'f32
+  let dQ = uploadGpuBuf(addr hQ[0], hQ.len * 4, stream)
+  let dGate = uploadGpuBuf(addr hGate[0], hGate.len * 4, stream)
+
+  var hIdxQ = newSeq[float32](4 * NIdxHead * IdxDim)
+  var hPoolK = newSeq[float32](NSlots * MaxPools * IdxDim)
+  for i in 0 ..< hIdxQ.len:
+    hIdxQ[i] = float32(int((uint32(i + 17) * 2654435761'u32) shr 24) - 128) * 0.01'f32
+  for i in 0 ..< hPoolK.len:
+    hPoolK[i] = float32(int((uint32(i + 53) * 2246822519'u32) shr 24) - 128) * 0.01'f32
+  let dIdxQ = uploadGpuBuf(addr hIdxQ[0], hIdxQ.len * 4, stream)
+  let dPoolK = uploadGpuBuf(addr hPoolK[0], hPoolK.len * 4, stream)
+
+  let dOut = allocGpuBuf(4 * QDim * 4)
+  let dRef = allocGpuBuf(4 * QDim * 4)
+  let dPartAcc = allocGpuBuf(4 * NHead * AttnSplitMaxK * HeadDim * 4)
+  let dPartMax = allocGpuBuf(4 * NHead * AttnSplitMaxK * 4)
+  let dPartSum = allocGpuBuf(4 * NHead * AttnSplitMaxK * 4)
+  let dScores = allocGpuBuf(4 * MaxPools * 4)
+  let dSel = allocGpuBuf(4 * MaxTopPools * 4)
+  let dPos = allocGpuBuf(16)
+  var hSlots = [3'i32, 1'i32, 0'i32, 2'i32]
+  let dSlots = uploadGpuBuf(addr hSlots[0], 16, stream)
+
+  proc checkClose(sl: int, label: string) =
+    hippoStreamSynchronize(stream)
+    var hO = newSeq[float32](sl * QDim)
+    var hR = newSeq[float32](sl * QDim)
+    hippoMemcpy(addr hO[0], dOut.devPtr, hO.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr hR[0], dRef.devPtr, hR.len * 4, HippoMemcpyDeviceToHost)
+    var maxD = 0.0'f32
+    for i in 0 ..< hO.len:
+      maxD = max(maxD, abs(hO[i] - hR[i]))
+    doAssert maxD <= 2e-5'f32, label & " diff=" & $maxD
+
+  # 1. Dense gpuAttention & gpuAttentionDevPos across odd/short/tile-boundary contexts (with & without gate).
+  for ctx in [1, 7, 8, 17, 65, 131]:
+    for sl in [1, 4]:
+      if ctx < sl: continue
+      let startPos = ctx - sl
+      var sp = cint(startPos)
+      hippoMemcpy(dPos.devPtr, addr sp, 4, HippoMemcpyHostToDevice)
+      let gPtr = if (ctx and 1) == 1: dGate.devPtr else: nil
+
+      gpuAttention(dRef.devPtr, dQ.devPtr, dK.devPtr, dV.devPtr,
+                   NHead, NHeadKv, HeadDim, startPos, sl, stream, nil, nil, nil, gPtr)
+      gpuAttention(dOut.devPtr, dQ.devPtr, dK.devPtr, dV.devPtr,
+                   NHead, NHeadKv, HeadDim, startPos, sl, stream,
+                   dPartAcc.devPtr, dPartMax.devPtr, dPartSum.devPtr, gPtr)
+      checkClose(sl, "opt63 gpuAttention ctx=" & $ctx & " sl=" & $sl)
+
+      gpuAttentionDevPos(dOut.devPtr, dQ.devPtr, dK.devPtr, dV.devPtr, dPos.devPtr,
+                         NHead, NHeadKv, HeadDim, sl, stream,
+                         dPartAcc.devPtr, dPartMax.devPtr, dPartSum.devPtr, gPtr)
+      checkClose(sl, "opt63 gpuAttentionDevPos ctx=" & $ctx & " sl=" & $sl)
+
+  # 2. Batched dense gpuAttentionBatched with mixed slot lengths & non-sequential slotArr.
+  var hPosB = [0'i32, 6'i32, 64'i32, 130'i32]
+  hippoMemcpy(dPos.devPtr, addr hPosB[0], 16, HippoMemcpyHostToDevice)
+  gpuAttentionBatched(dRef.devPtr, dQ.devPtr, dK.devPtr, dV.devPtr, dPos.devPtr, dSlots.devPtr,
+                      NHead, NHeadKv, HeadDim, MaxCtx, 4, stream, nil, nil, nil, dGate.devPtr)
+  gpuAttentionBatched(dOut.devPtr, dQ.devPtr, dK.devPtr, dV.devPtr, dPos.devPtr, dSlots.devPtr,
+                      NHead, NHeadKv, HeadDim, MaxCtx, 4, stream,
+                      dPartAcc.devPtr, dPartMax.devPtr, dPartSum.devPtr, dGate.devPtr)
+  checkClose(4, "opt63 gpuAttentionBatched")
+
+  # 3. QSA sparse gpuQsaSparseAttention & gpuQsaSparseAttentionDevPos (with non-zero unpooled tail ctx=115).
+  for sl in [1, 4]:
+    let startPos = 115 - sl
+    let nPools = 115 div KPool
+    var sp = cint(startPos)
+    hippoMemcpy(dPos.devPtr, addr sp, 4, HippoMemcpyHostToDevice)
+    gpuQsaSparseAttention(dRef.devPtr, dQ.devPtr, dK.devPtr, dV.devPtr,
+                          dIdxQ.devPtr, dPoolK.devPtr, dScores.devPtr, dSel.devPtr,
+                          NHead, NHeadKv, HeadDim, NIdxHead, IdxDim,
+                          startPos, sl, KPool, nPools, MaxTopPools, stream,
+                          nil, nil, nil, dGate.devPtr)
+    gpuQsaSparseAttention(dOut.devPtr, dQ.devPtr, dK.devPtr, dV.devPtr,
+                          dIdxQ.devPtr, dPoolK.devPtr, dScores.devPtr, dSel.devPtr,
+                          NHead, NHeadKv, HeadDim, NIdxHead, IdxDim,
+                          startPos, sl, KPool, nPools, MaxTopPools, stream,
+                          dPartAcc.devPtr, dPartMax.devPtr, dPartSum.devPtr, dGate.devPtr)
+    checkClose(sl, "opt63 gpuQsaSparseAttention sl=" & $sl)
+
+    gpuQsaSparseAttentionDevPos(dOut.devPtr, dQ.devPtr, dK.devPtr, dV.devPtr,
+                                dIdxQ.devPtr, dPoolK.devPtr, dScores.devPtr, dSel.devPtr, dPos.devPtr,
+                                NHead, NHeadKv, HeadDim, NIdxHead, IdxDim,
+                                sl, KPool, MaxPools, MaxTopPools, stream,
+                                dPartAcc.devPtr, dPartMax.devPtr, dPartSum.devPtr, dGate.devPtr)
+    checkClose(sl, "opt63 gpuQsaSparseAttentionDevPos sl=" & $sl)
+
+  # 4. Batched mixed dense/sparse QSA (2 dense slots <= TopK, 2 sparse slots > TopK with tails).
+  var hPosQsa = [14'i32, 63'i32, 96'i32, 114'i32]
+  hippoMemcpy(dPos.devPtr, addr hPosQsa[0], 16, HippoMemcpyHostToDevice)
+  gpuQsaSparseAttentionBatched(dRef.devPtr, dQ.devPtr, dK.devPtr, dV.devPtr,
+                               dIdxQ.devPtr, dPoolK.devPtr, dScores.devPtr, dSel.devPtr,
+                               dPos.devPtr, dSlots.devPtr,
+                               NHead, NHeadKv, HeadDim, NIdxHead, IdxDim,
+                               MaxCtx, KPool, MaxPools, MaxTopPools, TopK, 4, stream,
+                               nil, nil, nil, dGate.devPtr, pooledBySlot = true)
+  gpuQsaSparseAttentionBatched(dOut.devPtr, dQ.devPtr, dK.devPtr, dV.devPtr,
+                               dIdxQ.devPtr, dPoolK.devPtr, dScores.devPtr, dSel.devPtr,
+                               dPos.devPtr, dSlots.devPtr,
+                               NHead, NHeadKv, HeadDim, NIdxHead, IdxDim,
+                               MaxCtx, KPool, MaxPools, MaxTopPools, TopK, 4, stream,
+                               dPartAcc.devPtr, dPartMax.devPtr, dPartSum.devPtr, dGate.devPtr,
+                               pooledBySlot = true)
+  checkClose(4, "opt63 gpuQsaSparseAttentionBatched")
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -4200,6 +4340,7 @@ proc main() =
   testOpt58LinearTriple(stream)
   testOpt60FusedRouterTopK(stream)
   testOpt61HcDown2Row(stream)
+  testOpt63Gqa8FlashDecode(stream)
 
 when isMainModule:
   main()
