@@ -84,15 +84,16 @@ proc completeUtf8PrefixLen(s: string): int =
   n
 
 proc loadInferenceContext*(modelPath: string, maxContextLen: int,
-                           loadMtp = true): InferenceContext =
+                           loadMtp = true, nSlots = 1): InferenceContext =
   ## Load a GGUF model, parse vocab, init KV/SSM caches, and upload weights to GPU.
   result.model = loadModel(modelPath)
   result.vocab = loadVocab(result.model.gguf)
   result.maxContextLen = maxContextLen
   initLock(result.lock)
   when UseHippoEngine:
-    result.engine = initEngine(result.model, maxContextLen, loadMtp = loadMtp)
+    result.engine = initEngine(result.model, maxContextLen, loadMtp = loadMtp, nSlots = nSlots)
   else:
+    discard nSlots
     discard loadMtp
     result.cache = initKvCache(result.model.hparams, maxContextLen)
     loadModelBackend(result.model, result.model.hparams)
@@ -366,3 +367,57 @@ proc generate*(ctx: var InferenceContext, text: string, maxTokens: int,
     encodePromptTokens(ctx.vocab, text, chatOpts)
   generateFromTokens(ctx, promptTokens, maxTokens, mtpDrafts = mtpDrafts,
                      sampling = sampling, onToken = onToken)
+
+when UseHippoEngine:
+  proc generateBatchBench*(ctx: var InferenceContext, prompt: string, maxTokens, batchSize: int,
+                           rawPrompt = false,
+                           chatOpts: ChatFormatOptions = ChatFormatOptions()): GenerateResult =
+    ## Benchmark greedy continuous-batched decode across `batchSize` simultaneous slots.
+    if not ctx.loaded:
+      raise newException(ValueError, "InferenceContext not loaded")
+    acquire(ctx.lock)
+    defer: release(ctx.lock)
+
+    let hp = ctx.model.hparams
+    let promptToks = if rawPrompt:
+      tokenizeWithSpecial(ctx.vocab, prompt, addSpecial = false)
+    else:
+      encodePromptTokens(ctx.vocab, prompt, chatOpts)
+
+    let tPrefill0 = epochTime()
+    var curToks = newSeq[int32](batchSize)
+    var slotIds = newSeq[int32](batchSize)
+    var slotGen = newSeq[seq[int32]](batchSize)
+    for b in 0 ..< batchSize:
+      slotIds[b] = int32(b)
+      let logits = forwardPrefillSlot(ctx.engine, hp, slot = b, promptToks)
+      var bestIdx = 0
+      var bestVal = logits.data[0]
+      for k in 1 ..< logits.data.len:
+        if logits.data[k] > bestVal:
+          bestVal = logits.data[k]
+          bestIdx = k
+      curToks[b] = int32(bestIdx)
+      slotGen[b].add(curToks[b])
+    let prefillMs = (epochTime() - tPrefill0) * 1000.0
+
+    let tDec0 = epochTime()
+    var totalGpuMs = 0.0
+    var totalDecodeToks = 0
+    for step in 1 ..< maxTokens:
+      let (nextToks, gMs) = forwardDecodeBatchGreedyTimed(ctx.engine, hp, slotIds, curToks)
+      totalGpuMs += gMs
+      totalDecodeToks += batchSize
+      for b in 0 ..< batchSize:
+        curToks[b] = nextToks[b]
+        slotGen[b].add(nextToks[b])
+    let elapsedMs = (epochTime() - tDec0) * 1000.0
+
+    result.text = detokenize(ctx.vocab, slotGen[0])
+    result.promptTokens = promptToks.len * batchSize
+    result.completionTokens = totalDecodeToks + batchSize
+    result.totalTokens = result.promptTokens + result.completionTokens
+    result.prefillMs = prefillMs
+    result.elapsedMs = elapsedMs
+    result.gpuMs = totalGpuMs
+    result.finishReason = "length"

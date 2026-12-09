@@ -2427,3 +2427,80 @@ proc gpuQsaSparseAttentionDevPos*(dst, q, kCache, vCache, idxQ, pooledK, scoresB
                     stream = stream,
                     args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, selPtr, pb,
                                      nh, nhk, hd, sl, kp, mtp, attnScale))
+
+# ---------------------------------------------------------------------------
+# Multi-slot batched PLE conv and QSA raw indexer K store
+# ---------------------------------------------------------------------------
+
+proc pleDilatedConvSiluAddBatchedKernel(convState, resHc, gated, convIn, convW: ptr cfloat,
+                                        slotArr: ptr cint, pleSlotElems: int64,
+                                        hcDim, kern, dil: cint) {.hippoGlobal.} =
+  ## Batched PLE dilated depthwise conv1d + SiLU + residual add across independent slots.
+  let ch = cint(blockIdx.x * blockDim.x + threadIdx.x)
+  if ch >= hcDim:
+    return
+  let t = cint(blockIdx.y)
+  let slot = cast[ptr UncheckedArray[cint]](slotArr)[t]
+  let st = cast[ptr UncheckedArray[cfloat]](
+    addr cast[ptr UncheckedArray[cfloat]](convState)[int64(slot) * pleSlotElems])
+  let res = cast[ptr UncheckedArray[cfloat]](resHc)
+  let gt = cast[ptr UncheckedArray[cfloat]](gated)
+  let inp = cast[ptr UncheckedArray[cfloat]](convIn)
+  let w = cast[ptr UncheckedArray[cfloat]](convW)
+  let hist = (kern - 1'i32) * dil
+  let wBase = ch * kern
+  let pos = t * hcDim + ch
+  let xNew = inp[pos]
+
+  var sum = 0.0'f32
+  var k = 0'i32
+  while k < kern - 1'i32:
+    sum = hippoFmaf(st[(k * dil) * hcDim + ch], w[wBase + k], sum)
+    k = k + 1'i32
+  sum = hippoFmaf(xNew, w[wBase + kern - 1'i32], sum)
+  let convOut = sum / (1.0'f32 + hippoExpf(-sum))
+  res[pos] = res[pos] + gt[pos] + convOut
+
+  var h = 0'i32
+  while h < hist - 1'i32:
+    st[h * hcDim + ch] = st[(h + 1'i32) * hcDim + ch]
+    h = h + 1'i32
+  if hist > 0'i32:
+    st[(hist - 1'i32) * hcDim + ch] = xNew
+
+proc gpuPleDilatedConvSiluAddBatched*(convState, resHc, gated, convIn, convW, slotBuf: pointer,
+                                      pleSlotElems: int64,
+                                      hcDim, kern, dil, batchSize: int,
+                                      stream: HippoStream) =
+  ## Run batched multi-slot PLE dilated depthwise conv1d + SiLU + residual add.
+  let grid = newDim3(((hcDim + GpuBlockSize - 1) div GpuBlockSize).uint32, batchSize.uint32)
+  let blk = newDim3(GpuBlockSize.uint32)
+  var stp = convState; var rp = resHc; var gp = gated; var ip = convIn; var wp = convW
+  var slp = slotBuf; var pse = pleSlotElems
+  var hd = hcDim.cint; var k = kern.cint; var d = dil.cint
+  hippoLaunchKernel(pleDilatedConvSiluAddBatchedKernel, gridDim = grid, blockDim = blk,
+                    stream = stream, args = hippoArgs(stp, rp, gp, ip, wp, slp, pse, hd, k, d))
+
+proc storeIdxKRawBatchedKernel(idxKCache, idxKSrc: ptr cfloat, posArr, slotArr: ptr cint,
+                               idxDim, maxContextLen: cint) {.hippoGlobal.} =
+  ## Batched raw QSA indexer key store across independent slots.
+  let d = cint(blockIdx.x * blockDim.x + threadIdx.x)
+  if d >= idxDim:
+    return
+  let t = cint(blockIdx.y)
+  let pos = cast[ptr UncheckedArray[cint]](posArr)[t]
+  let slot = cast[ptr UncheckedArray[cint]](slotArr)[t]
+  let dstOff = (int64(slot) * int64(maxContextLen) + int64(pos)) * int64(idxDim) + int64(d)
+  cast[ptr UncheckedArray[cfloat]](idxKCache)[dstOff] =
+    cast[ptr UncheckedArray[cfloat]](idxKSrc)[t * idxDim + d]
+
+proc gpuStoreIdxKRawBatched*(idxKCache, idxKSrc, posBuf, slotBuf: pointer,
+                             idxDim, maxContextLen, batchSize: int,
+                             stream: HippoStream) =
+  ## Store raw QSA indexer keys for a batch of independent sequence slots.
+  let grid = newDim3(((idxDim + GpuBlockSize - 1) div GpuBlockSize).uint32, batchSize.uint32)
+  let blk = newDim3(GpuBlockSize.uint32)
+  var cp = idxKCache; var sp = idxKSrc; var pp = posBuf; var slp = slotBuf
+  var id = idxDim.cint; var mcl = maxContextLen.cint
+  hippoLaunchKernel(storeIdxKRawBatchedKernel, gridDim = grid, blockDim = blk,
+                    stream = stream, args = hippoArgs(cp, sp, pp, slp, id, mcl))

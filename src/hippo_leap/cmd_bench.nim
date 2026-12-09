@@ -15,6 +15,7 @@ Options:
   --runs, -r <int>           Number of benchmark runs (default: 5)
   --warmup <int>             Warmup runs before timing (default: 3)
   --mtp <int>                MTP speculative draft tokens per step (default: 0, off)
+  --batch <int>              Simultaneous batch slots for decode throughput (default: 1, max 8)
   --temperature <float>      Sampling temperature (default: 0.0, greedy)
   --seed <int>               Optional RNG seed for deterministic sampling
   --lora <path[:scale]>      Runtime LoRA adapter (repeatable; use "base" for no LoRA)
@@ -31,6 +32,7 @@ proc cmdBench*(args: seq[string]) =
   var runs = 5
   var warmup = 3
   var mtpDrafts = 0
+  var batchSize = 1
   var sampling = defaultSamplingParams()
   var rawPrompt = false
   var prefixCache = false
@@ -82,6 +84,12 @@ proc cmdBench*(args: seq[string]) =
         echo "Error: --mtp requires a number"
         quit(1)
       mtpDrafts = parseInt(args[i])
+    of "--batch":
+      inc i
+      if i >= args.len:
+        echo "Error: --batch requires a number"
+        quit(1)
+      batchSize = clamp(parseInt(args[i]), 1, 8)
     of "--temperature":
       inc i
       if i >= args.len:
@@ -129,7 +137,7 @@ proc cmdBench*(args: seq[string]) =
   echo "Loading model..."
   stdout.flushFile()
   let tLoad0 = epochTime()
-  var ctx = loadInferenceContext(modelPath, maxContext, loadMtp = (mtpDrafts > 0))
+  var ctx = loadInferenceContext(modelPath, maxContext, loadMtp = (mtpDrafts > 0), nSlots = batchSize)
   defer: unloadInferenceContext(ctx)
   setPrefixCacheEnabled(ctx, prefixCache)
   let loadSec = epochTime() - tLoad0
@@ -139,6 +147,8 @@ proc cmdBench*(args: seq[string]) =
   echo &"Prompt: \"{prompt}\""
   echo &"Max tokens: {maxTokens}"
   echo &"Context: {maxContext}"
+  if batchSize > 1:
+    echo &"Batch slots: {batchSize}"
   if mtpDrafts > 0:
     echo &"MTP drafts: {mtpDrafts}"
   echo &"Runs: {runs} ({warmup} warmup)"
@@ -184,6 +194,10 @@ proc cmdBench*(args: seq[string]) =
     for w in 0 ..< warmup:
       echo &"Warmup {w + 1}/{warmup}..."
       stdout.flushFile()
+      when UseHippoEngine:
+        if batchSize > 1:
+          discard generateBatchBench(ctx, prompt, maxTokens, batchSize, rawPrompt = rawPrompt, chatOpts = chatOpts)
+          continue
       discard generate(ctx, prompt, maxTokens, rawPrompt = rawPrompt,
                        mtpDrafts = mtpDrafts, sampling = sampling, chatOpts = chatOpts)
 
@@ -200,8 +214,16 @@ proc cmdBench*(args: seq[string]) =
     var lastMtpAccepted = 0
 
     for r in 0 ..< runs:
-      let res = generate(ctx, prompt, maxTokens, rawPrompt = rawPrompt,
-                         mtpDrafts = mtpDrafts, sampling = sampling, chatOpts = chatOpts)
+      let res = block:
+        when UseHippoEngine:
+          if batchSize > 1:
+            generateBatchBench(ctx, prompt, maxTokens, batchSize, rawPrompt = rawPrompt, chatOpts = chatOpts)
+          else:
+            generate(ctx, prompt, maxTokens, rawPrompt = rawPrompt,
+                     mtpDrafts = mtpDrafts, sampling = sampling, chatOpts = chatOpts)
+        else:
+          generate(ctx, prompt, maxTokens, rawPrompt = rawPrompt,
+                   mtpDrafts = mtpDrafts, sampling = sampling, chatOpts = chatOpts)
       lastText = res.text
       lastMtpSteps = res.mtpSteps
       lastMtpDrafts = res.mtpDrafts
@@ -210,11 +232,11 @@ proc cmdBench*(args: seq[string]) =
         float64(res.promptTokens) / (res.prefillMs / 1000.0)
       else:
         0.0
+      let decodeTokens = res.completionTokens - batchSize
       let tps = if res.elapsedMs > 0:
-        float64(res.completionTokens) / (res.elapsedMs / 1000.0)
+        float64(if batchSize > 1: decodeTokens else: res.completionTokens) / (res.elapsedMs / 1000.0)
       else:
         0.0
-      let decodeTokens = res.completionTokens - 1
       let gpuTps = if res.gpuMs > 0 and decodeTokens > 0:
         float64(decodeTokens) / (res.gpuMs / 1000.0)
       else:

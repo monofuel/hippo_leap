@@ -624,3 +624,330 @@ proc gpuDeltaNetStepGated*(state, q, k, v, gate, beta, z, normW, output: pointer
                     stream = stream,
                     args = hippoArgs(sPtr, qPtr, kPtr, vPtr, gPtr, bPtr, zPtr, nwPtr, oPtr, snPtr,
                                      nkh, nvh, hkd, hvd, sl, qs, e, sf))
+
+# ---------------------------------------------------------------------------
+# Multi-slot batched decode kernels (1 token per slot in parallel across blockIdx.y)
+# ---------------------------------------------------------------------------
+
+proc conv1dSiluSplitL2NormBatchedKernel(convState, qOut, kOut, vOut, zOut, input, convW: ptr cfloat,
+                                        slotArr: ptr cint, convSlotElems: int64,
+                                        inStride, nKHeads, headDim, vDim, convK: cint,
+                                        eps: cfloat) {.hippoGlobal.} =
+  ## Batched fused conv1d + SiLU + optional Z split + QKV split + Q/K L2 norm across independent slots.
+  when HippoWarpSize >= 32:
+    var sSq {.hippoShared.}: array[8, cfloat]
+  else:
+    var sSq {.hippoShared.}: array[256, cfloat]
+  let blk = cint(blockIdx.x)
+  let t = cint(blockIdx.y)
+  let d = cint(threadIdx.x)
+  let tid = int(d)
+  let qDim = nKHeads * headDim
+  let convDim = 2'i32 * qDim + vDim
+  let convBlocks = 2'i32 * nKHeads + (vDim div headDim)
+  let inp = cast[ptr UncheckedArray[cfloat]](input)
+
+  if blk >= convBlocks:
+    if zOut != nil:
+      let zArr = cast[ptr UncheckedArray[cfloat]](zOut)
+      let zCh = (blk - convBlocks) * headDim + d
+      zArr[t * vDim + zCh] = inp[t * inStride + convDim + zCh]
+    return
+
+  let slot = cast[ptr UncheckedArray[cint]](slotArr)[t]
+  let st = cast[ptr UncheckedArray[cfloat]](
+    addr cast[ptr UncheckedArray[cfloat]](convState)[int64(slot) * convSlotElems])
+  let ch = blk * headDim + d
+  let isQK = blk < 2'i32 * nKHeads
+  let w = cast[ptr UncheckedArray[cfloat]](convW)
+  let qArr = cast[ptr UncheckedArray[cfloat]](qOut)
+  let kArr = cast[ptr UncheckedArray[cfloat]](kOut)
+  let vArr = cast[ptr UncheckedArray[cfloat]](vOut)
+  let wBase = ch * convK
+  let histLen = convK - 1'i32
+  let xNew = inp[t * inStride + ch]
+
+  var sum = 0.0'f32
+  var k = 0'i32
+  while k < histLen:
+    sum = hippoFmaf(st[k * convDim + ch], w[wBase + k], sum)
+    k = k + 1'i32
+  sum = hippoFmaf(xNew, w[wBase + histLen], sum)
+
+  k = 0'i32
+  while k < histLen - 1'i32:
+    st[k * convDim + ch] = st[(k + 1'i32) * convDim + ch]
+    k = k + 1'i32
+  if histLen > 0'i32:
+    st[(histLen - 1'i32) * convDim + ch] = xNew
+
+  let val = sum / (1.0'f32 + hippoExpf(-sum))
+  if isQK:
+    var totalSq = 0.0'f32
+    when HippoWarpSize >= 32:
+      let nWarps = int(headDim) shr 5
+      let warpId = tid shr 5
+      let lane = tid and 31
+      let wSum = warpReduceSum(val * val)
+      if lane == 0:
+        sSq[warpId] = wSum
+      hippoSyncthreads()
+      var wi = 0
+      while wi < nWarps:
+        totalSq = totalSq + sSq[wi]
+        wi += 1
+    else:
+      sSq[tid] = val * val
+      hippoSyncthreads()
+      var i = 0
+      while i < int(headDim):
+        totalSq = totalSq + sSq[i]
+        i += 1
+    let normVal = val * hippoRsqrtf(totalSq + eps)
+    if blk < nKHeads:
+      qArr[t * qDim + blk * headDim + d] = normVal
+    else:
+      kArr[t * qDim + (blk - nKHeads) * headDim + d] = normVal
+  else:
+    vArr[t * vDim + (blk - 2'i32 * nKHeads) * headDim + d] = val
+
+proc gpuConv1dSiluSplitL2NormBatched*(convState, qOut, kOut, vOut, zOut, input, convW, slotBuf: pointer,
+                                      convSlotElems: int64,
+                                      inStride, nKHeads, headDim, vDim, convK, batchSize: int,
+                                      eps: float32, stream: HippoStream) =
+  ## Run batched multi-slot fused conv1d + SiLU + optional Z/QKV split + Q/K L2 norm.
+  let convBlocks = 2 * nKHeads + (vDim div headDim)
+  let totalBlocks = if zOut != nil: convBlocks + (vDim div headDim) else: convBlocks
+  let grid = newDim3(totalBlocks.uint32, batchSize.uint32)
+  let blk = newDim3(headDim.uint32)
+  var stP = convState; var qP = qOut; var kP = kOut; var vP = vOut; var zP = zOut
+  var iP = input; var wP = convW; var slP = slotBuf; var cse = convSlotElems
+  var ins = inStride.cint; var nkh = nKHeads.cint; var hd = headDim.cint
+  var vd = vDim.cint; var ck = convK.cint; var e = eps.cfloat
+  hippoLaunchKernel(conv1dSiluSplitL2NormBatchedKernel, gridDim = grid, blockDim = blk,
+                    stream = stream,
+                    args = hippoArgs(stP, qP, kP, vP, zP, iP, wP, slP, cse, ins, nkh, hd, vd, ck, e))
+
+proc deltaNetRecurrentGatedBatchedKernel(
+  stateData, qData, kData, vData, gateData, betaData, zData, normW, outData: ptr cfloat,
+  slotArr: ptr cint, recSlotElems: int64,
+  nKHeads, nVHeads, headKDim, headVDim: cint,
+  qScale, eps: cfloat, useSigmoidFlag: cint
+) {.hippoGlobal.} =
+  ## Batched fallback Gated DeltaNet recurrence + RMSNorm across independent slots.
+  var sQ {.hippoShared.}: array[256, cfloat]
+  var sK {.hippoShared.}: array[256, cfloat]
+  var sRed {.hippoShared.}: array[256, cfloat]
+  let h = cint(blockIdx.x)
+  let t = cint(blockIdx.y)
+  let tid = cint(threadIdx.x)
+  if h >= nVHeads:
+    return
+  let slot = cast[ptr UncheckedArray[cint]](slotArr)[t]
+  let kh = h mod nKHeads
+  let S = cast[ptr UncheckedArray[cfloat]](
+    addr cast[ptr UncheckedArray[cfloat]](stateData)[int64(slot) * recSlotElems])
+  let q = cast[ptr UncheckedArray[cfloat]](qData)
+  let k = cast[ptr UncheckedArray[cfloat]](kData)
+  let v = cast[ptr UncheckedArray[cfloat]](vData)
+  let gate = cast[ptr UncheckedArray[cfloat]](gateData)
+  let beta = cast[ptr UncheckedArray[cfloat]](betaData)
+  let z = cast[ptr UncheckedArray[cfloat]](zData)
+  let nw = cast[ptr UncheckedArray[cfloat]](normW)
+  let o = cast[ptr UncheckedArray[cfloat]](outData)
+  let stateBase = int64(h) * int64(headKDim) * int64(headVDim)
+  let qTokStride = nKHeads * headKDim
+  let vTokStride = nVHeads * headVDim
+  let blkThreads = int(blockDim.x)
+
+  let qBase = t * qTokStride + kh * headKDim
+  var loadIdx = tid
+  while loadIdx < headKDim:
+    sQ[loadIdx] = q[qBase + loadIdx]
+    sK[loadIdx] = k[qBase + loadIdx]
+    loadIdx = loadIdx + cint(blkThreads)
+  hippoSyncthreads()
+
+  let decay = hippoExpf(gate[t * nVHeads + h])
+  let b = beta[t * nVHeads + h]
+  var val = 0.0'f32
+  if tid < headVDim:
+    let vVal = v[t * vTokStride + h * headVDim + tid]
+    var kvMem = 0.0'f32
+    var kIdx = 0'i32
+    while kIdx < headKDim:
+      let sVal = S[stateBase + int64(kIdx) * int64(headVDim) + int64(tid)]
+      kvMem = hippoFmaf(sVal, sK[kIdx], kvMem)
+      kIdx = kIdx + 1'i32
+    kvMem = kvMem * decay
+    let delta = b * (vVal - kvMem)
+    var outVal = 0.0'f32
+    kIdx = 0'i32
+    while kIdx < headKDim:
+      let off = stateBase + int64(kIdx) * int64(headVDim) + int64(tid)
+      let newS = hippoFmaf(sK[kIdx], delta, decay * S[off])
+      S[off] = newS
+      outVal = hippoFmaf(sQ[kIdx], newS, outVal)
+      kIdx = kIdx + 1'i32
+    val = qScale * outVal
+    sRed[int(tid)] = val * val
+  else:
+    sRed[int(tid)] = 0.0'f32
+  hippoSyncthreads()
+
+  var stride = blkThreads shr 1
+  while stride > 0:
+    if int(tid) < stride:
+      sRed[int(tid)] = sRed[int(tid)] + sRed[int(tid) + stride]
+    hippoSyncthreads()
+    stride = stride shr 1
+
+  if tid < headVDim:
+    let invRms = hippoRsqrtf(sRed[0] / cfloat(headVDim) + eps)
+    let zv = z[t * vTokStride + h * headVDim + tid]
+    let gVal = if useSigmoidFlag != 0'i32:
+      1.0'f32 / (1.0'f32 + hippoExpf(-zv))
+    else:
+      zv / (1.0'f32 + hippoExpf(-zv))
+    o[t * vTokStride + h * headVDim + tid] = val * invRms * nw[tid] * gVal
+
+when HippoWarpSize >= 32:
+  proc deltaNetGated128RegBatchedKernel(
+    stateData, qData, kData, vData, gateData, betaData, zData, normW, outData: ptr cfloat,
+    slotArr: ptr cint, recSlotElems: int64,
+    nKHeads, nVHeads: cint,
+    qScale, eps: cfloat, useSigmoidFlag: cint
+  ) {.hippoGlobal.} =
+    ## Batched 4-way K-split register-resident Gated DeltaNet (128x128) across independent slots.
+    var sQ {.hippoShared.}: array[128, cfloat]
+    var sK {.hippoShared.}: array[128, cfloat]
+    var sV {.hippoShared.}: array[128, cfloat]
+    var sZ {.hippoShared.}: array[128, cfloat]
+    var sKv {.hippoShared.}: array[512, cfloat]
+    var sOut {.hippoShared.}: array[512, cfloat]
+    var sWarp {.hippoShared.}: array[4, cfloat]
+
+    let h = cint(blockIdx.x)
+    let t = cint(blockIdx.y)
+    if h >= nVHeads:
+      return
+    let slot = cast[ptr UncheckedArray[cint]](slotArr)[t]
+    let tid = cint(threadIdx.x)
+    let vIdx = tid and 127'i32
+    let kQ = tid shr 7'i32
+    let kBase = kQ * 32'i32
+    let kh = h mod nKHeads
+
+    let S = cast[ptr UncheckedArray[cfloat]](
+      addr cast[ptr UncheckedArray[cfloat]](stateData)[int64(slot) * recSlotElems])
+    let q = cast[ptr UncheckedArray[cfloat]](qData)
+    let k = cast[ptr UncheckedArray[cfloat]](kData)
+    let v = cast[ptr UncheckedArray[cfloat]](vData)
+    let gate = cast[ptr UncheckedArray[cfloat]](gateData)
+    let beta = cast[ptr UncheckedArray[cfloat]](betaData)
+    let z = cast[ptr UncheckedArray[cfloat]](zData)
+    let nw = cast[ptr UncheckedArray[cfloat]](normW)
+    let o = cast[ptr UncheckedArray[cfloat]](outData)
+
+    let colBase = int64(h) * 16384'i64 + int64(kBase) * 128'i64 + int64(vIdx)
+    let qBase = t * nKHeads * 128'i32 + kh * 128'i32
+    let vBase = t * nVHeads * 128'i32 + h * 128'i32
+    let nwVal = if kQ == 0'i32: nw[vIdx] else: 0.0'f32
+
+    if kQ == 0'i32: sQ[vIdx] = q[qBase + vIdx]
+    elif kQ == 1'i32: sK[vIdx] = k[qBase + vIdx]
+    elif kQ == 2'i32: sV[vIdx] = v[vBase + vIdx]
+    else: sZ[vIdx] = z[vBase + vIdx]
+
+    var
+      s0, s1, s2, s3, s4, s5, s6, s7: cfloat
+      s8, s9, s10, s11, s12, s13, s14, s15: cfloat
+      s16, s17, s18, s19, s20, s21, s22, s23: cfloat
+      s24, s25, s26, s27, s28, s29, s30, s31: cfloat
+
+    template forS32(jSym, sSym: untyped, body: untyped) =
+      block:
+        template doOne(jSym: static[int], sSym: var cfloat) =
+          body
+        doOne(0, s0); doOne(1, s1); doOne(2, s2); doOne(3, s3)
+        doOne(4, s4); doOne(5, s5); doOne(6, s6); doOne(7, s7)
+        doOne(8, s8); doOne(9, s9); doOne(10, s10); doOne(11, s11)
+        doOne(12, s12); doOne(13, s13); doOne(14, s14); doOne(15, s15)
+        doOne(16, s16); doOne(17, s17); doOne(18, s18); doOne(19, s19)
+        doOne(20, s20); doOne(21, s21); doOne(22, s22); doOne(23, s23)
+        doOne(24, s24); doOne(25, s25); doOne(26, s26); doOne(27, s27)
+        doOne(28, s28); doOne(29, s29); doOne(30, s30); doOne(31, s31)
+
+    forS32(j, sv):
+      sv = S[colBase + int64(j) * 128'i64]
+    hippoSyncthreads()
+
+    var kvPart = 0.0'f32
+    forS32(j, sv):
+      kvPart = hippoFmaf(sv, sK[int(kBase) + j], kvPart)
+    sKv[int(tid)] = kvPart
+    hippoSyncthreads()
+
+    let decay = hippoExpf(gate[t * nVHeads + h])
+    let b = beta[t * nVHeads + h]
+    let kvMem = ((sKv[int(vIdx)] + sKv[128 + int(vIdx)]) +
+                 (sKv[256 + int(vIdx)] + sKv[384 + int(vIdx)])) * decay
+    let delta = b * (sV[int(vIdx)] - kvMem)
+
+    var outPart = 0.0'f32
+    forS32(j, sv):
+      sv = hippoFmaf(sK[int(kBase) + j], delta, decay * sv)
+      outPart = hippoFmaf(sQ[int(kBase) + j], sv, outPart)
+      S[colBase + int64(j) * 128'i64] = sv
+    sOut[int(tid)] = outPart
+    hippoSyncthreads()
+
+    var val = 0.0'f32
+    var zv = 0.0'f32
+    if kQ == 0'i32:
+      val = qScale * ((sOut[int(vIdx)] + sOut[128 + int(vIdx)]) +
+                      (sOut[256 + int(vIdx)] + sOut[384 + int(vIdx)]))
+      zv = sZ[int(vIdx)]
+      let wSum = warpReduceSum(val * val)
+      if (tid and 31'i32) == 0'i32:
+        sWarp[int(tid shr 5'i32)] = wSum
+    hippoSyncthreads()
+
+    if kQ == 0'i32:
+      let sqSum = (sWarp[0] + sWarp[1]) + (sWarp[2] + sWarp[3])
+      let invRms = hippoRsqrtf(sqSum * (1.0'f32 / 128.0'f32) + eps)
+      let gVal = if useSigmoidFlag != 0'i32:
+        1.0'f32 / (1.0'f32 + hippoExpf(-zv))
+      else:
+        zv / (1.0'f32 + hippoExpf(-zv))
+      o[vBase + vIdx] = val * invRms * nwVal * gVal
+
+proc gpuDeltaNetStepGatedBatched*(state, q, k, v, gate, beta, z, normW, output, slotBuf: pointer,
+                                  recSlotElems: int64,
+                                  nKHeads, nVHeads, headKDim, headVDim, batchSize: int,
+                                  eps: float32, useSigmoid: bool, stream: HippoStream) =
+  ## Run batched multi-slot fused DeltaNet recurrence + gated RMSNorm in a single launch.
+  let qScale = cfloat(1.0 / math.sqrt(float(headKDim)))
+  let grid = newDim3(nVHeads.uint32, batchSize.uint32)
+  var sPtr = state; var qPtr = q; var kPtr = k; var vPtr = v
+  var gPtr = gate; var bPtr = beta; var zPtr = z; var nwPtr = normW; var oPtr = output
+  var slPtr = slotBuf; var rse = recSlotElems
+  var nkh = nKHeads.cint; var nvh = nVHeads.cint
+  var qs = qScale; var e = eps.cfloat
+  var sf = if useSigmoid: 1'i32 else: 0'i32
+  when HippoWarpSize >= 32:
+    if headKDim == 128 and headVDim == 128:
+      hippoLaunchKernel(deltaNetGated128RegBatchedKernel, gridDim = grid,
+                        blockDim = newDim3(512'u32), stream = stream,
+                        args = hippoArgs(sPtr, qPtr, kPtr, vPtr, gPtr, bPtr, zPtr, nwPtr, oPtr,
+                                         slPtr, rse, nkh, nvh, qs, e, sf))
+      return
+  var bSize = 32
+  while bSize < headVDim and bSize < GpuBlockSize:
+    bSize = bSize shl 1
+  let blk = newDim3(bSize.uint32)
+  var hkd = headKDim.cint; var hvd = headVDim.cint
+  hippoLaunchKernel(deltaNetRecurrentGatedBatchedKernel, gridDim = grid, blockDim = blk,
+                    stream = stream,
+                    args = hippoArgs(sPtr, qPtr, kPtr, vPtr, gPtr, bPtr, zPtr, nwPtr, oPtr,
+                                     slPtr, rse, nkh, nvh, hkd, hvd, qs, e, sf))

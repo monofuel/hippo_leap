@@ -84,7 +84,9 @@ type
     ws*: GpuWorkspace
     kv*: GpuKvCache
     ssm*: GpuSsmState
+    nSlots*: int
     prevTokens*: seq[int32]
+    slotPrevTokens*: seq[seq[int32]]
     cachedTokens*: seq[int32]
     cachedLoraKey*: string
     mtpValidLen*: int
@@ -280,9 +282,11 @@ proc initWorkspace(ws: var GpuWorkspace, hp: HParams, maxSeqLen, maxContextLen: 
   ensureGpuBuf(ws.scratch1, tokBytes)
   ensureGpuBuf(ws.scratch2, tokBytes)
   ensureGpuBuf(ws.scratch3, tokBytes)
-  ensureGpuBuf(ws.tokenIdBuf, maxSeqLen * sizeof(int32))
+  ensureGpuBuf(ws.tokenIdBuf, max(maxSeqLen, GpuMaxBatchSlots) * sizeof(int32))
   ensureGpuBuf(ws.posBuf, sizeof(cint))
-  ensureGpuBuf(ws.argmaxResult, maxSeqLen * sizeof(cint))
+  ensureGpuBuf(ws.batchPosBuf, GpuMaxBatchSlots * sizeof(cint))
+  ensureGpuBuf(ws.batchSlotBuf, GpuMaxBatchSlots * sizeof(cint))
+  ensureGpuBuf(ws.argmaxResult, max(maxSeqLen, GpuMaxBatchSlots) * sizeof(cint))
   ensureGpuBuf(ws.candCounts, GpuCandMaxBatch * sizeof(int32))
   ensureGpuBuf(ws.candIds, GpuCandMaxBatch * GpuCandMaxOut * sizeof(int32))
   ensureGpuBuf(ws.candVals, GpuCandMaxBatch * GpuCandMaxOut * sizeof(float32))
@@ -322,21 +326,19 @@ proc initWorkspace(ws: var GpuWorkspace, hp: HParams, maxSeqLen, maxContextLen: 
     ensureGpuBuf(ws.qsaScores, maxSeqLen * maxPools * sizeof(float32))
     ensureGpuBuf(ws.qsaSelPools, maxSeqLen * hp.indexerTopK * sizeof(int32))
 
-proc initCaches(engine: var HippoEngine, hp: HParams, maxContextLen: int) =
-  ## Allocate KV cache buffers for full-attention layers and SSM/PLE states for recurrent layers.
+proc slotDevPtr(buf: GpuBuf, slot, slotBytes: int): pointer {.inline.} =
+  ## Return device pointer for sequence slot `slot` inside a multi-slot GPU buffer.
+  if buf.devPtr == nil or slot <= 0 or slotBytes <= 0:
+    return buf.devPtr
+  cast[pointer](cast[uint](buf.devPtr) + uint(slot * slotBytes))
+
+proc initCaches(engine: var HippoEngine, hp: HParams, maxContextLen: int, nSlots = 1) =
+  ## Allocate KV cache buffers for full-attention layers and SSM/PLE states for up to nSlots sequences.
+  let slots = clamp(nSlots, 1, GpuMaxBatchSlots)
   engine.maxContextLen = maxContextLen
+  engine.nSlots = slots
+  engine.slotPrevTokens = newSeq[seq[int32]](slots)
   let totalAttnMapLen = hp.nLayer + (if engine.weights.mtp.present: 1 else: 0)
-  engine.kv = GpuKvCache(
-    curLen: 0,
-    maxLen: maxContextLen,
-    nHeadKv: hp.nHeadKv,
-    headDim: hp.headDim,
-    attnLayerMap: newSeq[int](totalAttnMapLen),
-  )
-  engine.ssm = GpuSsmState(
-    ssmLayerMap: newSeq[int](hp.nLayer),
-    pleLayerMap: newSeq[int](hp.nLayer),
-  )
   let kvBytes = maxContextLen * hp.nHeadKv * hp.headDim * sizeof(uint16)
   let idxKBytes = if hp.indexerHeadSize > 0: maxContextLen * hp.indexerHeadSize * sizeof(float32) else: 0
   let convDim = if hp.ssmInnerSize > 0:
@@ -348,6 +350,26 @@ proc initCaches(engine: var HippoEngine, hp: HParams, maxContextLen: int) =
   let pleHist = max((hp.pleConvKernel - 1) * hp.pleNgramSize, 1)
   let pleConvBytes = pleHist * max(hp.hcMult * hp.nEmb, 1) * sizeof(float32)
 
+  engine.kv = GpuKvCache(
+    curLen: 0,
+    maxLen: maxContextLen,
+    nHeadKv: hp.nHeadKv,
+    headDim: hp.headDim,
+    attnLayerMap: newSeq[int](totalAttnMapLen),
+    nSlots: slots,
+    slotCurLen: newSeq[int](slots),
+    kvSlotBytes: kvBytes,
+    idxKSlotBytes: idxKBytes,
+  )
+  engine.ssm = GpuSsmState(
+    ssmLayerMap: newSeq[int](hp.nLayer),
+    pleLayerMap: newSeq[int](hp.nLayer),
+    nSlots: slots,
+    convSlotBytes: convBytes,
+    recSlotBytes: recBytes,
+    pleConvSlotBytes: pleConvBytes,
+  )
+
   for layer in 0 ..< hp.nLayer:
     engine.kv.attnLayerMap[layer] = -1
     engine.ssm.ssmLayerMap[layer] = -1
@@ -356,19 +378,19 @@ proc initCaches(engine: var HippoEngine, hp: HParams, maxContextLen: int) =
     case kind
     of alkLlama, alkQwen35DenseAttn, alkQwen35MoeAttn, alkQwen4Attn:
       engine.kv.attnLayerMap[layer] = engine.kv.k.len
-      engine.kv.k.add(allocGpuBuf(kvBytes))
-      engine.kv.v.add(allocGpuBuf(kvBytes))
+      engine.kv.k.add(allocGpuBuf(slots * kvBytes))
+      engine.kv.v.add(allocGpuBuf(slots * kvBytes))
       if kind == alkQwen4Attn and idxKBytes > 0:
-        engine.kv.idxK.add(allocGpuBuf(idxKBytes))
+        engine.kv.idxK.add(allocGpuBuf(slots * idxKBytes))
       else:
         engine.kv.idxK.add(GpuBuf())
     of alkQwen35DenseSsm, alkQwen35MoeSsm, alkQwen4Ssm:
       engine.ssm.ssmLayerMap[layer] = engine.ssm.convState.len
-      engine.ssm.convState.add(allocGpuBuf(convBytes))
-      engine.ssm.recState.add(allocGpuBuf(recBytes))
+      engine.ssm.convState.add(allocGpuBuf(slots * convBytes))
+      engine.ssm.recState.add(allocGpuBuf(slots * recBytes))
     if engine.weights.layers[layer].hasPle:
       engine.ssm.pleLayerMap[layer] = engine.ssm.pleConvState.len
-      engine.ssm.pleConvState.add(allocGpuBuf(pleConvBytes))
+      engine.ssm.pleConvState.add(allocGpuBuf(slots * pleConvBytes))
 
   if engine.weights.mtp.present:
     engine.kv.attnLayerMap[hp.nLayer] = engine.kv.k.len
@@ -435,14 +457,41 @@ proc hasMtp*(engine: HippoEngine): bool =
   ## Return true when Qwen4 MTP weights were loaded for this engine.
   engine.weights.mtp.present
 
+proc resetSlot*(engine: var HippoEngine, slot: int) =
+  ## Reset sequence position, PLE token history, and recurrent SSM/conv/PLE states for one slot.
+  if slot < 0 or slot >= engine.nSlots:
+    raise newException(ValueError, "invalid slot index: " & $slot)
+  engine.kv.slotCurLen[slot] = 0
+  engine.slotPrevTokens[slot].setLen(0)
+  if slot == 0:
+    engine.kv.curLen = 0
+    engine.prevTokens.setLen(0)
+    engine.cachedTokens.setLen(0)
+    engine.mtpValidLen = 0
+    engine.lastPrefixReused = 0
+    engine.lastPrefillStartPos = 0
+  let stream = engine.ws.stream
+  for i in 0 ..< engine.ssm.convState.len:
+    hippoMemsetAsync(slotDevPtr(engine.ssm.convState[i], slot, engine.ssm.convSlotBytes),
+                     0, engine.ssm.convSlotBytes, stream)
+    hippoMemsetAsync(slotDevPtr(engine.ssm.recState[i], slot, engine.ssm.recSlotBytes),
+                     0, engine.ssm.recSlotBytes, stream)
+  for i in 0 ..< engine.ssm.pleConvState.len:
+    hippoMemsetAsync(slotDevPtr(engine.ssm.pleConvState[i], slot, engine.ssm.pleConvSlotBytes),
+                     0, engine.ssm.pleConvSlotBytes, stream)
+
 proc resetCaches*(engine: var HippoEngine) =
-  ## Reset sequence position, token history, and recurrent SSM/conv/PLE states for a new sequence.
+  ## Reset sequence position, token history, and recurrent SSM/conv/PLE states for all slots.
   engine.kv.curLen = 0
   engine.prevTokens.setLen(0)
   engine.cachedTokens.setLen(0)
   engine.mtpValidLen = 0
   engine.lastPrefixReused = 0
   engine.lastPrefillStartPos = 0
+  for s in 0 ..< engine.kv.slotCurLen.len:
+    engine.kv.slotCurLen[s] = 0
+  for s in 0 ..< engine.slotPrevTokens.len:
+    engine.slotPrevTokens[s].setLen(0)
   for i in 0 ..< engine.ssm.convState.len:
     zeroGpuBuf(engine.ssm.convState[i], engine.ws.stream)
     zeroGpuBuf(engine.ssm.recState[i], engine.ws.stream)
@@ -620,7 +669,7 @@ proc restorePrefixCheckpoint(engine: var HippoEngine, hp: HParams, ckptIdx: int)
   else:
     engine.prevTokens.setLen(0)
 
-proc initEngine*(m: var Model, maxContextLen: int, loadMtp = true): HippoEngine =
+proc initEngine*(m: var Model, maxContextLen: int, loadMtp = true, nSlots = 1): HippoEngine =
   ## Map (on unified-memory APUs) or upload model weights and initialize workspace and caches.
   let hp = m.hparams
   if hp.arch notin ["", "llama", "qwen3", "qwen35", "qwen35moe", "qwen4exp"]:
@@ -871,7 +920,7 @@ proc initEngine*(m: var Model, maxContextLen: int, loadMtp = true): HippoEngine 
 
   result.weights.loaded = true
   result.prefixCacheEnabled = true
-  initCaches(result, hp, maxContextLen)
+  initCaches(result, hp, maxContextLen, nSlots = nSlots)
   resetCaches(result)
   hippoStreamSynchronize(stream)
 
@@ -1136,7 +1185,7 @@ proc maybeLoraAdd(engine: HippoEngine, y, x: pointer, pair: GpuLoraPair, seqLen:
                pair.inDim, pair.outDim, pair.rank, seqLen, pair.scale, engine.ws.stream)
 
 proc pleLookupAndUpload(engine: var HippoEngine, hp: HParams,
-                        tokens: openArray[int32], startPos: int) =
+                        tokens: openArray[int32], startPos: int, slotIdx = 0) =
   ## Hash n-gram token windows on host, dequantize 16 PLE rows per token from mmap, and upload.
   if not engine.weights.hasPleTable:
     return
@@ -1161,8 +1210,62 @@ proc pleLookupAndUpload(engine: var HippoEngine, hp: HParams,
     for s in 1 ..< nGram:
       let prevPos = startPos + i - s
       let t = if cut or prevPos < 0: -1'i32
-              elif prevPos < startPos: engine.prevTokens[prevPos]
+              elif prevPos < startPos:
+                if slotIdx == 0: engine.prevTokens[prevPos]
+                else: engine.slotPrevTokens[slotIdx][prevPos]
               else: tokens[prevPos - startPos]
+      cut = cut or t < 0'i32 or t == eos
+      ctxToks[s] = if cut: int64(eos) else: int64(t)
+
+    for n in 2 .. nGram:
+      var mixed = uint64(ctxToks[0]) * hp.pleLayerMultipliers[0]
+      for j in 1 ..< n:
+        mixed = mixed xor (uint64(ctxToks[j]) * hp.pleLayerMultipliers[j])
+      let hBase = (n - 2) * perGram
+      for g in 0 ..< perGram:
+        let hIdx = hBase + g
+        let rowIdx = int((mixed mod hp.pleHeadVocabSizes[hIdx]) + hp.pleHeadOffsets[hIdx])
+        let src = cast[ptr UncheckedArray[byte]](addr tblPtr[rowIdx * rowBytes])
+        let dst = cast[ptr UncheckedArray[float32]](addr engine.hostPleBuf[i * flatDim + hIdx * headDim])
+        dequantRowHost(src, dst, engine.weights.pleTableType, headDim)
+
+  if engine.weights.pleTableScale != 1.0'f32:
+    let sc = engine.weights.pleTableScale
+    for idx in 0 ..< totalElems:
+      engine.hostPleBuf[idx] *= sc
+
+  hippoMemcpyAsync(engine.ws.pleEmb.devPtr, addr engine.hostPleBuf[0],
+                   totalElems * sizeof(float32), HippoMemcpyHostToDevice, engine.ws.stream)
+
+proc pleLookupAndUploadBatch(engine: var HippoEngine, hp: HParams,
+                             slots: openArray[int32], tokens: openArray[int32]) =
+  ## Hash per-slot n-gram token windows on host for a batched decode step and upload PLE embeddings.
+  if not engine.weights.hasPleTable:
+    return
+  let batchSize = tokens.len
+  let nGram = hp.pleNgramSize
+  let perGram = hp.pleHeadsPerNgram
+  let nHeads = (nGram - 1) * perGram
+  let headDim = engine.weights.pleTableHeadDim
+  let rowBytes = engine.weights.pleTableRowBytes
+  let flatDim = nHeads * headDim
+  let totalElems = batchSize * flatDim
+  if engine.hostPleBuf.len < totalElems:
+    engine.hostPleBuf.setLen(totalElems)
+
+  let eos = hp.pleEosTokenId
+  let tblPtr = engine.weights.pleTablePtr
+  var ctxToks = newSeq[int64](nGram)
+
+  for i in 0 ..< batchSize:
+    let sl = int(slots[i])
+    let histLen = engine.slotPrevTokens[sl].len
+    ctxToks[0] = int64(tokens[i])
+    var cut = false
+    for s in 1 ..< nGram:
+      let prevPos = histLen - s
+      let t = if cut or prevPos < 0: -1'i32
+              else: engine.slotPrevTokens[sl][prevPos]
       cut = cut or t < 0'i32 or t == eos
       ctxToks[s] = if cut: int64(eos) else: int64(t)
 
@@ -1237,7 +1340,8 @@ proc runHcMix(engine: var HippoEngine, hcStatePtr: pointer,
     gpuHcGatedMean(engine.ws.act1.devPtr, xn, s1, hc, hp.nEmb, seqLen, stream)
 
 proc runPleLayer(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
-                 hp: HParams, seqLen: int, saveSnap = false) =
+                 hp: HParams, seqLen: int, saveSnap = false,
+                 slotIdx = 0, isBatch = false) =
   ## Apply Qwen4 Per-Layer Embedding key/value gating and dilated causal conv1d to hcState.
   let stream = engine.ws.stream
   let hc = hp.hcMult
@@ -1257,14 +1361,24 @@ proc runPleLayer(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
   gpuHcGroupedRmsNorm(qNorm, engine.ws.hcState.devPtr, lw.pleNormQuery.devPtr, hc, hp.nEmb, seqLen, hp.rmsEps, stream)
   gpuPleGate(s0, s2, qNorm, s1, hc, hp.nEmb, seqLen, stream)
   gpuHcGroupedRmsNorm(s2, s0, lw.pleNormConv.devPtr, hc, hp.nEmb, seqLen, hp.rmsEps, stream)
-  gpuPleDilatedConvSiluAdd(engine.ssm.pleConvState[pleSlot].devPtr,
-                           engine.ws.hcState.devPtr, s0, s2, lw.pleConv1dW.devPtr,
-                           hcDim, hp.pleConvKernel, hp.pleNgramSize, seqLen, stream,
-                           snapOut = snapPtr)
+  if isBatch:
+    let pleSlotElems = int64(engine.ssm.pleConvSlotBytes div sizeof(float32))
+    gpuPleDilatedConvSiluAddBatched(engine.ssm.pleConvState[pleSlot].devPtr,
+                                    engine.ws.hcState.devPtr, s0, s2, lw.pleConv1dW.devPtr,
+                                    engine.ws.batchSlotBuf.devPtr, pleSlotElems,
+                                    hcDim, hp.pleConvKernel, hp.pleNgramSize, seqLen, stream)
+  else:
+    let pleStPtr = slotDevPtr(engine.ssm.pleConvState[pleSlot], slotIdx, engine.ssm.pleConvSlotBytes)
+    gpuPleDilatedConvSiluAdd(pleStPtr, engine.ws.hcState.devPtr, s0, s2, lw.pleConv1dW.devPtr,
+                             hcDim, hp.pleConvKernel, hp.pleNgramSize, seqLen, stream,
+                             snapOut = snapPtr)
 
 proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                        hp: HParams, startPos, seqLen: int, hasQGate: bool,
-                       isQwen4 = false, useDevPos = false, useSparse = false) =
+                       isQwen4 = false, useDevPos = false, useSparse = false,
+                       slotIdx = 0, isBatch = false,
+                       batchSlots: openArray[int32] = [],
+                       batchPos: openArray[int32] = []) =
   ## Execute full GQA attention (with optional Q+Gate, QK-norm, and Qwen4 QSA indexer) into scratch0.
   let stream = engine.ws.stream
   let xNorm = engine.ws.act1.devPtr
@@ -1279,6 +1393,101 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
   let neox = hp.arch in ["qwen3", "qwen35", "qwen35moe", "qwen4exp"]
   let kvSlot = engine.kv.attnLayerMap[layerIdx]
   let hasLora = engine.lora.active and layerIdx >= 0 and layerIdx < engine.lora.layers.len
+  let kvKPtr = if isBatch: engine.kv.k[kvSlot].devPtr
+               else: slotDevPtr(engine.kv.k[kvSlot], slotIdx, engine.kv.kvSlotBytes)
+  let kvVPtr = if isBatch: engine.kv.v[kvSlot].devPtr
+               else: slotDevPtr(engine.kv.v[kvSlot], slotIdx, engine.kv.kvSlotBytes)
+  let idxKPtr = if isBatch: engine.kv.idxK[kvSlot].devPtr
+                else: slotDevPtr(engine.kv.idxK[kvSlot], slotIdx, engine.kv.idxKSlotBytes)
+
+  if isBatch:
+    if hasQGate:
+      gpuLinear(s3, xNorm, lw.wq, seqLen, stream)
+      if hasLora:
+        maybeLoraAdd(engine, s3, xNorm, engine.lora.layers[layerIdx].wq, seqLen)
+      gpuPrepQGateRmsRopeBatched(s0, s2, s3, lw.attnQNorm.devPtr, engine.ws.batchPosBuf.devPtr,
+                                 hp.nHead, hp.headDim, ropeDim, seqLen,
+                                 hasQGate = true, hp.rmsEps, hp.ropeFreqBase, neox, stream)
+    else:
+      gpuLinear(s0, xNorm, lw.wq, seqLen, stream)
+      if hasLora:
+        maybeLoraAdd(engine, s0, xNorm, engine.lora.layers[layerIdx].wq, seqLen)
+      gpuPrepQGateRmsRopeBatched(s0, nil, s0, lw.attnQNorm.devPtr, engine.ws.batchPosBuf.devPtr,
+                                 hp.nHead, hp.headDim, ropeDim, seqLen,
+                                 hasQGate = false, hp.rmsEps, hp.ropeFreqBase, neox, stream)
+
+    gpuLinear(s1, xNorm, lw.wk, seqLen, stream)
+    if hasLora:
+      maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].wk, seqLen)
+    gpuLinear(s3, xNorm, lw.wv, seqLen, stream)
+    if hasLora:
+      maybeLoraAdd(engine, s3, xNorm, engine.lora.layers[layerIdx].wv, seqLen)
+    gpuPrepKvRmsRopeStoreBatched(kvKPtr, kvVPtr, s1, s3, lw.attnKNorm.devPtr,
+                                 engine.ws.batchPosBuf.devPtr, engine.ws.batchSlotBuf.devPtr,
+                                 hp.nHeadKv, hp.headDim, ropeDim, engine.maxContextLen, seqLen,
+                                 hp.rmsEps, hp.ropeFreqBase, neox, stream)
+
+    var anySparse = false
+    if isQwen4 and lw.indexerKProj.buf.devPtr != nil and idxKPtr != nil:
+      gpuLinear(s3, xNorm, lw.indexerKProj, seqLen, stream)
+      gpuStoreIdxKRawBatched(idxKPtr, s3, engine.ws.batchPosBuf.devPtr, engine.ws.batchSlotBuf.devPtr,
+                             hp.indexerHeadSize, engine.maxContextLen, seqLen, stream)
+      if lw.compressRatio > 0 and hp.indexerTopK > 0:
+        for bi in 0 ..< batchPos.len:
+          if int(batchPos[bi]) + 1 > hp.indexerTopK:
+            anySparse = true
+            break
+
+    if not anySparse:
+      gpuAttentionBatched(s1, s0, kvKPtr, kvVPtr,
+                          engine.ws.batchPosBuf.devPtr, engine.ws.batchSlotBuf.devPtr,
+                          hp.nHead, hp.nHeadKv, hp.headDim, engine.maxContextLen, seqLen, stream,
+                          engine.ws.attnSplitAcc.devPtr, engine.ws.attnSplitMax.devPtr,
+                          engine.ws.attnSplitSum.devPtr)
+    else:
+      # Mixed dense/sparse QSA batch: run each item against its own slot slice.
+      gpuLinear(s3, xNorm, lw.indexerQProj, seqLen, stream)
+      gpuPrepQGateRmsRopeBatched(s3, nil, s3, lw.indexerQNorm.devPtr, engine.ws.batchPosBuf.devPtr,
+                                 hp.indexerNHead, hp.indexerHeadSize, ropeDim, seqLen,
+                                 hasQGate = false, hp.rmsEps, hp.ropeFreqBase, neox, stream)
+      let qRowBytes = qDim * sizeof(float32)
+      let idxQRowBytes = hp.indexerNHead * hp.indexerHeadSize * sizeof(float32)
+      for bi in 0 ..< seqLen:
+        let sl = int(batchSlots[bi])
+        let pos = int(batchPos[bi])
+        let qSub = cast[pointer](cast[uint](s0) + uint(bi * qRowBytes))
+        let dstSub = cast[pointer](cast[uint](s1) + uint(bi * qRowBytes))
+        let kSlotP = slotDevPtr(engine.kv.k[kvSlot], sl, engine.kv.kvSlotBytes)
+        let vSlotP = slotDevPtr(engine.kv.v[kvSlot], sl, engine.kv.kvSlotBytes)
+        let totalCtx = pos + 1
+        if totalCtx > hp.indexerTopK:
+          let nPools = totalCtx div lw.compressRatio
+          let nTopPools = min(nPools, hp.indexerTopK div lw.compressRatio)
+          let idxKSlotP = slotDevPtr(engine.kv.idxK[kvSlot], sl, engine.kv.idxKSlotBytes)
+          let idxQSub = cast[pointer](cast[uint](s3) + uint(bi * idxQRowBytes))
+          gpuQsaPoolKeys(engine.ws.qsaPoolK.devPtr, idxKSlotP, lw.indexerKNorm.devPtr,
+                         hp.indexerHeadSize, lw.compressRatio, ropeDim, nPools,
+                         hp.rmsEps, hp.ropeFreqBase, stream)
+          gpuQsaSparseAttention(dstSub, qSub, kSlotP, vSlotP, idxQSub,
+                                engine.ws.qsaPoolK.devPtr, engine.ws.qsaScores.devPtr,
+                                engine.ws.qsaSelPools.devPtr,
+                                hp.nHead, hp.nHeadKv, hp.headDim,
+                                hp.indexerNHead, hp.indexerHeadSize,
+                                pos, 1, lw.compressRatio, nPools, nTopPools, stream,
+                                engine.ws.attnSplitAcc.devPtr, engine.ws.attnSplitMax.devPtr,
+                                engine.ws.attnSplitSum.devPtr)
+        else:
+          gpuAttention(dstSub, qSub, kSlotP, vSlotP,
+                       hp.nHead, hp.nHeadKv, hp.headDim, pos, 1, stream,
+                       engine.ws.attnSplitAcc.devPtr, engine.ws.attnSplitMax.devPtr,
+                       engine.ws.attnSplitSum.devPtr)
+
+    if hasQGate:
+      gpuAttnGate(s1, s2, qDim * seqLen, stream)
+    gpuLinear(s0, s1, lw.wo, seqLen, stream)
+    if hasLora:
+      maybeLoraAdd(engine, s0, s1, engine.lora.layers[layerIdx].wo, seqLen)
+    return
 
   if hp.headDim <= GpuBlockSize:
     if hasQGate:
@@ -1313,12 +1522,12 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
     if hasLora:
       maybeLoraAdd(engine, s3, xNorm, engine.lora.layers[layerIdx].wv, seqLen)
     if useDevPos:
-      gpuPrepKvRmsRopeStoreDevPos(engine.kv.k[kvSlot].devPtr, engine.kv.v[kvSlot].devPtr,
+      gpuPrepKvRmsRopeStoreDevPos(kvKPtr, kvVPtr,
                                   s1, s3, lw.attnKNorm.devPtr, posPtr,
                                   hp.nHeadKv, hp.headDim, ropeDim, seqLen,
                                   hp.rmsEps, hp.ropeFreqBase, neox, stream)
     else:
-      gpuPrepKvRmsRopeStore(engine.kv.k[kvSlot].devPtr, engine.kv.v[kvSlot].devPtr,
+      gpuPrepKvRmsRopeStore(kvKPtr, kvVPtr,
                             s1, s3, lw.attnKNorm.devPtr,
                             hp.nHeadKv, hp.headDim, ropeDim, startPos, seqLen,
                             hp.rmsEps, hp.ropeFreqBase, neox, stream)
@@ -1354,24 +1563,22 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
     if hasLora:
       maybeLoraAdd(engine, s3, xNorm, engine.lora.layers[layerIdx].wv, seqLen)
     if useDevPos:
-      gpuStoreKvDevPos(engine.kv.k[kvSlot].devPtr, engine.kv.v[kvSlot].devPtr,
-                       s1, s3, posPtr, kvDim, seqLen, stream)
+      gpuStoreKvDevPos(kvKPtr, kvVPtr, s1, s3, posPtr, kvDim, seqLen, stream)
     else:
-      gpuStoreKv(engine.kv.k[kvSlot].devPtr, engine.kv.v[kvSlot].devPtr,
-                 s1, s3, kvDim, startPos, seqLen, stream)
+      gpuStoreKv(kvKPtr, kvVPtr, s1, s3, kvDim, startPos, seqLen, stream)
 
   # Qwen4 QSA indexer: always store raw indexer keys; switch to sparse scoring when ctx > topK.
   var usedSparse = false
-  if isQwen4 and lw.indexerKProj.buf.devPtr != nil and engine.kv.idxK[kvSlot].devPtr != nil:
+  if isQwen4 and lw.indexerKProj.buf.devPtr != nil and idxKPtr != nil:
     gpuLinear(s3, xNorm, lw.indexerKProj, seqLen, stream)
     if useDevPos:
-      gpuStoreIdxKRawDevPos(engine.kv.idxK[kvSlot].devPtr, s3, posPtr,
+      gpuStoreIdxKRawDevPos(idxKPtr, s3, posPtr,
                             hp.indexerHeadSize, seqLen, stream)
       if useSparse and lw.compressRatio > 0 and hp.indexerTopK > 0:
         let maxPools = engine.maxContextLen div lw.compressRatio
         let maxTopPools = hp.indexerTopK div lw.compressRatio
         if maxPools > maxTopPools and maxTopPools > 0:
-          gpuQsaPoolKeysDevPos(engine.ws.qsaPoolK.devPtr, engine.kv.idxK[kvSlot].devPtr,
+          gpuQsaPoolKeysDevPos(engine.ws.qsaPoolK.devPtr, idxKPtr,
                                lw.indexerKNorm.devPtr, posPtr, hp.indexerHeadSize,
                                lw.compressRatio, ropeDim, maxPools, seqLen,
                                hp.rmsEps, hp.ropeFreqBase, stream)
@@ -1385,7 +1592,7 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                             seqLen, hp.rmsEps, stream)
             gpuRopeDevPos(s3, posPtr, hp.indexerNHead, hp.indexerHeadSize, ropeDim,
                           seqLen, hp.ropeFreqBase, neox, stream)
-          gpuQsaSparseAttentionDevPos(s1, s0, engine.kv.k[kvSlot].devPtr, engine.kv.v[kvSlot].devPtr,
+          gpuQsaSparseAttentionDevPos(s1, s0, kvKPtr, kvVPtr,
                                       s3, engine.ws.qsaPoolK.devPtr, engine.ws.qsaScores.devPtr,
                                       engine.ws.qsaSelPools.devPtr, posPtr,
                                       hp.nHead, hp.nHeadKv, hp.headDim,
@@ -1395,13 +1602,13 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                                       engine.ws.attnSplitSum.devPtr)
           usedSparse = true
     else:
-      gpuStoreIdxKRaw(engine.kv.idxK[kvSlot].devPtr, s3, hp.indexerHeadSize, startPos, seqLen, stream)
+      gpuStoreIdxKRaw(idxKPtr, s3, hp.indexerHeadSize, startPos, seqLen, stream)
       let totalCtx = startPos + seqLen
       if lw.compressRatio > 0 and hp.indexerTopK > 0 and totalCtx > hp.indexerTopK:
         let nPools = totalCtx div lw.compressRatio
         let nTopPools = min(nPools, hp.indexerTopK div lw.compressRatio)
         if nPools > nTopPools and nTopPools > 0:
-          gpuQsaPoolKeys(engine.ws.qsaPoolK.devPtr, engine.kv.idxK[kvSlot].devPtr,
+          gpuQsaPoolKeys(engine.ws.qsaPoolK.devPtr, idxKPtr,
                          lw.indexerKNorm.devPtr, hp.indexerHeadSize, lw.compressRatio,
                          ropeDim, nPools, hp.rmsEps, hp.ropeFreqBase, stream)
           gpuLinear(s3, xNorm, lw.indexerQProj, seqLen, stream)
@@ -1414,7 +1621,7 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                             seqLen, hp.rmsEps, stream)
             gpuRope(s3, hp.indexerNHead, hp.indexerHeadSize, ropeDim, startPos, seqLen,
                     hp.ropeFreqBase, neox, stream)
-          gpuQsaSparseAttention(s1, s0, engine.kv.k[kvSlot].devPtr, engine.kv.v[kvSlot].devPtr,
+          gpuQsaSparseAttention(s1, s0, kvKPtr, kvVPtr,
                                 s3, engine.ws.qsaPoolK.devPtr, engine.ws.qsaScores.devPtr,
                                 engine.ws.qsaSelPools.devPtr,
                                 hp.nHead, hp.nHeadKv, hp.headDim,
@@ -1426,12 +1633,12 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
 
   if not usedSparse:
     if useDevPos:
-      gpuAttentionDevPos(s1, s0, engine.kv.k[kvSlot].devPtr, engine.kv.v[kvSlot].devPtr,
+      gpuAttentionDevPos(s1, s0, kvKPtr, kvVPtr,
                          posPtr, hp.nHead, hp.nHeadKv, hp.headDim, seqLen, stream,
                          engine.ws.attnSplitAcc.devPtr, engine.ws.attnSplitMax.devPtr,
                          engine.ws.attnSplitSum.devPtr)
     else:
-      gpuAttention(s1, s0, engine.kv.k[kvSlot].devPtr, engine.kv.v[kvSlot].devPtr,
+      gpuAttention(s1, s0, kvKPtr, kvVPtr,
                    hp.nHead, hp.nHeadKv, hp.headDim, startPos, seqLen, stream,
                    engine.ws.attnSplitAcc.devPtr, engine.ws.attnSplitMax.devPtr,
                    engine.ws.attnSplitSum.devPtr)
@@ -1445,7 +1652,8 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
     maybeLoraAdd(engine, s0, s1, engine.lora.layers[layerIdx].wo, seqLen)
 
 proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
-                 hp: HParams, seqLen: int, isQwen4 = false, saveSnap = false) =
+                 hp: HParams, seqLen: int, isQwen4 = false, saveSnap = false,
+                 slotIdx = 0, isBatch = false) =
   ## Execute Gated DeltaNet recurrent attention into scratch0.
   let stream = engine.ws.stream
   let xNorm = engine.ws.act1.devPtr
@@ -1461,6 +1669,12 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
   let recSnapPtr = if saveSnap and ssmSlot < engine.ssm.recSnap.len:
     engine.ssm.recSnap[ssmSlot].devPtr
   else: nil
+  let convStPtr = if isBatch: engine.ssm.convState[ssmSlot].devPtr
+                  else: slotDevPtr(engine.ssm.convState[ssmSlot], slotIdx, engine.ssm.convSlotBytes)
+  let recStPtr = if isBatch: engine.ssm.recState[ssmSlot].devPtr
+                 else: slotDevPtr(engine.ssm.recState[ssmSlot], slotIdx, engine.ssm.recSlotBytes)
+  let convSlotElems = int64(engine.ssm.convSlotBytes div sizeof(float32))
+  let recSlotElems = int64(engine.ssm.recSlotBytes div sizeof(float32))
 
   let nKHeads = hp.ssmGroupCount
   let headDim = hp.ssmStateSize
@@ -1477,7 +1691,34 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
   let hasFusedZ = lw.wqkvGate.buf.devPtr != nil
   let canFuseConv = headDim <= GpuBlockSize and (headDim and 31) == 0 and (vDim mod headDim) == 0
   var zPtr: pointer
-  if canFuseConv:
+  if isBatch:
+    if hasFusedZ:
+      if not hasLora:
+        gpuLinear(s3, xNorm, lw.wqkvGate, seqLen, stream)
+        zPtr = engine.ws.hcScratch.devPtr
+        gpuConv1dSiluSplitL2NormBatched(convStPtr, qPtr, kPtr, vPtr, zPtr, s3, lw.ssmConv1dW.devPtr,
+                                        engine.ws.batchSlotBuf.devPtr, convSlotElems,
+                                        convDim + vDim, nKHeads, headDim, vDim, hp.ssmConvKernel,
+                                        seqLen, hp.rmsEps, stream)
+      else:
+        gpuLinear(s3, xNorm, lw.wqkvGate, seqLen, stream)
+        zPtr = engine.ws.hcScratch.devPtr
+        gpuSplitCols(s1, zPtr, s3, convDim, vDim, seqLen, stream)
+        maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].wqkv, seqLen)
+        maybeLoraAdd(engine, zPtr, xNorm, engine.lora.layers[layerIdx].ssmGate, seqLen)
+        gpuConv1dSiluSplitL2NormBatched(convStPtr, qPtr, kPtr, vPtr, nil, s1, lw.ssmConv1dW.devPtr,
+                                        engine.ws.batchSlotBuf.devPtr, convSlotElems,
+                                        convDim, nKHeads, headDim, vDim, hp.ssmConvKernel,
+                                        seqLen, hp.rmsEps, stream)
+    else:
+      gpuLinear(s1, xNorm, lw.wqkv, seqLen, stream)
+      if hasLora:
+        maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].wqkv, seqLen)
+      gpuConv1dSiluSplitL2NormBatched(convStPtr, qPtr, kPtr, vPtr, nil, s1, lw.ssmConv1dW.devPtr,
+                                      engine.ws.batchSlotBuf.devPtr, convSlotElems,
+                                      convDim, nKHeads, headDim, vDim, hp.ssmConvKernel,
+                                      seqLen, hp.rmsEps, stream)
+  elif canFuseConv:
     if hasFusedZ:
       if seqLen == 1:
         let qkvzPtr = engine.ws.hcScratch.devPtr
@@ -1486,14 +1727,14 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
         if hasLora:
           maybeLoraAdd(engine, qkvzPtr, xNorm, engine.lora.layers[layerIdx].wqkv, 1)
           maybeLoraAdd(engine, zPtr, xNorm, engine.lora.layers[layerIdx].ssmGate, 1)
-        gpuConv1dSiluSplitL2Norm(engine.ssm.convState[ssmSlot].devPtr,
+        gpuConv1dSiluSplitL2Norm(convStPtr,
                                  qPtr, kPtr, vPtr, nil, qkvzPtr, lw.ssmConv1dW.devPtr,
                                  convDim + vDim, nKHeads, headDim, vDim, hp.ssmConvKernel,
                                  1, hp.rmsEps, stream, snapOut = convSnapPtr)
       elif not hasLora:
         gpuLinear(s3, xNorm, lw.wqkvGate, seqLen, stream)
         zPtr = engine.ws.hcScratch.devPtr
-        gpuConv1dSiluSplitL2Norm(engine.ssm.convState[ssmSlot].devPtr,
+        gpuConv1dSiluSplitL2Norm(convStPtr,
                                  qPtr, kPtr, vPtr, zPtr, s3, lw.ssmConv1dW.devPtr,
                                  convDim + vDim, nKHeads, headDim, vDim, hp.ssmConvKernel,
                                  seqLen, hp.rmsEps, stream, snapOut = convSnapPtr)
@@ -1503,7 +1744,7 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
         gpuSplitCols(s1, zPtr, s3, convDim, vDim, seqLen, stream)
         maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].wqkv, seqLen)
         maybeLoraAdd(engine, zPtr, xNorm, engine.lora.layers[layerIdx].ssmGate, seqLen)
-        gpuConv1dSiluSplitL2Norm(engine.ssm.convState[ssmSlot].devPtr,
+        gpuConv1dSiluSplitL2Norm(convStPtr,
                                  qPtr, kPtr, vPtr, nil, s1, lw.ssmConv1dW.devPtr,
                                  convDim, nKHeads, headDim, vDim, hp.ssmConvKernel,
                                  seqLen, hp.rmsEps, stream, snapOut = convSnapPtr)
@@ -1511,7 +1752,7 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
       gpuLinear(s1, xNorm, lw.wqkv, seqLen, stream)
       if hasLora:
         maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].wqkv, seqLen)
-      gpuConv1dSiluSplitL2Norm(engine.ssm.convState[ssmSlot].devPtr,
+      gpuConv1dSiluSplitL2Norm(convStPtr,
                                qPtr, kPtr, vPtr, nil, s1, lw.ssmConv1dW.devPtr,
                                convDim, nKHeads, headDim, vDim, hp.ssmConvKernel,
                                seqLen, hp.rmsEps, stream, snapOut = convSnapPtr)
@@ -1524,7 +1765,7 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
         if hasLora:
           maybeLoraAdd(engine, qkvzPtr, xNorm, engine.lora.layers[layerIdx].wqkv, 1)
           maybeLoraAdd(engine, zPtr, xNorm, engine.lora.layers[layerIdx].ssmGate, 1)
-        gpuConv1dSilu(engine.ssm.convState[ssmSlot].devPtr, s0, qkvzPtr, lw.ssmConv1dW.devPtr,
+        gpuConv1dSilu(convStPtr, s0, qkvzPtr, lw.ssmConv1dW.devPtr,
                       convDim, hp.ssmConvKernel, 1, stream, snapOut = convSnapPtr)
       else:
         gpuLinear(s3, xNorm, lw.wqkvGate, seqLen, stream)
@@ -1533,13 +1774,13 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
         if hasLora:
           maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].wqkv, seqLen)
           maybeLoraAdd(engine, zPtr, xNorm, engine.lora.layers[layerIdx].ssmGate, seqLen)
-        gpuConv1dSilu(engine.ssm.convState[ssmSlot].devPtr, s2, s1, lw.ssmConv1dW.devPtr,
+        gpuConv1dSilu(convStPtr, s2, s1, lw.ssmConv1dW.devPtr,
                       convDim, hp.ssmConvKernel, seqLen, stream, snapOut = convSnapPtr)
     else:
       gpuLinear(s1, xNorm, lw.wqkv, seqLen, stream)
       if hasLora:
         maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].wqkv, seqLen)
-      gpuConv1dSilu(engine.ssm.convState[ssmSlot].devPtr,
+      gpuConv1dSilu(convStPtr,
                     (if seqLen == 1: s0 else: s2), s1, lw.ssmConv1dW.devPtr,
                     convDim, hp.ssmConvKernel, seqLen, stream, snapOut = convSnapPtr)
 
@@ -1602,8 +1843,17 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
     if hasLora:
       maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].ssmGate, seqLen)
 
-  if headDim <= GpuBlockSize and headDim <= 256:
-    gpuDeltaNetStepGated(engine.ssm.recState[ssmSlot].devPtr, qPtr, kPtr, vPtr,
+  if isBatch:
+    gpuDeltaNetStepGatedBatched(recStPtr, qPtr, kPtr, vPtr,
+                                gatePtr, betaPtr, zPtr, lw.ssmNorm.devPtr, s2,
+                                engine.ws.batchSlotBuf.devPtr, recSlotElems,
+                                nKHeads, nVHeads, headDim, headDim, seqLen,
+                                hp.rmsEps, isQwen4, stream)
+    gpuLinear(s0, s2, lw.ssmOut, seqLen, stream)
+    if hasLora:
+      maybeLoraAdd(engine, s0, s2, engine.lora.layers[layerIdx].ssmOut, seqLen)
+  elif headDim <= GpuBlockSize and headDim <= 256:
+    gpuDeltaNetStepGated(recStPtr, qPtr, kPtr, vPtr,
                          gatePtr, betaPtr, zPtr, lw.ssmNorm.devPtr, s2,
                          nKHeads, nVHeads, headDim, headDim, seqLen,
                          hp.rmsEps, isQwen4, stream, snapOut = recSnapPtr)
@@ -1611,7 +1861,7 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
     if hasLora:
       maybeLoraAdd(engine, s0, s2, engine.lora.layers[layerIdx].ssmOut, seqLen)
   else:
-    gpuDeltaNetStep(engine.ssm.recState[ssmSlot].devPtr, qPtr, kPtr, vPtr,
+    gpuDeltaNetStep(recStPtr, qPtr, kPtr, vPtr,
                     gatePtr, betaPtr, s2, nKHeads, nVHeads, headDim, headDim, seqLen, stream,
                     snapOut = recSnapPtr)
     if isQwen4:
@@ -1729,7 +1979,9 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
 proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
                     seqLen, startPos: int, useDevPos: bool,
                     allTokenLogits = false, saveSsmSnap = false,
-                    useSparse = false) =
+                    useSparse = false, slotIdx = 0, isBatch = false,
+                    batchSlots: openArray[int32] = [],
+                    batchPos: openArray[int32] = []) =
   ## Run GPU transformer layers from tokenIdBuf (+ pleEmb for qwen4exp), leaving logits in act0.
   let stream = engine.ws.stream
   gpuEmbedding(engine.ws.act0.devPtr, engine.weights.tokEmb,
@@ -1745,7 +1997,8 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
       let lw = engine.weights.layers[l]
       if lw.hasPle:
         timeOp(pleMs, stream):
-          runPleLayer(engine, lw, l, hp, seqLen, saveSnap = saveSsmSnap)
+          runPleLayer(engine, lw, l, hp, seqLen, saveSnap = saveSsmSnap,
+                      slotIdx = slotIdx, isBatch = isBatch)
         attnXnPrecomputed = false
 
       timeOp(hcMs, stream):
@@ -1754,11 +2007,14 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
                  wantInject = true, xnPrecomputed = attnXnPrecomputed)
       if lw.kind == alkQwen4Ssm:
         timeOp(deltaNetMs, stream):
-          runDeltaNet(engine, lw, l, hp, seqLen, isQwen4 = true, saveSnap = saveSsmSnap)
+          runDeltaNet(engine, lw, l, hp, seqLen, isQwen4 = true, saveSnap = saveSsmSnap,
+                      slotIdx = slotIdx, isBatch = isBatch)
       else:
         timeOp(fullAttnMs, stream):
           runGatedAttention(engine, lw, l, hp, startPos, seqLen, hasQGate = true,
-                            isQwen4 = true, useDevPos = useDevPos, useSparse = useSparse)
+                            isQwen4 = true, useDevPos = useDevPos, useSparse = useSparse,
+                            slotIdx = slotIdx, isBatch = isBatch,
+                            batchSlots = batchSlots, batchPos = batchPos)
       timeOp(hcMs, stream):
         gpuHcCombineGroupedRmsNorm(engine.ws.hcScratch.devPtr, engine.ws.hcState.devPtr,
                                    engine.ws.scratch0.devPtr, engine.ws.hcInject.devPtr,
@@ -1834,7 +2090,9 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
     case lw.kind
     of alkLlama:
       timeOp(fullAttnMs, stream):
-        runGatedAttention(engine, lw, l, hp, startPos, seqLen, hasQGate = false, useDevPos = useDevPos)
+        runGatedAttention(engine, lw, l, hp, startPos, seqLen, hasQGate = false,
+                          useDevPos = useDevPos, slotIdx = slotIdx, isBatch = isBatch,
+                          batchSlots = batchSlots, batchPos = batchPos)
       timeOp(otherMs, stream):
         gpuResidualRmsNorm(engine.ws.act1.devPtr, engine.ws.act0.devPtr,
                            engine.ws.scratch0.devPtr, lw.ffnNorm.devPtr,
@@ -1843,7 +2101,9 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
         runDenseFfn(engine, lw, l, seqLen)
     of alkQwen35DenseAttn:
       timeOp(fullAttnMs, stream):
-        runGatedAttention(engine, lw, l, hp, startPos, seqLen, hasQGate = true, useDevPos = useDevPos)
+        runGatedAttention(engine, lw, l, hp, startPos, seqLen, hasQGate = true,
+                          useDevPos = useDevPos, slotIdx = slotIdx, isBatch = isBatch,
+                          batchSlots = batchSlots, batchPos = batchPos)
       timeOp(otherMs, stream):
         gpuResidualRmsNorm(engine.ws.act1.devPtr, engine.ws.act0.devPtr,
                            engine.ws.scratch0.devPtr, lw.postAttnNorm.devPtr,
@@ -1852,7 +2112,7 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
         runDenseFfn(engine, lw, l, seqLen)
     of alkQwen35DenseSsm:
       timeOp(deltaNetMs, stream):
-        runDeltaNet(engine, lw, l, hp, seqLen)
+        runDeltaNet(engine, lw, l, hp, seqLen, slotIdx = slotIdx, isBatch = isBatch)
       timeOp(otherMs, stream):
         gpuResidualRmsNorm(engine.ws.act1.devPtr, engine.ws.act0.devPtr,
                            engine.ws.scratch0.devPtr, lw.postAttnNorm.devPtr,
@@ -1861,7 +2121,9 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
         runDenseFfn(engine, lw, l, seqLen)
     of alkQwen35MoeAttn:
       timeOp(fullAttnMs, stream):
-        runGatedAttention(engine, lw, l, hp, startPos, seqLen, hasQGate = true, useDevPos = useDevPos)
+        runGatedAttention(engine, lw, l, hp, startPos, seqLen, hasQGate = true,
+                          useDevPos = useDevPos, slotIdx = slotIdx, isBatch = isBatch,
+                          batchSlots = batchSlots, batchPos = batchPos)
       timeOp(otherMs, stream):
         gpuResidualRmsNorm(engine.ws.act1.devPtr, engine.ws.act0.devPtr,
                            engine.ws.scratch0.devPtr, lw.postAttnNorm.devPtr,
@@ -1870,7 +2132,7 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
         runMoeFfn(engine, lw, l, hp, seqLen)
     of alkQwen35MoeSsm:
       timeOp(deltaNetMs, stream):
-        runDeltaNet(engine, lw, l, hp, seqLen)
+        runDeltaNet(engine, lw, l, hp, seqLen, slotIdx = slotIdx, isBatch = isBatch)
       timeOp(otherMs, stream):
         gpuResidualRmsNorm(engine.ws.act1.devPtr, engine.ws.act0.devPtr,
                            engine.ws.scratch0.devPtr, lw.postAttnNorm.devPtr,
@@ -1889,13 +2151,17 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
         gpuAdd(engine.ws.act0.devPtr, engine.ws.act0.devPtr,
                engine.ws.scratch0.devPtr, hp.nEmb * seqLen, stream)
 
-  let lastTokOff = (seqLen - 1) * hp.nEmb * sizeof(float32)
-  let lastHidden = cast[pointer](cast[uint](engine.ws.act0.devPtr) + uint(lastTokOff))
+  let logitsSeq = if allTokenLogits: seqLen else: 1
+  let headHidden = if allTokenLogits:
+    engine.ws.act0.devPtr
+  else:
+    let lastTokOff = (seqLen - 1) * hp.nEmb * sizeof(float32)
+    cast[pointer](cast[uint](engine.ws.act0.devPtr) + uint(lastTokOff))
   timeOp(otherMs, stream):
-    gpuRmsNorm(engine.ws.act1.devPtr, lastHidden, engine.weights.outputNorm.devPtr,
-               hp.nEmb, 1, hp.rmsEps, stream)
+    gpuRmsNorm(engine.ws.act1.devPtr, headHidden, engine.weights.outputNorm.devPtr,
+               hp.nEmb, logitsSeq, hp.rmsEps, stream)
   timeOp(lmHeadMs, stream):
-    gpuLinear(engine.ws.act0.devPtr, engine.ws.act1.devPtr, engine.weights.outputWeight, 1, stream)
+    gpuLinear(engine.ws.act0.devPtr, engine.ws.act1.devPtr, engine.weights.outputWeight, logitsSeq, stream)
 
   when defined(profileHippo):
     if seqLen == 1:
@@ -2887,3 +3153,193 @@ proc forwardMtpStepStochasticTimed*(engine: var HippoEngine, hp: HParams,
   hippoEventRecord(engine.ws.benchEndEvt, stream)
   hippoStreamSynchronize(stream)
   gpuMs = hippoEventElapsedTime(engine.ws.benchStartEvt, engine.ws.benchEndEvt)
+
+# ---------------------------------------------------------------------------
+# Multi-slot batched prefill & decode APIs (continuous batching across B <= 8 slots)
+# ---------------------------------------------------------------------------
+
+proc forwardPrefillSlot*(engine: var HippoEngine, hp: HParams, slot: int,
+                         tokens: openArray[int32]): Tensor =
+  ## Reset `slot`, prefill `tokens` into that slot's KV/SSM/PLE states, and return last-token logits.
+  if slot < 0 or slot >= engine.nSlots:
+    raise newException(ValueError, "invalid slot index: " & $slot)
+  if tokens.len == 0:
+    raise newException(ValueError, "empty prompt tokens")
+  if tokens.len > engine.maxContextLen:
+    raise newException(ValueError, "prompt exceeds maxContextLen")
+
+  engine.resetSlot(slot)
+  let seqLen = tokens.len
+  let oldScratchPtr = engine.ws.scratch0.devPtr
+  initWorkspace(engine.ws, hp, seqLen, engine.maxContextLen)
+  if engine.ws.scratch0.devPtr != oldScratchPtr:
+    invalidateDecodeGraph(engine)
+
+  let stream = engine.ws.stream
+  hippoMemcpyAsync(engine.ws.tokenIdBuf.devPtr, unsafeAddr tokens[0],
+                   seqLen * sizeof(int32), HippoMemcpyHostToDevice, stream)
+  if hp.arch == "qwen4exp":
+    timeOp(pleMs, stream):
+      pleLookupAndUpload(engine, hp, tokens, startPos = 0, slotIdx = slot)
+
+  forwardGpuBody(engine, hp, seqLen, startPos = 0, useDevPos = false, slotIdx = slot)
+
+  if hp.arch == "qwen4exp":
+    for tok in tokens:
+      engine.slotPrevTokens[slot].add(tok)
+      if slot == 0:
+        engine.prevTokens.add(tok)
+  engine.kv.slotCurLen[slot] = seqLen
+  if slot == 0:
+    engine.kv.curLen = seqLen
+    for tok in tokens:
+      engine.cachedTokens.add(tok)
+
+  hippoStreamSynchronize(stream)
+  result = newTensor(@[1, hp.nVocab])
+  hippoMemcpy(addr result.data[0], engine.ws.act0.devPtr,
+              hp.nVocab * sizeof(float32), HippoMemcpyDeviceToHost)
+
+proc forwardDecodeBatchGreedyTimed*(engine: var HippoEngine, hp: HParams,
+                                    slots: openArray[int32],
+                                    tokens: openArray[int32]): tuple[nextTokens: seq[int32], gpuMs: float64] =
+  ## Decode one token per active slot in a single batched GPU pass, returning argmax next tokens and GPU ms.
+  let batchSize = tokens.len
+  if batchSize <= 0 or batchSize != slots.len or batchSize > GpuMaxBatchSlots:
+    raise newException(ValueError, "invalid batch size for decode: " & $batchSize)
+
+  var batchPos = newSeq[cint](batchSize)
+  var batchSlotsC = newSeq[cint](batchSize)
+  var batchPosI32 = newSeq[int32](batchSize)
+  for i in 0 ..< batchSize:
+    let sl = int(slots[i])
+    if sl < 0 or sl >= engine.nSlots:
+      raise newException(ValueError, "invalid slot index: " & $sl)
+    let p = engine.kv.slotCurLen[sl]
+    if p >= engine.maxContextLen:
+      raise newException(ValueError, "KV cache full on slot " & $sl)
+    batchPos[i] = cint(p)
+    batchPosI32[i] = int32(p)
+    batchSlotsC[i] = cint(sl)
+
+  let oldScratchPtr = engine.ws.scratch0.devPtr
+  initWorkspace(engine.ws, hp, batchSize, engine.maxContextLen)
+  if engine.ws.scratch0.devPtr != oldScratchPtr:
+    invalidateDecodeGraph(engine)
+
+  let stream = engine.ws.stream
+  hippoEventRecord(engine.ws.benchStartEvt, stream)
+  hippoMemcpyAsync(engine.ws.tokenIdBuf.devPtr, unsafeAddr tokens[0],
+                   batchSize * sizeof(int32), HippoMemcpyHostToDevice, stream)
+  hippoMemcpyAsync(engine.ws.batchPosBuf.devPtr, addr batchPos[0],
+                   batchSize * sizeof(cint), HippoMemcpyHostToDevice, stream)
+  hippoMemcpyAsync(engine.ws.batchSlotBuf.devPtr, addr batchSlotsC[0],
+                   batchSize * sizeof(cint), HippoMemcpyHostToDevice, stream)
+  if hp.arch == "qwen4exp":
+    timeOp(pleMs, stream):
+      pleLookupAndUploadBatch(engine, hp, slots, tokens)
+
+  forwardGpuBody(engine, hp, batchSize, startPos = 0, useDevPos = false,
+                 allTokenLogits = true, isBatch = true,
+                 batchSlots = slots, batchPos = batchPosI32)
+  gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr,
+                 hp.nVocab, batchSize, stream)
+  hippoEventRecord(engine.ws.benchEndEvt, stream)
+
+  var resHost = newSeq[cint](batchSize)
+  hippoMemcpyAsync(addr resHost[0], engine.ws.argmaxResult.devPtr,
+                   batchSize * sizeof(cint), HippoMemcpyDeviceToHost, stream)
+  hippoStreamSynchronize(stream)
+
+  result.nextTokens = newSeq[int32](batchSize)
+  for i in 0 ..< batchSize:
+    let sl = int(slots[i])
+    result.nextTokens[i] = int32(resHost[i])
+    engine.kv.slotCurLen[sl] = int(batchPos[i]) + 1
+    if hp.arch == "qwen4exp":
+      engine.slotPrevTokens[sl].add(tokens[i])
+    if sl == 0:
+      engine.kv.curLen = engine.kv.slotCurLen[0]
+      if hp.arch == "qwen4exp":
+        engine.prevTokens.add(tokens[i])
+      engine.cachedTokens.add(tokens[i])
+  result.gpuMs = hippoEventElapsedTime(engine.ws.benchStartEvt, engine.ws.benchEndEvt)
+
+proc forwardDecodeBatchCandidatesTimed*(engine: var HippoEngine, hp: HParams,
+                                        slots: openArray[int32],
+                                        tokens: openArray[int32],
+                                        deltaCutoff: float32): tuple[cands: seq[seq[(int32, float32)]], gpuMs: float64] =
+  ## Decode one token per active slot in a single batched GPU pass and return GPU-filtered logit candidates per slot.
+  let batchSize = tokens.len
+  if batchSize <= 0 or batchSize != slots.len or batchSize > GpuMaxBatchSlots:
+    raise newException(ValueError, "invalid batch size for decode: " & $batchSize)
+
+  var batchPos = newSeq[cint](batchSize)
+  var batchSlotsC = newSeq[cint](batchSize)
+  var batchPosI32 = newSeq[int32](batchSize)
+  for i in 0 ..< batchSize:
+    let sl = int(slots[i])
+    if sl < 0 or sl >= engine.nSlots:
+      raise newException(ValueError, "invalid slot index: " & $sl)
+    let p = engine.kv.slotCurLen[sl]
+    if p >= engine.maxContextLen:
+      raise newException(ValueError, "KV cache full on slot " & $sl)
+    batchPos[i] = cint(p)
+    batchPosI32[i] = int32(p)
+    batchSlotsC[i] = cint(sl)
+
+  let oldScratchPtr = engine.ws.scratch0.devPtr
+  initWorkspace(engine.ws, hp, batchSize, engine.maxContextLen)
+  if engine.ws.scratch0.devPtr != oldScratchPtr:
+    invalidateDecodeGraph(engine)
+
+  let stream = engine.ws.stream
+  hippoEventRecord(engine.ws.benchStartEvt, stream)
+  hippoMemcpyAsync(engine.ws.tokenIdBuf.devPtr, unsafeAddr tokens[0],
+                   batchSize * sizeof(int32), HippoMemcpyHostToDevice, stream)
+  hippoMemcpyAsync(engine.ws.batchPosBuf.devPtr, addr batchPos[0],
+                   batchSize * sizeof(cint), HippoMemcpyHostToDevice, stream)
+  hippoMemcpyAsync(engine.ws.batchSlotBuf.devPtr, addr batchSlotsC[0],
+                   batchSize * sizeof(cint), HippoMemcpyHostToDevice, stream)
+  if hp.arch == "qwen4exp":
+    timeOp(pleMs, stream):
+      pleLookupAndUploadBatch(engine, hp, slots, tokens)
+
+  forwardGpuBody(engine, hp, batchSize, startPos = 0, useDevPos = false,
+                 allTokenLogits = true, isBatch = true,
+                 batchSlots = slots, batchPos = batchPosI32)
+  gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr,
+                 hp.nVocab, batchSize, stream)
+  gpuExtractLogitCandidatesBatch(engine.ws.candCounts.devPtr, engine.ws.candIds.devPtr,
+                                 engine.ws.candVals.devPtr, engine.ws.act0.devPtr,
+                                 engine.ws.argmaxResult.devPtr, hp.nVocab, batchSize,
+                                 GpuCandMaxOut, deltaCutoff, stream)
+  hippoEventRecord(engine.ws.benchEndEvt, stream)
+
+  var counts = newSeq[int32](batchSize)
+  var ids = newSeq[int32](batchSize * GpuCandMaxOut)
+  var vals = newSeq[float32](batchSize * GpuCandMaxOut)
+  hippoMemcpyAsync(addr counts[0], engine.ws.candCounts.devPtr,
+                   batchSize * sizeof(int32), HippoMemcpyDeviceToHost, stream)
+  hippoMemcpyAsync(addr ids[0], engine.ws.candIds.devPtr,
+                   batchSize * GpuCandMaxOut * sizeof(int32), HippoMemcpyDeviceToHost, stream)
+  hippoMemcpyAsync(addr vals[0], engine.ws.candVals.devPtr,
+                   batchSize * GpuCandMaxOut * sizeof(float32), HippoMemcpyDeviceToHost, stream)
+  hippoStreamSynchronize(stream)
+
+  result.cands = newSeq[seq[(int32, float32)]](batchSize)
+  for i in 0 ..< batchSize:
+    let sl = int(slots[i])
+    let n = min(int(counts[i]), GpuCandMaxOut)
+    result.cands[i] = newSeqOfCap[(int32, float32)](n)
+    for j in 0 ..< n:
+      result.cands[i].add((ids[i * GpuCandMaxOut + j], vals[i * GpuCandMaxOut + j]))
+    engine.kv.slotCurLen[sl] = int(batchPos[i]) + 1
+    if hp.arch == "qwen4exp":
+      engine.slotPrevTokens[sl].add(tokens[i])
+    if sl == 0:
+      engine.kv.curLen = engine.kv.slotCurLen[0]
+      if hp.arch == "qwen4exp":
+        engine.prevTokens.add(tokens[i])
+      engine.cachedTokens.add(tokens[i])
+  result.gpuMs = hippoEventElapsedTime(engine.ws.benchStartEvt, engine.ws.benchEndEvt)

@@ -10,6 +10,7 @@ const
   GpuBlockSize* = 256
   GpuWarpSize* = 32
   GpuWarpsPerBlock* = GpuBlockSize div GpuWarpSize
+  GpuMaxBatchSlots* = 8
 
 type
   HippoAllocRef* = type(hippoMalloc(1))
@@ -166,6 +167,10 @@ type
     maxLen*: int
     nHeadKv*: int
     headDim*: int
+    nSlots*: int
+    slotCurLen*: seq[int]
+    kvSlotBytes*: int
+    idxKSlotBytes*: int
 
   GpuSsmState* = object
     convState*: seq[GpuBuf]
@@ -173,6 +178,10 @@ type
     ssmLayerMap*: seq[int]
     pleConvState*: seq[GpuBuf]
     pleLayerMap*: seq[int]
+    nSlots*: int
+    convSlotBytes*: int
+    recSlotBytes*: int
+    pleConvSlotBytes*: int
     # Optional MTP speculative-verify rollback snapshots (allocated lazily on first MTP step)
     convSnap*: seq[GpuBuf]
     recSnap*: seq[GpuBuf]
@@ -212,6 +221,8 @@ type
     attnSplitSum*: GpuBuf
     tokenIdBuf*: GpuBuf
     posBuf*: GpuBuf
+    batchPosBuf*: GpuBuf
+    batchSlotBuf*: GpuBuf
     argmaxResult*: GpuBuf
     candCounts*: GpuBuf
     candIds*: GpuBuf

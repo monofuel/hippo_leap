@@ -251,3 +251,12 @@ For each completed experiment record:
   - `seq=1024`: `topK` `80.6 -> 27.2 us` (**2.97×**), `grp` `681.3 -> 24.9 us` (**27.41×**), `40L save = 28.39 ms`.
   - `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim` (`testMoeTopKAndFused` + `testMoeWmmaPrefill`) + `make build-hippo`: **PASS**.
 - **Verdict:** `promote` (next: multi-slot continuous batching for concurrent HTTP serving).
+
+### 2026-12-08 — Phase 5 Opt #13: Multi-Slot Continuous Batched GPU Decode Engine (`B <= 8` independent KV/SSM/PLE slots)
+- **Hypothesis:** Executing `B` concurrent decode sequences in a single `seqLen = B` forward pass with independent per-slot KV, DeltaNet `convState`/`recState`, and Qwen4 PLE states lets all dense projections, Hyper-Connections, shared experts, and the 420 MB `lm_head` share weight reads across all `B` sequences (`TileT=4`), multiplying aggregate throughput by ~2.5×–3.2× on bandwidth-bound hardware (especially Azem's 256 GB/s LPDDR5X).
+- **Exact change:** Added multi-slot `nSlots` KV/SSM/PLE allocation and `batchPosBuf`/`batchSlotBuf` in `src/hippo_leap/gpu/types.nim`; added batched kernels `gpuPrepQGateRmsRopeBatched`, `gpuPrepKvRmsRopeStoreBatched`, `gpuAttentionBatched` (8-warp + Split-K Flash-Decoding) in `kernels_attn.nim`, `gpuConv1dSiluSplitL2NormBatched` + `gpuDeltaNetStepGatedBatched` (register-resident `128×128`) in `kernels_deltanet.nim`, `gpuPleDilatedConvSiluAddBatched` + `gpuStoreIdxKRawBatched` in `kernels_qwen4.nim`; wired `forwardPrefillSlot`, `forwardDecodeBatchGreedyTimed`, and `forwardDecodeBatchCandidatesTimed` in `engine.nim`; added `--batch <B>` to `cmd_bench.nim` and `tests/integration_batch_decode.nim`.
+- **Measured evidence (`high-steel` `gfx1100`, `Qwen3.5-4B-Q4_K_M.gguf` 24-DeltaNet + 8-FullAttn hybrid):**
+  - `tests/integration_batch_decode.nim`: **100% bit-exact greedy parity** across 4 distinct prompts of varying lengths (`20, 26, 32, 32` tokens, dynamically shrinking `B=4 -> 3 -> 2 -> 1`) + GPU candidate extraction verified.
+  - Aggregate decode scaling (under background load): `B=1` `29.8 tok/s` -> Continuous `B=4->1` **`79.6 tok/s` (2.67×)** -> Full `B=4` **`87.6 tok/s` (2.94×)**.
+  - `SIMPLE` `tests/simple_gpu_kernels.nim` + `make build-hippo`: **PASS**.
+- **Verdict:** `promote` (next: continuous-batching HTTP scheduler in `hippo_leap serve --parallel <N>`).
