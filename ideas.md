@@ -1145,3 +1145,29 @@ For each completed experiment record:
   - `Q4_K B=4` `1R_Predeq` (`0.99x`), `2R_Predeq` (`0.96x`), `2R_Packed` (`0.90x`): higher VGPR pressure hurts `Q4_K` at `B=4`; kept `1Row` for `Q4_K`/`Q5_K` at `B >= 2`. **Verdict: REJECT.**
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testOpt61HcDown2Row`), `make build-hippo` — all PASS.
 - **Verdict:** **PROMOTE**
+
+---
+
+### Opt #62 — Coalesced `Coal2`/`Coal4` + `hippoLoadU64` + Unrolled `sX` Loads + `fragA` Reuse in WMMA Prefill (`1.48x-1.54x` Linear WMMA64, `1.07x-1.53x` MoE WMMA)
+
+- **Hypothesis:** Existing `defineWmmaPrefill64Bk64Kernel`, `defineWmmaPrefill32Bk64Kernel`, `defineMoeGateUpWmma32`, and `defineMoeDownWmma32` suffered from three bottlenecks: (1) `wLocalRow = tid and 63` mapped all 32 lanes of a warp to 32 separate rows (1–2 KB stride) instead of adjacent lanes sharing a row for coalesced global reads; (2) `wmmaLoadTile64{Q4K,Q5K,Q6K,Q8_0}` issued 32-bit `hippoLoadU32` loads instead of 64-bit `hippoLoadU64`; (3) runtime `for q in 0..<4` / `0..<8` loops for `sX` loads prevented compiler instruction scheduling; and (4) `stepG`/`stepU`/`stepK` kept `fragA0` + `fragA1` live simultaneously instead of reusing a single `fragA` register tile.
+- **Changes (`src/hippo_leap/gpu/kernels_quant.nim`, `src/hippo_leap/gpu/kernels_moe.nim`):**
+  - Upgraded `wmmaLoadTile64{Q4K,Q5K,Q6K,Q8_0}` to `when declared(hippoLoadU64)` 64-bit loads.
+  - Added exported `wmmaLoadTile64Q6KCoal4*` (4 adjacent lanes/row, 32-byte coalesced `ql0`/`ql1`/`qh` loads across 2 passes).
+  - Updated `defineWmmaPrefill64Bk64Kernel` to `Coal2` W (`wLocalRow = tid shr 1, wHalf = tid and 1`) + 4-lane coalesced unrolled `sX` (`xRow0 = tid shr 2, xQ = (tid and 3) * 16`, 2 passes with `wmmaUnroll4`).
+  - Updated `defineWmmaPrefill32Bk64Kernel`, `defineWmmaPrefill64Kernel`, and `defineWmmaFusedGateUp64Kernel` to `Coal2` (`tid shr 1` / `tid and 1`) + `wmmaUnroll4` on `sX`.
+  - Updated `defineMoeGateUpWmma32`, `defineMoeDownWmma16`, and `defineMoeDownWmma32` to use `wmmaLoadTile64Q6KCoal4` for `Q6_K`, `wmmaUnroll4` on `sX`, and single `fragA` reuse in `stepG`/`stepU`/`stepK` (retaining 1-pass `wLocalRow = tid and 63` for `Q4_K`/`Q5_K` MoE where header math dominates).
+- **Measurements (`high-steel` `gfx1100`, seq=512, ALL bit-exact `diff = 0.0` vs baseline):**
+  - `Linear WMMA64 Q4_K [8192×2048]`: **`0.470 -> 0.315 ms` (`1.50x`, `diff = 0.0`)**
+  - `Linear WMMA64 Q5_K [8192×2048]`: **`0.503 -> 0.326 ms` (`1.54x`, `diff = 0.0`)**
+  - `Linear WMMA64 Q6_K [8192×2048]`: **`0.536 -> 0.358 ms` (`1.50x`, `diff = 0.0`)**
+  - `Linear WMMA64 Q8_0 [8192×2048]`: **`0.438 -> 0.296 ms` (`1.48x`, `diff = 0.0`)**
+  - `MoE GateUp WMMA32 Q4_K (1L)`: **`0.760 -> 0.711 ms` (`1.07x`, `diff = 0.0`)**
+  - `MoE GateUp WMMA32 Q6_K (1L)`: **`1.508 -> 1.244 ms` (`1.21x`, `diff = 0.0`)**
+  - `MoE Down WMMA32 Q6_K (1L)`: **`0.660–0.827 -> 0.539 ms` (`1.22x–1.53x`, `diff = 0.0`)**
+- **Rejected side-experiments (`high-steel` `gfx1100`):**
+  - Runtime `while kSub < 64` loop in `moeGateUpGroupedWmma32`: `Q4_K 2.781 ms` (`0.27x`), `Q6_K 2.907 ms` (`0.52x`). **Verdict: REJECT.**
+  - `Coal2` (`0.825 ms`) and `Coal4` (`0.938 ms`) on `MoE GateUp WMMA32 Q4_K`: slower than 1-pass + `reuseA` (`0.711 ms`) due to duplicated `getScaleMinK4PairWords` header math across passes. **Verdict: REJECT.**
+  - `Tile4` shared-expert deduplication inside `moeGateUpSiluWithSh*` at `B=4` (`grid.y = seqLen * topK + 1`): regressed `Q4K+Q4K` (`2.008 -> 2.160 ms`, `0.93x`) and `Q4K+Q8_0` (`2.199 -> 2.294 ms`, `0.96x`) because concurrent `slot == topK` blocks already hit L2 while fusing Tile4 added VGPR pressure to all 1,024 routed blocks + a 2.5x longer tail slice. **Verdict: REJECT.**
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`testWmmaQuantPrefill` + `testMoeWmmaPrefill`), `make build-hippo` — all PASS.
+- **Verdict:** **PROMOTE**
