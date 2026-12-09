@@ -168,6 +168,241 @@ proc gpuStoreKv*(kCache, vCache, kSrc, vSrc: pointer,
                     stream = stream, args = hippoArgs(kc, vc, ks, vs, kd, sp, sl))
 
 # ---------------------------------------------------------------------------
+# Fused Q-prep (optional DeinterleaveQGate + optional RMSNorm + RoPE) and
+# Fused KV-prep (optional K RMSNorm + K RoPE + FP16 K/V cache store).
+# Cuts 4 kernel launches and 6 intermediate global round-trips per attention layer.
+# ---------------------------------------------------------------------------
+
+template ropeElemFromShared(sBuf: untyped, d, ropeDim: cint,
+                            posF, freqBase: cfloat, neoxFlag: cint): cfloat =
+  ## Apply NeoX or adjacent-pair RoPE to element d from shared memory sBuf[0..<headDim].
+  block:
+    var outV = sBuf[int(d)]
+    if d < ropeDim:
+      let halfRope = ropeDim shr 1'i32
+      if neoxFlag != 0'i32:
+        let pair = if d < halfRope: d else: d - halfRope
+        let invFreq = hippoPow(freqBase, -2.0'f32 * cfloat(pair) / cfloat(ropeDim))
+        let angle = posF * invFreq
+        let c = hippoCos(angle)
+        let s = hippoSin(angle)
+        let x0 = sBuf[int(pair)]
+        let x1 = sBuf[int(pair + halfRope)]
+        outV = if d < halfRope: x0 * c - x1 * s else: x0 * s + x1 * c
+      else:
+        let pair = d shr 1'i32
+        let invFreq = hippoPow(freqBase, -2.0'f32 * cfloat(pair) / cfloat(ropeDim))
+        let angle = posF * invFreq
+        let c = hippoCos(angle)
+        let s = hippoSin(angle)
+        let x0 = sBuf[int(pair * 2'i32)]
+        let x1 = sBuf[int(pair * 2'i32 + 1'i32)]
+        outV = if (d and 1'i32) == 0'i32: x0 * c - x1 * s else: x0 * s + x1 * c
+    outV
+
+template headRmsNormAndRopeBody(qValExpr: cfloat, normWPtr: ptr cfloat,
+                                tid: int, d, headDim, ropeDim: cint,
+                                posF, eps, freqBase: cfloat, neoxFlag: cint,
+                                sSq, sHead: untyped): cfloat =
+  ## Normalize head element (if normWPtr != nil), sync to sHead, and apply RoPE.
+  block:
+    var v = qValExpr
+    if normWPtr != nil:
+      let sq = if d < headDim: v * v else: 0.0'f32
+      var totalSq = 0.0'f32
+      when HippoWarpSize >= 32:
+        let warpId = tid shr 5
+        let lane = tid and 31
+        let ws = warpReduceSum(sq)
+        if lane == 0:
+          sSq[warpId] = ws
+        hippoSyncthreads()
+        var wi = 0
+        while wi < GpuWarpsPerBlock:
+          totalSq = totalSq + sSq[wi]
+          wi += 1
+      else:
+        sSq[tid] = sq
+        hippoSyncthreads()
+        blockReduceSumShared(sSq, tid, GpuBlockSize)
+        totalSq = sSq[0]
+      let invRms = hippoRsqrtf(totalSq / cfloat(headDim) + eps)
+      if d < headDim:
+        v = v * invRms * cast[ptr UncheckedArray[cfloat]](normWPtr)[d]
+    if d < headDim:
+      sHead[tid] = v
+    hippoSyncthreads()
+    if d < headDim:
+      ropeElemFromShared(sHead, d, ropeDim, posF, freqBase, neoxFlag)
+    else:
+      0.0'f32
+
+proc prepQGateRmsRopeKernel(qOut, gateOut, srcIn, normW: ptr cfloat,
+                            nHeads, headDim, ropeDim, startPos, hasQGate: cint,
+                            eps, freqBase: cfloat, neoxFlag: cint) {.hippoGlobal.} =
+  ## Fused DeinterleaveQGate (optional) + Q RMSNorm (optional) + RoPE for headDim <= 256.
+  when HippoWarpSize >= 32:
+    var sSq {.hippoShared.}: array[GpuWarpsPerBlock, cfloat]
+  else:
+    var sSq {.hippoShared.}: array[GpuBlockSize, cfloat]
+  var sHead {.hippoShared.}: array[GpuBlockSize, cfloat]
+  let h = cint(blockIdx.x)
+  let t = cint(blockIdx.y)
+  let tid = int(threadIdx.x)
+  let d = cint(tid)
+  let outBase = (t * nHeads + h) * headDim
+  let src = cast[ptr UncheckedArray[cfloat]](srcIn)
+  var qVal = 0.0'f32
+  if d < headDim:
+    if hasQGate != 0'i32:
+      let inBase = (t * nHeads + h) * (2'i32 * headDim)
+      qVal = src[inBase + d]
+      cast[ptr UncheckedArray[cfloat]](gateOut)[outBase + d] = src[inBase + headDim + d]
+    else:
+      qVal = src[outBase + d]
+  let rotated = headRmsNormAndRopeBody(qVal, normW, tid, d, headDim, ropeDim,
+                                       cfloat(startPos + t), eps, freqBase, neoxFlag,
+                                       sSq, sHead)
+  if d < headDim:
+    cast[ptr UncheckedArray[cfloat]](qOut)[outBase + d] = rotated
+
+proc prepQGateRmsRopePosKernel(qOut, gateOut, srcIn, normW: ptr cfloat, posPtr: ptr cint,
+                               nHeads, headDim, ropeDim, hasQGate: cint,
+                               eps, freqBase: cfloat, neoxFlag: cint) {.hippoGlobal.} =
+  ## Graph-captureable fused DeinterleaveQGate + Q RMSNorm + RoPE reading startPos from posPtr.
+  when HippoWarpSize >= 32:
+    var sSq {.hippoShared.}: array[GpuWarpsPerBlock, cfloat]
+  else:
+    var sSq {.hippoShared.}: array[GpuBlockSize, cfloat]
+  var sHead {.hippoShared.}: array[GpuBlockSize, cfloat]
+  let startPos = posPtr[]
+  let h = cint(blockIdx.x)
+  let t = cint(blockIdx.y)
+  let tid = int(threadIdx.x)
+  let d = cint(tid)
+  let outBase = (t * nHeads + h) * headDim
+  let src = cast[ptr UncheckedArray[cfloat]](srcIn)
+  var qVal = 0.0'f32
+  if d < headDim:
+    if hasQGate != 0'i32:
+      let inBase = (t * nHeads + h) * (2'i32 * headDim)
+      qVal = src[inBase + d]
+      cast[ptr UncheckedArray[cfloat]](gateOut)[outBase + d] = src[inBase + headDim + d]
+    else:
+      qVal = src[outBase + d]
+  let rotated = headRmsNormAndRopeBody(qVal, normW, tid, d, headDim, ropeDim,
+                                       cfloat(startPos + t), eps, freqBase, neoxFlag,
+                                       sSq, sHead)
+  if d < headDim:
+    cast[ptr UncheckedArray[cfloat]](qOut)[outBase + d] = rotated
+
+proc prepKvRmsRopeStoreKernel(kCache, vCache: ptr uint16, kSrc, vSrc, kNormW: ptr cfloat,
+                              nHeadKv, headDim, ropeDim, startPos: cint,
+                              eps, freqBase: cfloat, neoxFlag: cint) {.hippoGlobal.} =
+  ## Fused K RMSNorm (optional) + K RoPE + FP16 K/V cache store for headDim <= 256.
+  when HippoWarpSize >= 32:
+    var sSq {.hippoShared.}: array[GpuWarpsPerBlock, cfloat]
+  else:
+    var sSq {.hippoShared.}: array[GpuBlockSize, cfloat]
+  var sHead {.hippoShared.}: array[GpuBlockSize, cfloat]
+  let h = cint(blockIdx.x)
+  let t = cint(blockIdx.y)
+  let tid = int(threadIdx.x)
+  let d = cint(tid)
+  let kvDim = nHeadKv * headDim
+  let srcBase = (t * nHeadKv + h) * headDim
+  let kVal = if d < headDim: cast[ptr UncheckedArray[cfloat]](kSrc)[srcBase + d] else: 0.0'f32
+  let kRot = headRmsNormAndRopeBody(kVal, kNormW, tid, d, headDim, ropeDim,
+                                    cfloat(startPos + t), eps, freqBase, neoxFlag,
+                                    sSq, sHead)
+  if d < headDim:
+    let dstOff = (startPos + t) * kvDim + h * headDim + d
+    cast[ptr UncheckedArray[uint16]](kCache)[dstOff] = hippoFloatToHalf(kRot)
+    cast[ptr UncheckedArray[uint16]](vCache)[dstOff] =
+      hippoFloatToHalf(cast[ptr UncheckedArray[cfloat]](vSrc)[srcBase + d])
+
+proc prepKvRmsRopeStorePosKernel(kCache, vCache: ptr uint16, kSrc, vSrc, kNormW: ptr cfloat,
+                                 posPtr: ptr cint,
+                                 nHeadKv, headDim, ropeDim: cint,
+                                 eps, freqBase: cfloat, neoxFlag: cint) {.hippoGlobal.} =
+  ## Graph-captureable fused K RMSNorm + K RoPE + FP16 K/V cache store reading startPos from posPtr.
+  when HippoWarpSize >= 32:
+    var sSq {.hippoShared.}: array[GpuWarpsPerBlock, cfloat]
+  else:
+    var sSq {.hippoShared.}: array[GpuBlockSize, cfloat]
+  var sHead {.hippoShared.}: array[GpuBlockSize, cfloat]
+  let startPos = posPtr[]
+  let h = cint(blockIdx.x)
+  let t = cint(blockIdx.y)
+  let tid = int(threadIdx.x)
+  let d = cint(tid)
+  let kvDim = nHeadKv * headDim
+  let srcBase = (t * nHeadKv + h) * headDim
+  let kVal = if d < headDim: cast[ptr UncheckedArray[cfloat]](kSrc)[srcBase + d] else: 0.0'f32
+  let kRot = headRmsNormAndRopeBody(kVal, kNormW, tid, d, headDim, ropeDim,
+                                    cfloat(startPos + t), eps, freqBase, neoxFlag,
+                                    sSq, sHead)
+  if d < headDim:
+    let dstOff = (startPos + t) * kvDim + h * headDim + d
+    cast[ptr UncheckedArray[uint16]](kCache)[dstOff] = hippoFloatToHalf(kRot)
+    cast[ptr UncheckedArray[uint16]](vCache)[dstOff] =
+      hippoFloatToHalf(cast[ptr UncheckedArray[cfloat]](vSrc)[srcBase + d])
+
+proc gpuPrepQGateRmsRope*(qOut, gateOut, srcIn, normW: pointer,
+                          nHeads, headDim, ropeDim, startPos, seqLen: int,
+                          hasQGate: bool, eps, freqBase: float32, neox: bool,
+                          stream: HippoStream) =
+  ## Fused optional DeinterleaveQGate + optional Q RMSNorm + RoPE (requires headDim <= 256).
+  let grid = newDim3(nHeads.uint32, seqLen.uint32)
+  let blk = newDim3(GpuBlockSize.uint32)
+  var qp = qOut; var gp = gateOut; var sp = srcIn; var nw = normW
+  var nh = nHeads.cint; var hd = headDim.cint; var rd = ropeDim.cint
+  var stp = startPos.cint; var hqg = (if hasQGate: 1'i32 else: 0'i32)
+  var e = eps.cfloat; var fb = freqBase.cfloat; var nf = (if neox: 1'i32 else: 0'i32)
+  hippoLaunchKernel(prepQGateRmsRopeKernel, gridDim = grid, blockDim = blk,
+                    stream = stream, args = hippoArgs(qp, gp, sp, nw, nh, hd, rd, stp, hqg, e, fb, nf))
+
+proc gpuPrepQGateRmsRopeDevPos*(qOut, gateOut, srcIn, normW, posBuf: pointer,
+                                nHeads, headDim, ropeDim, seqLen: int,
+                                hasQGate: bool, eps, freqBase: float32, neox: bool,
+                                stream: HippoStream) =
+  ## Graph-captureable fused optional DeinterleaveQGate + optional Q RMSNorm + RoPE.
+  let grid = newDim3(nHeads.uint32, seqLen.uint32)
+  let blk = newDim3(GpuBlockSize.uint32)
+  var qp = qOut; var gp = gateOut; var sp = srcIn; var nw = normW; var pb = posBuf
+  var nh = nHeads.cint; var hd = headDim.cint; var rd = ropeDim.cint
+  var hqg = (if hasQGate: 1'i32 else: 0'i32)
+  var e = eps.cfloat; var fb = freqBase.cfloat; var nf = (if neox: 1'i32 else: 0'i32)
+  hippoLaunchKernel(prepQGateRmsRopePosKernel, gridDim = grid, blockDim = blk,
+                    stream = stream, args = hippoArgs(qp, gp, sp, nw, pb, nh, hd, rd, hqg, e, fb, nf))
+
+proc gpuPrepKvRmsRopeStore*(kCache, vCache, kSrc, vSrc, kNormW: pointer,
+                            nHeadKv, headDim, ropeDim, startPos, seqLen: int,
+                            eps, freqBase: float32, neox: bool,
+                            stream: HippoStream) =
+  ## Fused optional K RMSNorm + K RoPE + FP16 K/V cache store (requires headDim <= 256).
+  let grid = newDim3(nHeadKv.uint32, seqLen.uint32)
+  let blk = newDim3(GpuBlockSize.uint32)
+  var kc = kCache; var vc = vCache; var ks = kSrc; var vs = vSrc; var nw = kNormW
+  var nhk = nHeadKv.cint; var hd = headDim.cint; var rd = ropeDim.cint; var stp = startPos.cint
+  var e = eps.cfloat; var fb = freqBase.cfloat; var nf = (if neox: 1'i32 else: 0'i32)
+  hippoLaunchKernel(prepKvRmsRopeStoreKernel, gridDim = grid, blockDim = blk,
+                    stream = stream, args = hippoArgs(kc, vc, ks, vs, nw, nhk, hd, rd, stp, e, fb, nf))
+
+proc gpuPrepKvRmsRopeStoreDevPos*(kCache, vCache, kSrc, vSrc, kNormW, posBuf: pointer,
+                                  nHeadKv, headDim, ropeDim, seqLen: int,
+                                  eps, freqBase: float32, neox: bool,
+                                  stream: HippoStream) =
+  ## Graph-captureable fused optional K RMSNorm + K RoPE + FP16 K/V cache store.
+  let grid = newDim3(nHeadKv.uint32, seqLen.uint32)
+  let blk = newDim3(GpuBlockSize.uint32)
+  var kc = kCache; var vc = vCache; var ks = kSrc; var vs = vSrc; var nw = kNormW; var pb = posBuf
+  var nhk = nHeadKv.cint; var hd = headDim.cint; var rd = ropeDim.cint
+  var e = eps.cfloat; var fb = freqBase.cfloat; var nf = (if neox: 1'i32 else: 0'i32)
+  hippoLaunchKernel(prepKvRmsRopeStorePosKernel, gridDim = grid, blockDim = blk,
+                    stream = stream, args = hippoArgs(kc, vc, ks, vs, nw, pb, nhk, hd, rd, e, fb, nf))
+
+# ---------------------------------------------------------------------------
 # Causal GQA attention over FP16 KV cache (register-resident Q + warp-shuffle reduce)
 # Grid: (nHead, seqLen), Block: GpuBlockSize (256 threads)
 # ---------------------------------------------------------------------------

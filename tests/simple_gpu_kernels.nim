@@ -1380,6 +1380,162 @@ proc testMoeWmmaPrefill(stream: HippoStream) =
               "WMMA MoE mismatch qType=" & $qType & " seqLen=" & $seqLen &
               " tok=" & $tok & " r=" & $r & ": got=" & $got[tok * OutRows + r] & " exp=" & $expected[r]
 
+proc testFusedConvSplitL2AndAttnPrep(stream: HippoStream) =
+  ## Verify fused conv1d+SiLU+splitQKVZ+L2Norm and fused QGate/QK-Norm+RoPE+FP16 KV-Store match unfused kernels.
+  # Part 1: Fused conv1d + SiLU + Z split + QKV split + L2Norm (convK=4, with rollback snapshot).
+  block:
+    const
+      NKHeads = 4
+      HeadDim = 128
+      QDim = NKHeads * HeadDim
+      VDim = 4 * HeadDim
+      ConvDim = 2 * QDim + VDim
+      ConvK = 4
+      SeqLen = 5
+      Eps = 1e-6'f32
+    var stInit = newSeq[float32]((ConvK - 1) * ConvDim)
+    var cwH = newSeq[float32](ConvDim * ConvK)
+    var inH = newSeq[float32](SeqLen * (ConvDim + VDim))
+    for i in 0 ..< stInit.len: stInit[i] = float32(((i * 7 + 3) mod 19) - 9) * 0.05'f32
+    for i in 0 ..< cwH.len: cwH[i] = float32(((i * 11 + 5) mod 23) - 11) * 0.04'f32
+    for i in 0 ..< inH.len: inH[i] = float32(((i * 13 + 7) mod 29) - 14) * 0.06'f32
+
+    let stRef = uploadGpuBuf(addr stInit[0], stInit.len * 4, stream)
+    let stFus = uploadGpuBuf(addr stInit[0], stInit.len * 4, stream)
+    let cwB = uploadGpuBuf(addr cwH[0], cwH.len * 4, stream)
+    let inB = uploadGpuBuf(addr inH[0], inH.len * 4, stream)
+    let s1B = allocGpuBuf(SeqLen * ConvDim * 4)
+    let s2B = allocGpuBuf(SeqLen * ConvDim * 4)
+    let zRef = allocGpuBuf(SeqLen * VDim * 4)
+    let zFus = allocGpuBuf(SeqLen * VDim * 4)
+    let qRef = allocGpuBuf(SeqLen * QDim * 4); let kRef = allocGpuBuf(SeqLen * QDim * 4); let vRef = allocGpuBuf(SeqLen * VDim * 4)
+    let qFus = allocGpuBuf(SeqLen * QDim * 4); let kFus = allocGpuBuf(SeqLen * QDim * 4); let vFus = allocGpuBuf(SeqLen * VDim * 4)
+    let snapRef = allocGpuBuf((SeqLen - 1) * (ConvK - 1) * ConvDim * 4)
+    let snapFus = allocGpuBuf((SeqLen - 1) * (ConvK - 1) * ConvDim * 4)
+
+    # Unfused reference
+    gpuSplitCols(s1B.devPtr, zRef.devPtr, inB.devPtr, ConvDim, VDim, SeqLen, stream)
+    gpuConv1dSilu(stRef.devPtr, s2B.devPtr, s1B.devPtr, cwB.devPtr, ConvDim, ConvK, SeqLen, stream, snapOut = snapRef.devPtr)
+    gpuSplitConvQkv(qRef.devPtr, kRef.devPtr, vRef.devPtr, s2B.devPtr, QDim, VDim, SeqLen, stream)
+    gpuL2NormHeads(qRef.devPtr, NKHeads, HeadDim, SeqLen, Eps, stream)
+    gpuL2NormHeads(kRef.devPtr, NKHeads, HeadDim, SeqLen, Eps, stream)
+
+    # Fused single-launch path
+    gpuConv1dSiluSplitL2Norm(stFus.devPtr, qFus.devPtr, kFus.devPtr, vFus.devPtr, zFus.devPtr,
+                             inB.devPtr, cwB.devPtr, ConvDim + VDim, NKHeads, HeadDim, VDim,
+                             ConvK, SeqLen, Eps, stream, snapOut = snapFus.devPtr)
+    hippoStreamSynchronize(stream)
+
+    proc checkBufEq(a, b: GpuBuf, n: int, tol: float32, tag: string) =
+      var ha = newSeq[float32](n); var hb = newSeq[float32](n)
+      hippoMemcpy(addr ha[0], a.devPtr, n * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hb[0], b.devPtr, n * 4, HippoMemcpyDeviceToHost)
+      for i in 0 ..< n:
+        doAssert approxEq(ha[i], hb[i], tol), tag & " mismatch at " & $i & ": " & $ha[i] & " vs " & $hb[i]
+
+    checkBufEq(qRef, qFus, SeqLen * QDim, 1e-5'f32, "fusedConv Q")
+    checkBufEq(kRef, kFus, SeqLen * QDim, 1e-5'f32, "fusedConv K")
+    checkBufEq(vRef, vFus, SeqLen * VDim, 1e-5'f32, "fusedConv V")
+    checkBufEq(zRef, zFus, SeqLen * VDim, 1e-6'f32, "fusedConv Z")
+    checkBufEq(stRef, stFus, (ConvK - 1) * ConvDim, 1e-6'f32, "fusedConv state")
+    checkBufEq(snapRef, snapFus, (SeqLen - 1) * (ConvK - 1) * ConvDim, 1e-6'f32, "fusedConv snap")
+
+  # Part 2: Fused QGate+RmsNorm+RoPE and K-RmsNorm+RoPE+FP16 KV-Store (both host-pos & DevPos, NeoX + partial ropeDim).
+  block:
+    const
+      NHead = 8
+      NHeadKv = 2
+      HeadDim = 256
+      RopeDim = 64
+      SeqLen = 4
+      StartPos = 17
+      MaxLen = 32
+      Eps = 1e-6'f32
+      FreqBase = 1000000.0'f32
+    var qgH = newSeq[float32](SeqLen * NHead * 2 * HeadDim)
+    var kH = newSeq[float32](SeqLen * NHeadKv * HeadDim)
+    var vH = newSeq[float32](SeqLen * NHeadKv * HeadDim)
+    var qnwH = newSeq[float32](HeadDim)
+    var knwH = newSeq[float32](HeadDim)
+    for i in 0 ..< qgH.len: qgH[i] = float32(((i * 11 + 3) mod 25) - 12) * 0.05'f32
+    for i in 0 ..< kH.len:
+      kH[i] = float32(((i * 17 + 5) mod 23) - 11) * 0.05'f32
+      vH[i] = float32(((i * 19 + 7) mod 29) - 14) * 0.04'f32
+    for i in 0 ..< HeadDim:
+      qnwH[i] = 0.8'f32 + 0.002'f32 * float32(i)
+      knwH[i] = 0.9'f32 + 0.001'f32 * float32(i)
+
+    let qgB = uploadGpuBuf(addr qgH[0], qgH.len * 4, stream)
+    let kSrcB = uploadGpuBuf(addr kH[0], kH.len * 4, stream)
+    let kRefIn = uploadGpuBuf(addr kH[0], kH.len * 4, stream)
+    let vSrcB = uploadGpuBuf(addr vH[0], vH.len * 4, stream)
+    let qnwB = uploadGpuBuf(addr qnwH[0], qnwH.len * 4, stream)
+    let knwB = uploadGpuBuf(addr knwH[0], knwH.len * 4, stream)
+    var posVal = StartPos.cint
+    let posB = uploadGpuBuf(addr posVal, 4, stream)
+
+    let qRef = allocGpuBuf(SeqLen * NHead * HeadDim * 4)
+    let gRef = allocGpuBuf(SeqLen * NHead * HeadDim * 4)
+    let qFus = allocGpuBuf(SeqLen * NHead * HeadDim * 4)
+    let gFus = allocGpuBuf(SeqLen * NHead * HeadDim * 4)
+    let qDp = allocGpuBuf(SeqLen * NHead * HeadDim * 4)
+    let gDp = allocGpuBuf(SeqLen * NHead * HeadDim * 4)
+    let kcRef = allocGpuBuf(MaxLen * NHeadKv * HeadDim * 2)
+    let vcRef = allocGpuBuf(MaxLen * NHeadKv * HeadDim * 2)
+    let kcFus = allocGpuBuf(MaxLen * NHeadKv * HeadDim * 2)
+    let vcFus = allocGpuBuf(MaxLen * NHeadKv * HeadDim * 2)
+    let kcDp = allocGpuBuf(MaxLen * NHeadKv * HeadDim * 2)
+    let vcDp = allocGpuBuf(MaxLen * NHeadKv * HeadDim * 2)
+
+    # Unfused reference
+    gpuDeinterleaveQGate(qRef.devPtr, gRef.devPtr, qgB.devPtr, NHead, HeadDim, SeqLen, stream)
+    gpuRmsNormHeads(qRef.devPtr, qnwB.devPtr, NHead, HeadDim, SeqLen, Eps, stream)
+    gpuRope(qRef.devPtr, NHead, HeadDim, RopeDim, StartPos, SeqLen, FreqBase, true, stream)
+    gpuRmsNormHeads(kRefIn.devPtr, knwB.devPtr, NHeadKv, HeadDim, SeqLen, Eps, stream)
+    gpuRope(kRefIn.devPtr, NHeadKv, HeadDim, RopeDim, StartPos, SeqLen, FreqBase, true, stream)
+    gpuStoreKv(kcRef.devPtr, vcRef.devPtr, kRefIn.devPtr, vSrcB.devPtr, NHeadKv * HeadDim, StartPos, SeqLen, stream)
+
+    # Fused host-pos & DevPos
+    gpuPrepQGateRmsRope(qFus.devPtr, gFus.devPtr, qgB.devPtr, qnwB.devPtr,
+                        NHead, HeadDim, RopeDim, StartPos, SeqLen, true, Eps, FreqBase, true, stream)
+    gpuPrepQGateRmsRopeDevPos(qDp.devPtr, gDp.devPtr, qgB.devPtr, qnwB.devPtr, posB.devPtr,
+                              NHead, HeadDim, RopeDim, SeqLen, true, Eps, FreqBase, true, stream)
+    gpuPrepKvRmsRopeStore(kcFus.devPtr, vcFus.devPtr, kSrcB.devPtr, vSrcB.devPtr, knwB.devPtr,
+                          NHeadKv, HeadDim, RopeDim, StartPos, SeqLen, Eps, FreqBase, true, stream)
+    gpuPrepKvRmsRopeStoreDevPos(kcDp.devPtr, vcDp.devPtr, kSrcB.devPtr, vSrcB.devPtr, knwB.devPtr, posB.devPtr,
+                                NHeadKv, HeadDim, RopeDim, SeqLen, Eps, FreqBase, true, stream)
+    hippoStreamSynchronize(stream)
+
+    let qN = SeqLen * NHead * HeadDim
+    var hqr = newSeq[float32](qN); var hqf = newSeq[float32](qN); var hqd = newSeq[float32](qN)
+    var hgr = newSeq[float32](qN); var hgf = newSeq[float32](qN); var hgd = newSeq[float32](qN)
+    hippoMemcpy(addr hqr[0], qRef.devPtr, qN * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr hqf[0], qFus.devPtr, qN * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr hqd[0], qDp.devPtr, qN * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr hgr[0], gRef.devPtr, qN * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr hgf[0], gFus.devPtr, qN * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr hgd[0], gDp.devPtr, qN * 4, HippoMemcpyDeviceToHost)
+    for i in 0 ..< qN:
+      doAssert approxEq(hqr[i], hqf[i], 1e-5'f32)
+      doAssert approxEq(hqr[i], hqd[i], 1e-5'f32)
+      doAssert approxEq(hgr[i], hgf[i], 1e-6'f32)
+      doAssert approxEq(hgr[i], hgd[i], 1e-6'f32)
+
+    let kvSliceN = SeqLen * NHeadKv * HeadDim
+    let kvOffBytes = StartPos * NHeadKv * HeadDim * 2
+    var hkr = newSeq[uint16](kvSliceN); var hkf = newSeq[uint16](kvSliceN); var hkd = newSeq[uint16](kvSliceN)
+    var hvr = newSeq[uint16](kvSliceN); var hvf = newSeq[uint16](kvSliceN); var hvd = newSeq[uint16](kvSliceN)
+    hippoMemcpy(addr hkr[0], cast[pointer](cast[uint](kcRef.devPtr) + uint(kvOffBytes)), kvSliceN * 2, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr hkf[0], cast[pointer](cast[uint](kcFus.devPtr) + uint(kvOffBytes)), kvSliceN * 2, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr hkd[0], cast[pointer](cast[uint](kcDp.devPtr) + uint(kvOffBytes)), kvSliceN * 2, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr hvr[0], cast[pointer](cast[uint](vcRef.devPtr) + uint(kvOffBytes)), kvSliceN * 2, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr hvf[0], cast[pointer](cast[uint](vcFus.devPtr) + uint(kvOffBytes)), kvSliceN * 2, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr hvd[0], cast[pointer](cast[uint](vcDp.devPtr) + uint(kvOffBytes)), kvSliceN * 2, HippoMemcpyDeviceToHost)
+    for i in 0 ..< kvSliceN:
+      doAssert abs(quant.halfToFloat(hkr[i]) - quant.halfToFloat(hkf[i])) <= 2e-3'f32
+      doAssert hkf[i] == hkd[i]
+      doAssert hvr[i] == hvf[i] and hvf[i] == hvd[i]
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -1398,6 +1554,7 @@ proc main() =
   testFusedQuantBetaAlphaAndQsaDevPos(stream)
   testGpuExtractLogitCandidates(stream)
   testMoeWmmaPrefill(stream)
+  testFusedConvSplitL2AndAttnPrep(stream)
 
 when isMainModule:
   main()

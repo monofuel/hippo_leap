@@ -231,3 +231,12 @@ For each completed experiment record:
   - `seq <= 128 (avg <= 4/E)` stays on scalar `TileT=4` (zero regression on short prompts).
   - `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim` (`testMoeWmmaPrefill`) + `make build-hippo`: **PASS**.
 - **Verdict:** `promote` (next: fused `conv1d + silu + splitQKV + L2Norm` and fused `QGate/QK-Norm + RoPE + FP16 KV-Store`).
+
+### 2026-12-08 — Phase 5 Opt #11: Fused DeltaNet `conv1d+SiLU+Z/QKV-split+L2Norm` + Fused Attention `QGate/QK-Norm+RoPE+FP16 KV-Store`
+- **Hypothesis:** Fusing DeltaNet's `splitCols + conv1dSilu + splitConvQkv + l2Norm(Q) + l2Norm(K)` into a single 1-barrier-per-token kernel (keeping `convK=4` history in VGPRs) and fusing Attention's `deinterleaveQGate + Q/K RMSNorm + Q/K RoPE + FP16 KV store` into 2 single-pass kernels will cut 74 launches/tok on decode (164 on MTP verify/prefill) and eliminate hundreds of MB of intermediate global memory round-trips per pass.
+- **Exact change:** Added `conv1dSiluSplitL2NormKernel` / `gpuConv1dSiluSplitL2Norm` in `src/hippo_leap/gpu/kernels_deltanet.nim`; added `prepQGateRmsRope{,Pos}Kernel` and `prepKvRmsRopeStore{,Pos}Kernel` in `src/hippo_leap/gpu/kernels_attn.nim`; wired both (plus QSA indexer Q norm+RoPE fusion) in `src/hippo_leap/gpu/engine.nim`; added `testFusedConvSplitL2AndAttnPrep` in `tests/simple_gpu_kernels.nim`.
+- **Measured evidence (`high-steel` `gfx1100`, exact Qwen4 shapes microbenchmark, best of 5):**
+  - DeltaNet `conv1d+SiLU+split+L2Norm` (`16K*128, v=4096, K=4`, 30 layers): `seq=1` `20.9 -> 6.8 us` (**3.07×**, `-0.422 ms`), `seq=4` `17.2 -> 4.6 us` (**3.74×**, `-0.378 ms`), `seq=128` `110.2 -> 65.7 us` (**1.68×**, `-1.335 ms`), `seq=512` `386.1 -> 257.5 us` (**1.50×**, `-3.857 ms`).
+  - Attention `QGate+QKNorm+RoPE+StoreKv` (`16H/4KV, D=256, R=64`, 10 layers): `seq=1` `18.1 -> 6.8 us` (**2.68×**, `-0.113 ms`), `seq=4` `18.2 -> 6.8 us` (**2.68×**, `-0.114 ms`), `seq=128` `30.4 -> 15.5 us` (**1.96×**, `-0.149 ms`), `seq=512` `73.6 -> 42.9 us` (**1.71×**, `-0.307 ms`).
+  - `SIMPLE` + `HIP` `tests/simple_gpu_kernels.nim` (`testFusedConvSplitL2AndAttnPrep`), `make build-hippo`, and `tests/integration_prefix_cache.nim` (100% bit-exact parity): **PASS**.
+- **Verdict:** `promote` (next: multi-slot continuous batching / decode micro-optimizations).

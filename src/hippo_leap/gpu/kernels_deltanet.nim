@@ -138,6 +138,152 @@ proc gpuSplitConvQkv*(qOut, kOut, vOut, convOut: pointer,
                     stream = stream, args = hippoArgs(qp, kp, vp, cp, qd, vd, sl))
 
 # ---------------------------------------------------------------------------
+# Fused conv1d + SiLU + optional Z split + QKV split + Q/K per-head L2 norm
+# Grid: (2*nKHeads + vDim/headDim [+ vDim/headDim if zOut != nil]), Block: (headDim)
+# Eliminates 1-4 launches/layer and all intermediate s1/s2 memory traffic.
+# ---------------------------------------------------------------------------
+
+proc conv1dSiluSplitL2NormKernel(convState, qOut, kOut, vOut, zOut, input, convW, snapOut: ptr cfloat,
+                                 inStride, nKHeads, headDim, vDim, convK, seqLen: cint,
+                                 eps: cfloat) {.hippoGlobal.} =
+  ## Fused causal depthwise conv1d + SiLU + Q/K/V/Z split + Q/K L2 norm with VGPR history for convK=4.
+  when HippoWarpSize >= 32:
+    var sSq {.hippoShared.}: array[16, cfloat]
+  else:
+    var sSq {.hippoShared.}: array[256, cfloat]
+  let blk = cint(blockIdx.x)
+  let d = cint(threadIdx.x)
+  let tid = int(d)
+  let qDim = nKHeads * headDim
+  let convDim = 2'i32 * qDim + vDim
+  let convBlocks = 2'i32 * nKHeads + (vDim div headDim)
+  let inp = cast[ptr UncheckedArray[cfloat]](input)
+
+  # Optional fused Z copy from [seqLen, convDim + vDim] without extra launch.
+  if blk >= convBlocks:
+    if zOut != nil:
+      let zArr = cast[ptr UncheckedArray[cfloat]](zOut)
+      let zCh = (blk - convBlocks) * headDim + d
+      var t = 0'i32
+      while t < seqLen:
+        zArr[t * vDim + zCh] = inp[t * inStride + convDim + zCh]
+        t = t + 1'i32
+    return
+
+  let ch = blk * headDim + d
+  let isQK = blk < 2'i32 * nKHeads
+  let st = cast[ptr UncheckedArray[cfloat]](convState)
+  let w = cast[ptr UncheckedArray[cfloat]](convW)
+  let snap = cast[ptr UncheckedArray[cfloat]](snapOut)
+  let qArr = cast[ptr UncheckedArray[cfloat]](qOut)
+  let kArr = cast[ptr UncheckedArray[cfloat]](kOut)
+  let vArr = cast[ptr UncheckedArray[cfloat]](vOut)
+  let wBase = ch * convK
+  let histLen = convK - 1'i32
+  let stateStride = int64(histLen) * int64(convDim)
+
+  var h0 = 0.0'f32; var h1 = 0.0'f32; var h2 = 0.0'f32
+  var w0 = 0.0'f32; var w1 = 0.0'f32; var w2 = 0.0'f32; var w3 = 0.0'f32
+  if convK == 4'i32:
+    h0 = st[ch]
+    h1 = st[convDim + ch]
+    h2 = st[2'i32 * convDim + ch]
+    w0 = w[wBase]
+    w1 = w[wBase + 1'i32]
+    w2 = w[wBase + 2'i32]
+    w3 = w[wBase + 3'i32]
+
+  var t = 0'i32
+  while t < seqLen:
+    let xNew = inp[t * inStride + ch]
+    var sum = 0.0'f32
+    if convK == 4'i32:
+      sum = hippoFmaf(h0, w0, hippoFmaf(h1, w1, hippoFmaf(h2, w2, xNew * w3)))
+      h0 = h1
+      h1 = h2
+      h2 = xNew
+      if snapOut != nil and t < seqLen - 1'i32:
+        let sb = int64(t) * stateStride + int64(ch)
+        snap[sb] = h0
+        snap[sb + int64(convDim)] = h1
+        snap[sb + int64(2'i32 * convDim)] = h2
+    else:
+      var k = 0'i32
+      while k < histLen:
+        sum = hippoFmaf(st[k * convDim + ch], w[wBase + k], sum)
+        k = k + 1'i32
+      sum = hippoFmaf(xNew, w[wBase + histLen], sum)
+      k = 0'i32
+      while k < histLen - 1'i32:
+        st[k * convDim + ch] = st[(k + 1'i32) * convDim + ch]
+        k = k + 1'i32
+      if histLen > 0'i32:
+        st[(histLen - 1'i32) * convDim + ch] = xNew
+      if snapOut != nil and t < seqLen - 1'i32:
+        let snapBase = int64(t) * stateStride
+        k = 0'i32
+        while k < histLen:
+          snap[snapBase + int64(k) * int64(convDim) + int64(ch)] = st[k * convDim + ch]
+          k = k + 1'i32
+
+    let val = sum / (1.0'f32 + hippoExpf(-sum))
+
+    if isQK:
+      var totalSq = 0.0'f32
+      when HippoWarpSize >= 32:
+        let nWarps = int(headDim) shr 5
+        let slot = int(t and 1'i32) * 8
+        let warpId = tid shr 5
+        let lane = tid and 31
+        let wSum = warpReduceSum(val * val)
+        if lane == 0:
+          sSq[slot + warpId] = wSum
+        hippoSyncthreads()
+        var wi = 0
+        while wi < nWarps:
+          totalSq = totalSq + sSq[slot + wi]
+          wi += 1
+      else:
+        sSq[tid] = val * val
+        hippoSyncthreads()
+        var i = 0
+        while i < int(headDim):
+          totalSq = totalSq + sSq[i]
+          i += 1
+        hippoSyncthreads()
+      let normVal = val * hippoRsqrtf(totalSq + eps)
+      if blk < nKHeads:
+        qArr[t * qDim + blk * headDim + d] = normVal
+      else:
+        kArr[t * qDim + (blk - nKHeads) * headDim + d] = normVal
+    else:
+      vArr[t * vDim + (blk - 2'i32 * nKHeads) * headDim + d] = val
+
+    t = t + 1'i32
+
+  if convK == 4'i32:
+    st[ch] = h0
+    st[convDim + ch] = h1
+    st[2'i32 * convDim + ch] = h2
+
+proc gpuConv1dSiluSplitL2Norm*(convState, qOut, kOut, vOut, zOut, input, convW: pointer,
+                               inStride, nKHeads, headDim, vDim, convK, seqLen: int,
+                               eps: float32, stream: HippoStream,
+                               snapOut: pointer = nil) =
+  ## Run fused conv1d + SiLU + optional Z split + QKV split + per-head Q/K L2 norm.
+  let convBlocks = 2 * nKHeads + (vDim div headDim)
+  let totalBlocks = if zOut != nil: convBlocks + (vDim div headDim) else: convBlocks
+  let grid = newDim3(totalBlocks.uint32)
+  let blk = newDim3(headDim.uint32)
+  var stP = convState; var qP = qOut; var kP = kOut; var vP = vOut; var zP = zOut
+  var iP = input; var wP = convW; var snP = snapOut
+  var ins = inStride.cint; var nkh = nKHeads.cint; var hd = headDim.cint
+  var vd = vDim.cint; var ck = convK.cint; var sl = seqLen.cint; var e = eps.cfloat
+  hippoLaunchKernel(conv1dSiluSplitL2NormKernel, gridDim = grid, blockDim = blk,
+                    stream = stream,
+                    args = hippoArgs(stP, qP, kP, vP, zP, iP, wP, snP, ins, nkh, hd, vd, ck, sl, e))
+
+# ---------------------------------------------------------------------------
 # Gated DeltaNet recurrent update (handles seqLen >= 1 and nKHeads -> nVHeads modulo)
 # State layout: [nVHeads, headKDim, headVDim] (k-major so adjacent vIdx threads
 # coalesce 100% unit-stride across headVDim = 128 floats = 4x 128-byte cache lines!).

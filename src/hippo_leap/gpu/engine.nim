@@ -1280,42 +1280,85 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
   let kvSlot = engine.kv.attnLayerMap[layerIdx]
   let hasLora = engine.lora.active and layerIdx >= 0 and layerIdx < engine.lora.layers.len
 
-  if hasQGate:
-    # wq produces interleaved [Q_h, Gate_h] into s3 -> split into Q (s0) and Gate (s2).
-    gpuLinear(s3, xNorm, lw.wq, seqLen, stream)
+  if hp.headDim <= GpuBlockSize:
+    if hasQGate:
+      gpuLinear(s3, xNorm, lw.wq, seqLen, stream)
+      if hasLora:
+        maybeLoraAdd(engine, s3, xNorm, engine.lora.layers[layerIdx].wq, seqLen)
+      if useDevPos:
+        gpuPrepQGateRmsRopeDevPos(s0, s2, s3, lw.attnQNorm.devPtr, posPtr,
+                                  hp.nHead, hp.headDim, ropeDim, seqLen,
+                                  hasQGate = true, hp.rmsEps, hp.ropeFreqBase, neox, stream)
+      else:
+        gpuPrepQGateRmsRope(s0, s2, s3, lw.attnQNorm.devPtr,
+                            hp.nHead, hp.headDim, ropeDim, startPos, seqLen,
+                            hasQGate = true, hp.rmsEps, hp.ropeFreqBase, neox, stream)
+    else:
+      gpuLinear(s0, xNorm, lw.wq, seqLen, stream)
+      if hasLora:
+        maybeLoraAdd(engine, s0, xNorm, engine.lora.layers[layerIdx].wq, seqLen)
+      if useDevPos:
+        gpuPrepQGateRmsRopeDevPos(s0, nil, s0, lw.attnQNorm.devPtr, posPtr,
+                                  hp.nHead, hp.headDim, ropeDim, seqLen,
+                                  hasQGate = false, hp.rmsEps, hp.ropeFreqBase, neox, stream)
+      else:
+        gpuPrepQGateRmsRope(s0, nil, s0, lw.attnQNorm.devPtr,
+                            hp.nHead, hp.headDim, ropeDim, startPos, seqLen,
+                            hasQGate = false, hp.rmsEps, hp.ropeFreqBase, neox, stream)
+
+    gpuLinear(s1, xNorm, lw.wk, seqLen, stream)
     if hasLora:
-      maybeLoraAdd(engine, s3, xNorm, engine.lora.layers[layerIdx].wq, seqLen)
-    gpuDeinterleaveQGate(s0, s2, s3, hp.nHead, hp.headDim, seqLen, stream)
-  else:
-    gpuLinear(s0, xNorm, lw.wq, seqLen, stream)
+      maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].wk, seqLen)
+    gpuLinear(s3, xNorm, lw.wv, seqLen, stream)
     if hasLora:
-      maybeLoraAdd(engine, s0, xNorm, engine.lora.layers[layerIdx].wq, seqLen)
-
-  gpuLinear(s1, xNorm, lw.wk, seqLen, stream)
-  if hasLora:
-    maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].wk, seqLen)
-  if lw.attnQNorm.devPtr != nil:
-    gpuRmsNormHeads(s0, lw.attnQNorm.devPtr, hp.nHead, hp.headDim, seqLen, hp.rmsEps, stream)
-  if lw.attnKNorm.devPtr != nil:
-    gpuRmsNormHeads(s1, lw.attnKNorm.devPtr, hp.nHeadKv, hp.headDim, seqLen, hp.rmsEps, stream)
-
-  if useDevPos:
-    gpuRopeDevPos(s0, posPtr, hp.nHead, hp.headDim, ropeDim, seqLen, hp.ropeFreqBase, neox, stream)
-    gpuRopeDevPos(s1, posPtr, hp.nHeadKv, hp.headDim, ropeDim, seqLen, hp.ropeFreqBase, neox, stream)
+      maybeLoraAdd(engine, s3, xNorm, engine.lora.layers[layerIdx].wv, seqLen)
+    if useDevPos:
+      gpuPrepKvRmsRopeStoreDevPos(engine.kv.k[kvSlot].devPtr, engine.kv.v[kvSlot].devPtr,
+                                  s1, s3, lw.attnKNorm.devPtr, posPtr,
+                                  hp.nHeadKv, hp.headDim, ropeDim, seqLen,
+                                  hp.rmsEps, hp.ropeFreqBase, neox, stream)
+    else:
+      gpuPrepKvRmsRopeStore(engine.kv.k[kvSlot].devPtr, engine.kv.v[kvSlot].devPtr,
+                            s1, s3, lw.attnKNorm.devPtr,
+                            hp.nHeadKv, hp.headDim, ropeDim, startPos, seqLen,
+                            hp.rmsEps, hp.ropeFreqBase, neox, stream)
   else:
-    gpuRope(s0, hp.nHead, hp.headDim, ropeDim, startPos, seqLen, hp.ropeFreqBase, neox, stream)
-    gpuRope(s1, hp.nHeadKv, hp.headDim, ropeDim, startPos, seqLen, hp.ropeFreqBase, neox, stream)
+    if hasQGate:
+      # wq produces interleaved [Q_h, Gate_h] into s3 -> split into Q (s0) and Gate (s2).
+      gpuLinear(s3, xNorm, lw.wq, seqLen, stream)
+      if hasLora:
+        maybeLoraAdd(engine, s3, xNorm, engine.lora.layers[layerIdx].wq, seqLen)
+      gpuDeinterleaveQGate(s0, s2, s3, hp.nHead, hp.headDim, seqLen, stream)
+    else:
+      gpuLinear(s0, xNorm, lw.wq, seqLen, stream)
+      if hasLora:
+        maybeLoraAdd(engine, s0, xNorm, engine.lora.layers[layerIdx].wq, seqLen)
 
-  # Compute V into s3 (s2 holds attn gate when hasQGate).
-  gpuLinear(s3, xNorm, lw.wv, seqLen, stream)
-  if hasLora:
-    maybeLoraAdd(engine, s3, xNorm, engine.lora.layers[layerIdx].wv, seqLen)
-  if useDevPos:
-    gpuStoreKvDevPos(engine.kv.k[kvSlot].devPtr, engine.kv.v[kvSlot].devPtr,
-                     s1, s3, posPtr, kvDim, seqLen, stream)
-  else:
-    gpuStoreKv(engine.kv.k[kvSlot].devPtr, engine.kv.v[kvSlot].devPtr,
-               s1, s3, kvDim, startPos, seqLen, stream)
+    gpuLinear(s1, xNorm, lw.wk, seqLen, stream)
+    if hasLora:
+      maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].wk, seqLen)
+    if lw.attnQNorm.devPtr != nil:
+      gpuRmsNormHeads(s0, lw.attnQNorm.devPtr, hp.nHead, hp.headDim, seqLen, hp.rmsEps, stream)
+    if lw.attnKNorm.devPtr != nil:
+      gpuRmsNormHeads(s1, lw.attnKNorm.devPtr, hp.nHeadKv, hp.headDim, seqLen, hp.rmsEps, stream)
+
+    if useDevPos:
+      gpuRopeDevPos(s0, posPtr, hp.nHead, hp.headDim, ropeDim, seqLen, hp.ropeFreqBase, neox, stream)
+      gpuRopeDevPos(s1, posPtr, hp.nHeadKv, hp.headDim, ropeDim, seqLen, hp.ropeFreqBase, neox, stream)
+    else:
+      gpuRope(s0, hp.nHead, hp.headDim, ropeDim, startPos, seqLen, hp.ropeFreqBase, neox, stream)
+      gpuRope(s1, hp.nHeadKv, hp.headDim, ropeDim, startPos, seqLen, hp.ropeFreqBase, neox, stream)
+
+    # Compute V into s3 (s2 holds attn gate when hasQGate).
+    gpuLinear(s3, xNorm, lw.wv, seqLen, stream)
+    if hasLora:
+      maybeLoraAdd(engine, s3, xNorm, engine.lora.layers[layerIdx].wv, seqLen)
+    if useDevPos:
+      gpuStoreKvDevPos(engine.kv.k[kvSlot].devPtr, engine.kv.v[kvSlot].devPtr,
+                       s1, s3, posPtr, kvDim, seqLen, stream)
+    else:
+      gpuStoreKv(engine.kv.k[kvSlot].devPtr, engine.kv.v[kvSlot].devPtr,
+                 s1, s3, kvDim, startPos, seqLen, stream)
 
   # Qwen4 QSA indexer: always store raw indexer keys; switch to sparse scoring when ctx > topK.
   var usedSparse = false
@@ -1333,10 +1376,15 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                                lw.compressRatio, ropeDim, maxPools, seqLen,
                                hp.rmsEps, hp.ropeFreqBase, stream)
           gpuLinear(s3, xNorm, lw.indexerQProj, seqLen, stream)
-          gpuRmsNormHeads(s3, lw.indexerQNorm.devPtr, hp.indexerNHead, hp.indexerHeadSize,
-                          seqLen, hp.rmsEps, stream)
-          gpuRopeDevPos(s3, posPtr, hp.indexerNHead, hp.indexerHeadSize, ropeDim,
-                        seqLen, hp.ropeFreqBase, neox, stream)
+          if hp.indexerHeadSize <= GpuBlockSize:
+            gpuPrepQGateRmsRopeDevPos(s3, nil, s3, lw.indexerQNorm.devPtr, posPtr,
+                                      hp.indexerNHead, hp.indexerHeadSize, ropeDim, seqLen,
+                                      hasQGate = false, hp.rmsEps, hp.ropeFreqBase, neox, stream)
+          else:
+            gpuRmsNormHeads(s3, lw.indexerQNorm.devPtr, hp.indexerNHead, hp.indexerHeadSize,
+                            seqLen, hp.rmsEps, stream)
+            gpuRopeDevPos(s3, posPtr, hp.indexerNHead, hp.indexerHeadSize, ropeDim,
+                          seqLen, hp.ropeFreqBase, neox, stream)
           gpuQsaSparseAttentionDevPos(s1, s0, engine.kv.k[kvSlot].devPtr, engine.kv.v[kvSlot].devPtr,
                                       s3, engine.ws.qsaPoolK.devPtr, engine.ws.qsaScores.devPtr,
                                       engine.ws.qsaSelPools.devPtr, posPtr,
@@ -1357,10 +1405,15 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                          lw.indexerKNorm.devPtr, hp.indexerHeadSize, lw.compressRatio,
                          ropeDim, nPools, hp.rmsEps, hp.ropeFreqBase, stream)
           gpuLinear(s3, xNorm, lw.indexerQProj, seqLen, stream)
-          gpuRmsNormHeads(s3, lw.indexerQNorm.devPtr, hp.indexerNHead, hp.indexerHeadSize,
-                          seqLen, hp.rmsEps, stream)
-          gpuRope(s3, hp.indexerNHead, hp.indexerHeadSize, ropeDim, startPos, seqLen,
-                  hp.ropeFreqBase, neox, stream)
+          if hp.indexerHeadSize <= GpuBlockSize:
+            gpuPrepQGateRmsRope(s3, nil, s3, lw.indexerQNorm.devPtr,
+                                hp.indexerNHead, hp.indexerHeadSize, ropeDim, startPos, seqLen,
+                                hasQGate = false, hp.rmsEps, hp.ropeFreqBase, neox, stream)
+          else:
+            gpuRmsNormHeads(s3, lw.indexerQNorm.devPtr, hp.indexerNHead, hp.indexerHeadSize,
+                            seqLen, hp.rmsEps, stream)
+            gpuRope(s3, hp.indexerNHead, hp.indexerHeadSize, ropeDim, startPos, seqLen,
+                    hp.ropeFreqBase, neox, stream)
           gpuQsaSparseAttention(s1, s0, engine.kv.k[kvSlot].devPtr, engine.kv.v[kvSlot].devPtr,
                                 s3, engine.ws.qsaPoolK.devPtr, engine.ws.qsaScores.devPtr,
                                 engine.ws.qsaSelPools.devPtr,
@@ -1416,48 +1469,86 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
   let vDim = hp.ssmInnerSize
   let convDim = 2 * qDim + vDim
 
-  # QKV (+ optional fused Z gate) projection -> conv1d + SiLU -> Q, K, V.
-  let hasFusedZ = lw.wqkvGate.buf.devPtr != nil
-  var zPtr: pointer
-  if hasFusedZ:
-    if seqLen == 1:
-      # Single-token decode: [convDim, vDim] is already contiguous in hcScratch (zero split!).
-      let qkvzPtr = engine.ws.hcScratch.devPtr
-      gpuLinear(qkvzPtr, xNorm, lw.wqkvGate, 1, stream)
-      zPtr = cast[pointer](cast[uint](qkvzPtr) + uint(convDim * sizeof(float32)))
-      if hasLora:
-        maybeLoraAdd(engine, qkvzPtr, xNorm, engine.lora.layers[layerIdx].wqkv, 1)
-        maybeLoraAdd(engine, zPtr, xNorm, engine.lora.layers[layerIdx].ssmGate, 1)
-      gpuConv1dSilu(engine.ssm.convState[ssmSlot].devPtr, s0, qkvzPtr, lw.ssmConv1dW.devPtr,
-                    convDim, hp.ssmConvKernel, 1, stream, snapOut = convSnapPtr)
-    else:
-      gpuLinear(s3, xNorm, lw.wqkvGate, seqLen, stream)
-      zPtr = engine.ws.hcScratch.devPtr
-      gpuSplitCols(s1, zPtr, s3, convDim, vDim, seqLen, stream)
-      if hasLora:
-        maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].wqkv, seqLen)
-        maybeLoraAdd(engine, zPtr, xNorm, engine.lora.layers[layerIdx].ssmGate, seqLen)
-      gpuConv1dSilu(engine.ssm.convState[ssmSlot].devPtr, s2, s1, lw.ssmConv1dW.devPtr,
-                    convDim, hp.ssmConvKernel, seqLen, stream, snapOut = convSnapPtr)
-  else:
-    gpuLinear(s1, xNorm, lw.wqkv, seqLen, stream)
-    if hasLora:
-      maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].wqkv, seqLen)
-    gpuConv1dSilu(engine.ssm.convState[ssmSlot].devPtr,
-                  (if seqLen == 1: s0 else: s2), s1, lw.ssmConv1dW.devPtr,
-                  convDim, hp.ssmConvKernel, seqLen, stream, snapOut = convSnapPtr)
-
+  # QKV (+ optional fused Z gate) projection -> conv1d + SiLU -> Q, K, V (+ L2 norm).
   let qBytes = seqLen * qDim * sizeof(float32)
   let qPtr = s0
   let kPtr = cast[pointer](cast[uint](s0) + uint(qBytes))
   let vPtr = cast[pointer](cast[uint](s0) + uint(2 * qBytes))
-  if seqLen > 1:
-    gpuSplitConvQkv(qPtr, kPtr, vPtr, s2, qDim, vDim, seqLen, stream)
-    gpuL2NormHeads(qPtr, nKHeads, headDim, seqLen, hp.rmsEps, stream)
-    gpuL2NormHeads(kPtr, nKHeads, headDim, seqLen, hp.rmsEps, stream)
+  let hasFusedZ = lw.wqkvGate.buf.devPtr != nil
+  let canFuseConv = headDim <= GpuBlockSize and (headDim and 31) == 0 and (vDim mod headDim) == 0
+  var zPtr: pointer
+  if canFuseConv:
+    if hasFusedZ:
+      if seqLen == 1:
+        let qkvzPtr = engine.ws.hcScratch.devPtr
+        gpuLinear(qkvzPtr, xNorm, lw.wqkvGate, 1, stream)
+        zPtr = cast[pointer](cast[uint](qkvzPtr) + uint(convDim * sizeof(float32)))
+        if hasLora:
+          maybeLoraAdd(engine, qkvzPtr, xNorm, engine.lora.layers[layerIdx].wqkv, 1)
+          maybeLoraAdd(engine, zPtr, xNorm, engine.lora.layers[layerIdx].ssmGate, 1)
+        gpuConv1dSiluSplitL2Norm(engine.ssm.convState[ssmSlot].devPtr,
+                                 qPtr, kPtr, vPtr, nil, qkvzPtr, lw.ssmConv1dW.devPtr,
+                                 convDim + vDim, nKHeads, headDim, vDim, hp.ssmConvKernel,
+                                 1, hp.rmsEps, stream, snapOut = convSnapPtr)
+      elif not hasLora:
+        gpuLinear(s3, xNorm, lw.wqkvGate, seqLen, stream)
+        zPtr = engine.ws.hcScratch.devPtr
+        gpuConv1dSiluSplitL2Norm(engine.ssm.convState[ssmSlot].devPtr,
+                                 qPtr, kPtr, vPtr, zPtr, s3, lw.ssmConv1dW.devPtr,
+                                 convDim + vDim, nKHeads, headDim, vDim, hp.ssmConvKernel,
+                                 seqLen, hp.rmsEps, stream, snapOut = convSnapPtr)
+      else:
+        gpuLinear(s3, xNorm, lw.wqkvGate, seqLen, stream)
+        zPtr = engine.ws.hcScratch.devPtr
+        gpuSplitCols(s1, zPtr, s3, convDim, vDim, seqLen, stream)
+        maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].wqkv, seqLen)
+        maybeLoraAdd(engine, zPtr, xNorm, engine.lora.layers[layerIdx].ssmGate, seqLen)
+        gpuConv1dSiluSplitL2Norm(engine.ssm.convState[ssmSlot].devPtr,
+                                 qPtr, kPtr, vPtr, nil, s1, lw.ssmConv1dW.devPtr,
+                                 convDim, nKHeads, headDim, vDim, hp.ssmConvKernel,
+                                 seqLen, hp.rmsEps, stream, snapOut = convSnapPtr)
+    else:
+      gpuLinear(s1, xNorm, lw.wqkv, seqLen, stream)
+      if hasLora:
+        maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].wqkv, seqLen)
+      gpuConv1dSiluSplitL2Norm(engine.ssm.convState[ssmSlot].devPtr,
+                               qPtr, kPtr, vPtr, nil, s1, lw.ssmConv1dW.devPtr,
+                               convDim, nKHeads, headDim, vDim, hp.ssmConvKernel,
+                               seqLen, hp.rmsEps, stream, snapOut = convSnapPtr)
   else:
-    # For seqLen == 1, Q and K are contiguous in s0 -> normalize all 2*nKHeads in one launch.
-    gpuL2NormHeads(qPtr, 2 * nKHeads, headDim, 1, hp.rmsEps, stream)
+    if hasFusedZ:
+      if seqLen == 1:
+        let qkvzPtr = engine.ws.hcScratch.devPtr
+        gpuLinear(qkvzPtr, xNorm, lw.wqkvGate, 1, stream)
+        zPtr = cast[pointer](cast[uint](qkvzPtr) + uint(convDim * sizeof(float32)))
+        if hasLora:
+          maybeLoraAdd(engine, qkvzPtr, xNorm, engine.lora.layers[layerIdx].wqkv, 1)
+          maybeLoraAdd(engine, zPtr, xNorm, engine.lora.layers[layerIdx].ssmGate, 1)
+        gpuConv1dSilu(engine.ssm.convState[ssmSlot].devPtr, s0, qkvzPtr, lw.ssmConv1dW.devPtr,
+                      convDim, hp.ssmConvKernel, 1, stream, snapOut = convSnapPtr)
+      else:
+        gpuLinear(s3, xNorm, lw.wqkvGate, seqLen, stream)
+        zPtr = engine.ws.hcScratch.devPtr
+        gpuSplitCols(s1, zPtr, s3, convDim, vDim, seqLen, stream)
+        if hasLora:
+          maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].wqkv, seqLen)
+          maybeLoraAdd(engine, zPtr, xNorm, engine.lora.layers[layerIdx].ssmGate, seqLen)
+        gpuConv1dSilu(engine.ssm.convState[ssmSlot].devPtr, s2, s1, lw.ssmConv1dW.devPtr,
+                      convDim, hp.ssmConvKernel, seqLen, stream, snapOut = convSnapPtr)
+    else:
+      gpuLinear(s1, xNorm, lw.wqkv, seqLen, stream)
+      if hasLora:
+        maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].wqkv, seqLen)
+      gpuConv1dSilu(engine.ssm.convState[ssmSlot].devPtr,
+                    (if seqLen == 1: s0 else: s2), s1, lw.ssmConv1dW.devPtr,
+                    convDim, hp.ssmConvKernel, seqLen, stream, snapOut = convSnapPtr)
+
+    if seqLen > 1:
+      gpuSplitConvQkv(qPtr, kPtr, vPtr, s2, qDim, vDim, seqLen, stream)
+      gpuL2NormHeads(qPtr, nKHeads, headDim, seqLen, hp.rmsEps, stream)
+      gpuL2NormHeads(kPtr, nKHeads, headDim, seqLen, hp.rmsEps, stream)
+    else:
+      gpuL2NormHeads(qPtr, 2 * nKHeads, headDim, 1, hp.rmsEps, stream)
 
   # Compute alpha, betaRaw -> gate, beta packed in s3.
   let headVecBytes = seqLen * nVHeads * sizeof(float32)
