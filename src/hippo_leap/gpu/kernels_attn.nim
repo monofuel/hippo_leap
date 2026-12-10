@@ -1611,7 +1611,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
                                         nHead, nHeadKv, startPos, seqLen: cint,
                                         scaleLog2: cfloat, qIsFp16, gateIsFp16, outIsFp16: cint)
       {.exportc, codegenDecl: "__global__ __launch_bounds__(256, 1) $# $#$#".} =
-    ## Opt #84: GQA-4 (4 Q-heads share 1 KV tile), Br=16, Bc=32, transposed sVT (ds_load_b128), zero scratch spills.
+    ## Opt #96: GQA-4 Bc=32 with 128-bit Q16 loads, branchless safeMax exp2f, PackHalf2, and 3 barriers/tile.
     var sK {.hippoShared.}: array[32 * FaWmmaKvStride256, uint16]
     var sVT {.hippoShared.}: array[256 * FaWmmaVtStride32, uint16]
     var sS {.hippoShared.}: array[4 * 2 * 2 * 256, cfloat]
@@ -1653,17 +1653,22 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
     var q6 {.noinit.}: HippoWmmaHalf16; var q7 {.noinit.}: HippoWmmaHalf16
     if qIsFp16 != 0'i32:
       let qArr16 = cast[ptr UncheckedArray[uint16]](qData)
-      template ldQ16(dstFrag: var HippoWmmaHalf16, dBase: cint) =
-        if qValid:
-          faUnroll16(ii):
-            hippoWmmaSetF16(dstFrag, ii, qArr16[qBase + dBase + cint(ii)])
-        else:
-          faUnroll16(ii):
-            hippoWmmaSetF16(dstFrag, ii, 0'u16)
-      ldQ16(q0, dOff + 0'i32);  ldQ16(q1, dOff + 16'i32)
-      ldQ16(q2, dOff + 32'i32); ldQ16(q3, dOff + 48'i32)
-      ldQ16(q4, dOff + 64'i32); ldQ16(q5, dOff + 80'i32)
-      ldQ16(q6, dOff + 96'i32); ldQ16(q7, dOff + 112'i32)
+      let okQ = if qValid: 1'i32 else: 0'i32
+      template ldQ16Vec(dstFrag: untyped, dBase: cint) =
+        block:
+          var tmp0 {.noinit.}: WmmaX16Dev
+          var tmp1 {.noinit.}: WmmaX16Dev
+          wmmaLoad16BOutDev(addr tmp0, addr qArr16[qBase + dBase], okQ)
+          wmmaLoad16BOutDev(addr tmp1, addr qArr16[qBase + dBase + 8'i32], okQ)
+          let dp = cast[ptr UncheckedArray[uint32]](addr dstFrag)
+          let p0 = cast[ptr UncheckedArray[uint32]](addr tmp0)
+          let p1 = cast[ptr UncheckedArray[uint32]](addr tmp1)
+          dp[0] = p0[0]; dp[1] = p0[1]; dp[2] = p0[2]; dp[3] = p0[3]
+          dp[4] = p1[0]; dp[5] = p1[1]; dp[6] = p1[2]; dp[7] = p1[3]
+      ldQ16Vec(q0, dOff + 0'i32);  ldQ16Vec(q1, dOff + 16'i32)
+      ldQ16Vec(q2, dOff + 32'i32); ldQ16Vec(q3, dOff + 48'i32)
+      ldQ16Vec(q4, dOff + 64'i32); ldQ16Vec(q5, dOff + 80'i32)
+      ldQ16Vec(q6, dOff + 96'i32); ldQ16Vec(q7, dOff + 112'i32)
     else:
       faLoadFragQ(q0, qArr, qBase, dOff + 0'i32, 256'i32, qValid)
       faLoadFragQ(q1, qArr, qBase, dOff + 16'i32, 256'i32, qValid)
@@ -1768,7 +1773,10 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       let localMax = hippoFmaxf(maxA, maxB)
       let blockMax = hippoFmaxf(localMax, hippoShflXor(localMax, 16))
       let newMax = hippoFmaxf(rowMax, blockMax)
+      let safeMax = if newMax > -1e29'f32: newMax else: 0.0'f32
       let oldScale = if rowSum > 0.0'f32 and newMax > rowMax: faFastExp2f(rowMax - newMax) else: 1.0'f32
+      rowSum = rowSum * oldScale
+      rowMax = newMax
 
       if oldScale != 1.0'f32:
         faRescaleAcc(o0, oldScale); faRescaleAcc(o1, oldScale)
@@ -1776,17 +1784,24 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         faRescaleAcc(o4, oldScale); faRescaleAcc(o5, oldScale)
         faRescaleAcc(o6, oldScale); faRescaleAcc(o7, oldScale)
 
-      a0 = if a0 > -1e29'f32: faFastExp2f(a0 - newMax) else: 0.0'f32
-      a1 = if a1 > -1e29'f32: faFastExp2f(a1 - newMax) else: 0.0'f32
-      a2 = if a2 > -1e29'f32: faFastExp2f(a2 - newMax) else: 0.0'f32
-      a3 = if a3 > -1e29'f32: faFastExp2f(a3 - newMax) else: 0.0'f32
-      a4 = if a4 > -1e29'f32: faFastExp2f(a4 - newMax) else: 0.0'f32
-      a5 = if a5 > -1e29'f32: faFastExp2f(a5 - newMax) else: 0.0'f32
-      a6 = if a6 > -1e29'f32: faFastExp2f(a6 - newMax) else: 0.0'f32
-      a7 = if a7 > -1e29'f32: faFastExp2f(a7 - newMax) else: 0.0'f32
-      var localSum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7))
+      template expAndPack(r0, r1, r2, r3, r4, r5, r6, r7: cfloat, fP, sumV: untyped) =
+        block:
+          let p0 = faFastExp2f(r0 - safeMax); let p1 = faFastExp2f(r1 - safeMax)
+          let p2 = faFastExp2f(r2 - safeMax); let p3 = faFastExp2f(r3 - safeMax)
+          let p4 = faFastExp2f(r4 - safeMax); let p5 = faFastExp2f(r5 - safeMax)
+          let p6 = faFastExp2f(r6 - safeMax); let p7 = faFastExp2f(r7 - safeMax)
+          sumV = sumV + ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7))
+          let fp = cast[ptr UncheckedArray[uint32]](addr fP)
+          template pk(idx: static int, v: cfloat) =
+            let oth = hippoShflXor(v, 16'i32)
+            let ev = if laneHi == 0'i32: v else: oth
+            let od = if laneHi == 0'i32: oth else: v
+            fp[idx] = wmmaPackHalf2Dev(ev, od)
+          pk(0, p0); pk(1, p1); pk(2, p2); pk(3, p3)
+          pk(4, p4); pk(5, p5); pk(6, p6); pk(7, p7)
       var fragP {.noinit.}: HippoWmmaHalf16
-      faPackFragP(fragP, laneHi, a0, a1, a2, a3, a4, a5, a6, a7)
+      var localSum = 0.0'f32
+      expAndPack(a0, a1, a2, a3, a4, a5, a6, a7, fragP, localSum)
       template pvHalf(vOff: static int) =
         block:
           template step(acc: var HippoWmmaFloat8, dSub: static int) =
@@ -1797,19 +1812,8 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
           step(o4, 64); step(o5, 80); step(o6, 96); step(o7, 112)
       pvHalf(0)
 
-      b0 = if b0 > -1e29'f32: faFastExp2f(b0 - newMax) else: 0.0'f32
-      b1 = if b1 > -1e29'f32: faFastExp2f(b1 - newMax) else: 0.0'f32
-      b2 = if b2 > -1e29'f32: faFastExp2f(b2 - newMax) else: 0.0'f32
-      b3 = if b3 > -1e29'f32: faFastExp2f(b3 - newMax) else: 0.0'f32
-      b4 = if b4 > -1e29'f32: faFastExp2f(b4 - newMax) else: 0.0'f32
-      b5 = if b5 > -1e29'f32: faFastExp2f(b5 - newMax) else: 0.0'f32
-      b6 = if b6 > -1e29'f32: faFastExp2f(b6 - newMax) else: 0.0'f32
-      b7 = if b7 > -1e29'f32: faFastExp2f(b7 - newMax) else: 0.0'f32
-      localSum = localSum + (((b0 + b1) + (b2 + b3)) + ((b4 + b5) + (b6 + b7)))
-      let blockSum = localSum + hippoShflXor(localSum, 16)
-      rowSum = rowSum * oldScale + blockSum
-      rowMax = newMax
-      faPackFragP(fragP, laneHi, b0, b1, b2, b3, b4, b5, b6, b7)
+      expAndPack(b0, b1, b2, b3, b4, b5, b6, b7, fragP, localSum)
+      rowSum = rowSum + (localSum + hippoShflXor(localSum, 16))
       pvHalf(16)
 
       hippoSyncthreads()

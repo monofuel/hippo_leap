@@ -5255,14 +5255,15 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
 
           if activeWarp:
             template stepK(kOff: static int) =
-              var fragB {.noinit.}: HippoWmmaHalf16
               var fragA0 {.noinit.}: HippoWmmaHalf16
               var fragA1 {.noinit.}: HippoWmmaHalf16
-              wmmaLoadFrag16Vec(fragB, addr sX[bRowBase + kOff])
               wmmaLoadFrag16Vec(fragA0, addr sW[aRowBase0 + kOff])
-              c00 = hippoWmmaF32_16x16x16_f16(fragB, fragA0, c00)
               wmmaLoadFrag16Vec(fragA1, addr sW[aRowBase1 + kOff])
-              c10 = hippoWmmaF32_16x16x16_f16(fragB, fragA1, c10)
+              block:
+                var fragB0 {.noinit.}: HippoWmmaHalf16
+                wmmaLoadFrag16Vec(fragB0, addr sX[bRowBase + kOff])
+                c00 = hippoWmmaF32_16x16x16_f16(fragB0, fragA0, c00)
+                c10 = hippoWmmaF32_16x16x16_f16(fragB0, fragA1, c10)
               if activeWarp1:
                 var fragB1 {.noinit.}: HippoWmmaHalf16
                 wmmaLoadFrag16Vec(fragB1, addr sX[bRowBase1 + kOff])
