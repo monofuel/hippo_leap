@@ -4355,6 +4355,8 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
   proc wmmaLoad16BOutDev*(dst: ptr WmmaX16Dev, src: ptr uint16, valid: cint) {.importc: "wmmaLoad16BOutDev", header: WmmaDevHelpersHeader.}
   proc wmmaStore16BToLdsDev*(dst: ptr uint16, v: ptr WmmaX16Dev) {.importc: "wmmaStore16BToLdsDev", header: WmmaDevHelpersHeader.}
   proc wmmaCopy32BToLdsDev*(dst, src: ptr uint16, valid: cint) {.importc: "wmmaCopy32BToLdsDev", header: WmmaDevHelpersHeader.}
+  proc wmmaFastSigmoidDev*(x: cfloat): cfloat {.importc: "wmmaFastSigmoidDev", header: WmmaDevHelpersHeader.}
+  proc wmmaFastSiluDev*(x: cfloat): cfloat {.importc: "wmmaFastSiluDev", header: WmmaDevHelpersHeader.}
 
   template wmmaLoadFrag16Vec*(frag: var HippoWmmaHalf16, basePtr: pointer) =
     ## Vectorized 32-byte LDS fragment load (compiles to 2x ds_load_b128 instead of 16x ds_load_u16).
@@ -6460,26 +6462,19 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       if r < nRows:
         let tBase0 = tokBase + warpN * 32'i32 + laneHi
         let tBase1 = tBase0 + 16'i32
-        if outIsFp16 != 0'i32:
-          for i in 0 ..< 8:
-            let outTok0 = tBase0 + cint(i * 2)
-            if outTok0 < seqLen:
-              let gv = hippoWmmaGetF32(cg0, i)
-              dst16[outTok0 * nRows + r] = hippoFloatToHalf((gv / (1.0'f32 + hippoExpf(-gv))) * hippoWmmaGetF32(cu0, i))
-            let outTok1 = tBase1 + cint(i * 2)
-            if outTok1 < seqLen:
-              let gv = hippoWmmaGetF32(cg1, i)
-              dst16[outTok1 * nRows + r] = hippoFloatToHalf((gv / (1.0'f32 + hippoExpf(-gv))) * hippoWmmaGetF32(cu1, i))
-        else:
-          for i in 0 ..< 8:
-            let outTok0 = tBase0 + cint(i * 2)
-            if outTok0 < seqLen:
-              let gv = hippoWmmaGetF32(cg0, i)
-              dst[outTok0 * nRows + r] = (gv / (1.0'f32 + hippoExpf(-gv))) * hippoWmmaGetF32(cu0, i)
-            let outTok1 = tBase1 + cint(i * 2)
-            if outTok1 < seqLen:
-              let gv = hippoWmmaGetF32(cg1, i)
-              dst[outTok1 * nRows + r] = (gv / (1.0'f32 + hippoExpf(-gv))) * hippoWmmaGetF32(cu1, i)
+        for i in 0 ..< 8:
+          let outTok0 = tBase0 + cint(i * 2)
+          if outTok0 < seqLen:
+            let gv = hippoWmmaGetF32(cg0, i)
+            let v0 = wmmaFastSiluDev(gv) * hippoWmmaGetF32(cu0, i)
+            if outIsFp16 != 0'i32: dst16[outTok0 * nRows + r] = hippoFloatToHalf(v0)
+            else: dst[outTok0 * nRows + r] = v0
+          let outTok1 = tBase1 + cint(i * 2)
+          if outTok1 < seqLen:
+            let gv = hippoWmmaGetF32(cg1, i)
+            let v1 = wmmaFastSiluDev(gv) * hippoWmmaGetF32(cu1, i)
+            if outIsFp16 != 0'i32: dst16[outTok1 * nRows + r] = hippoFloatToHalf(v1)
+            else: dst[outTok1 * nRows + r] = v1
 
   proc fusedGateUpQ4KWmma64Bk64F16XKernel(dstData, xData: ptr cfloat, gateW, upW: ptr uint8,
                                           nCols, nRows, seqLen, outIsFp16: cint) {.hippoGlobal.} =
@@ -6633,26 +6628,19 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
     if r < nRows:
       let tBase0 = tokBase + warpN * 32'i32 + laneHi
       let tBase1 = tBase0 + 16'i32
-      if outIsFp16 != 0'i32:
-        for i in 0 ..< 8:
-          let outTok0 = tBase0 + cint(i * 2)
-          if outTok0 < seqLen:
-            let gv = hippoWmmaGetF32(cg0, i)
-            dst16[outTok0 * nRows + r] = hippoFloatToHalf((gv / (1.0'f32 + hippoExpf(-gv))) * hippoWmmaGetF32(cu0, i))
-          let outTok1 = tBase1 + cint(i * 2)
-          if outTok1 < seqLen:
-            let gv = hippoWmmaGetF32(cg1, i)
-            dst16[outTok1 * nRows + r] = hippoFloatToHalf((gv / (1.0'f32 + hippoExpf(-gv))) * hippoWmmaGetF32(cu1, i))
-      else:
-        for i in 0 ..< 8:
-          let outTok0 = tBase0 + cint(i * 2)
-          if outTok0 < seqLen:
-            let gv = hippoWmmaGetF32(cg0, i)
-            dst[outTok0 * nRows + r] = (gv / (1.0'f32 + hippoExpf(-gv))) * hippoWmmaGetF32(cu0, i)
-          let outTok1 = tBase1 + cint(i * 2)
-          if outTok1 < seqLen:
-            let gv = hippoWmmaGetF32(cg1, i)
-            dst[outTok1 * nRows + r] = (gv / (1.0'f32 + hippoExpf(-gv))) * hippoWmmaGetF32(cu1, i)
+      for i in 0 ..< 8:
+        let outTok0 = tBase0 + cint(i * 2)
+        if outTok0 < seqLen:
+          let gv = hippoWmmaGetF32(cg0, i)
+          let v0 = wmmaFastSiluDev(gv) * hippoWmmaGetF32(cu0, i)
+          if outIsFp16 != 0'i32: dst16[outTok0 * nRows + r] = hippoFloatToHalf(v0)
+          else: dst[outTok0 * nRows + r] = v0
+        let outTok1 = tBase1 + cint(i * 2)
+        if outTok1 < seqLen:
+          let gv = hippoWmmaGetF32(cg1, i)
+          let v1 = wmmaFastSiluDev(gv) * hippoWmmaGetF32(cu1, i)
+          if outIsFp16 != 0'i32: dst16[outTok1 * nRows + r] = hippoFloatToHalf(v1)
+          else: dst[outTok1 * nRows + r] = v1
 
   defineWmmaFusedGateUp64Bk64Kernel(fusedGateUpQ4KWmma64Bk64Kernel, wmmaLoadTile64Q4K)
   defineWmmaFusedGateUp64Bk64Kernel(fusedGateUpQ5KWmma64Bk64Kernel, wmmaLoadTile64Q5K)

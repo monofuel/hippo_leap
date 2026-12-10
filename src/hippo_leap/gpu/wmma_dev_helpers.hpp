@@ -100,4 +100,12 @@ static __device__ __forceinline__ void wmmaCopy32BToLdsDev(unsigned short* dst, 
   }
 }
 
+static __device__ __forceinline__ float wmmaFastSigmoidDev(float x) {
+  return 1.0f / (1.0f + __expf(-x));
+}
+
+static __device__ __forceinline__ float wmmaFastSiluDev(float x) {
+  return x / (1.0f + __expf(-x));
+}
+
 #endif

@@ -4035,7 +4035,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
             let outBase = (baseOff + pStart + lt) * expertRows
             let gv = hippoWmmaGetF32(cg, i)
             let uv = hippoWmmaGetF32(cu, i)
-            dst[outBase + r] = hippoFloatToHalf((gv / (1.0'f32 + hippoExpf(-gv))) * uv)
+            dst[outBase + r] = hippoFloatToHalf(wmmaFastSiluDev(gv) * uv)
         when tileBn == WmmaBn64:
           if activeWarp1:
             let tokBase1 = warpN * 16'i32 + 32'i32 + laneHi
@@ -4045,7 +4045,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
                 let outBase = (baseOff + pStart + lt) * expertRows
                 let gv = hippoWmmaGetF32(cg1, i)
                 let uv = hippoWmmaGetF32(cu1, i)
-                dst[outBase + r] = hippoFloatToHalf((gv / (1.0'f32 + hippoExpf(-gv))) * uv)
+                dst[outBase + r] = hippoFloatToHalf(wmmaFastSiluDev(gv) * uv)
 
   template defineMoeGateUpFlatQ5K(procName: untyped, tileBn: static int,
                                   xIsFp16: static bool = false) =
@@ -4250,7 +4250,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
             let outBase = (baseOff + pStart + lt) * expertRows
             let gv = hippoWmmaGetF32(cg, i)
             let uv = hippoWmmaGetF32(cu, i)
-            dst[outBase + r] = hippoFloatToHalf((gv / (1.0'f32 + hippoExpf(-gv))) * uv)
+            dst[outBase + r] = hippoFloatToHalf(wmmaFastSiluDev(gv) * uv)
         when tileBn == WmmaBn64:
           if activeWarp1:
             let tokBase1 = warpN * 16'i32 + 32'i32 + laneHi
@@ -4260,7 +4260,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
                 let outBase = (baseOff + pStart + lt) * expertRows
                 let gv = hippoWmmaGetF32(cg1, i)
                 let uv = hippoWmmaGetF32(cu1, i)
-                dst[outBase + r] = hippoFloatToHalf((gv / (1.0'f32 + hippoExpf(-gv))) * uv)
+                dst[outBase + r] = hippoFloatToHalf(wmmaFastSiluDev(gv) * uv)
 
   template defineMoeGateUpFlatQ6K(procName: untyped, tileBn: static int,
                                   xIsFp16: static bool = false) =
@@ -4492,7 +4492,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
             let outBase = (baseOff + pStart + lt) * expertRows
             let gv = hippoWmmaGetF32(cg, i)
             let uv = hippoWmmaGetF32(cu, i)
-            dst[outBase + r] = hippoFloatToHalf((gv / (1.0'f32 + hippoExpf(-gv))) * uv)
+            dst[outBase + r] = hippoFloatToHalf(wmmaFastSiluDev(gv) * uv)
         when tileBn == WmmaBn64:
           if activeWarp1:
             let tokBase1 = warpN * 16'i32 + 32'i32 + laneHi
@@ -4502,7 +4502,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
                 let outBase = (baseOff + pStart + lt) * expertRows
                 let gv = hippoWmmaGetF32(cg1, i)
                 let uv = hippoWmmaGetF32(cu1, i)
-                dst[outBase + r] = hippoFloatToHalf((gv / (1.0'f32 + hippoExpf(-gv))) * uv)
+                dst[outBase + r] = hippoFloatToHalf(wmmaFastSiluDev(gv) * uv)
 
   defineMoeGateUpFlatQ4K(moeGateUpFlat32ParSkipQ4KKernel, WmmaBn32)
   defineMoeGateUpFlatQ4K(moeGateUpFlat64ParSkipQ4KKernel, WmmaBn64)
