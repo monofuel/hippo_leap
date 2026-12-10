@@ -4358,6 +4358,9 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
   proc wmmaFastSigmoidDev*(x: cfloat): cfloat {.importc: "wmmaFastSigmoidDev", header: WmmaDevHelpersHeader.}
   proc wmmaFastSiluDev*(x: cfloat): cfloat {.importc: "wmmaFastSiluDev", header: WmmaDevHelpersHeader.}
   proc wmmaWarpAnyDev*(pred: cint): cint {.importc: "wmmaWarpAnyDev", header: WmmaDevHelpersHeader.}
+  proc wmmaLoad16BNtDev*(dst: ptr WmmaX16Dev, src: ptr uint16) {.importc: "wmmaLoad16BNtDev", header: WmmaDevHelpersHeader.}
+  proc wmmaStore16BNtDev*(dst: ptr uint16, lo, hi: uint64) {.importc: "wmmaStore16BNtDev", header: WmmaDevHelpersHeader.}
+  proc wmmaFdot2Dev*(a, b: uint32, acc: cfloat): cfloat {.importc: "wmmaFdot2Dev", header: WmmaDevHelpersHeader.}
 
   template wmmaLoadFrag16Vec*(frag: var HippoWmmaHalf16, basePtr: pointer) =
     ## Vectorized 32-byte LDS fragment load (compiles to 2x ds_load_b128 instead of 16x ds_load_u16).
@@ -6096,10 +6099,11 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
     var out16 = if outIsFp16: 1'i32 else: 0'i32
     let mBlocks = (nRows + WmmaBm - 1) div WmmaBm
     let nBlocks128 = (seqLen + 127) div 128
-    let minBlocks = if getCachedQuantCuCount() <= 16: 24 else: 64
+    let cu = getCachedQuantCuCount()
+    let minBlocks = if cu <= 16: 24 else: 64
     if seqLen >= 128 and mBlocks * nBlocks128 >= minBlocks:
       var mb = mBlocks.cint; var nb = nBlocks128.cint
-      var gn = if nCols <= 2048 and nBlocks128 >= 2 and mBlocks >= 32 and getCachedQuantCuCount() <= 40: 2'i32 else: 1'i32
+      var gn = if nCols <= 2048 and nBlocks128 >= 2 and mBlocks >= 32 and cu > 16 and cu <= 40: 2'i32 else: 1'i32
       hippoLaunchKernel(k64x128, gridDim = newDim3(uint32(mBlocks * nBlocks128)),
                         blockDim = newDim3(256'u32), stream = stream,
                         args = hippoArgs(dP, xP, wP, nc, nr, sl, out16, mb, nb, gn))

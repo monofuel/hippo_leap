@@ -10112,6 +10112,153 @@ proc testOpt100FlashAttnPipeVAndQsaWarpAny(stream: HippoStream) =
     freeGpuBuf(dIdxQ); freeGpuBuf(dPoolK); freeGpuBuf(dScores); freeGpuBuf(dSel)
     freeGpuBuf(dOut16); freeGpuBuf(dOut32)
 
+proc testOpt101HcUpNtCoalAndHcDownFusedInj(stream: HippoStream) =
+  ## Verify Opt #101 coalesced NT HC Up Fast256 (dual F32+F16 & F16-only) and 4-block fused-inject Q6K+Q4K HC Down.
+  when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+    # 1. HC Up Fast256 (NEmb=2048, SeqLen=133 -> dBlks*tBlks128 = 32*2 = 64 >= 64)
+    block:
+      const
+        Hc = 4
+        NEmb = 2048
+        LR = 256
+        SL = 133
+      let wBytes = Hc * NEmb * 144
+      var wData = newSeq[uint8](wBytes)
+      for r in 0 ..< Hc * NEmb:
+        let b = r * 144
+        wData[b] = 0x00'u8; wData[b + 1] = 0x2A'u8
+        wData[b + 2] = 0x00'u8; wData[b + 3] = 0x22'u8
+        for i in 4 ..< 16: wData[b + i] = uint8((r * 5 + i * 3 + 7) and 0x1F)
+        for i in 16 ..< 144: wData[b + i] = uint8((r * 11 + i * 13 + 3) and 0xFF)
+      var hXn16 = newSeq[uint16](SL * Hc * NEmb)
+      var hLo16 = newSeq[uint16](SL * LR)
+      for i in 0 ..< hXn16.len:
+        hXn16[i] = quant.floatToHalf(float32(((i * 7 + 3) mod 23) - 11) * 0.04'f32)
+      for i in 0 ..< hLo16.len:
+        hLo16[i] = quant.floatToHalf(float32(((i * 13 + 5) mod 19) - 9) * 0.05'f32)
+      var dW = uploadGpuBuf(addr wData[0], wBytes, stream)
+      var dXn = uploadGpuBuf(addr hXn16[0], hXn16.len * 2, stream)
+      var dLo = uploadGpuBuf(addr hLo16[0], hLo16.len * 2, stream)
+      var dOut32 = allocGpuBuf(SL * NEmb * 4)
+      var dOut16 = allocGpuBuf(SL * NEmb * 2)
+      var dOut16Only = allocGpuBuf(SL * NEmb * 2)
+      let okDual = gpuHcUpGatedMeanQuant(dOut32.devPtr, dXn.devPtr, dLo.devPtr, dW.devPtr,
+                                         GgmlTypeQ4K, Hc, NEmb, LR, SL, stream,
+                                         xnIsFp16 = true, xFp16Out = dOut16.devPtr,
+                                         skipF32Out = false, loIsFp16 = true)
+      doAssert okDual
+      let okOnly = gpuHcUpGatedMeanQuant(dOut32.devPtr, dXn.devPtr, dLo.devPtr, dW.devPtr,
+                                         GgmlTypeQ4K, Hc, NEmb, LR, SL, stream,
+                                         xnIsFp16 = true, xFp16Out = dOut16Only.devPtr,
+                                         skipF32Out = true, loIsFp16 = true)
+      doAssert okOnly
+      hippoStreamSynchronize(stream)
+      var got32 = newSeq[float32](SL * NEmb)
+      var got16 = newSeq[uint16](SL * NEmb)
+      var got16Only = newSeq[uint16](SL * NEmb)
+      hippoMemcpy(addr got32[0], dOut32.devPtr, got32.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr got16[0], dOut16.devPtr, got16.len * 2, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr got16Only[0], dOut16Only.devPtr, got16Only.len * 2, HippoMemcpyDeviceToHost)
+      for i in 0 ..< got16.len:
+        doAssert got16[i] == got16Only[i], "Opt101 HC Up F16-only vs dual mismatch at " & $i
+      var wRow = newSeq[float32](LR)
+      for t in [0, 31, 64, 127, 128, SL - 1]:
+        for d in [0, 7, 16, 63, 1024, NEmb - 1]:
+          var acc = 0.0'f64
+          for c in 0 ..< Hc:
+            let wOff = (c * NEmb + d) * 144
+            quant.dequantRowQ4K(cast[ptr UncheckedArray[byte]](addr wData[wOff]),
+                                cast[ptr UncheckedArray[float32]](addr wRow[0]), LR)
+            var dot = 0.0'f64
+            for k in 0 ..< LR:
+              dot += float64(wRow[k]) * float64(quant.halfToFloat(hLo16[t * LR + k]))
+            let g = 1.0'f64 / (1.0'f64 + math.exp(-dot))
+            acc += float64(quant.halfToFloat(hXn16[(t * Hc + c) * NEmb + d])) * g
+          let expV = float32(acc * 0.25'f64)
+          let idx = t * NEmb + d
+          doAssert abs(got32[idx] - expV) <= max(2e-3'f32, abs(expV) * 2e-2'f32),
+            "Opt101 HC Up F32 mismatch t=" & $t & " d=" & $d
+          doAssert abs(quant.halfToFloat(got16[idx]) - expV) <= max(3e-3'f32, abs(expV) * 2e-2'f32),
+            "Opt101 HC Up F16 mismatch t=" & $t & " d=" & $d
+      freeGpuBuf(dW); freeGpuBuf(dXn); freeGpuBuf(dLo)
+      freeGpuBuf(dOut32); freeGpuBuf(dOut16); freeGpuBuf(dOut16Only)
+
+    # 2. HC Down Q6K+Q4K 4-block fused-inject (SL=261, HcDim=512, LR=256, Hc=4)
+    block:
+      const
+        HcDim = 512
+        LR = 256
+        Hc = 4
+        SL = 261
+      let wdBytes = LR * (HcDim div 256) * 210
+      let wiBytes = Hc * (HcDim div 256) * 144
+      var wdData = newSeq[uint8](wdBytes)
+      var wiData = newSeq[uint8](wiBytes)
+      for b in 0 ..< (wdBytes div 210):
+        let o = b * 210
+        for i in 0 ..< 192: wdData[o + i] = uint8((b * 11 + i * 7 + 5) and 0xFF)
+        for i in 192 ..< 208: wdData[o + i] = uint8(((b * 3 + i) and 0x0F) - 8)
+        wdData[o + 208] = 0x00'u8; wdData[o + 209] = 0x24'u8
+      for b in 0 ..< (wiBytes div 144):
+        let o = b * 144
+        wiData[o] = 0x00'u8; wiData[o + 1] = 0x28'u8
+        wiData[o + 2] = 0x00'u8; wiData[o + 3] = 0x20'u8
+        for i in 4 ..< 16: wiData[o + i] = uint8((b * 5 + i * 3 + 1) and 0x1F)
+        for i in 16 ..< 144: wiData[o + i] = uint8((b * 13 + i * 9 + 7) and 0xFF)
+      var hX16 = newSeq[uint16](SL * HcDim)
+      for i in 0 ..< hX16.len:
+        hX16[i] = quant.floatToHalf(float32(((i * 17 + 11) mod 25) - 12) * 0.03'f32)
+      var dWd = uploadGpuBuf(addr wdData[0], wdBytes, stream)
+      var dWi = uploadGpuBuf(addr wiData[0], wiBytes, stream)
+      var dX = uploadGpuBuf(addr hX16[0], hX16.len * 2, stream)
+      var dPart = allocGpuBuf(SL * (LR + Hc) * 4 * 4)
+      var dLo16 = allocGpuBuf(SL * LR * 2)
+      var dLo32 = allocGpuBuf(SL * LR * 4)
+      var dInj = allocGpuBuf(SL * Hc * 4)
+      let ok16 = gpuHcDownInjectSiluPrefillWmma(dLo16.devPtr, dInj.devPtr, dPart.devPtr, dX.devPtr,
+                                                dWd.devPtr, dWi.devPtr, GgmlTypeQ6K, GgmlTypeQ4K,
+                                                HcDim, LR, Hc, SL, dPart.sizeBytes, true, true,
+                                                stream, xnIsFp16 = true, loOutFp16 = true)
+      doAssert ok16
+      let ok32 = gpuHcDownInjectSiluPrefillWmma(dLo32.devPtr, dInj.devPtr, dPart.devPtr, dX.devPtr,
+                                                dWd.devPtr, dWi.devPtr, GgmlTypeQ6K, GgmlTypeQ4K,
+                                                HcDim, LR, Hc, SL, dPart.sizeBytes, true, true,
+                                                stream, xnIsFp16 = true, loOutFp16 = false)
+      doAssert ok32
+      hippoStreamSynchronize(stream)
+      var gotLo16 = newSeq[uint16](SL * LR)
+      var gotLo32 = newSeq[float32](SL * LR)
+      var gotInj = newSeq[float32](SL * Hc)
+      hippoMemcpy(addr gotLo16[0], dLo16.devPtr, gotLo16.len * 2, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr gotLo32[0], dLo32.devPtr, gotLo32.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr gotInj[0], dInj.devPtr, gotInj.len * 4, HippoMemcpyDeviceToHost)
+      var wRow = newSeq[float32](HcDim)
+      for t in [0, 63, 128, 255, SL - 1]:
+        for r in [0, 31, 64, 191, LR - 1]:
+          quant.dequantRowQ6K(cast[ptr UncheckedArray[byte]](addr wdData[r * (HcDim div 256) * 210]),
+                              cast[ptr UncheckedArray[float32]](addr wRow[0]), HcDim)
+          var dot = 0.0'f64
+          for k in 0 ..< HcDim:
+            dot += float64(wRow[k]) * float64(quant.halfToFloat(hX16[t * HcDim + k]))
+          let v = dot * 0.25'f64
+          let expV = float32(v / (1.0'f64 + math.exp(-v)))
+          let idx = t * LR + r
+          doAssert abs(gotLo32[idx] - expV) <= max(3e-3'f32, abs(expV) * 2e-2'f32),
+            "Opt101 HC Down Q6K lo32 mismatch t=" & $t & " r=" & $r
+          doAssert abs(quant.halfToFloat(gotLo16[idx]) - expV) <= max(4e-3'f32, abs(expV) * 2e-2'f32),
+            "Opt101 HC Down Q6K lo16 mismatch t=" & $t & " r=" & $r
+        for c in 0 ..< Hc:
+          quant.dequantRowQ4K(cast[ptr UncheckedArray[byte]](addr wiData[c * (HcDim div 256) * 144]),
+                              cast[ptr UncheckedArray[float32]](addr wRow[0]), HcDim)
+          var dot = 0.0'f64
+          for k in 0 ..< HcDim:
+            dot += float64(wRow[k]) * float64(quant.halfToFloat(hX16[t * HcDim + k]))
+          let expI = float32(dot * 0.25'f64)
+          doAssert abs(gotInj[t * Hc + c] - expI) <= max(3e-3'f32, abs(expI) * 2e-2'f32),
+            "Opt101 HC Down Q4K inj mismatch t=" & $t & " c=" & $c
+      freeGpuBuf(dWd); freeGpuBuf(dWi); freeGpuBuf(dX)
+      freeGpuBuf(dPart); freeGpuBuf(dLo16); freeGpuBuf(dLo32); freeGpuBuf(dInj)
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -10192,6 +10339,7 @@ proc main() =
   testOpt98DeadRegPipeLinearAndHc(stream)
   testOpt99FastHcUpDownAndFastSilu(stream)
   testOpt100FlashAttnPipeVAndQsaWarpAny(stream)
+  testOpt101HcUpNtCoalAndHcDownFusedInj(stream)
 
 when isMainModule:
   main()

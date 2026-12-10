@@ -112,4 +112,29 @@ static __device__ __forceinline__ int wmmaWarpAnyDev(int pred) {
   return __any(pred);
 }
 
+static __device__ __forceinline__ void wmmaLoad16BNtDev(WmmaX16Dev* dst, const unsigned short* src) {
+  typedef unsigned int u32x4 __attribute__((ext_vector_type(4)));
+  u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(src));
+  *reinterpret_cast<u32x4*>(dst) = v;
+}
+
+static __device__ __forceinline__ void wmmaStore16BNtDev(unsigned short* dst, unsigned long long lo, unsigned long long hi) {
+  typedef unsigned int u32x4 __attribute__((ext_vector_type(4)));
+  u32x4 v = {
+    static_cast<unsigned int>(lo),
+    static_cast<unsigned int>(lo >> 32),
+    static_cast<unsigned int>(hi),
+    static_cast<unsigned int>(hi >> 32)
+  };
+  __builtin_nontemporal_store(v, reinterpret_cast<u32x4*>(dst));
+}
+
+static __device__ __forceinline__ float wmmaFdot2Dev(unsigned int a, unsigned int b, float acc) {
+  typedef _Float16 f16x2 __attribute__((ext_vector_type(2)));
+  f16x2 va, vb;
+  __builtin_memcpy(&va, &a, 4);
+  __builtin_memcpy(&vb, &b, 4);
+  return __builtin_amdgcn_fdot2(va, vb, acc, false);
+}
+
 #endif
