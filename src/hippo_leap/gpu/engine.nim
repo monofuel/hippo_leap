@@ -1694,6 +1694,9 @@ proc runHcMix(engine: var HippoEngine, hcStatePtr: pointer,
   let useFp16Xn = if xnPrecomputed: xnIsFp16
                   else: canUseFp16HcXn(hp, wDownInject, wDown, wInject, wUp, seqLen,
                                        wantInject, engine.ws.scratch1.sizeBytes)
+  let useLoFp16 = useFp16Xn and seqLen >= 128 and lr >= 256 and (lr and 255) == 0 and
+                  wUp.qType in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeQ8_0] and
+                  ((hp.nEmb + 63) div 64) * ((seqLen + 127) div 128) >= 64
   if not xnPrecomputed:
     gpuHcGroupedRmsNorm(xn, hcStatePtr, wNorm.devPtr, hc, hp.nEmb, seqLen, hp.rmsEps, stream,
                         outFp16 = useFp16Xn)
@@ -1707,7 +1710,8 @@ proc runHcMix(engine: var HippoEngine, hcStatePtr: pointer,
          not gpuHcDownInjectSiluPrefillWmma(s2, injPtr, s1, xn, wDownInject.buf.devPtr, nil,
                                             wDownInject.qType, wDownInject.qType,
                                             hcDim, lr, hc, seqLen, engine.ws.scratch1.sizeBytes,
-                                            wantInject, false, stream, xnIsFp16 = useFp16Xn):
+                                            wantInject, false, stream, xnIsFp16 = useFp16Xn,
+                                            loOutFp16 = useLoFp16):
       gpuLinear(s1, xn, wDownInject, seqLen, stream)
       gpuHcScaleSiluSplit(s2, injPtr, s1, lr, hc, seqLen, stream)
   else:
@@ -1726,7 +1730,8 @@ proc runHcMix(engine: var HippoEngine, hcStatePtr: pointer,
                                             wDown.qType, wInject.qType,
                                             hcDim, lr, hc, seqLen, engine.ws.scratch1.sizeBytes,
                                             wantInject and wInject.buf.devPtr != nil,
-                                            true, stream, xnIsFp16 = useFp16Xn):
+                                            true, stream, xnIsFp16 = useFp16Xn,
+                                            loOutFp16 = useLoFp16):
       gpuLinear(s1, xn, wDown, seqLen, stream)
       gpuHcScaleSiluSplit(s2, nil, s1, lr, hc, seqLen, stream)
       if wantInject and wInject.buf.devPtr != nil:
@@ -1739,7 +1744,7 @@ proc runHcMix(engine: var HippoEngine, hcStatePtr: pointer,
   elif gpuHcUpGatedMeanQuant(engine.ws.act1.devPtr, xn, s2, wUp.buf.devPtr,
                              wUp.qType, hc, hp.nEmb, lr, seqLen, stream,
                              xnIsFp16 = useFp16Xn, xFp16Out = xFp16Out,
-                             skipF32Out = skipF32Out):
+                             skipF32Out = skipF32Out, loIsFp16 = useLoFp16):
     result = xFp16Out != nil
   else:
     gpuLinear(s1, s2, wUp, seqLen, stream)

@@ -1927,3 +1927,32 @@ For each completed experiment record:
   - **`PROFILE pp2000` (`seqLen=977`, `sum=1212.71 ms` vs `1271.69 ms` = `-58.98 ms/chunk`!)**: `HC (81x)` **`272.28 -> 243.39 ms` (`-28.89 ms/chunk`, `-10.6%`!)**; `MoE+Sh (40x)` **`432.66 -> 414.21 ms` (`-18.45 ms/chunk`, `-4.3%`!)**; `DeltaNet (30x)` **`410.11 -> 401.27 ms` (`-8.84 ms/chunk`)**; `PLE (1x)` `39.03 -> 36.60 ms`; `FullAttn (10x)` `115.02 -> 114.66 ms`.
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`gfx1103`, including `testOpt89HcDown4M128FusedMoeRedAndFp16BlockOut`), native `gfx1103` `hippo_leap` — all PASS, zero spills.
 - **Verdict:** **PROMOTE**
+
+---
+
+### Opt #90 — Compact-LDS + Swapped-Grid `DeltaNet Stage2V32` (`1.91×`), `WMMA QSA Pool Scorer` (`11.40×`), `conv16` Prefill (`1.18×`), FP16 `lo` + `gN=4` `HC Up`, & `gN=2` `64×128` L2-Swizzle (`cieldalaes` `pp2000` **`890.8 tok/s` avg / `896.1 tok/s` peak (`3.19×` vs `master`!)**, `pp3200 QSA` -> **`856.1 tok/s` (`3.12×`!)**, `pp512` -> **`701.9 tok/s` (`3.03×`!)**)
+
+- **Hypothesis:** Profiling and microbenchmarking after Opt #89 (`1,212.71 ms/chunk`) identified five low-risk, zero-spill memory/L2/WMMA wins across `DeltaNet`, `QSA`, `HC Up`, and `64×128` quant GEMMs on `gfx1103` (`2 MB` L2):
+  1. **`DeltaNet Stage2V32` LDS aliasing + swapped grid `(4, nVHeads)` (`kernels_deltanet.nim`):** Aliasing `sW+sQ` (`8,704 B`) with `sPart0+sPart1` (`8,192 B` stride-16) and compacting `sV0/sV1` (`2,048 B`) cuts LDS from **`32.5 KB -> 19.2 KB`** (`176 VGPRs, 0 spill`), while swapping grid `(nVHeads, 4) -> (4, nVHeads)` keeps all 4 V-slices sharing `wWy/qDec/kDec/lqk` in L2 (`59.43 -> 31.08 ms`, **`1.91×` / `-28.35 ms/chunk`!**). Also swapped `Stage2V16` grid `(nVHeads, 8) -> (8, nVHeads)`.
+  2. **`qsaScorePoolsWmma128Kernel` (`kernels_qwen4.nim`):** Replaces the scalar/warp QSA pool scorer (`27.90 ms`) with a `128T` `64×64` WMMA scorer (`115 VGPRs, 0 spill`, causal tile early-skip) when `seqLen >= 16 and idxDim == 128 and nPools >= 32` (**`27.90 -> 2.45 ms`, `11.40×` faster / `-25.45 ms/chunk` on QSA chunks!** `maxDiff = 1.96e-05, maskErr = 0`).
+  3. **`conv1dSiluSplitL2NormPrefill4Kernel` `toksPerBlk = 16` (`kernels_deltanet.nim`):** Parameterizing `toksPerBlk` (`16` for `seqLen >= 64`, `4` for `16..63`) cuts redundant conv history reads from `3/4` to `3/16` (`21 VGPRs, 0 spill`, `1.18×` / `-3.2 ms/chunk`).
+  4. **FP16 `lo` (`hcDown -> hcUp`) + `gN = 4` 2D L2-swizzle on `HC Up` (`kernels_qwen4.nim`, `engine.nim`):** Writes `HC Down` `lo` directly in FP16 (`loOutFp16`), reads it via `wmmaDevMemcpy` in `HC Up`, and applies `gN = 4` L2-swizzle (`tBlks128 >= 2 and cu <= 40`) so `4 × 64 KB = 256 KB` of FP16 `lo` stays L2-resident (`74.28 -> 65.00 ms`, **`-9.28 ms/chunk`**).
+  5. **`groupN = 2` 2D L2-swizzle on `64×128` quant GEMMs (`kernels_quant.nim`):** Enabled for `nCols <= 2048 and nBlocks128 >= 2 and mBlocks >= 32 and cu <= 40` (`2 × 512 KB = 1 MB` fits L2 -> halves `W` re-reads on `wqkv`/`ssmGate`/`wq`, saving **`-5.74 ms/chunk`**; leaves `nCols = 4096` and `high-steel` on `gN = 1`).
+  - **Negative findings (microbenchmarked on `gfx1103` & rejected):**
+    - Direct `atomicAdd` FP32 `dstOut` + `shGateInit` on `MoE Down Q4_K` (`221.8 ms` vs `191.3 ms` = `+30.5 ms` slower — hardware `atomicAdd` to DDR5 loses to BF16 stores). Rejected.
+    - `linearF32Wmma64x128F16X` for `MoE Router` (`14.76 ms` vs `14.62 ms`), `linearBF16Wmma64x128F16X` for `idxK/idxQ` (`7.62 ms` vs `7.02 ms`), and `gN >= 2` on `nCols = 4096` (`100.29 ms` vs `94.76 ms`). Rejected.
+- **Changes (`src/hippo_leap/gpu/{kernels_deltanet,kernels_quant,kernels_qwen4,engine}.nim`, `tests/simple_gpu_kernels.nim`):**
+  - Compacted LDS and swapped grid in `deltaNet128WyStage2V32Kernel` / `Stage2V16`, and parameterized `toksPerBlk = 16` in `conv1dSiluSplitL2NormPrefill4Kernel` (`kernels_deltanet.nim`).
+  - Added `qsaScorePoolsWmma128Kernel` + dispatch in `gpuQsaSparseAttention*`, `loFp16Flag` on `HC Down` + `HC Up`, and `gN = 4` swizzle on `HC Up` (`kernels_qwen4.nim`).
+  - Added `groupN` 2D L2-swizzle to `defineWmmaPrefill64x128Kernel` / `launchWmmaPrefill128F16X` (`kernels_quant.nim`).
+  - Wired `useLoFp16` in `runHcMix` (`engine.nim`).
+  - Added `testOpt90DeltaNetCompactQsaWmmaConv16HcLoFp16AndSwizzle` (`tests/simple_gpu_kernels.nim`).
+- **Measurements (`cieldalaes` native `gfx1103`, `HSA_OVERRIDE_GFX_VERSION` unset, `racha-qwen4-35b-a3b-v10-Q4_K_XL.gguf`, **0 spills across all touched kernels**, needle `CIELDALAES-V10-1103` exact at `739.8 tok/s` cold):**
+  - **`pp512` (`521` toks)**: `682.60` -> **`700.85 ± 1.06 tok/s` (`742.3 ms`, peak `701.9 tok/s`, `+2.7%`, `3.03×` vs clean `master`!)**
+  - **`pp2000` (`2,001` toks)**: `854.39` -> **`890.78 ± 5.32 tok/s` (`2,233.0 ms`, **peak `896.1 tok/s`, `+4.3%` / `-87 ms`, `3.19×` vs clean `master` `281.33`!!**)**
+  - **`pp3200 QSA` (`3,201` toks)**: `820.69` -> **`849.71 ± 6.36 tok/s` (`3,739.2 ms`, **peak `856.1 tok/s`, `+3.5%` / `-159 ms`, `3.12×` vs clean `master` `274.17`!!**)**
+  - **`pp3200 MTP=3` (`100%` accept `23/23`)**: `pp 781.81` -> **`819.38 ± 0.59 tok/s` (`+4.8%` / `-185 ms`!)**, `tg 45.92 ± 0.00 tok/s` GPU.
+  - **`BST B=1` / `MTP=3` / `B=4`**: **`29.16 ± 0.01` (`29.2` peak, wall `27.3`) / `34.40 ± 0.15` (`34.6` peak, `60.6%` accept `40/66`) / `72.93 ± 0.33` (`73.3` peak) tok/s GPU** (all-time highs!).
+  - **`PROFILE pp2000` (`seqLen=977`, `sum=1158.26 ms` vs `1212.71 ms` = `-54.45 ms/chunk`!)**: `DeltaNet (30x)` **`401.27 -> 360.92 ms` (`-40.35 ms/chunk`, `-10.1%`!)**; `HC (81x)` **`243.39 -> 234.18 ms` (`-9.21 ms/chunk`)**; `MoE+Sh (40x)` `414.21 -> 411.03 ms`; `FullAttn (10x)` `114.66 -> 113.15 ms` (plus `-25.5 ms` on QSA chunks); `PLE (1x)` `36.39 ms`; `LM Head (1x)` `2.59 ms`.
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`gfx1103`, including `testOpt90DeltaNetCompactQsaWmmaConv16HcLoFp16AndSwizzle`), native `gfx1103` `hippo_leap` — all PASS, zero spills.
+- **Verdict:** **PROMOTE**

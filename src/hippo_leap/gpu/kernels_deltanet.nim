@@ -358,13 +358,13 @@ proc conv1dSiluSplitL2NormKernel(convState, qOut, kOut, vOut, zOut, input, convW
 when HippoWarpSize >= 32:
   proc conv1dSiluSplitL2NormPrefill4Kernel(
       convState, qOut, kOut, vOut, zOut, input, convW: ptr cfloat,
-      inStride, nKHeads, headDim, vDim, seqLen: cint,
+      inStride, nKHeads, headDim, vDim, seqLen, toksPerBlk: cint,
       eps: cfloat, inFp16Flag, outFp16Flag: cint) {.hippoGlobal.} =
     ## Token-parallel causal convK=4 depthwise conv1d + SiLU + Q/K/V/Z split + Q/K L2 norm for prefill (optional FP16 in/out).
-    ## Grid: (totalBlocks, (seqLen + 3) div 4), Block: headDim threads.
+    ## Grid: (totalBlocks, (seqLen + toksPerBlk - 1) div toksPerBlk), Block: headDim threads.
     var sSq {.hippoShared.}: array[16, cfloat]
     let blk = cint(blockIdx.x)
-    let tBase = cint(blockIdx.y) * 4'i32
+    let tBase = cint(blockIdx.y) * toksPerBlk
     let d = cint(threadIdx.x)
     let qDim = nKHeads * headDim
     let convDim = 2'i32 * qDim + vDim
@@ -382,7 +382,7 @@ when HippoWarpSize >= 32:
         let zArr16 = cast[ptr UncheckedArray[uint16]](zOut)
         let zCh = (blk - convBlocks) * headDim + d
         var ti = 0'i32
-        while ti < 4'i32:
+        while ti < toksPerBlk:
           let t = tBase + ti
           if t < seqLen:
             let srcIdx = t * inStride + convDim + zCh
@@ -426,7 +426,7 @@ when HippoWarpSize >= 32:
     let lane = d and 31'i32
 
     var ti = 0'i32
-    while ti < 4'i32:
+    while ti < toksPerBlk:
       let t = tBase + ti
       if t >= seqLen:
         break
@@ -497,11 +497,13 @@ proc gpuConv1dSiluSplitL2Norm*(convState, qOut, kOut, vOut, zOut, input, convW: 
     if convK == 4 and seqLen >= 16 and snapOut == nil and headDim <= 256 and (headDim and 31) == 0:
       var in16 = if inIsFp16: 1'i32 else: 0'i32
       var out16 = if outIsFp16: 1'i32 else: 0'i32
-      let gridP = newDim3(totalBlocks.uint32, ((seqLen + 3) div 4).uint32)
+      let tpbInt = if seqLen >= 64: 16 else: 4
+      var tpb = tpbInt.cint
+      let gridP = newDim3(totalBlocks.uint32, ((seqLen + tpbInt - 1) div tpbInt).uint32)
       let blkP = newDim3(headDim.uint32)
       hippoLaunchKernel(conv1dSiluSplitL2NormPrefill4Kernel, gridDim = gridP, blockDim = blkP,
                         stream = stream,
-                        args = hippoArgs(stP, qP, kP, vP, zP, iP, wP, ins, nkh, hd, vd, sl, e, in16, out16))
+                        args = hippoArgs(stP, qP, kP, vP, zP, iP, wP, ins, nkh, hd, vd, sl, tpb, e, in16, out16))
       let convDim = 2 * nKHeads * headDim + vDim
       var cd = convDim.cint
       hippoLaunchKernel(conv1dUpdateState4Kernel,
@@ -1422,8 +1424,8 @@ when HippoWarpSize >= 32:
       var sPart {.hippoShared.}: array[4 * 16 * DnWyStride16, cfloat]
       var sV {.hippoShared.}: array[16 * DnWyStride16, cfloat]
 
-      let h = cint(blockIdx.x)
-      let vBlk = cint(blockIdx.y)
+      let vBlk = cint(blockIdx.x)
+      let h = cint(blockIdx.y)
       if h >= nVHeads:
         return
       let vBase = vBlk * 16'i32
@@ -1612,20 +1614,21 @@ when HippoWarpSize >= 32:
         gDecIn: ptr cfloat,
         nVHeads, seqLen, nChunks: cint, qScale: cfloat, outRawFp16Flag: cint)
         {.exportc, codegenDecl: "__global__ __launch_bounds__(128, 1) $# $#$#".} =
-      ## Opt #83 Stage 2 V32: processes 32 V-cols/block (grid=(nVHeads, 4)), halving wWy/qDec/kDec/lqk DRAM & LDS reads.
-      var sW {.hippoShared.}: array[16 * DnWyStride128, uint16]
-      var sQ {.hippoShared.}: array[16 * DnWyStride128, uint16]
+      ## Opt #90 Stage 2 V32: grid=(4, nVHeads) L2 sharing + aliased 19.2 KB LDS for 6 blocks/WGP occupancy.
+      var sBuf {.hippoShared.}: array[32 * DnWyStride128, uint16]
       var sKdT {.hippoShared.}: array[128 * DnWyStride16, uint16]
       var sLq {.hippoShared.}: array[16 * DnWyStride16, uint16]
       var sU16T0 {.hippoShared.}: array[16 * DnWyStride16, uint16]
       var sU16T1 {.hippoShared.}: array[16 * DnWyStride16, uint16]
-      var sPart0 {.hippoShared.}: array[4 * 16 * DnWyStride16, cfloat]
-      var sPart1 {.hippoShared.}: array[4 * 16 * DnWyStride16, cfloat]
-      var sV0 {.hippoShared.}: array[16 * DnWyStride16, cfloat]
-      var sV1 {.hippoShared.}: array[16 * DnWyStride16, cfloat]
+      var sV0 {.hippoShared.}: array[16 * 16, cfloat]
+      var sV1 {.hippoShared.}: array[16 * 16, cfloat]
+      let sW = cast[ptr UncheckedArray[uint16]](addr sBuf[0])
+      let sQ = cast[ptr UncheckedArray[uint16]](addr sBuf[16 * DnWyStride128])
+      let sPart0 = cast[ptr UncheckedArray[cfloat]](addr sBuf[0])
+      let sPart1 = cast[ptr UncheckedArray[cfloat]](addr sBuf[4 * 16 * 16 * 2])
 
-      let h = cint(blockIdx.x)
-      let vBlk = cint(blockIdx.y)
+      let vBlk = cint(blockIdx.x)
+      let h = cint(blockIdx.y)
       if h >= nVHeads:
         return
       let vBase0 = vBlk * 32'i32
@@ -1679,7 +1682,7 @@ when HippoWarpSize >= 32:
           pPair(0, r0); pPair(1, r1); pPair(2, r2); pPair(3, r3)
           pPair(4, r4); pPair(5, r5); pPair(6, r6); pPair(7, r7)
 
-      let wBase = int(warpId) * 16 * DnWyStride16
+      let wBase = int(warpId) * 256
       var cIdx = 0'i32
       while cIdx < nChunks:
         let tBase = cIdx * 16'i32
@@ -1708,9 +1711,8 @@ when HippoWarpSize >= 32:
         var ui = tid
         while ui < 256'i32:
           let ti = ui shr 4'i32; let vc = ui and 15'i32
-          let off = int(ti) * DnWyStride16 + int(vc)
-          sV0[off] = hippoHalfToFloat(u0A[chunkBase + int64(ti) * 128'i64 + int64(vBase0 + vc)])
-          sV1[off] = hippoHalfToFloat(u0A[chunkBase + int64(ti) * 128'i64 + int64(vBase1 + vc)])
+          sV0[ui] = hippoHalfToFloat(u0A[chunkBase + int64(ti) * 128'i64 + int64(vBase0 + vc)])
+          sV1[ui] = hippoHalfToFloat(u0A[chunkBase + int64(ti) * 128'i64 + int64(vBase1 + vc)])
           ui = ui + 128'i32
         hippoSyncthreads()
 
@@ -1743,10 +1745,11 @@ when HippoWarpSize >= 32:
         ws1 = hippoWmmaF32_16x16x16_f16(fA, fBS, ws1)
         wmmaLoadFrag16Vec(fA, addr sQ[wRowBase + 16])
         qs1 = hippoWmmaF32_16x16x16_f16(fA, fBS, qs1)
+        hippoSyncthreads()
 
         dnWyUnroll8(i):
           let m = laneHi + cint(i * 2)
-          let po = wBase + int(m) * DnWyStride16 + int(lane16)
+          let po = wBase + int(m) * 16 + int(lane16)
           sPart0[po] = hippoWmmaGetF32(ws0, i)
           sPart1[po] = hippoWmmaGetF32(ws1, i)
         hippoSyncthreads()
@@ -1754,20 +1757,19 @@ when HippoWarpSize >= 32:
         ui = tid
         while ui < 256'i32:
           let ti = ui shr 4'i32; let vc = ui and 15'i32
-          let off = int(ti) * DnWyStride16 + int(vc)
-          let wt0 = (sPart0[off] + sPart0[16 * DnWyStride16 + off]) +
-                    (sPart0[32 * DnWyStride16 + off] + sPart0[48 * DnWyStride16 + off])
-          let wt1 = (sPart1[off] + sPart1[16 * DnWyStride16 + off]) +
-                    (sPart1[32 * DnWyStride16 + off] + sPart1[48 * DnWyStride16 + off])
+          let wt0 = (sPart0[ui] + sPart0[256 + ui]) +
+                    (sPart0[512 + ui] + sPart0[768 + ui])
+          let wt1 = (sPart1[ui] + sPart1[256 + ui]) +
+                    (sPart1[512 + ui] + sPart1[768 + ui])
           let toff = int(vc) * DnWyStride16 + int(ti)
-          sU16T0[toff] = hippoFloatToHalf(sV0[off] - wt0)
-          sU16T1[toff] = hippoFloatToHalf(sV1[off] - wt1)
+          sU16T0[toff] = hippoFloatToHalf(sV0[ui] - wt0)
+          sU16T1[toff] = hippoFloatToHalf(sV1[ui] - wt1)
           ui = ui + 128'i32
         hippoSyncthreads()
 
         dnWyUnroll8(i):
           let m = laneHi + cint(i * 2)
-          let po = wBase + int(m) * DnWyStride16 + int(lane16)
+          let po = wBase + int(m) * 16 + int(lane16)
           sPart0[po] = hippoWmmaGetF32(qs0, i)
           sPart1[po] = hippoWmmaGetF32(qs1, i)
 
@@ -1790,7 +1792,7 @@ when HippoWarpSize >= 32:
           let oI0 = hippoWmmaF32_16x16x16_f16(fA, fBU, hippoWmmaZeroF32())
           dnWyUnroll8(i):
             let m = laneHi + cint(i * 2)
-            sV0[int(m) * DnWyStride16 + int(lane16)] = hippoWmmaGetF32(oI0, i)
+            sV0[int(m) * 16 + int(lane16)] = hippoWmmaGetF32(oI0, i)
         wmmaLoadFrag16Vec(fBU, addr sU16T1[uBase])
         wmmaLoadFrag16Vec(fA, addr sKdT[kd0Base]); updS(fA, fBU, bL0, bL1, bL2, bL3, bL4, bL5, bL6, bL7)
         wmmaLoadFrag16Vec(fA, addr sKdT[kd1Base]); updS(fA, fBU, bH0, bH1, bH2, bH3, bH4, bH5, bH6, bH7)
@@ -1799,7 +1801,7 @@ when HippoWarpSize >= 32:
           let oI1 = hippoWmmaF32_16x16x16_f16(fA, fBU, hippoWmmaZeroF32())
           dnWyUnroll8(i):
             let m = laneHi + cint(i * 2)
-            sV1[int(m) * DnWyStride16 + int(lane16)] = hippoWmmaGetF32(oI1, i)
+            sV1[int(m) * 16 + int(lane16)] = hippoWmmaGetF32(oI1, i)
         hippoSyncthreads()
 
         let o16 = cast[ptr UncheckedArray[uint16]](outRawData)
@@ -1807,14 +1809,13 @@ when HippoWarpSize >= 32:
         while oi < 256'i32:
           let ti = oi shr 4'i32; let vc = oi and 15'i32
           if ti < cLen:
-            let off = int(ti) * DnWyStride16 + int(vc)
-            let qt0 = (sPart0[off] + sPart0[16 * DnWyStride16 + off]) +
-                      (sPart0[32 * DnWyStride16 + off] + sPart0[48 * DnWyStride16 + off])
-            let qt1 = (sPart1[off] + sPart1[16 * DnWyStride16 + off]) +
-                      (sPart1[32 * DnWyStride16 + off] + sPart1[48 * DnWyStride16 + off])
+            let qt0 = (sPart0[oi] + sPart0[256 + oi]) +
+                      (sPart0[512 + oi] + sPart0[768 + oi])
+            let qt1 = (sPart1[oi] + sPart1[256 + oi]) +
+                      (sPart1[512 + oi] + sPart1[768 + oi])
             let ob = (tBase + ti) * vTokStride + h * 128'i32
-            let ov0 = qScale * (qt0 + sV0[off])
-            let ov1 = qScale * (qt1 + sV1[off])
+            let ov0 = qScale * (qt0 + sV0[oi])
+            let ov1 = qScale * (qt1 + sV1[oi])
             if outRawFp16Flag != 0'i32:
               o16[ob + vBase0 + vc] = hippoFloatToHalf(ov0)
               o16[ob + vBase1 + vc] = hippoFloatToHalf(ov1)
@@ -1910,13 +1911,13 @@ proc gpuDeltaNetStepGated*(state, q, k, v, gate, beta, z, normW, output: pointer
                                                qPtr, kPtr, vPtr, gPtr, bPtr, nkh, nvh, sl, nc, qkv16Flag))
             if getDeltaNetCuCount() < 32:
               hippoLaunchKernel(deltaNet128WyStage2V32Kernel,
-                                gridDim = newDim3(nVHeads.uint32, 4'u32),
+                                gridDim = newDim3(4'u32, nVHeads.uint32),
                                 blockDim = newDim3(128'u32), stream = stream,
                                 args = hippoArgs(sPtr, oPtr, wWyP, u0P, kDecP, qDecP, lqkP, gDecP,
                                                  nvh, sl, nc, qs, outRaw16Flag))
             else:
               hippoLaunchKernel(deltaNet128WyStage2V16Kernel,
-                                gridDim = newDim3(nVHeads.uint32, 8'u32),
+                                gridDim = newDim3(8'u32, nVHeads.uint32),
                                 blockDim = newDim3(128'u32), stream = stream,
                                 args = hippoArgs(sPtr, oPtr, wWyP, u0P, kDecP, qDecP, lqkP, gDecP,
                                                  nvh, sl, nc, qs, outRaw16Flag))

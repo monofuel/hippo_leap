@@ -5042,8 +5042,8 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
   template defineWmmaPrefill64x128Kernel(procName: untyped, loadWTile64_256: untyped,
                                          xIsFp16: static bool = false) =
     proc procName(dstData, xData: ptr cfloat, wData: ptr uint8,
-                  nCols, nRows, seqLen, outFp16Flag: cint) {.hippoGlobal.} =
-      ## RDNA3/3.5 256T WMMA 64x128 Bk=64 quantized prefill GEMM (ds_load_b128, optional FP16 x/out).
+                  nCols, nRows, seqLen, outFp16Flag, mBlocks, nBlocks, groupN: cint) {.hippoGlobal.} =
+      ## RDNA3/3.5 256T WMMA 64x128 Bk=64 quantized prefill GEMM (ds_load_b128, optional FP16 x/out, 2D L2 swizzle).
       var sW {.hippoShared.}: array[WmmaBm * WmmaStride64, uint16]
       var sX {.hippoShared.}: array[128 * WmmaStride64, uint16]
       let tid = cint(threadIdx.x)
@@ -5054,8 +5054,21 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       let lane16 = lane and 15'i32
       let laneHi = lane shr 4'i32
 
-      let rowBase = cint(blockIdx.x) * WmmaBm.cint
-      let tokBase = cint(blockIdx.y) * 128'i32
+      let linId = cint(blockIdx.x)
+      var mb, nb: cint
+      if groupN <= 1'i32:
+        nb = linId div mBlocks
+        mb = linId - nb * mBlocks
+      else:
+        let grpSize = mBlocks * groupN
+        let grpId = linId div grpSize
+        let rem = linId - grpId * grpSize
+        let nStart = grpId * groupN
+        let curGN = min(groupN, nBlocks - nStart)
+        mb = rem div curGN
+        nb = nStart + (rem - mb * curGN)
+      let rowBase = mb * WmmaBm.cint
+      let tokBase = nb * 128'i32
       let xRow0 = tid shr 2'i32
       let xQ = (tid and 3'i32) * 16'i32
 
@@ -5540,6 +5553,13 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
                         blockDim = newDim3(WmmaThreads.uint32), stream = stream,
                         args = hippoArgs(dP, xP, wP, nc, nr, sl))
 
+  var gQuantCuCount = -1
+  proc getCachedQuantCuCount(): int =
+    ## Return cached GPU CU count for L2-swizzle tile grouping.
+    if gQuantCuCount < 0:
+      gQuantCuCount = max(1, hippoDeviceInfo().cuCount)
+    gQuantCuCount
+
   template launchWmmaPrefill128(k32, k64, k64x128: untyped, dPtr, xPtr, wPtr: pointer,
                                 nCols, nRows, seqLen: int, stream: HippoStream) =
     let mBlocks = (nRows + WmmaBm - 1) div WmmaBm
@@ -5547,10 +5567,10 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
     if seqLen >= 128 and nRows <= 6144 and mBlocks * nBlocks128 >= 64:
       var dP = dPtr; var xP = xPtr; var wP = wPtr
       var nc = nCols.cint; var nr = nRows.cint; var sl = seqLen.cint
-      var out16 = 0'i32
-      hippoLaunchKernel(k64x128, gridDim = newDim3(mBlocks.uint32, nBlocks128.uint32),
+      var out16 = 0'i32; var mb = mBlocks.cint; var nb = nBlocks128.cint; var gn = 1'i32
+      hippoLaunchKernel(k64x128, gridDim = newDim3(uint32(mBlocks * nBlocks128)),
                         blockDim = newDim3(256'u32), stream = stream,
-                        args = hippoArgs(dP, xP, wP, nc, nr, sl, out16))
+                        args = hippoArgs(dP, xP, wP, nc, nr, sl, out16, mb, nb, gn))
     else:
       launchWmmaPrefill(k32, k64, dPtr, xPtr, wPtr, nCols, nRows, seqLen, stream)
 
@@ -5563,9 +5583,11 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
     let mBlocks = (nRows + WmmaBm - 1) div WmmaBm
     let nBlocks128 = (seqLen + 127) div 128
     if seqLen >= 128 and mBlocks * nBlocks128 >= 64:
-      hippoLaunchKernel(k64x128, gridDim = newDim3(mBlocks.uint32, nBlocks128.uint32),
+      var mb = mBlocks.cint; var nb = nBlocks128.cint
+      var gn = if nCols <= 2048 and nBlocks128 >= 2 and mBlocks >= 32 and getCachedQuantCuCount() <= 40: 2'i32 else: 1'i32
+      hippoLaunchKernel(k64x128, gridDim = newDim3(uint32(mBlocks * nBlocks128)),
                         blockDim = newDim3(256'u32), stream = stream,
-                        args = hippoArgs(dP, xP, wP, nc, nr, sl, out16))
+                        args = hippoArgs(dP, xP, wP, nc, nr, sl, out16, mb, nb, gn))
     else:
       let nBlocks64 = (seqLen + WmmaBn64 - 1) div WmmaBn64
       hippoLaunchKernel(k64, gridDim = newDim3(mBlocks.uint32, nBlocks64.uint32),
