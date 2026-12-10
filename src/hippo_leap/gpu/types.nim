@@ -249,6 +249,31 @@ proc uploadGpuBuf*(src: pointer, sizeBytes: int, stream: HippoStream = nil): Gpu
   result = allocGpuBuf(sizeBytes)
   hippoMemcpy(result.devPtr, src, sizeBytes, HippoMemcpyHostToDevice)
 
+proc uploadGpuBufStaged*(src: pointer, sizeBytes: int,
+                         stageA, stageB: pointer, stageBytes: int,
+                         stream: HippoStream): GpuBuf =
+  ## Allocate a GPU buffer and copy host bytes via double-buffered pinned staging buffers.
+  result = allocGpuBuf(sizeBytes)
+  if stageA == nil or stageB == nil or stageBytes <= 0 or sizeBytes < 1024 * 1024:
+    hippoMemcpy(result.devPtr, src, sizeBytes, HippoMemcpyHostToDevice)
+    return
+  var off = 0
+  let firstChunk = min(stageBytes, sizeBytes)
+  copyMem(stageA, src, firstChunk)
+  hippoMemcpyAsync(result.devPtr, stageA, firstChunk, HippoMemcpyHostToDevice, stream)
+  off += firstChunk
+  var inFlight = stageA
+  var freeStage = stageB
+  while off < sizeBytes:
+    let chunk = min(stageBytes, sizeBytes - off)
+    copyMem(freeStage, cast[pointer](cast[uint](src) + uint(off)), chunk)
+    hippoStreamSynchronize(stream)
+    hippoMemcpyAsync(cast[pointer](cast[uint](result.devPtr) + uint(off)),
+                     freeStage, chunk, HippoMemcpyHostToDevice, stream)
+    swap(inFlight, freeStage)
+    off += chunk
+  hippoStreamSynchronize(stream)
+
 proc zeroGpuBuf*(buf: GpuBuf, stream: HippoStream = nil) =
   ## Zero-fill an allocated GPU buffer.
   if buf.devPtr == nil or buf.sizeBytes <= 0:

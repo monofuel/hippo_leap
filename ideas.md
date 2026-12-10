@@ -1734,3 +1734,23 @@ For each completed experiment record:
     - **`pp2000` / `pp3200 QSA`**: `296.06` / `288.51 tok/s` (no regression).
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`gfx1103`, including `testOpt81MoeDownGroupedTile4`), `make build-hippo` — all PASS.
 - **Verdict:** **PROMOTE**
+
+---
+
+### Opt #82 — Cached `hipMalloc` VRAM+GTT Weights + Double-Buffered Pinned Staging Upload + `fadvise` Page-Cache Release on Small RDNA3 APUs (`cieldalaes` `pp512` **`2.54×`**, `pp2000` **`2.22×`** -> **`624.0 tok/s`**, `B=4` -> **`72.5 tok/s`**, `B=1` -> **`28.4 tok/s`**, `MTP=3` -> **`45.8 tok/s`**!)
+
+- **Hypothesis:** Sub-stage profiling on `cieldalaes` (`gfx1103`, Radeon 780M, 6 WGPs / 12 CUs, 2 MB L2, zero MALL, 64 GB DDR5) revealed a massive `3.2×–3.9×` prefill penalty and `9%–15%` decode penalty when reading weights from `hippoHostRegister` zero-copy mmap (`MTYPE_NC` uncached) compared to cached `hipMalloc` in GTT (`Q4_K S=1024`: `263.99 -> 81.55 ms` = `3.24×`; `Q6_K S=1024`: `353.81 -> 90.69 ms` = `3.90×`; `B=1 Q6_K`: `6.38 -> 5.54 ms` = `1.15×`). Switching small integrated APUs (`prop.integrated != 0 and prop.multiProcessorCount < 16`, leaving `azem` `cu=20` and discrete GPUs untouched) to cached `hipMalloc` VRAM+GTT whenever GPU weights fit cleanly in host RAM (`<= 70%` of Linux `MemTotal`), uploading via double-buffered `2 × 32 MiB` pinned host staging buffers (`uploadGpuBufStaged`), and releasing copied GPU weight mmap ranges via `posix_madvise` + `posix_fadvise(POSIX_FADV_DONTNEED)` (strictly excluding `per_layer_token_embd.weight`) unlocks full L1/L2 cached GPU execution with fast ~5 s load times and zero page-cache eviction stalls.
+- **Changes (`src/hippo_leap/gpu/types.nim`, `src/hippo_leap/gpu/engine.nim`, `tests/simple_gpu_kernels.nim`):**
+  - Added `uploadGpuBufStaged` (`types.nim`) with race-free double-buffered pinned H2D async overlap.
+  - Updated `initZeroCopyRegions`, `uploadQuantMatrix`, and `initEngine` (`engine.nim`) to choose cached `hipMalloc` on `prop.integrated != 0 and prop.multiProcessorCount < 16` when GPU weights fit `<= 70%` of `MemTotal`, allocate `2 × 32 MiB` pinned staging buffers during upload, and release page-aligned interior spans of copied GPU weight tensors (`>= 1 MiB`) via `posix_madvise`/`posix_fadvise`.
+  - Added `testOpt82StagedWeightUpload` (`tests/simple_gpu_kernels.nim`) verifying bit-exact multi-chunk staged upload across 5 MiB + 137 bytes.
+- **Measurements (`cieldalaes` native `gfx1103`, `HSA_OVERRIDE_GFX_VERSION` unset, `racha-qwen4-35b-a3b-v10-Q4_K_XL.gguf`, 4.7–5.6 s load, needle `CIELDALAES-V10-1103` verified exact at `475.2 tok/s` cold):**
+  - **`pp512` (`521` toks)**: `234.90` (`2,217 ms`) -> **`562.40 ± 0.60 tok/s` (`925.4 ms`, `2.39×` vs Opt #81, `2.54×` vs clean `master` `221.67`!!)**
+  - **`pp2000` (`2,001` toks)**: `296.06` (`6,759 ms`) -> **`618.59 ± 5.40 tok/s` (peak `624.0 tok/s`, `3,207 ms`, `2.09×` vs Opt #81, `2.22×` vs clean `master` `281.33`!!)**
+  - **`pp3200 QSA` (`3,201` toks)**: `288.51` (`11,095 ms`) -> **`603.25 ± 0.32 tok/s` (`5,303 ms`, `2.09×` vs Opt #81, `2.20×` vs clean `master` `274.17`!!)**
+  - **`BST B=1` (`MTP=0`)**: `25.26` -> **`28.34 ± 0.09 tok/s` GPU (`+12.2%`, wall `22.78 -> 26.29 tok/s` `+15.4%`, `pp20` `63.8 -> 104.7 tok/s`)**
+  - **`BST MTP=3` (`60.6%` accept)**: `29.50` -> **`33.60 ± 0.15 tok/s` GPU (`+13.9%`, wall `26.01 -> 30.80 tok/s` `+18.4%`)**
+  - **`pp3200 MTP=3` (`100%` accept)**: `pp 278.96 -> 568.54 tok/s` (`2.04×`), **`tg 39.41 -> 45.75 ± 0.02 tok/s` GPU (`+16.1%`!!)**
+  - **`BST B=4` (`seqLen = 4`)**: `61.47` -> **`72.11 ± 0.42 tok/s` GPU (peak `72.5 tok/s`, `+17.3%` vs Opt #81, `+27.7%` vs clean `master` `56.47`!!)**
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`gfx1103`, including `testOpt82StagedWeightUpload`), `make build-hippo` — all PASS.
+- **Verdict:** **PROMOTE**

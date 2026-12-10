@@ -57,6 +57,7 @@ else:
 const
   ZeroCopyPageBytes = 4096
   ZeroCopyMergeGapBytes = 262144
+  WeightStageChunkBytes = 32 * 1024 * 1024
   MaxPrefixCheckpoints = 8
   MaxCheckpointKvTokens = 4096
   MinCheckpointTokens = 32
@@ -64,6 +65,38 @@ const
   PrefillChunkSize* = 1024
   GpuCandMaxOut = 1024
   GpuCandMaxBatch = 8
+
+when defined(linux):
+  const
+    LinuxMadvDontNeed = 4'i32
+    LinuxFadvDontNeed = 4'i32
+
+  proc cPosixMadvise(p: pointer, length: csize_t, advice: cint): cint {.
+    importc: "posix_madvise", header: "<sys/mman.h>".}
+  proc cPosixFadvise(fd: cint, offset: int64, length: int64, advice: cint): cint {.
+    importc: "posix_fadvise", header: "<fcntl.h>".}
+
+  proc linuxTotalRamBytes(): int64 =
+    ## Return host MemTotal in bytes from /proc/meminfo, or 0 if unavailable.
+    if not fileExists("/proc/meminfo"):
+      return 0'i64
+    for line in readFile("/proc/meminfo").splitLines():
+      if line.startsWith("MemTotal:"):
+        let parts = line.splitWhitespace()
+        if parts.len >= 2:
+          return parseBiggestInt(parts[1]) * 1024'i64
+    0'i64
+
+  proc releaseCopiedMmapRange(shard: GgufShard, fileOff, byteLen: int) =
+    ## Evict already-copied GPU weight pages from Linux page cache while keeping adjacent tensors hot.
+    let pStart = ((fileOff + ZeroCopyPageBytes - 1) div ZeroCopyPageBytes) * ZeroCopyPageBytes
+    let pEnd = ((fileOff + byteLen) div ZeroCopyPageBytes) * ZeroCopyPageBytes
+    if pEnd <= pStart or pEnd > shard.size:
+      return
+    let span = pEnd - pStart
+    discard cPosixMadvise(cast[pointer](addr shard.data[pStart]), csize_t(span), LinuxMadvDontNeed)
+    if shard.mem.handle >= 0:
+      discard cPosixFadvise(shard.mem.handle, int64(pStart), int64(span), LinuxFadvDontNeed)
 
 type
   ZeroCopyRegion* = object
@@ -135,14 +168,32 @@ type
       sparseBatchDecodeGraphExec*: array[GpuMaxBatchSlots + 1, hipGraphExec_t]
       sparseBatchDecodeGraphReady*: array[GpuMaxBatchSlots + 1, bool]
 
-proc initZeroCopyRegions(engine: var HippoEngine, m: Model) =
+proc initZeroCopyRegions(engine: var HippoEngine, m: Model): bool =
   ## Register GPU-used GGUF mmap ranges on unified-memory APUs for zero-copy weight access.
+  ## Returns true when running on an integrated APU that chose cached hipMalloc over zero-copy.
   when HippoRuntime == "HIP" and declared(hippoHostRegister) and not defined(noZeroCopyWeights):
     var prop: HippoDeviceProp
     let dev = hippoGetDevice()
     hippoGetDeviceProperties(prop, dev)
     if (prop.integrated == 0 or prop.canMapHostMemory == 0) and not defined(forceZeroCopyWeights):
-      return
+      return false
+    # Small RDNA3 APUs (e.g. gfx1103 Phoenix/Hawk Point, cuCount < 16, zero MALL) map
+    # hipHostRegister pages uncached (MTYPE_NC), costing 3-4x on WMMA prefill and 9-15% on decode.
+    # Prefer cached hipMalloc (VRAM + GTT) whenever GPU weights fit comfortably in host RAM.
+    when not defined(forceZeroCopyWeights):
+      if prop.integrated != 0 and prop.multiProcessorCount < 16:
+        var totalGpuWeightBytes = 0'i64
+        for info in m.gguf.tensors:
+          if info.nDims < 2'u32 or info.name == "per_layer_token_embd.weight":
+            continue
+          let nCols = int(info.ne[0])
+          let nRows = int(info.ne[1])
+          let nSlices = if info.nDims >= 3'u32: int(info.ne[2]) else: 1
+          totalGpuWeightBytes += int64(nSlices) * int64(nRows) * int64(rowSizeForType(info.elemType, nCols))
+        when defined(linux):
+          let ramBytes = linuxTotalRamBytes()
+          if ramBytes > 0'i64 and totalGpuWeightBytes <= (ramBytes * 7'i64) div 10'i64:
+            return true
     for s in 0 ..< m.gguf.shards.len:
       let shard = m.gguf.shards[s]
       var spans: seq[(int, int)]
@@ -176,9 +227,11 @@ proc initZeroCopyRegions(engine: var HippoEngine, m: Model) =
         let devBase = hippoHostGetDevicePointer(hostPtr)
         engine.zeroCopyRegions.add(ZeroCopyRegion(
           shardIdx: s, regStart: rs, regEnd: re, hostPtr: hostPtr, devBase: devBase))
+    false
   else:
     discard engine
     discard m
+    false
 
 proc lookupZeroCopyPtr(engine: HippoEngine, m: Model, info: GgufTensorInfo, totalBytes: int): pointer =
   ## Return mapped GPU device pointer if tensor falls inside a registered zero-copy region.
@@ -202,7 +255,9 @@ proc uploadOptionalF32(m: var Model, name: string, stream: HippoStream): GpuBuf 
     result = uploadF32Tensor(m, name, stream)
 
 proc uploadQuantMatrix(engine: HippoEngine, m: var Model, name: string,
-                       stream: HippoStream): GpuQuantMatrix =
+                       stream: HippoStream,
+                       stageA: pointer = nil, stageB: pointer = nil, stageBytes: int = 0,
+                       dropMmapCache = false): GpuQuantMatrix =
   ## Map (on unified-memory APUs) or upload raw quantized 2D/3D weight bytes for GPU kernels.
   if not m.infos.hasKey(name):
     raise newException(KeyError, "missing weight tensor: " & name)
@@ -217,7 +272,13 @@ proc uploadQuantMatrix(engine: HippoEngine, m: var Model, name: string,
   let buf = if mappedPtr != nil:
     GpuBuf(devPtr: mappedPtr, sizeBytes: totalBytes)
   else:
-    uploadGpuBuf(tensorDataPtr(m.gguf, info), totalBytes, stream)
+    uploadGpuBufStaged(tensorDataPtr(m.gguf, info), totalBytes, stageA, stageB, stageBytes, stream)
+  when defined(linux):
+    if dropMmapCache and mappedPtr == nil and totalBytes >= 1024 * 1024:
+      let shard = m.gguf.shards[info.shardIdx]
+      releaseCopiedMmapRange(shard, int(shard.dataOffset + info.offset), totalBytes)
+  else:
+    discard dropMmapCache
   result = GpuQuantMatrix(
     buf: buf,
     nCols: nCols,
@@ -800,10 +861,22 @@ proc initEngine*(m: var Model, maxContextLen: int, loadMtp = true, nSlots = 1): 
     raise newException(ValueError, "unsupported architecture in HippoEngine: " & hp.arch)
 
   initWorkspace(result.ws, hp, maxSeqLen = 64, maxContextLen = maxContextLen, nSlots = nSlots)
-  initZeroCopyRegions(result, m)
+  let dropMmapCache = initZeroCopyRegions(result, m)
   let stream = result.ws.stream
+  var stageA: pointer = nil
+  var stageB: pointer = nil
+  var stageBytes = 0
+  when HippoRuntime == "HIP" and declared(hippoHostAlloc):
+    if result.zeroCopyRegions.len == 0:
+      stageA = hippoHostAlloc(WeightStageChunkBytes)
+      stageB = hippoHostAlloc(WeightStageChunkBytes)
+      stageBytes = WeightStageChunkBytes
+  defer:
+    when HippoRuntime == "HIP" and declared(hippoHostFree):
+      if stageA != nil: hippoHostFree(stageA)
+      if stageB != nil: hippoHostFree(stageB)
   template upMat(name: string): GpuQuantMatrix =
-    uploadQuantMatrix(result, m, name, stream)
+    uploadQuantMatrix(result, m, name, stream, stageA, stageB, stageBytes, dropMmapCache)
 
   result.weights.tokEmb = upMat("token_embd.weight")
   if hp.arch == "qwen4exp":

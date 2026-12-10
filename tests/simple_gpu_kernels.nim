@@ -6623,6 +6623,35 @@ proc testOpt81MoeDownGroupedTile4(stream: HippoStream) =
   else:
     discard stream
 
+proc testOpt82StagedWeightUpload(stream: HippoStream) =
+  ## Verify double-buffered pinned staging uploadGpuBufStaged is bit-exact across multiple chunks.
+  const
+    TotalBytes = 5 * 1024 * 1024 + 137
+    ChunkBytes = 1024 * 1024
+  var srcH = newSeq[uint8](TotalBytes)
+  for i in 0 ..< TotalBytes:
+    srcH[i] = uint8((i * 37 + (i shr 11) * 13 + 7) and 0xFF)
+  var stageA: pointer = nil
+  var stageB: pointer = nil
+  when HippoRuntime == "HIP" and declared(hippoHostAlloc):
+    stageA = hippoHostAlloc(ChunkBytes)
+    stageB = hippoHostAlloc(ChunkBytes)
+  else:
+    var bufA = newSeq[uint8](ChunkBytes)
+    var bufB = newSeq[uint8](ChunkBytes)
+    stageA = addr bufA[0]
+    stageB = addr bufB[0]
+  defer:
+    when HippoRuntime == "HIP" and declared(hippoHostFree):
+      if stageA != nil: hippoHostFree(stageA)
+      if stageB != nil: hippoHostFree(stageB)
+  var gpuB = uploadGpuBufStaged(addr srcH[0], TotalBytes, stageA, stageB, ChunkBytes, stream)
+  defer: freeGpuBuf(gpuB)
+  var gotH = newSeq[uint8](TotalBytes)
+  hippoMemcpy(addr gotH[0], gpuB.devPtr, TotalBytes, HippoMemcpyDeviceToHost)
+  for i in 0 ..< TotalBytes:
+    doAssert gotH[i] == srcH[i], "staged upload mismatch at byte " & $i
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -6684,6 +6713,7 @@ proc main() =
   testOpt79MoeFlat64(stream)
   testOpt80Fp16InterBf16PairHcXnAndPleFusion(stream)
   testOpt81MoeDownGroupedTile4(stream)
+  testOpt82StagedWeightUpload(stream)
 
 when isMainModule:
   main()
