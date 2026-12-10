@@ -1679,8 +1679,9 @@ proc canUseFp16HcXn(hp: HParams, wDownInject, wDown, wInject, wUp: GpuQuantMatri
 proc runHcMix(engine: var HippoEngine, hcStatePtr: pointer,
               wNorm: GpuBuf, wDownInject, wDown, wInject, wUp: GpuQuantMatrix,
               hp: HParams, seqLen: int, wantInject: bool,
-              xnPrecomputed = false, xnIsFp16 = false) =
-  ## Run Hyper-Connections pre-mixer from hcStatePtr into act1 (and optional hcInject).
+              xnPrecomputed = false, xnIsFp16 = false,
+              xFp16Out: pointer = nil): bool {.discardable.} =
+  ## Run Hyper-Connections pre-mixer from hcStatePtr into act1 (and optional hcInject / xFp16Out).
   let stream = engine.ws.stream
   let hc = hp.hcMult
   let lr = hp.hcLowRank
@@ -1735,9 +1736,11 @@ proc runHcMix(engine: var HippoEngine, hcStatePtr: pointer,
   if wUp.qType == GgmlTypeBF16 and not useFp16Xn:
     gpuHcUpGatedMeanBf16(engine.ws.act1.devPtr, xn, s2, wUp.buf.devPtr,
                          hc, hp.nEmb, lr, seqLen, stream)
-  elif not gpuHcUpGatedMeanQuant(engine.ws.act1.devPtr, xn, s2, wUp.buf.devPtr,
-                                 wUp.qType, hc, hp.nEmb, lr, seqLen, stream,
-                                 xnIsFp16 = useFp16Xn):
+  elif gpuHcUpGatedMeanQuant(engine.ws.act1.devPtr, xn, s2, wUp.buf.devPtr,
+                             wUp.qType, hc, hp.nEmb, lr, seqLen, stream,
+                             xnIsFp16 = useFp16Xn, xFp16Out = xFp16Out):
+    result = xFp16Out != nil
+  else:
     gpuLinear(s1, s2, wUp, seqLen, stream)
     gpuHcGatedMean(engine.ws.act1.devPtr, xn, s1, hc, hp.nEmb, seqLen, stream)
 
@@ -1795,7 +1798,7 @@ proc runPleLayer(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
 proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                        hp: HParams, startPos, seqLen: int, hasQGate: bool,
                        isQwen4 = false, useDevPos = false, useSparse = false,
-                       slotIdx = 0, isBatch = false) =
+                       slotIdx = 0, isBatch = false, xFp16Precomputed = false) =
   ## Execute full GQA attention (with optional Q+Gate, QK-norm, and Qwen4 QSA indexer) into scratch0.
   let stream = engine.ws.stream
   let xNorm = engine.ws.act1.devPtr
@@ -2093,7 +2096,8 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
      engine.ws.xFp16.sizeBytes >= seqLen * hp.nEmb * sizeof(uint16) and
      (canLinearWmmaFp16X(lw.wq, seqLen) or canLinearWmmaFp16X(lw.wk, seqLen)):
     xF16 = engine.ws.xFp16.devPtr
-    gpuConvertF32ToF16(xF16, xNorm, seqLen * hp.nEmb, stream)
+    if not xFp16Precomputed:
+      gpuConvertF32ToF16(xF16, xNorm, seqLen * hp.nEmb, stream)
 
   if hp.headDim <= GpuBlockSize:
     if hasQGate:
@@ -2298,7 +2302,7 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
 
 proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                  hp: HParams, seqLen: int, isQwen4 = false, saveSnap = false,
-                 slotIdx = 0, isBatch = false) =
+                 slotIdx = 0, isBatch = false, xFp16Precomputed = false) =
   ## Execute Gated DeltaNet recurrent attention into scratch0.
   let stream = engine.ws.stream
   let xNorm = engine.ws.act1.devPtr
@@ -2361,7 +2365,8 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                     ((not hasFusedZ) and (canLinearWmmaFp16X(lw.wqkv, seqLen) or canLinearWmmaFp16X(lw.ssmGate, seqLen)))
     if qkvCanF16:
       xF16 = engine.ws.xFp16.devPtr
-      gpuConvertF32ToF16(xF16, xNorm, seqLen * hp.nEmb, stream)
+      if not xFp16Precomputed:
+        gpuConvertF32ToF16(xF16, xNorm, seqLen * hp.nEmb, stream)
   if isBatch:
     if hasFusedZ:
       if not hasLora:
@@ -2592,7 +2597,8 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
     if hasLora:
       maybeLoraAdd(engine, s0, s3, engine.lora.layers[layerIdx].ssmOut, seqLen)
 
-proc runDenseFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, seqLen: int) =
+proc runDenseFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, seqLen: int,
+                 xFp16Precomputed = false) =
   ## Execute dense SwiGLU FFN from act1 into scratch0.
   let stream = engine.ws.stream
   let hasLora = engine.lora.active and layerIdx >= 0 and layerIdx < engine.lora.layers.len
@@ -2602,7 +2608,8 @@ proc runDenseFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, seqLen: i
        engine.ws.xFp16.sizeBytes >= seqLen * lw.wGate.nCols * sizeof(uint16) and
        (canLinearWmmaFp16X(lw.wGate, seqLen) or canLinearWmmaFp16X(lw.wUp, seqLen)):
       xF16 = engine.ws.xFp16.devPtr
-      gpuConvertF32ToF16(xF16, engine.ws.act1.devPtr, seqLen * lw.wGate.nCols, stream)
+      if not xFp16Precomputed:
+        gpuConvertF32ToF16(xF16, engine.ws.act1.devPtr, seqLen * lw.wGate.nCols, stream)
     linearMaybeFp16X(engine.ws.scratch1.devPtr, engine.ws.act1.devPtr, xF16, lw.wGate, seqLen, stream)
     maybeLoraAdd(engine, engine.ws.scratch1.devPtr, engine.ws.act1.devPtr,
                  engine.lora.layers[layerIdx].wGate, seqLen)
@@ -2613,7 +2620,8 @@ proc runDenseFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, seqLen: i
                engine.ws.scratch2.devPtr, lw.wGate.nRows * seqLen, stream)
   elif canFusedGateUpWmmaFp16X(lw.wGate, lw.wUp, seqLen) and engine.ws.xFp16.devPtr != nil and
        engine.ws.xFp16.sizeBytes >= seqLen * lw.wGate.nCols * sizeof(uint16):
-    gpuConvertF32ToF16(engine.ws.xFp16.devPtr, engine.ws.act1.devPtr, seqLen * lw.wGate.nCols, stream)
+    if not xFp16Precomputed:
+      gpuConvertF32ToF16(engine.ws.xFp16.devPtr, engine.ws.act1.devPtr, seqLen * lw.wGate.nCols, stream)
     gpuFusedGateUpSilu(engine.ws.scratch1.devPtr, engine.ws.xFp16.devPtr,
                        engine.ws.scratch2.devPtr, lw.wGate, lw.wUp, seqLen, stream, xIsFp16 = true)
   else:
@@ -2624,7 +2632,8 @@ proc runDenseFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, seqLen: i
     maybeLoraAdd(engine, engine.ws.scratch0.devPtr, engine.ws.scratch1.devPtr,
                  engine.lora.layers[layerIdx].wDown, seqLen)
 
-proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams, seqLen: int) =
+proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams, seqLen: int,
+               xFp16Precomputed = false) =
   ## Execute fused GPU MoE + optional shared expert FFN from act1 into scratch0.
   let stream = engine.ws.stream
   let xNorm = engine.ws.act1.devPtr
@@ -2681,7 +2690,8 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
       if seqLen >= 64 and engine.ws.xFp16.devPtr != nil and
          engine.ws.xFp16.sizeBytes >= seqLen * hp.nEmb * sizeof(uint16):
         xF16 = engine.ws.xFp16.devPtr
-        gpuConvertF32ToF16(xF16, xNorm, seqLen * hp.nEmb, stream)
+        if not xFp16Precomputed:
+          gpuConvertF32ToF16(xF16, xNorm, seqLen * hp.nEmb, stream)
     if gpuMoePrefillGrouped(engine.ws.scratch0.devPtr, engine.ws.moeInter.devPtr, xNorm,
                             engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
                             engine.ws.moeExpertCounts.devPtr, engine.ws.moeExpertOffsets.devPtr,
@@ -2781,19 +2791,26 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
         attnXnPrecomputed = false
         attnXnIsFp16 = false
 
+      let hcX16Ptr = if (not isBatch) and (not useDevPos) and seqLen >= 64 and
+                        engine.ws.xFp16.devPtr != nil and
+                        engine.ws.xFp16.sizeBytes >= seqLen * hp.nEmb * sizeof(uint16):
+                       engine.ws.xFp16.devPtr
+                     else: nil
+      var attnX16Ready = false
       timeOp(hcMs, stream):
-        runHcMix(engine, engine.ws.hcState.devPtr, lw.hcAttnNorm, lw.hcAttnDownInject,
-                 lw.hcAttnDown, lw.hcAttnInject, lw.hcAttnUp, hp, seqLen,
-                 wantInject = true, xnPrecomputed = attnXnPrecomputed, xnIsFp16 = attnXnIsFp16)
+        attnX16Ready = runHcMix(engine, engine.ws.hcState.devPtr, lw.hcAttnNorm, lw.hcAttnDownInject,
+                                lw.hcAttnDown, lw.hcAttnInject, lw.hcAttnUp, hp, seqLen,
+                                wantInject = true, xnPrecomputed = attnXnPrecomputed,
+                                xnIsFp16 = attnXnIsFp16, xFp16Out = hcX16Ptr)
       if lw.kind == alkQwen4Ssm:
         timeOp(deltaNetMs, stream):
           runDeltaNet(engine, lw, l, hp, seqLen, isQwen4 = true, saveSnap = saveSsmSnap,
-                      slotIdx = slotIdx, isBatch = isBatch)
+                      slotIdx = slotIdx, isBatch = isBatch, xFp16Precomputed = attnX16Ready)
       else:
         timeOp(fullAttnMs, stream):
           runGatedAttention(engine, lw, l, hp, startPos, seqLen, hasQGate = true,
                             isQwen4 = true, useDevPos = useDevPos, useSparse = useSparse,
-                            slotIdx = slotIdx, isBatch = isBatch)
+                            slotIdx = slotIdx, isBatch = isBatch, xFp16Precomputed = attnX16Ready)
       let ffnXnIsFp16 = canUseFp16HcXn(hp, lw.hcFfnDownInject, lw.hcFfnDown, lw.hcFfnInject,
                                        lw.hcFfnUp, seqLen, wantInject = true,
                                        engine.ws.scratch1.sizeBytes)
@@ -2803,16 +2820,18 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
                                    lw.hcFfnNorm.devPtr, hp.hcMult, hp.nEmb, seqLen, hp.rmsEps, stream,
                                    outFp16 = ffnXnIsFp16)
 
+      var ffnX16Ready = false
       timeOp(hcMs, stream):
-        runHcMix(engine, engine.ws.hcState.devPtr, lw.hcFfnNorm, lw.hcFfnDownInject,
-                 lw.hcFfnDown, lw.hcFfnInject, lw.hcFfnUp, hp, seqLen,
-                 wantInject = true, xnPrecomputed = true, xnIsFp16 = ffnXnIsFp16)
+        ffnX16Ready = runHcMix(engine, engine.ws.hcState.devPtr, lw.hcFfnNorm, lw.hcFfnDownInject,
+                               lw.hcFfnDown, lw.hcFfnInject, lw.hcFfnUp, hp, seqLen,
+                               wantInject = true, xnPrecomputed = true, xnIsFp16 = ffnXnIsFp16,
+                               xFp16Out = hcX16Ptr)
       if lw.moeRouterW.buf.devPtr != nil:
         timeOp(moeRoutedMs, stream):
-          runMoeFfn(engine, lw, l, hp, seqLen)
+          runMoeFfn(engine, lw, l, hp, seqLen, xFp16Precomputed = ffnX16Ready)
       else:
         timeOp(moeRoutedMs, stream):
-          runDenseFfn(engine, lw, l, seqLen)
+          runDenseFfn(engine, lw, l, seqLen, xFp16Precomputed = ffnX16Ready)
       timeOp(hcMs, stream):
         if l < hp.nLayer - 1 and not engine.weights.layers[l + 1].hasPle:
           let nextLw = engine.weights.layers[l + 1]

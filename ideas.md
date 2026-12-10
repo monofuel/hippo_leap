@@ -1823,3 +1823,28 @@ For each completed experiment record:
   - **`PROFILE pp2000` (`seqLen=977`, `sum=1356.71 ms` vs `1518.69 ms` = `-162.0 ms/chunk`)**: `DeltaNet (30x)` **`577.71 -> 477.77 ms` (`-99.94 ms`, `-17.3%`!)**; `MoE+Sh (40x)` **`469.08 -> 441.32 ms` (`-27.76 ms`)**; `FullAttn (10x)` **`146.35 -> 126.75 ms` (`-19.60 ms`, `-13.4%`)**; `HC (81x)` **`281.01 -> 270.09 ms` (`-10.92 ms`)**.
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`gfx1103`, including `testOpt85Fp16XWmmaAndQsaGqa4Bc32`), `make build-hippo` — all PASS.
 - **Verdict:** **PROMOTE**
+
+---
+
+### Opt #86 — Zero-Spill Vectorized `DeltaNet` WY Stage 1/2 + Fused `HC Up` FP16 Output (`cieldalaes` `pp2000` `762.9` -> **`784.3 tok/s` (`2.78×` vs `master`!)**, `pp3200 QSA` -> **`754.1 tok/s`**, `pp512` -> **`629.7 tok/s`**!)
+
+- **Hypothesis:** Sub-stage profiling and `-Rpass-analysis=kernel-resource-usage` after Opt #85 revealed two clean wins on `cieldalaes` (`gfx1103`):
+  1. **Vectorized `DeltaNet` WY Stage 1 & Zero-Spill `Stage2V32` (`kernels_deltanet.nim`):** `deltaNet128WyStage1Kernel` and `deltaNet128WyStage2{V16,V32}Kernel` still loaded WMMA fragments via `16 × scalar ds_load_u16` across unaligned LDS strides (`132`/`20`), and `deltaNet128WyStage2V32Kernel` spilled `176 B/lane` under clang's default 128-VGPR cap even though its `32,512 B` LDS already limits a 128-thread block to `4 blocks/WGP = 4 waves/SIMD` (where up to `192–256 VGPRs` fit with zero occupancy loss on RDNA3's 128 KiB WGP LDS). Aligning strides to `136`/`24` (16-byte aligned), upgrading fragment loads to `wmmaLoadFrag16Vec` (`2 × ds_load_b128`, with a separate `fBU` local so LLVM SROA keeps `fBS` in registers), using `wmmaStoreHalf4U64` + `fA = fB` reuse in Stage 1, and adding `__launch_bounds__(128, 1)` to `deltaNet128WyStage2V32Kernel` (`VGPRs: 178, ScratchSize: 0, Occupancy: 4 waves/SIMD`) eliminated all spills and cut `DeltaNet (30x)` by **`-29.6 ms/chunk`**.
+  2. **Fused `xFp16Out` in `HC Up` WMMA (`kernels_qwen4.nim`, `engine.nim`):** Writing `ws.xFp16` directly from `hcUpGatedMeanWmma64` / `hcUpGatedMeanWmma64x128` skips **80× `gpuConvertF32ToF16`** per prefill chunk (`640 MB` FP32 reread + 80 kernel launches eliminated across `DeltaNet`, `FullAttn`, and `MoE`), costing only `+1.5 ms` inside `HC (81x)`.
+  - **Negative findings (measured on real 35B & rejected):**
+    - `wmmaStoreHalf4U64` (`uint64` bit-packing shifts) in `MoE Flat64` (`kernels_moe.nim`) & `wmmaLoadTile64{Q4K,Q5K}` (`kernels_quant.nim`) regressed `MoE+Sh (40x)` by `+11 ms/chunk` on `gfx1103` (64-bit VALU shift overhead vs scalar `ds_store_b16`). Reverted.
+    - `__launch_bounds__(256, 1)` on `hcDownInj1MBlk64Dir` (`26,656 B` LDS) dropped occupancy from `8 -> 4 waves/SIMD` (4 -> 2 blocks per 128 KiB RDNA3 WGP), regressing `HC (81x)` by `+14.8 ms/chunk`. Reverted.
+- **Changes (`src/hippo_leap/gpu/{kernels_deltanet,kernels_qwen4,engine}.nim`, `tests/simple_gpu_kernels.nim`):**
+  - Updated `DnWyStride128 = 136`, `DnWyStride16 = 24`, vectorized `deltaNet128WyStage1Kernel`, `deltaNet128WyStage2V16Kernel`, and `deltaNet128WyStage2V32Kernel` (`__launch_bounds__(128, 1)`, separate `fBU`, `wmmaLoadFrag16Vec`).
+  - Added optional `xFp16Out` to `defineHcUpGatedMeanWmma64Kernel`, `defineHcUpGatedMeanWmma64x128Kernel`, and `gpuHcUpGatedMeanQuant` (plus `wmmaLoadFrag16Vec` in `Wmma64`).
+  - Wired `xFp16Out` in `runHcMix` and `xFp16Precomputed` in `runGatedAttention`, `runDeltaNet`, `runDenseFfn`, and `runMoeFfn`.
+  - Added `testOpt86HcUpFusedFp16OutAndQ5kMoe` in `tests/simple_gpu_kernels.nim`.
+- **Measurements (`cieldalaes` native `gfx1103`, `HSA_OVERRIDE_GFX_VERSION` unset, `racha-qwen4-35b-a3b-v10-Q4_K_XL.gguf`, 4.8–5.2 s load, needle `CIELDALAES-V10-1103` verified exact at `667.3 tok/s` cold vs `633.2` = `+5.4%`):**
+  - **`pp512` (`521` toks)**: `616.30` -> **`629.17 ± 0.57 tok/s` (`827.3 ms`, peak `629.7 tok/s`, `+2.1%`, `2.71×` vs clean `master`!)**
+  - **`pp2000` (`2,001` toks)**: `762.92` -> **`780.81 ± 3.45 tok/s` (`2,551.4 ms`, peak `784.3 tok/s`, `+2.3%`, `2.78×` vs clean `master` `281.33`!)**
+  - **`pp3200 QSA` (`3,201` toks)**: `736.23` -> **`753.11 ± 1.01 tok/s` (`4,244.7 ms`, peak `754.1 tok/s`, `+2.3%` / `-95 ms`, `2.75×` vs clean `master` `274.17`!)**
+  - **`pp3200 MTP=3` (`100%` accept)**: `pp 706.14` -> **`716.14 ± 6.35 tok/s` (peak `722.5`)**, `tg 45.85` -> **`46.04 ± 0.01 tok/s` GPU**.
+  - **`BST B=1` / `MTP=3` / `B=4`**: **`29.14 ± 0.06` / `34.46 ± 0.21` (`60.6%` accept) / `72.97 ± 0.15 tok/s` GPU** (peak `29.2` / `34.7` / `73.1`; `B=1` wall `27.23 tok/s`).
+  - **`PROFILE pp2000` (`seqLen=977`, `sum=1328.69 ms` vs `1356.71 ms` = `-28.0 ms/chunk`)**: `DeltaNet (30x)` **`477.77 -> 448.13 ms` (`-29.64 ms`, `-6.2%`!)**; `MoE+Sh (40x)` **`441.32 -> 438.04 ms` (`-3.28 ms`)**; `FullAttn (10x)` **`126.75 -> 125.67 ms` (`-1.08 ms`)**; `HC (81x)` `270.09 -> 271.61 ms` (`+1.52 ms`, absorbing 80× `xFp16Out` writes).
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`gfx1103`, including `testOpt86HcUpFusedFp16OutAndQ5kMoe`), `make build-hippo` — all PASS.
+- **Verdict:** **PROMOTE**
