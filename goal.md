@@ -18,6 +18,12 @@ target.
   7900 XTX (`gfx1100`, 96 CU, wave32, 64 KiB LDS, 960 GB/s, 24 GB VRAM). Keep
   builds and models that fit in VRAM working cleanly here when practical, without
   compromising Azem's design or performance.
+- **Tertiary target — Cieldalaes (`cieldalaes`, `10.11.2.21`, low priority):**
+  Framework Laptop 16, AMD Ryzen 9 7940HS / Radeon 780M (`gfx1103`, RDNA 3,
+  12 CU, wave32, 64 KiB LDS, 64 GB DDR5 unified memory with ~46 GiB GTT). Keep
+  Qwen4 builds and inference working cleanly here as an overflow/laptop target
+  without compromising Azem (note: unset legacy `HSA_OVERRIDE_GFX_VERSION=11.0.0`
+  to target native `gfx1103`).
 
 ## Model progression (stepping stones)
 
