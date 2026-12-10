@@ -59,6 +59,9 @@ const
   ZeroCopyMergeGapBytes = 262144
   WeightStageChunkBytes = 32 * 1024 * 1024
   VramHeadroomMinBytes = 256'i64 * 1024'i64 * 1024'i64
+  DraftLmHeadDiscreteHeadroomBytes = 1024'i64 * 1024'i64 * 1024'i64
+  DraftLmHeadMinVocab = 32768
+  DraftLmHeadDefaultBits = 3
   MaxPrefixCheckpoints = 8
   MaxCheckpointKvTokens = 4096
   MinCheckpointTokens = 32
@@ -820,6 +823,46 @@ proc ensureMtpSnapshots(engine: var HippoEngine, hp: HParams, maxDrafts: int) =
       hippoGraphExecDestroy(engine.mtpVerifyGraphExec)
       engine.mtpVerifyGraphReady = false
       engine.mtpVerifyGraphLen = 0
+
+proc ensureDraftLmHead(engine: var HippoEngine, hp: HParams) =
+  ## Lazily quantize outputWeight on GPU into a compact Q2_S32/Q3_S32 draft LM head for lossless MTP drafting.
+  if engine.weights.draftOutputChecked or not engine.weights.mtp.present:
+    return
+  engine.weights.draftOutputChecked = true
+  var bits = DraftLmHeadDefaultBits
+  let envBits = getEnv("HIPPO_LEAP_DRAFT_LM_HEAD_BITS", "").strip()
+  if envBits.len > 0:
+    if envBits == "0":
+      return
+    elif envBits == "2":
+      bits = 2
+    elif envBits == "3":
+      bits = 3
+    else:
+      return
+  let outMat = engine.weights.outputWeight
+  if outMat.nRows < DraftLmHeadMinVocab or not canBuildDraftLmHead(outMat, bits):
+    return
+  let needBytes = draftLmHeadBytes(outMat.nRows, outMat.nCols, bits)
+  if needBytes >= outMat.buf.sizeBytes.int64:
+    return
+  let nBlocks = (hp.nVocab + DraftArgmaxRowsPerBlock - 1) div DraftArgmaxRowsPerBlock
+  let scratchNeed = (((nBlocks * sizeof(float32) + 255) div 256) * 256) + nBlocks * sizeof(cint)
+  if engine.ws.act0.sizeBytes < scratchNeed:
+    return
+  when HippoRuntime == "HIP":
+    var prop: HippoDeviceProp
+    let dev = hippoGetDevice()
+    hippoGetDeviceProperties(prop, dev)
+    if prop.integrated == 0:
+      var freeB, totalB: csize_t
+      if cHipMemGetInfo(addr freeB, addr totalB) != 0'i32 or
+         int64(freeB) < needBytes + DraftLmHeadDiscreteHeadroomBytes:
+        return
+  engine.weights.draftOutputBuf = allocGpuBuf(int(needBytes))
+  engine.weights.draftOutputBits = bits
+  gpuQuantizeDraftLmHead(engine.weights.draftOutputBuf.devPtr, outMat, bits, engine.ws.stream)
+  hippoStreamSynchronize(engine.ws.stream)
 
 proc rollbackSsmState(engine: var HippoEngine, hp: HParams, snapIdx: int) =
   ## Restore DeltaNet, Conv1D, and PLE conv states from snapshot `snapIdx` on MTP rejection.
@@ -4104,8 +4147,13 @@ proc runMtpForwardBody(engine: var HippoEngine, hp: HParams, hInPtr: pointer,
     runHcMix(engine, engine.ws.hcState.devPtr, mtp.hcHeadNorm, emptyMat,
              mtp.hcHeadDown, emptyMat, mtp.hcHeadUp,
              hp, 1, wantInject = false, xnPrecomputed = true)
-    gpuLinear(engine.ws.act0.devPtr, engine.ws.act1.devPtr, engine.weights.outputWeight, 1, stream)
-    gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream)
+    if engine.weights.draftOutputBuf.devPtr != nil:
+      gpuDraftLmHeadArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr,
+                           engine.ws.act1.devPtr, engine.weights.draftOutputBuf.devPtr,
+                           hp.nEmb, hp.nVocab, engine.weights.draftOutputBits, stream)
+    else:
+      gpuLinear(engine.ws.act0.devPtr, engine.ws.act1.devPtr, engine.weights.outputWeight, 1, stream)
+      gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream)
   else:
     gpuHcCombine(engine.ws.hcState.devPtr, engine.ws.scratch0.devPtr,
                  engine.ws.hcInject.devPtr, hc, hp.nEmb, seqLen, stream)
@@ -4291,6 +4339,7 @@ proc forwardMtpStepTimed*(engine: var HippoEngine, hp: HParams,
   if engine.ws.scratch0.devPtr != oldScratchPtr:
     invalidateDecodeGraph(engine)
   ensureMtpSnapshots(engine, hp, kDraft)
+  ensureDraftLmHead(engine, hp)
 
   let stream = engine.ws.stream
   let hcDim = hp.hcMult * hp.nEmb
@@ -4729,6 +4778,7 @@ proc forwardMtpStepStochasticTimed*(engine: var HippoEngine, hp: HParams,
   if engine.ws.scratch0.devPtr != oldScratchPtr:
     invalidateDecodeGraph(engine)
   ensureMtpSnapshots(engine, hp, kDraft)
+  ensureDraftLmHead(engine, hp)
 
   let stream = engine.ws.stream
   let hcDim = hp.hcMult * hp.nEmb

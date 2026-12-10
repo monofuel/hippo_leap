@@ -143,6 +143,9 @@ type
     tokEmbSavedBytes*: int64
     outputNorm*: GpuBuf
     outputWeight*: GpuQuantMatrix
+    draftOutputBuf*: GpuBuf
+    draftOutputBits*: int
+    draftOutputChecked*: bool
     tiedOutput*: bool
     # Qwen4 output Hyper-Connections
     outputHcNorm*: GpuBuf

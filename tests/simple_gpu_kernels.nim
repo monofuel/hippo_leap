@@ -11642,6 +11642,121 @@ proc testOpt105DeltaNetSnap0Replay(stream: HippoStream) =
           "DeltaNet snap0 replay mismatch snapIdx=" & $snapIdx & " i=" & $i &
           " got=" & $hGot[i] & " exp=" & $hSnapFull[base + i]
 
+proc testOpt108DraftLmHeadQuantArgmax(stream: HippoStream) =
+  ## Verify Opt #108 GPU draft LM head quantizer (Q2_S32 & Q3_S32) and fused block-argmax across quant types.
+  const
+    NCols = 2048
+    NRows = 300
+    TargetRow = 217
+  var xH = newSeq[float32](NCols)
+  for c in 0 ..< NCols:
+    xH[c] = float32(((c * 17 + 5) mod 31) - 15) * 0.04'f32
+  let xB = uploadGpuBuf(addr xH[0], xH.len * sizeof(float32), stream)
+  let scratchB = allocGpuBuf(NRows * sizeof(float32) + 4096)
+  let resB = allocGpuBuf(sizeof(cint))
+
+  for qt in [GgmlTypeQ6K, GgmlTypeQ8_0, GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeBF16]:
+    let (be, bb) =
+      case qt
+      of GgmlTypeQ6K: (256, 210)
+      of GgmlTypeQ8_0: (32, 34)
+      of GgmlTypeQ4K: (256, 144)
+      of GgmlTypeQ5K: (256, 176)
+      else: (1, 2)
+    let rowBytes = (NCols div be) * bb
+    var data = newSeq[uint8](NRows * rowBytes)
+    for r in 0 ..< NRows:
+      let rowOff = r * rowBytes
+      if qt == GgmlTypeBF16:
+        for c in 0 ..< NCols:
+          let v = if r == TargetRow: xH[c] * 1.5'f32
+                  else: float32(((r * 13 + c * 7 + 3) mod 29) - 14) * 0.02'f32
+          let u = cast[uint32](v) shr 16'u32
+          data[rowOff + c * 2] = uint8(u and 0xFF'u32)
+          data[rowOff + c * 2 + 1] = uint8((u shr 8'u32) and 0xFF'u32)
+      elif qt == GgmlTypeQ8_0:
+        for b in 0 ..< (NCols div 32):
+          let o = rowOff + b * 34
+          data[o] = 0x00'u8; data[o + 1] = 0x28'u8
+          for i in 0 ..< 32:
+            let q = if r == TargetRow: (if xH[b * 32 + i] >= 0.0'f32: 24'i8 else: -24'i8)
+                    else: int8(((r * 5 + b * 7 + i * 3) mod 17) - 8)
+            data[o + 2 + i] = cast[uint8](q)
+      elif qt == GgmlTypeQ6K:
+        for b in 0 ..< (NCols div 256):
+          let o = rowOff + b * 210
+          for i in 0 ..< 192:
+            data[o + i] = uint8((r * 7 + b * 5 + i * 3) and 0xFF)
+          for i in 0 ..< 16:
+            data[o + 192 + i] = cast[uint8](int8(if r == TargetRow: 4 else: ((r + b + i) mod 3) - 1))
+          data[o + 208] = 0x00'u8; data[o + 209] = 0x28'u8
+          if r == TargetRow:
+            # Align sign of every Q6_K element in TargetRow with xH so TargetRow strongly wins argmax.
+            for elem in 0 ..< 256:
+              let half = elem shr 7
+              let rem = elem and 127
+              let quad = rem shr 5
+              let l = rem and 31
+              let qCode = if xH[b * 256 + elem] >= 0.0'f32: 52'u8 else: 12'u8
+              let qlIdx = o + half * 64 + (quad and 1) * 32 + l
+              if quad < 2:
+                data[qlIdx] = (data[qlIdx] and 0xF0'u8) or (qCode and 0x0F'u8)
+              else:
+                data[qlIdx] = (data[qlIdx] and 0x0F'u8) or ((qCode and 0x0F'u8) shl 4'u8)
+              let qhIdx = o + 128 + half * 32 + l
+              let sh = uint8(quad * 2)
+              data[qhIdx] = (data[qhIdx] and (not (3'u8 shl sh))) or (((qCode shr 4'u8) and 3'u8) shl sh)
+      elif qt == GgmlTypeQ4K:
+        for b in 0 ..< (NCols div 256):
+          let o = rowOff + b * 144
+          data[o] = 0x00'u8; data[o + 1] = 0x28'u8
+          data[o + 2] = 0x00'u8; data[o + 3] = 0x28'u8
+          for i in 4 ..< 16:
+            data[o + i] = if r == TargetRow: 0x08'u8 else: uint8((r + b + i) and 0x07)
+          for g in 0 ..< 4:
+            for l in 0 ..< 32:
+              let qLo = if r == TargetRow: (if xH[b * 256 + g * 64 + l] >= 0.0'f32: 14'u8 else: 1'u8)
+                        else: uint8((r * 3 + b + g + l) and 0x0F)
+              let qHi = if r == TargetRow: (if xH[b * 256 + g * 64 + 32 + l] >= 0.0'f32: 14'u8 else: 1'u8)
+                        else: uint8((r * 5 + b + g + l) and 0x0F)
+              data[o + 16 + g * 32 + l] = qLo or (qHi shl 4'u8)
+      else:
+        for b in 0 ..< (NCols div 256):
+          let o = rowOff + b * 176
+          data[o] = 0x00'u8; data[o + 1] = 0x28'u8
+          data[o + 2] = 0x00'u8; data[o + 3] = 0x28'u8
+          for i in 4 ..< 16:
+            data[o + i] = if r == TargetRow: 0x08'u8 else: uint8((r + b + i) and 0x07)
+          for i in 16 ..< 48:
+            data[o + i] = 0'u8
+          for g in 0 ..< 4:
+            for l in 0 ..< 32:
+              let qLo = if r == TargetRow: (if xH[b * 256 + g * 64 + l] >= 0.0'f32: 14'u8 else: 1'u8)
+                        else: uint8((r * 3 + b + g + l) and 0x0F)
+              let qHi = if r == TargetRow: (if xH[b * 256 + g * 64 + 32 + l] >= 0.0'f32: 14'u8 else: 1'u8)
+                        else: uint8((r * 5 + b + g + l) and 0x0F)
+              data[o + 48 + g * 32 + l] = qLo or (qHi shl 4'u8)
+              if r == TargetRow:
+                if xH[b * 256 + g * 64 + l] >= 0.0'f32:
+                  data[o + 16 + l] = data[o + 16 + l] or (1'u8 shl uint8(g * 2))
+                if xH[b * 256 + g * 64 + 32 + l] >= 0.0'f32:
+                  data[o + 16 + l] = data[o + 16 + l] or (1'u8 shl uint8(g * 2 + 1))
+
+    let mat = GpuQuantMatrix(buf: uploadGpuBuf(addr data[0], data.len, stream),
+                             qType: int32(qt), nCols: NCols, nRows: NRows)
+    for bits in [2, 3]:
+      doAssert canBuildDraftLmHead(mat, bits)
+      let dBytes = draftLmHeadBytes(NRows, NCols, bits)
+      let draftB = allocGpuBuf(int(dBytes))
+      gpuQuantizeDraftLmHead(draftB.devPtr, mat, bits, stream)
+      gpuDraftLmHeadArgmax(resB.devPtr, scratchB.devPtr, xB.devPtr, draftB.devPtr,
+                           NCols, NRows, bits, stream)
+      hippoStreamSynchronize(stream)
+      var gotIdx: cint = -1
+      hippoMemcpy(addr gotIdx, resB.devPtr, sizeof(cint), HippoMemcpyDeviceToHost)
+      doAssert int(gotIdx) == TargetRow,
+        "Opt #108 draft LM head argmax mismatch qt=" & $qt & " bits=" & $bits & " got=" & $gotIdx
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -11730,6 +11845,7 @@ proc main() =
   testQ8KvCacheParity(stream)
   testIQ4XSKernels(stream)
   testOpt105DeltaNetSnap0Replay(stream)
+  testOpt108DraftLmHeadQuantArgmax(stream)
 
 when isMainModule:
   main()
