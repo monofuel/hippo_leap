@@ -11571,6 +11571,77 @@ proc testIQ4XSKernels(stream: HippoStream) =
             "IQ4_XS MoE prefill mismatch sl=" & $sl & " pair=" & $tc.usePair & " f16x=" & $tc.useF16X &
             " t=" & $t & " r=" & $r & " got=" & $gv & " exp=" & $rv
 
+proc testOpt105DeltaNetSnap0Replay(stream: HippoStream) =
+  ## Verify 128x128 DeltaNet snap0 + in-register replay rollback is bit-exact with full K-snapshot rollback.
+  when HippoWarpSize >= 32:
+    const
+      NK = 4
+      NV = 8
+      HD = 128
+      Seq = 5
+      StateElems = NV * HD * HD
+    let repStepElems = deltaNetReplayStepElems(NK, NV)
+    var initS = newSeq[float32](StateElems)
+    for i in 0 ..< StateElems: initS[i] = float32(((i * 13 + 7) mod 29) - 14) * 0.01'f32
+    var qH = newSeq[float32](Seq * NK * HD)
+    var kH = newSeq[float32](Seq * NK * HD)
+    var vH = newSeq[float32](Seq * NV * HD)
+    var gH = newSeq[float32](Seq * NV)
+    var bH = newSeq[float32](Seq * NV)
+    var zH = newSeq[float32](Seq * NV * HD)
+    var nwH = newSeq[float32](HD)
+    for i in 0 ..< qH.len: qH[i] = float32(((i * 7 + 3) mod 23) - 11) * 0.03'f32
+    for i in 0 ..< kH.len: kH[i] = float32(((i * 11 + 5) mod 19) - 9) * 0.03'f32
+    for i in 0 ..< vH.len: vH[i] = float32(((i * 17 + 1) mod 25) - 12) * 0.03'f32
+    for i in 0 ..< gH.len: gH[i] = -0.15'f32 - 0.05'f32 * float32(i mod 7)
+    for i in 0 ..< bH.len: bH[i] = 0.2'f32 + 0.07'f32 * float32(i mod 5)
+    for i in 0 ..< zH.len: zH[i] = float32(((i * 5 + 9) mod 17) - 8) * 0.04'f32
+    for i in 0 ..< HD: nwH[i] = 0.9'f32 + 0.01'f32 * float32(i mod 11)
+    var sFull = uploadGpuBuf(addr initS[0], StateElems * 4, stream)
+    var sRep = uploadGpuBuf(addr initS[0], StateElems * 4, stream)
+    var qB = uploadGpuBuf(addr qH[0], qH.len * 4, stream)
+    var kB = uploadGpuBuf(addr kH[0], kH.len * 4, stream)
+    var vB = uploadGpuBuf(addr vH[0], vH.len * 4, stream)
+    var gB = uploadGpuBuf(addr gH[0], gH.len * 4, stream)
+    var bB = uploadGpuBuf(addr bH[0], bH.len * 4, stream)
+    var zB = uploadGpuBuf(addr zH[0], zH.len * 4, stream)
+    var nwB = uploadGpuBuf(addr nwH[0], nwH.len * 4, stream)
+    var outFull = allocGpuBuf(Seq * NV * HD * 4)
+    var outRep = allocGpuBuf(Seq * NV * HD * 4)
+    var snapFull = allocGpuBuf((Seq - 1) * StateElems * 4)
+    var snap0 = allocGpuBuf(StateElems * 4)
+    var replayB = allocGpuBuf((Seq - 2) * repStepElems * 4)
+    var restored = allocGpuBuf(StateElems * 4)
+    defer:
+      freeGpuBuf(sFull); freeGpuBuf(sRep); freeGpuBuf(qB); freeGpuBuf(kB); freeGpuBuf(vB)
+      freeGpuBuf(gB); freeGpuBuf(bB); freeGpuBuf(zB); freeGpuBuf(nwB)
+      freeGpuBuf(outFull); freeGpuBuf(outRep); freeGpuBuf(snapFull)
+      freeGpuBuf(snap0); freeGpuBuf(replayB); freeGpuBuf(restored)
+    gpuDeltaNetStepGated(sFull.devPtr, qB.devPtr, kB.devPtr, vB.devPtr, gB.devPtr, bB.devPtr,
+                         zB.devPtr, nwB.devPtr, outFull.devPtr, NK, NV, HD, HD, Seq, 1e-6'f32, true,
+                         stream, snapOut = snapFull.devPtr)
+    gpuDeltaNetStepGated(sRep.devPtr, qB.devPtr, kB.devPtr, vB.devPtr, gB.devPtr, bB.devPtr,
+                         zB.devPtr, nwB.devPtr, outRep.devPtr, NK, NV, HD, HD, Seq, 1e-6'f32, true,
+                         stream, snapOut = snap0.devPtr, replayBuf = replayB.devPtr)
+    hippoStreamSynchronize(stream)
+    var hOutFull = newSeq[float32](Seq * NV * HD); var hOutRep = newSeq[float32](Seq * NV * HD)
+    hippoMemcpy(addr hOutFull[0], outFull.devPtr, hOutFull.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr hOutRep[0], outRep.devPtr, hOutRep.len * 4, HippoMemcpyDeviceToHost)
+    for i in 0 ..< hOutFull.len:
+      doAssert hOutFull[i] == hOutRep[i], "DeltaNet snap0 output mismatch at " & $i
+    var hSnapFull = newSeq[float32]((Seq - 1) * StateElems)
+    hippoMemcpy(addr hSnapFull[0], snapFull.devPtr, hSnapFull.len * 4, HippoMemcpyDeviceToHost)
+    var hGot = newSeq[float32](StateElems)
+    for snapIdx in 0 ..< (Seq - 1):
+      gpuDeltaNetReplayFromSnap0(restored.devPtr, snap0.devPtr, replayB.devPtr, NK, NV, snapIdx, stream)
+      hippoStreamSynchronize(stream)
+      hippoMemcpy(addr hGot[0], restored.devPtr, StateElems * 4, HippoMemcpyDeviceToHost)
+      let base = snapIdx * StateElems
+      for i in 0 ..< StateElems:
+        doAssert hGot[i] == hSnapFull[base + i],
+          "DeltaNet snap0 replay mismatch snapIdx=" & $snapIdx & " i=" & $i &
+          " got=" & $hGot[i] & " exp=" & $hSnapFull[base + i]
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -11658,6 +11729,7 @@ proc main() =
   testHostMappedEmbedding(stream)
   testQ8KvCacheParity(stream)
   testIQ4XSKernels(stream)
+  testOpt105DeltaNetSnap0Replay(stream)
 
 when isMainModule:
   main()

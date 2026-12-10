@@ -191,6 +191,7 @@ type
     # Optional MTP speculative-verify rollback snapshots (allocated lazily on first MTP step)
     convSnap*: seq[GpuBuf]
     recSnap*: seq[GpuBuf]
+    recReplay*: seq[GpuBuf]
     pleConvSnap*: seq[GpuBuf]
     snapMaxSteps*: int
 
