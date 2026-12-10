@@ -9487,6 +9487,133 @@ proc testOpt96Router32x256DeltaNetWyAndGqa4Occ(stream: HippoStream) =
             "Opt96 aliased-LDS GQA4 FlashAttn mismatch"
     freeGpuBuf(dQA); freeGpuBuf(dGA); freeGpuBuf(dKA); freeGpuBuf(dVA); freeGpuBuf(dOA)
 
+proc testOpt97MoeDown128x64Q6KAndBf16PipeF16X(stream: HippoStream) =
+  ## Verify Opt #97 128x64 PipeW+PipeX Q6_K MoE Down and 64x128 PipeW+PipeX BF16 F16-X linear.
+  when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+    # 1) BF16 64x128 PipeW+PipeX F16-X (nRows=512 & 128, seqLen=145 non-multiple tail)
+    const
+      SlB = 145
+      NColsB = 256
+    for nRowsB in [128, 512]:
+      var hX16 = newSeq[uint16](SlB * NColsB)
+      var hWBf = newSeq[uint16](nRowsB * NColsB)
+      for i in 0 ..< hX16.len:
+        hX16[i] = quant.floatToHalf(float32(((i * 7 + 3) mod 17) - 8) * 0.05'f32)
+      for i in 0 ..< hWBf.len:
+        let f = float32(((i * 5 + 1) mod 19) - 9) * 0.03'f32
+        hWBf[i] = uint16(cast[uint32](f) shr 16'u32)
+      let dX16 = uploadGpuBuf(addr hX16[0], hX16.len * 2, stream)
+      let dW = uploadGpuBuf(addr hWBf[0], hWBf.len * 2, stream)
+      let dOut = allocGpuBuf(SlB * nRowsB * 4)
+      let mB = GpuQuantMatrix(buf: dW, qType: int32(GgmlTypeBF16), nCols: NColsB, nRows: nRowsB)
+      doAssert canLinearWmmaFp16X(mB, SlB)
+      gpuLinear(dOut.devPtr, dX16.devPtr, mB, SlB, stream, xIsFp16 = true)
+      hippoStreamSynchronize(stream)
+      var got = newSeq[float32](SlB * nRowsB)
+      hippoMemcpy(addr got[0], dOut.devPtr, got.len * 4, HippoMemcpyDeviceToHost)
+      for t in [0, 63, 127, 128, SlB - 1]:
+        for r in [0, 31, 64, nRowsB - 1]:
+          var acc = 0.0'f64
+          for c in 0 ..< NColsB:
+            let wF = cast[float32](uint32(hWBf[r * NColsB + c]) shl 16'u32)
+            acc += float64(quant.halfToFloat(hX16[t * NColsB + c])) * float64(quant.halfToFloat(quant.floatToHalf(wF)))
+          let expV = float32(acc)
+          doAssert approxEq(got[t * nRowsB + r], expV, max(1e-2'f32, abs(expV) * 5e-3'f32)),
+            "Opt97 BF16 64x128 Pipe F16-X mismatch"
+      freeGpuBuf(dX16); freeGpuBuf(dW); freeGpuBuf(dOut)
+
+    # 2) MoE Down 128x64 PipeW+PipeX Q6_K (outRows=256 >= 256, expCols=512, seqLen=96, NExp=4, TopK=2 -> Flat64 avg=48)
+    const
+      SlM = 96
+      NExp = 4
+      TopK = 2
+      NEmb = 256
+      ExpCols = 512
+    let guRowBytes = (NEmb div 256) * 144
+    let guSlice = ExpCols * guRowBytes
+    var hGate = newSeq[uint8](NExp * guSlice); var hUp = newSeq[uint8](NExp * guSlice)
+    for b in 0 ..< (hGate.len div 144):
+      let o = b * 144
+      hGate[o] = 0x00'u8; hGate[o + 1] = 0x28'u8; hGate[o + 2] = 0x00'u8; hGate[o + 3] = 0x24'u8
+      hUp[o] = 0x00'u8; hUp[o + 1] = 0x28'u8; hUp[o + 2] = 0x00'u8; hUp[o + 3] = 0x24'u8
+      for i in 4 ..< 16: hGate[o + i] = uint8((b + i) and 0x1F); hUp[o + i] = uint8((b * 3 + i) and 0x1F)
+      for i in 16 ..< 144: hGate[o + i] = uint8((b * 7 + i) and 0xFF); hUp[o + i] = uint8((b * 5 + i) and 0xFF)
+    let dnRowBytes = (ExpCols div 256) * 210
+    let dnSlice = NEmb * dnRowBytes
+    var hDown = newSeq[uint8](NExp * dnSlice)
+    for b in 0 ..< (hDown.len div 210):
+      let o = b * 210
+      hDown[o + 208] = 0x00'u8; hDown[o + 209] = 0x28'u8
+      for i in 0 ..< 192: hDown[o + i] = uint8((b * 11 + i * 3) and 0xFF)
+      for i in 192 ..< 208: hDown[o + i] = uint8(((b + i) and 0x0F) - 8)
+    var hX32 = newSeq[float32](SlM * NEmb); var hX16 = newSeq[uint16](SlM * NEmb)
+    for i in 0 ..< hX32.len:
+      hX16[i] = quant.floatToHalf(float32(((i * 7 + 1) mod 15) - 7) * 0.04'f32)
+      hX32[i] = quant.halfToFloat(hX16[i])
+    var hIdx = newSeq[int32](SlM * TopK); var hWts = newSeq[float32](SlM * TopK)
+    for t in 0 ..< SlM:
+      hIdx[t * TopK + 0] = int32(t mod NExp)
+      hIdx[t * TopK + 1] = int32((t + 1) mod NExp)
+      hWts[t * TopK + 0] = 0.6'f32; hWts[t * TopK + 1] = 0.4'f32
+    let dX32 = uploadGpuBuf(addr hX32[0], hX32.len * 4, stream)
+    let dX16 = uploadGpuBuf(addr hX16[0], hX16.len * 2, stream)
+    let dGateE = uploadGpuBuf(addr hGate[0], hGate.len, stream)
+    let dUpE = uploadGpuBuf(addr hUp[0], hUp.len, stream)
+    let dDownE = uploadGpuBuf(addr hDown[0], hDown.len, stream)
+    let dIdx = uploadGpuBuf(addr hIdx[0], hIdx.len * 4, stream)
+    let dWts = uploadGpuBuf(addr hWts[0], hWts.len * 4, stream)
+    let gMat = GpuQuantMatrix(buf: dGateE, qType: GgmlTypeQ4K, nCols: NEmb, nRows: ExpCols, sliceBytes: guSlice)
+    let uMat = GpuQuantMatrix(buf: dUpE, qType: GgmlTypeQ4K, nCols: NEmb, nRows: ExpCols, sliceBytes: guSlice)
+    let dMat = GpuQuantMatrix(buf: dDownE, qType: GgmlTypeQ6K, nCols: ExpCols, nRows: NEmb, sliceBytes: dnSlice)
+    let dDst = allocGpuBuf(SlM * NEmb * 4)
+    let dInter = allocGpuBuf(SlM * TopK * ExpCols * 4)
+    let dPair = allocGpuBuf(SlM * TopK * NEmb * 2)
+    let dCounts = allocGpuBuf(NExp * 4); let dOffsets = allocGpuBuf(NExp * 4)
+    let dActive = allocGpuBuf((SlM * TopK + NExp) * 4); let dPairs = allocGpuBuf(SlM * TopK * 4)
+    doAssert gpuMoePrefillGrouped(dDst.devPtr, dInter.devPtr, dX32.devPtr,
+                                  dIdx.devPtr, dWts.devPtr, dCounts.devPtr, dOffsets.devPtr,
+                                  dActive.devPtr, dPairs.devPtr, gMat, uMat, dMat,
+                                  NExp, TopK, SlM, stream,
+                                  pairOutBuf = dPair.devPtr, pairOutBytes = SlM * TopK * NEmb * 2,
+                                  activeBufBytes = (SlM * TopK + NExp) * 4,
+                                  xFp16 = dX16.devPtr)
+    hippoStreamSynchronize(stream)
+    var gotM = newSeq[float32](SlM * NEmb)
+    hippoMemcpy(addr gotM[0], dDst.devPtr, gotM.len * 4, HippoMemcpyDeviceToHost)
+    # Verify selected tokens against CPU Q4K/Q6K reference
+    var gateF = newSeq[float32](ExpCols * NEmb); var upF = newSeq[float32](ExpCols * NEmb)
+    var downF = newSeq[float32](NEmb * ExpCols)
+    for t in [0, 31, 63, SlM - 1]:
+      var expOut = newSeq[float32](NEmb)
+      for s in 0 ..< TopK:
+        let e = int(hIdx[t * TopK + s])
+        let wt = hWts[t * TopK + s]
+        for r in 0 ..< ExpCols:
+          quant.dequantRowQ4K(cast[ptr UncheckedArray[byte]](addr hGate[e * guSlice + r * guRowBytes]),
+                              cast[ptr UncheckedArray[float32]](addr gateF[r * NEmb]), NEmb)
+          quant.dequantRowQ4K(cast[ptr UncheckedArray[byte]](addr hUp[e * guSlice + r * guRowBytes]),
+                              cast[ptr UncheckedArray[float32]](addr upF[r * NEmb]), NEmb)
+        var inter = newSeq[float32](ExpCols)
+        for r in 0 ..< ExpCols:
+          var gSum = 0.0'f64; var uSum = 0.0'f64
+          for c in 0 ..< NEmb:
+            gSum += float64(gateF[r * NEmb + c]) * float64(hX32[t * NEmb + c])
+            uSum += float64(upF[r * NEmb + c]) * float64(hX32[t * NEmb + c])
+          let gF = float32(gSum)
+          inter[r] = quant.halfToFloat(quant.floatToHalf((gF / (1.0'f32 + math.exp(-gF))) * float32(uSum)))
+        for r in 0 ..< NEmb:
+          quant.dequantRowQ6K(cast[ptr UncheckedArray[byte]](addr hDown[e * dnSlice + r * dnRowBytes]),
+                              cast[ptr UncheckedArray[float32]](addr downF[r * ExpCols]), ExpCols)
+          var dSum = 0.0'f64
+          for c in 0 ..< ExpCols: dSum += float64(downF[r * ExpCols + c]) * float64(inter[c])
+          expOut[r] += wt * float32(dSum)
+      for r in [0, 63, 127, 128, 255]:
+        doAssert abs(gotM[t * NEmb + r] - expOut[r]) <= max(2e-2'f32, abs(expOut[r]) * 2e-2'f32),
+          "Opt97 MoE Down 128x64 Q6_K mismatch"
+    freeGpuBuf(dX32); freeGpuBuf(dX16); freeGpuBuf(dGateE); freeGpuBuf(dUpE); freeGpuBuf(dDownE)
+    freeGpuBuf(dIdx); freeGpuBuf(dWts); freeGpuBuf(dDst); freeGpuBuf(dInter); freeGpuBuf(dPair)
+    freeGpuBuf(dCounts); freeGpuBuf(dOffsets); freeGpuBuf(dActive); freeGpuBuf(dPairs)
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -9563,6 +9690,7 @@ proc main() =
   testOpt94Bf16HcConv1dVec4AndPipeWMoeDown(stream)
   testOpt95FusedMoeReduceHcCombineBf16(stream)
   testOpt96Router32x256DeltaNetWyAndGqa4Occ(stream)
+  testOpt97MoeDown128x64Q6KAndBf16PipeF16X(stream)
 
 when isMainModule:
   main()

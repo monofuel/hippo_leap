@@ -2371,9 +2371,14 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                        nPools > nTopPools and nTopPools > 0 and
                        lw.indexerQProj.buf.devPtr != nil
       if willSparse:
-        gpuLinearDual(s3, s1, xNorm, lw.indexerQProj, lw.indexerKProj, seqLen, stream)
+        if xF16 != nil and canLinearWmmaFp16X(lw.indexerQProj, seqLen) and
+           canLinearWmmaFp16X(lw.indexerKProj, seqLen):
+          gpuLinear(s3, xF16, lw.indexerQProj, seqLen, stream, xIsFp16 = true)
+          gpuLinear(s1, xF16, lw.indexerKProj, seqLen, stream, xIsFp16 = true)
+        else:
+          gpuLinearDual(s3, s1, xNorm, lw.indexerQProj, lw.indexerKProj, seqLen, stream)
       else:
-        gpuLinear(s1, xNorm, lw.indexerKProj, seqLen, stream)
+        linearMaybeFp16X(s1, xNorm, xF16, lw.indexerKProj, seqLen, stream)
       gpuStoreIdxKRaw(idxKPtr, s1, hp.indexerHeadSize, startPos, seqLen, stream)
       if canPoolCache:
         let firstPool = startPos div lw.compressRatio
@@ -3031,18 +3036,25 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
       let wantBlockOutF16 = (not isBatch) and (not useDevPos) and seqLen >= 64 and hp.nEmb == 2048
       let hasLayerLora = engine.lora.active and l >= 0 and l < engine.lora.layers.len
       let hasShLora = hasLayerLora and engine.lora.layers[l].hasSharedLora
-      let skipAttnF32Out = hcX16Ptr != nil and lw.kind == alkQwen4Ssm and (not hasLayerLora) and
-                           hp.ssmStateSize <= GpuBlockSize and (hp.ssmStateSize and 31) == 0 and
-                           (hp.ssmInnerSize mod hp.ssmStateSize) == 0 and
-                           ((lw.wqkvGate.buf.devPtr != nil and canLinearWmmaFp16X(lw.wqkvGate, seqLen)) or
-                            (lw.wqkvGate.buf.devPtr == nil and canLinearWmmaFp16X(lw.wqkv, seqLen) and
-                             canLinearWmmaFp16X(lw.ssmGate, seqLen))) and
-                           ((lw.ssmBetaAlpha.buf.devPtr != nil and
-                             canDeltaNetBaWmmaFp16X(lw.ssmBetaAlpha.qType, hp.nEmb, hp.ssmDtRank, seqLen)) or
-                            (lw.ssmBetaAlpha.buf.devPtr == nil and
-                             lw.ssmBeta.buf.devPtr != nil and lw.ssmAlpha.buf.devPtr != nil and
-                             lw.ssmAlpha.qType == lw.ssmBeta.qType and
-                             canDeltaNetBaWmmaFp16X(lw.ssmBeta.qType, hp.nEmb, hp.ssmDtRank, seqLen)))
+      let skipAttnF32Out = hcX16Ptr != nil and (not hasLayerLora) and
+                           ((lw.kind == alkQwen4Ssm and
+                             hp.ssmStateSize <= GpuBlockSize and (hp.ssmStateSize and 31) == 0 and
+                             (hp.ssmInnerSize mod hp.ssmStateSize) == 0 and
+                             ((lw.wqkvGate.buf.devPtr != nil and canLinearWmmaFp16X(lw.wqkvGate, seqLen)) or
+                              (lw.wqkvGate.buf.devPtr == nil and canLinearWmmaFp16X(lw.wqkv, seqLen) and
+                               canLinearWmmaFp16X(lw.ssmGate, seqLen))) and
+                             ((lw.ssmBetaAlpha.buf.devPtr != nil and
+                               canDeltaNetBaWmmaFp16X(lw.ssmBetaAlpha.qType, hp.nEmb, hp.ssmDtRank, seqLen)) or
+                              (lw.ssmBetaAlpha.buf.devPtr == nil and
+                               lw.ssmBeta.buf.devPtr != nil and lw.ssmAlpha.buf.devPtr != nil and
+                               lw.ssmAlpha.qType == lw.ssmBeta.qType and
+                               canDeltaNetBaWmmaFp16X(lw.ssmBeta.qType, hp.nEmb, hp.ssmDtRank, seqLen)))) or
+                            (lw.kind != alkQwen4Ssm and hp.headDim <= GpuBlockSize and
+                             canLinearWmmaFp16X(lw.wq, seqLen) and
+                             canLinearWmmaFp16X(lw.wk, seqLen) and
+                             canLinearWmmaFp16X(lw.wv, seqLen) and
+                             (lw.indexerKProj.buf.devPtr == nil or canLinearWmmaFp16X(lw.indexerKProj, seqLen)) and
+                             (lw.indexerQProj.buf.devPtr == nil or canLinearWmmaFp16X(lw.indexerQProj, seqLen))))
       var attnX16Ready = false
       timeOp(hcMs, stream):
         attnX16Ready = runHcMix(engine, engine.ws.hcState.devPtr, lw.hcAttnNorm, lw.hcAttnDownInject,
