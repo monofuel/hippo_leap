@@ -3416,7 +3416,12 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
       gpuMoeDownSumGroupedTile4WithSh(engine.ws.scratch0.devPtr, engine.ws.scratch1.devPtr,
                                       engine.ws.moeInter.devPtr, engine.ws.moeWeights.devPtr,
                                       grpMetaPtr, lw.moeDownExps, lw.moeShDown,
-                                      hp.nExpertsUsed, seqLen, stream)
+                                      hp.nExpertsUsed, seqLen, stream,
+                                      hcXnOut = hcXnOut, hcResHc = hcResOut,
+                                      hcInject = hcInject, hcNormW = hcNormW,
+                                      hcMult = (if hcXnOut != nil: hp.hcMult else: 0),
+                                      hcEps = hp.rmsEps,
+                                      hcCombinedOut = hcCombinedOut)
     else:
       gpuMoeDownSumWithSh(engine.ws.scratch0.devPtr, engine.ws.moeInter.devPtr,
                           engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
@@ -3685,6 +3690,8 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
                                xFp16Out = hcX16Ptr, skipF32Out = skipFfnF32Out)
       var ffnOutF16 = false
       var fusedMoeHcDone = false
+      var fusedMoeHcIsTile4 = false
+      var fusedMoeHcIsFinal = false
       if lw.moeRouterW.buf.devPtr != nil:
         let nextCanFuseHc = useBf16Hc and hcInBf16 and hp.nEmb == 2048 and
                             l < hp.nLayer - 1 and not engine.weights.layers[l + 1].hasPle
@@ -3694,6 +3701,12 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
           fuseNextXnF16 = canUseFp16HcXn(hp, nextLw.hcAttnDownInject, nextLw.hcAttnDown,
                                          nextLw.hcAttnInject, nextLw.hcAttnUp, seqLen,
                                          wantInject = true, engine.ws.scratch1.sizeBytes)
+        let tile4FuseNext = (not useBf16Hc) and (not hcInBf16) and seqLen >= 2 and seqLen <= 4 and
+                            hp.nEmb == 2048 and l < hp.nLayer - 1 and
+                            not engine.weights.layers[l + 1].hasPle
+        let tile4FuseFinal = (not useBf16Hc) and (not hcInBf16) and seqLen >= 2 and seqLen <= 4 and
+                             hp.nEmb == 2048 and l == hp.nLayer - 1 and
+                             (not skipLmHead) and allTokenLogits
         timeOp(moeRoutedMs, stream):
           if fuseNextXnF16:
             let nextLw = engine.weights.layers[l + 1]
@@ -3705,6 +3718,19 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
                                   hcInject = engine.ws.hcInject.devPtr,
                                   hcNormW = nextLw.hcAttnNorm.devPtr,
                                   hcCombinedOut = addr fusedMoeHcDone)
+          elif tile4FuseNext or tile4FuseFinal:
+            let normPtr = if tile4FuseNext: engine.weights.layers[l + 1].hcAttnNorm.devPtr
+                          else: engine.weights.outputHcNorm.devPtr
+            ffnOutF16 = runMoeFfn(engine, lw, l, hp, seqLen, xFp16Precomputed = ffnX16Ready,
+                                  wantOutFp16 = wantBlockOutF16,
+                                  hcXnOut = engine.ws.hcScratch.devPtr,
+                                  hcResOut = engine.ws.hcState.devPtr,
+                                  hcResIn = engine.ws.hcState.devPtr,
+                                  hcInject = engine.ws.hcInject.devPtr,
+                                  hcNormW = normPtr,
+                                  hcCombinedOut = addr fusedMoeHcDone)
+            fusedMoeHcIsTile4 = fusedMoeHcDone
+            fusedMoeHcIsFinal = fusedMoeHcDone and tile4FuseFinal
           else:
             ffnOutF16 = runMoeFfn(engine, lw, l, hp, seqLen, xFp16Precomputed = ffnX16Ready,
                                   wantOutFp16 = wantBlockOutF16)
@@ -3712,9 +3738,16 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
         timeOp(moeRoutedMs, stream):
           runDenseFfn(engine, lw, l, seqLen, xFp16Precomputed = ffnX16Ready)
       if fusedMoeHcDone:
-        attnXnIsFp16 = true
-        attnXnPrecomputed = true
-        hcInBf16 = true
+        if fusedMoeHcIsFinal:
+          finalXnPrecomputed = true
+          attnXnIsFp16 = false
+        elif fusedMoeHcIsTile4:
+          attnXnIsFp16 = false
+          attnXnPrecomputed = true
+        else:
+          attnXnIsFp16 = true
+          attnXnPrecomputed = true
+          hcInBf16 = true
       else:
         timeOp(hcMs, stream):
           if l < hp.nLayer - 1 and not engine.weights.layers[l + 1].hasPle:
