@@ -2864,6 +2864,106 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
   if hasLora:
     maybeLoraAdd(engine, s0, s1, engine.lora.layers[layerIdx].wo, seqLen)
 
+proc runGatedAttentionKvOnly(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
+                             hp: HParams, startPos, seqLen: int,
+                             isQwen4 = false, useDevPos = false,
+                             slotIdx = 0, xFp16Precomputed = false) =
+  ## Populate K/V (and optional Qwen4 QSA indexer K/pool) caches without Q projection, attention, or Wo.
+  let stream = engine.ws.stream
+  let xNorm = engine.ws.act1.devPtr
+  let s1 = engine.ws.scratch1.devPtr
+  let s3 = engine.ws.scratch3.devPtr
+  let posPtr = engine.ws.posBuf.devPtr
+  let kvDim = hp.nHeadKv * hp.headDim
+  let ropeDim = if hp.ropeDim > 0: hp.ropeDim else: hp.headDim
+  let neox = hp.arch in ["qwen3", "qwen35", "qwen35moe", "qwen4exp"]
+  let kvSlot = engine.kv.attnLayerMap[layerIdx]
+  let kvScaleOff = engine.kv.kvScaleOffBytes
+  let hasLora = engine.lora.active and layerIdx >= 0 and layerIdx < engine.lora.layers.len
+  let kvKPtr = slotDevPtr(engine.kv.k[kvSlot], slotIdx, engine.kv.kvSlotBytes)
+  let kvVPtr = slotDevPtr(engine.kv.v[kvSlot], slotIdx, engine.kv.kvSlotBytes)
+  let idxKPtr = slotDevPtr(engine.kv.idxK[kvSlot], slotIdx, engine.kv.idxKSlotBytes)
+  let idxKPoolPtr = if kvSlot < engine.kv.idxKPool.len:
+                      slotDevPtr(engine.kv.idxKPool[kvSlot], slotIdx, engine.kv.idxKPoolSlotBytes[kvSlot])
+                    else: nil
+  let canPoolCache = idxKPoolPtr != nil and lw.compressRatio > 0 and
+                     lw.indexerKNorm.devPtr != nil and hp.indexerHeadSize <= 256
+  let hasIdxK = isQwen4 and lw.indexerKProj.buf.devPtr != nil and idxKPtr != nil
+
+  var xF16: pointer = nil
+  if (not useDevPos) and seqLen >= 64 and engine.ws.xFp16.devPtr != nil and
+     engine.ws.xFp16.sizeBytes >= seqLen * hp.nEmb * sizeof(uint16) and
+     (canLinearWmmaFp16X(lw.wk, seqLen) or canLinearWmmaFp16X(lw.wv, seqLen) or
+      (hasIdxK and canLinearWmmaFp16X(lw.indexerKProj, seqLen))):
+    xF16 = engine.ws.xFp16.devPtr
+    if not xFp16Precomputed:
+      gpuConvertF32ToF16(xF16, xNorm, seqLen * hp.nEmb, stream)
+
+  if xF16 != nil:
+    linearMaybeFp16X(s1, xNorm, xF16, lw.wk, seqLen, stream)
+    if hasLora:
+      maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].wk, seqLen)
+    linearMaybeFp16X(s3, xNorm, xF16, lw.wv, seqLen, stream)
+    if hasLora:
+      maybeLoraAdd(engine, s3, xNorm, engine.lora.layers[layerIdx].wv, seqLen)
+  elif not hasLora:
+    gpuLinearDual(s1, s3, xNorm, lw.wk, lw.wv, seqLen, stream)
+  else:
+    gpuLinear(s1, xNorm, lw.wk, seqLen, stream)
+    maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].wk, seqLen)
+    gpuLinear(s3, xNorm, lw.wv, seqLen, stream)
+    maybeLoraAdd(engine, s3, xNorm, engine.lora.layers[layerIdx].wv, seqLen)
+
+  if hp.headDim <= GpuBlockSize:
+    if useDevPos:
+      gpuPrepKvRmsRopeStoreDevPos(kvKPtr, kvVPtr,
+                                  s1, s3, lw.attnKNorm.devPtr, posPtr,
+                                  hp.nHeadKv, hp.headDim, ropeDim, seqLen,
+                                  hp.rmsEps, hp.ropeFreqBase, neox, stream,
+                                  kvScaleOffBytes = kvScaleOff)
+    else:
+      gpuPrepKvRmsRopeStore(kvKPtr, kvVPtr,
+                            s1, s3, lw.attnKNorm.devPtr,
+                            hp.nHeadKv, hp.headDim, ropeDim, startPos, seqLen,
+                            hp.rmsEps, hp.ropeFreqBase, neox, stream,
+                            kvScaleOffBytes = kvScaleOff)
+  else:
+    if lw.attnKNorm.devPtr != nil:
+      gpuRmsNormHeads(s1, lw.attnKNorm.devPtr, hp.nHeadKv, hp.headDim, seqLen, hp.rmsEps, stream)
+    if useDevPos:
+      gpuRopeDevPos(s1, posPtr, hp.nHeadKv, hp.headDim, ropeDim, seqLen, hp.ropeFreqBase, neox, stream)
+      gpuStoreKvDevPos(kvKPtr, kvVPtr, s1, s3, posPtr, kvDim, seqLen, stream,
+                       kvScaleOffBytes = kvScaleOff)
+    else:
+      gpuRope(s1, hp.nHeadKv, hp.headDim, ropeDim, startPos, seqLen, hp.ropeFreqBase, neox, stream)
+      gpuStoreKv(kvKPtr, kvVPtr, s1, s3, kvDim, startPos, seqLen, stream,
+                 kvScaleOffBytes = kvScaleOff)
+
+  if hasIdxK:
+    linearMaybeFp16X(s1, xNorm, xF16, lw.indexerKProj, seqLen, stream)
+    if useDevPos:
+      if canPoolCache and seqLen == 1:
+        gpuStoreIdxKRawAndPool1DevPos(idxKPtr, idxKPoolPtr, s1, lw.indexerKNorm.devPtr, posPtr,
+                                      hp.indexerHeadSize, lw.compressRatio, ropeDim,
+                                      hp.rmsEps, hp.ropeFreqBase, stream)
+      else:
+        gpuStoreIdxKRawDevPos(idxKPtr, s1, posPtr,
+                              hp.indexerHeadSize, seqLen, stream)
+        if canPoolCache:
+          gpuQsaPoolKeysIncDevPos(idxKPoolPtr, idxKPtr, lw.indexerKNorm.devPtr, posPtr,
+                                  hp.indexerHeadSize, lw.compressRatio, ropeDim, seqLen,
+                                  hp.rmsEps, hp.ropeFreqBase, stream)
+    else:
+      gpuStoreIdxKRaw(idxKPtr, s1, hp.indexerHeadSize, startPos, seqLen, stream)
+      if canPoolCache:
+        let totalCtx = startPos + seqLen
+        let firstPool = startPos div lw.compressRatio
+        let newPools = (totalCtx div lw.compressRatio) - firstPool
+        if newPools > 0:
+          gpuQsaPoolKeysRange(idxKPoolPtr, idxKPtr, lw.indexerKNorm.devPtr,
+                              hp.indexerHeadSize, lw.compressRatio, ropeDim,
+                              firstPool, newPools, hp.rmsEps, hp.ropeFreqBase, stream)
+
 proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                  hp: HParams, seqLen: int, isQwen4 = false, saveSnap = false,
                  slotIdx = 0, isBatch = false, xFp16Precomputed = false,
@@ -3960,6 +4060,22 @@ proc runMtpForwardBody(engine: var HippoEngine, hp: HParams, hInPtr: pointer,
             mtp.ehProj, seqLen * hc, stream)
 
   let lw = mtp.layer
+  if not wantLogits:
+    # KV-only path for prefill initMtpChunk and MTP Phase D catchup.
+    # Downstream callers only read the MTP attention K/V and QSA indexer K caches.
+    let kvWantX16 = (not useDevPos) and seqLen >= 64 and engine.ws.xFp16.devPtr != nil and
+                    engine.ws.xFp16.sizeBytes >= seqLen * hp.nEmb * sizeof(uint16) and
+                    (canLinearWmmaFp16X(lw.wk, seqLen) or canLinearWmmaFp16X(lw.wv, seqLen))
+    let hcX16Ptr = if kvWantX16: engine.ws.xFp16.devPtr else: nil
+    let x16Ready = runHcMix(engine, engine.ws.hcState.devPtr, lw.hcAttnNorm, lw.hcAttnDownInject,
+                            lw.hcAttnDown, lw.hcAttnInject, lw.hcAttnUp, hp, seqLen,
+                            wantInject = false, xnPrecomputed = false,
+                            xFp16Out = hcX16Ptr, skipF32Out = false)
+    runGatedAttentionKvOnly(engine, lw, hp.nLayer, hp, startPos, seqLen,
+                            isQwen4 = true, useDevPos = useDevPos,
+                            xFp16Precomputed = x16Ready)
+    return
+
   runHcMix(engine, engine.ws.hcState.devPtr, lw.hcAttnNorm, lw.hcAttnDownInject,
            lw.hcAttnDown, lw.hcAttnInject, lw.hcAttnUp, hp, seqLen,
            wantInject = true, xnPrecomputed = false)
