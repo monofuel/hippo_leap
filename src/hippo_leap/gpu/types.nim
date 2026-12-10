@@ -194,6 +194,7 @@ type
     stream*: HippoStream
     act0*: GpuBuf
     act1*: GpuBuf
+    xFp16*: GpuBuf
     hcState*: GpuBuf
     hcScratch*: GpuBuf
     hcInject*: GpuBuf

@@ -801,3 +801,48 @@ proc gpuExtractLogitCandidatesBatch*(countsOut, idsOut, valsOut, logits, argmaxI
   var nv = nVocab.cint; var mo = maxOut.cint; var dc = deltaCutoff.cfloat
   hippoLaunchKernel(extractLogitCandidatesBatchKernel, gridDim = grid, blockDim = blk,
                     stream = stream, args = hippoArgs(cPtr, iPtr, vPtr, lPtr, aPtr, nv, mo, dc))
+
+proc convertF32ToF16Vec4Kernel(dstF16: ptr uint64, srcF32: ptr cfloat, nVec4: cint) {.hippoGlobal.} =
+  ## Vectorized float4 -> packed uint64 (4x FP16) conversion for prefill WMMA activation reuse.
+  let idx = cint(blockIdx.x) * GpuBlockSize.cint + cint(threadIdx.x)
+  if idx >= nVec4:
+    return
+  let s = cast[ptr UncheckedArray[cfloat]](srcF32)
+  let d = cast[ptr UncheckedArray[uint64]](dstF16)
+  let base = idx * 4'i32
+  var v0, v1, v2, v3: cfloat
+  when declared(hippoLoadF32x4):
+    hippoLoadF32x4(addr s[base], v0, v1, v2, v3)
+  else:
+    v0 = s[base]; v1 = s[base + 1'i32]; v2 = s[base + 2'i32]; v3 = s[base + 3'i32]
+  let h0 = uint64(hippoFloatToHalf(v0))
+  let h1 = uint64(hippoFloatToHalf(v1))
+  let h2 = uint64(hippoFloatToHalf(v2))
+  let h3 = uint64(hippoFloatToHalf(v3))
+  d[idx] = h0 or (h1 shl 16'u64) or (h2 shl 32'u64) or (h3 shl 48'u64)
+
+proc convertF32ToF16ScalarKernel(dstF16: ptr uint16, srcF32: ptr cfloat, n: cint) {.hippoGlobal.} =
+  ## Scalar float32 -> FP16 conversion fallback for non-4-aligned element counts.
+  let idx = cint(blockIdx.x) * GpuBlockSize.cint + cint(threadIdx.x)
+  if idx >= n:
+    return
+  cast[ptr UncheckedArray[uint16]](dstF16)[idx] =
+    hippoFloatToHalf(cast[ptr UncheckedArray[cfloat]](srcF32)[idx])
+
+proc gpuConvertF32ToF16*(dstF16, srcF32: pointer, nElems: int, stream: HippoStream) =
+  ## Convert nElems FP32 activations into packed FP16 on GPU.
+  if nElems <= 0:
+    return
+  var dPtr = dstF16; var sPtr = srcF32
+  let blk = newDim3(GpuBlockSize.uint32)
+  if (nElems and 3) == 0:
+    let nv = nElems div 4
+    var n = nv.cint
+    let grid = newDim3(((nv + GpuBlockSize - 1) div GpuBlockSize).uint32)
+    hippoLaunchKernel(convertF32ToF16Vec4Kernel, gridDim = grid, blockDim = blk,
+                      stream = stream, args = hippoArgs(dPtr, sPtr, n))
+  else:
+    var n = nElems.cint
+    let grid = newDim3(((nElems + GpuBlockSize - 1) div GpuBlockSize).uint32)
+    hippoLaunchKernel(convertF32ToF16ScalarKernel, gridDim = grid, blockDim = blk,
+                      stream = stream, args = hippoArgs(dPtr, sPtr, n))

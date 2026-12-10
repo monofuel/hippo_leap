@@ -1798,3 +1798,28 @@ For each completed experiment record:
   - **`PROFILE pp2000` (`seqLen=977`)**: `FullAttn (10x)` **`209.90 -> 146.35 ms` (`-63.55 ms/chunk`, `-30.3%`!)**; `PLE (1x)` `133.14 -> 41.95 ms`.
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`gfx1103`, including `testOpt84FlashWmmaGqa4Bc32`), `make build-hippo` — all PASS.
 - **Verdict:** **PROMOTE**
+
+---
+
+### Opt #85 — FP16 Prefill Activations (`xIsFp16`), `2 × ds_load_b128` WMMA Fragment Loads, Fast `Q4_K`/`Q5_K` `Coal4_256`, & `QSA Masked FlashWmma GQA-4 Bc=32` (`cieldalaes` `pp2000` `702.8` -> **`767.9 tok/s` (`2.71×` vs `master`!)**, `pp3200 QSA` -> **`737.2 tok/s` (`+11.1%`!)**)
+
+- **Hypothesis:** Microbenchmarking `gfx1103` prefill GEMMs and QSA masked attention revealed four compounding bottlenecks:
+  1. **FP16 prefill activations (`xIsFp16`) + `wmmaLoadFrag16Vec` (`2 × ds_load_b128`):** On `cieldalaes` (2 MB L2, 79.5 GB/s DDR5), FP32 `x` (`1024 × 2048 × 4 = 8.39 MB`) spills L2 and is re-read across every M-tile and every active MoE expert. Pre-converting `x` once into `ws.xFp16` (`4.19 MB`) halves activation bandwidth, removes per-tile `hippoFloatToHalf` ALU, and enables 256-bit `wmmaDevMemcpy` global-to-LDS loads + `2 × ds_load_b128` fragment loads across `64×64`, `64×128`, `fusedGateUp`, `moeGateUpFlat`, `moeDownFlat`, and `hcUpGatedMeanWmma64x128`.
+  2. **Fast `hippoLoadU64` `Q4_K`/`Q5_K` `Coal4_256` + lifting `nRows <= 6144` cap on `64×128 F16X`:** `wmmaLoadTile64Q4KCoal4_256` / `Q5KCoal4_256` were doing byte-by-byte header loads + `16 × ds_store_b16`; upgrading them to `hippoLoadU64` + `getScaleMinK4PairWords` + `wmmaStoreHalf4U64` (`ds_store_b64`) and lifting the `nRows <= 6144` cap on `64×128 F16X` (covering 27L `wqkv`/`wq` `8192×2048`) delivered `1.46×–2.32×` in microbenchmarks (`4096×2048 Q4_K` `4.358 -> 1.878 ms`, `8192×2048 Q4_K` `6.325 -> 3.826 ms`, `Q6_K` `7.044 -> 4.656 ms`, `2048×4096 Q6_K` `3.836 -> 2.624 ms`, bit-exact `maxDiff = 0.0`). Kept `Q6_K` tile loader on scalar stores (lower VGPR pressure).
+  3. **`attentionQsaMaskedFlashWmmaGqa4Bc32Kernel` (`kernels_qwen4.nim`):** Bringing Opt #84's `GQA-4 Bc=32` (`8` pools/tile), transposed `sVT`, `2 × ds_load_b128`, `qsaFastExp2f`, and `__launch_bounds__(256, 1)` zero-spill design to QSA masked attention achieved **`1.93×`** (`186.8 -> 96.8 ms` on `sp=2048, sl=1024, nPools=768, nTopPools=512`, `maxDiff = 9.95e-5`).
+- **Changes (`src/hippo_leap/gpu/{types,kernels_norm,kernels_quant,kernels_moe,kernels_qwen4,engine}.nim`, `tests/simple_gpu_kernels.nim`):**
+  - Added `ws.xFp16` (`types.nim`) and `gpuConvertF32ToF16` (`kernels_norm.nim`).
+  - Exported `wmmaDevMemcpy*`, `wmmaLoadFrag16Vec*`, `wmmaStoreHalf4U64*`; upgraded `Q4_K`/`Q5_K` `Coal4_256` loaders; added `xIsFp16` variants to `defineWmmaPrefill64Bk64Kernel`, `defineWmmaPrefill64x128Kernel`, `defineWmmaFusedGateUp64Bk64Kernel`, `launchWmmaPrefill128F16X`, `canLinearWmmaFp16X*`, `canFusedGateUpWmmaFp16X*`, `gpuLinear*`, and `gpuFusedGateUpSilu*` (`kernels_quant.nim`).
+  - Added `xIsFp16` + `wmmaDevMemcpy(16)` + `wmmaLoadFrag16Vec` to `defineMoeGateUpFlat*` and `defineMoeDownFlat*`, wired `xFp16` in `gpuMoePrefillGrouped*` (`kernels_moe.nim`).
+  - Upgraded `defineHcUpGatedMeanWmma64x128Kernel` to `wmmaStoreHalf4U64`/`wmmaLoadFrag16Vec` and added `attentionQsaMaskedFlashWmmaGqa4Bc32Kernel` in `gpuQsaSparseAttention` (`kernels_qwen4.nim`).
+  - Wired pre-converted FP16 `x` (`seqLen >= 64`) in `runFullAttn`, `runDeltaNet`, `runDenseFfn`, and `runMoeFfn` (`engine.nim`).
+  - Added `testOpt85Fp16XWmmaAndQsaGqa4Bc32` in `tests/simple_gpu_kernels.nim`.
+- **Measurements (`cieldalaes` native `gfx1103`, `HSA_OVERRIDE_GFX_VERSION` unset, `racha-qwen4-35b-a3b-v10-Q4_K_XL.gguf`, 4.5–5.5 s load, needle `CIELDALAES-V10-1103` verified exact at `633.2 tok/s` cold):**
+  - **`pp512` (`521` toks)**: `539.7` -> **`616.30 ± 0.25 tok/s` (`845.0 ms`, `+14.2%`, `2.65×` vs clean `master`!)**
+  - **`pp2000` (`2,001` toks)**: `702.78` -> **`762.92 ± 4.98 tok/s` (`2,605.8 ms`, peak `767.9 tok/s`, `+8.6%` / `-240 ms`, `2.71×` vs clean `master` `281.33`!)**
+  - **`pp3200 QSA` (`3,201` toks)**: `662.96` -> **`736.23 ± 0.98 tok/s` (`4,342.0 ms`, peak `737.2 tok/s`, `+11.1%` / `-482 ms`, `2.69×` vs clean `master` `274.17`!)**
+  - **`pp3200 MTP=3` (`100%` accept)**: `pp 627.43` -> **`706.14 ± 0.97 tok/s` (`+12.5%`!)**, `tg 45.85 ± 0.10 tok/s` GPU (peak `45.9`).
+  - **`BST B=1` / `MTP=3` / `B=4`**: **`29.10 ± 0.04` / `34.29 ± 0.13` (`60.6%` accept) / `72.61 ± 0.34 tok/s` GPU** (zero decode regression; `B=1` wall `27.20 tok/s`).
+  - **`PROFILE pp2000` (`seqLen=977`, `sum=1356.71 ms` vs `1518.69 ms` = `-162.0 ms/chunk`)**: `DeltaNet (30x)` **`577.71 -> 477.77 ms` (`-99.94 ms`, `-17.3%`!)**; `MoE+Sh (40x)` **`469.08 -> 441.32 ms` (`-27.76 ms`)**; `FullAttn (10x)` **`146.35 -> 126.75 ms` (`-19.60 ms`, `-13.4%`)**; `HC (81x)` **`281.01 -> 270.09 ms` (`-10.92 ms`)**.
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`gfx1103`, including `testOpt85Fp16XWmmaAndQsaGqa4Bc32`), `make build-hippo` — all PASS.
+- **Verdict:** **PROMOTE**

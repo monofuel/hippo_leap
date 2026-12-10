@@ -6795,7 +6795,7 @@ proc testOpt84FlashWmmaGqa4Bc32(stream: HippoStream) =
     NHeadKv = 2
     HeadDim = 256
     StartPos = 37
-    SeqLen = 277
+    SeqLen = when HippoRuntime == "HIP": 277 else: 48
     TotalLen = StartPos + SeqLen
     QDim = NHead * HeadDim
     KvDim = NHeadKv * HeadDim
@@ -6834,7 +6834,7 @@ proc testOpt84FlashWmmaGqa4Bc32(stream: HippoStream) =
   hippoMemcpy(addr got0[0], outNoGate.devPtr, got0.len * 4, HippoMemcpyDeviceToHost)
   hippoMemcpy(addr got1[0], outWithGate.devPtr, got1.len * 4, HippoMemcpyDeviceToHost)
 
-  for t in [0, 15, 16, 63, 128, 255, SeqLen - 1]:
+  for t in [0, 15, 16, min(63, SeqLen - 1), min(128, SeqLen - 1), min(255, SeqLen - 1), SeqLen - 1]:
     let qPos = StartPos + t
     for h in [0, 3, 4, 7, 8, 12, 15]:
       let kvh = h div KvGroup
@@ -6867,6 +6867,258 @@ proc testOpt84FlashWmmaGqa4Bc32(stream: HippoStream) =
         doAssert approxEq(got1[qOff + d], exp1, 2e-3'f32),
           "opt84 gqa4 gate mismatch t=" & $t & " h=" & $h & " d=" & $d &
           " got=" & $got1[qOff + d] & " exp=" & $exp1
+
+proc testOpt85Fp16XWmmaAndQsaGqa4Bc32(stream: HippoStream) =
+  ## Verify Opt #85 gpuConvertF32ToF16, FP16-X WMMA linear/FusedGateUp/MoE, and GQA-4 Bc32 QSA masked FlashWmma.
+  # 1. Verify gpuConvertF32ToF16 (both 4-aligned and odd element counts).
+  for nElems in [128, 131]:
+    var srcH = newSeq[float32](nElems)
+    for i in 0 ..< nElems:
+      srcH[i] = float32(((i * 7 + 3) mod 17) - 8) * 0.03125'f32
+    var sB = uploadGpuBuf(addr srcH[0], nElems * 4, stream)
+    var dB = allocGpuBuf(nElems * 2)
+    gpuConvertF32ToF16(dB.devPtr, sB.devPtr, nElems, stream)
+    hippoStreamSynchronize(stream)
+    var gotU16 = newSeq[uint16](nElems)
+    hippoMemcpy(addr gotU16[0], dB.devPtr, nElems * 2, HippoMemcpyDeviceToHost)
+    freeGpuBuf(sB); freeGpuBuf(dB)
+    for i in 0 ..< nElems:
+      doAssert approxEq(quant.halfToFloat(gotU16[i]), srcH[i], 1e-6'f32),
+        "opt85 convertF32ToF16 mismatch n=" & $nElems & " i=" & $i
+
+  when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+    # 2. Verify FP16-X WMMA linear (64x64 and 64x128) & FusedGateUp across Q4_K, Q5_K, Q6_K, Q8_0.
+    const
+      NCols = 512
+      NRows = 523
+    proc makeQuantMat(qType: int32, nRows, nCols, seed: int): GpuQuantMatrix =
+      let (be, bb) = case qType
+        of GgmlTypeQ4K: (256, 144)
+        of GgmlTypeQ5K: (256, 176)
+        of GgmlTypeQ6K: (256, 210)
+        else: (32, 34)
+      let rowBytes = (nCols div be) * bb
+      var data = newSeq[uint8](nRows * rowBytes)
+      for b in 0 ..< (data.len div bb):
+        let o = b * bb
+        case qType
+        of GgmlTypeQ4K:
+          data[o] = 0x00'u8; data[o + 1] = 0x28'u8; data[o + 2] = 0x00'u8; data[o + 3] = 0x24'u8
+          for i in 4 ..< 16: data[o + i] = uint8((b * 3 + i + seed) and 0x1F)
+          for i in 16 ..< 144: data[o + i] = uint8((b * 7 + i * 5 + seed) and 0xFF)
+        of GgmlTypeQ5K:
+          data[o] = 0x00'u8; data[o + 1] = 0x28'u8; data[o + 2] = 0x00'u8; data[o + 3] = 0x24'u8
+          for i in 4 ..< 16: data[o + i] = uint8((b * 3 + i + seed) and 0x1F)
+          for i in 16 ..< 176: data[o + i] = uint8((b * 11 + i * 5 + seed) and 0xFF)
+        of GgmlTypeQ6K:
+          for i in 0 ..< 192: data[o + i] = uint8((b * 5 + i * 3 + seed) and 0xFF)
+          for i in 192 ..< 208: data[o + i] = uint8(((b + i + seed) and 0x0F) - 8)
+          data[o + 208] = 0x00'u8; data[o + 209] = 0x24'u8
+        else:
+          data[o] = 0x00'u8; data[o + 1] = 0x28'u8
+          for i in 2 ..< 34: data[o + i] = uint8(((b * 5 + i * 7 + seed) and 0x3F) - 32)
+      GpuQuantMatrix(buf: uploadGpuBuf(addr data[0], data.len, stream),
+                     qType: qType, nCols: nCols, nRows: nRows, sliceBytes: data.len)
+
+    for qt in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeQ8_0]:
+      var wA = makeQuantMat(int32(qt), NRows, NCols, 11 + int(qt))
+      var wB = makeQuantMat(int32(qt), NRows, NCols, 37 + int(qt))
+      const SeqLens = when HippoRuntime == "HIP": [64, 519] else: [64]
+      for sl in SeqLens:
+        var xH = newSeq[float32](sl * NCols)
+        for i in 0 ..< xH.len:
+          xH[i] = float32(((i * 9 + 5) mod 17) - 8) * 0.03125'f32
+        var xB = uploadGpuBuf(addr xH[0], xH.len * 4, stream)
+        var x16B = allocGpuBuf(xH.len * 2)
+        gpuConvertF32ToF16(x16B.devPtr, xB.devPtr, xH.len, stream)
+        var outRef = allocGpuBuf(sl * NRows * 4)
+        var outGpu = allocGpuBuf(sl * NRows * 4)
+        var tmp = allocGpuBuf(sl * NRows * 4)
+        if canLinearWmmaFp16X(wA, sl):
+          gpuLinear(outRef.devPtr, xB.devPtr, wA, sl, stream)
+          gpuLinear(outGpu.devPtr, x16B.devPtr, wA, sl, stream, xIsFp16 = true)
+          hippoStreamSynchronize(stream)
+          var hR = newSeq[float32](sl * NRows)
+          var hG = newSeq[float32](sl * NRows)
+          hippoMemcpy(addr hR[0], outRef.devPtr, hR.len * 4, HippoMemcpyDeviceToHost)
+          hippoMemcpy(addr hG[0], outGpu.devPtr, hG.len * 4, HippoMemcpyDeviceToHost)
+          for i in 0 ..< hR.len:
+            doAssert approxEq(hG[i], hR[i], max(1e-3'f32, abs(hR[i]) * 1e-3'f32)),
+              "opt85 linear F16X mismatch qt=" & $qt & " sl=" & $sl & " i=" & $i
+        if canFusedGateUpWmmaFp16X(wA, wB, sl):
+          gpuFusedGateUpSilu(outRef.devPtr, xB.devPtr, tmp.devPtr, wA, wB, sl, stream)
+          gpuFusedGateUpSilu(outGpu.devPtr, x16B.devPtr, tmp.devPtr, wA, wB, sl, stream, xIsFp16 = true)
+          hippoStreamSynchronize(stream)
+          var hR = newSeq[float32](sl * NRows)
+          var hG = newSeq[float32](sl * NRows)
+          hippoMemcpy(addr hR[0], outRef.devPtr, hR.len * 4, HippoMemcpyDeviceToHost)
+          hippoMemcpy(addr hG[0], outGpu.devPtr, hG.len * 4, HippoMemcpyDeviceToHost)
+          for i in 0 ..< hR.len:
+            doAssert approxEq(hG[i], hR[i], max(1e-3'f32, abs(hR[i]) * 1e-3'f32)),
+              "opt85 fusedGU F16X mismatch qt=" & $qt & " sl=" & $sl & " i=" & $i
+        freeGpuBuf(xB); freeGpuBuf(x16B); freeGpuBuf(outRef); freeGpuBuf(outGpu); freeGpuBuf(tmp)
+      freeGpuBuf(wA.buf); freeGpuBuf(wB.buf)
+
+    # 3. Verify MoE Flat64 FP16-X grouped prefill vs FP32 x.
+    const
+      MExp = 4
+      MTopK = 2
+      MSl = 96
+      MNCols = 512
+      MEff256 = 256
+    var
+      gExps = newSeq[uint8](MExp * MEff256 * (MNCols div 256) * 144)
+      uExps = newSeq[uint8](gExps.len)
+      dExps = newSeq[uint8](MExp * MNCols * (MEff256 div 256) * 144)
+    for arr in [addr gExps, addr uExps, addr dExps]:
+      for b in 0 ..< (arr[].len div 144):
+        let o = b * 144
+        arr[][o] = 0x00'u8; arr[][o + 1] = 0x28'u8; arr[][o + 2] = 0x00'u8; arr[][o + 3] = 0x24'u8
+        for i in 4 ..< 16: arr[][o + i] = uint8((b * 3 + i) and 0x1F)
+        for i in 16 ..< 144: arr[][o + i] = uint8((b * 7 + i * 5) and 0xFF)
+    var mG = GpuQuantMatrix(buf: uploadGpuBuf(addr gExps[0], gExps.len, stream), qType: GgmlTypeQ4K,
+                            nCols: MNCols, nRows: MEff256, sliceBytes: gExps.len div MExp, nSlices: MExp)
+    var mU = GpuQuantMatrix(buf: uploadGpuBuf(addr uExps[0], uExps.len, stream), qType: GgmlTypeQ4K,
+                            nCols: MNCols, nRows: MEff256, sliceBytes: uExps.len div MExp, nSlices: MExp)
+    var mD = GpuQuantMatrix(buf: uploadGpuBuf(addr dExps[0], dExps.len, stream), qType: GgmlTypeQ4K,
+                            nCols: MEff256, nRows: MNCols, sliceBytes: dExps.len div MExp, nSlices: MExp)
+    var mxH = newSeq[float32](MSl * MNCols)
+    for i in 0 ..< mxH.len: mxH[i] = float32(((i * 7 + 1) mod 15) - 7) * 0.03125'f32
+    var mIdx = newSeq[int32](MSl * MTopK)
+    var mWgt = newSeq[float32](MSl * MTopK)
+    for t in 0 ..< MSl:
+      mIdx[t * MTopK + 0] = int32(t mod MExp)
+      mIdx[t * MTopK + 1] = int32((t + 1) mod MExp)
+      mWgt[t * MTopK + 0] = 0.6'f32
+      mWgt[t * MTopK + 1] = 0.4'f32
+    var mxB = uploadGpuBuf(addr mxH[0], mxH.len * 4, stream)
+    var mx16B = allocGpuBuf(mxH.len * 2)
+    gpuConvertF32ToF16(mx16B.devPtr, mxB.devPtr, mxH.len, stream)
+    var miB = uploadGpuBuf(addr mIdx[0], mIdx.len * 4, stream)
+    var mwB = uploadGpuBuf(addr mWgt[0], mWgt.len * 4, stream)
+    var interB = allocGpuBuf(MSl * MTopK * MEff256 * 4)
+    var cntB = allocGpuBuf(MExp * 4); var offB = allocGpuBuf(MExp * 4)
+    var actB = allocGpuBuf((MSl * MTopK + MExp) * 4); var prsB = allocGpuBuf(MSl * MTopK * 4)
+    var pairOut = allocGpuBuf(MSl * MTopK * MNCols * 2)
+    var moR = allocGpuBuf(MSl * MNCols * 4); var moG = allocGpuBuf(MSl * MNCols * 4)
+    when HippoRuntime == "HIP":
+      doAssert gpuMoePrefillGrouped(moR.devPtr, interB.devPtr, mxB.devPtr, miB.devPtr, mwB.devPtr,
+                                    cntB.devPtr, offB.devPtr, actB.devPtr, prsB.devPtr,
+                                    mG, mU, mD, MExp, MTopK, MSl, stream,
+                                    pairOutBuf = pairOut.devPtr, pairOutBytes = pairOut.sizeBytes,
+                                    activeBufBytes = actB.sizeBytes)
+      doAssert gpuMoePrefillGrouped(moG.devPtr, interB.devPtr, mxB.devPtr, miB.devPtr, mwB.devPtr,
+                                    cntB.devPtr, offB.devPtr, actB.devPtr, prsB.devPtr,
+                                    mG, mU, mD, MExp, MTopK, MSl, stream,
+                                    pairOutBuf = pairOut.devPtr, pairOutBytes = pairOut.sizeBytes,
+                                    activeBufBytes = actB.sizeBytes, xFp16 = mx16B.devPtr)
+      hippoStreamSynchronize(stream)
+      var hMR = newSeq[float32](MSl * MNCols); var hMG = newSeq[float32](MSl * MNCols)
+      hippoMemcpy(addr hMR[0], moR.devPtr, hMR.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hMG[0], moG.devPtr, hMG.len * 4, HippoMemcpyDeviceToHost)
+      for i in 0 ..< hMR.len:
+        doAssert approxEq(hMG[i], hMR[i], max(1e-3'f32, abs(hMR[i]) * 1e-3'f32)), "opt85 moe F16X mismatch"
+    freeGpuBuf(mG.buf); freeGpuBuf(mU.buf); freeGpuBuf(mD.buf)
+    freeGpuBuf(mxB); freeGpuBuf(mx16B); freeGpuBuf(miB); freeGpuBuf(mwB)
+    freeGpuBuf(interB); freeGpuBuf(cntB); freeGpuBuf(offB); freeGpuBuf(actB); freeGpuBuf(prsB)
+    freeGpuBuf(pairOut); freeGpuBuf(moR); freeGpuBuf(moG)
+
+    # 4. Verify QSA Masked FlashWmma GQA-4 Bc32 (with and without gate) vs exact CPU reference.
+    const
+      QNHead = 16
+      QNHeadKv = 2
+      QHeadDim = 256
+      QNIdxHead = 4
+      QIdxDim = 128
+      QSp = when HippoRuntime == "HIP": 128 else: 32
+      QSl = when HippoRuntime == "HIP": 73 else: 32
+      QTotal = QSp + QSl
+      QKPool = 4
+      QNPools = QTotal div QKPool
+      QNTopPools = when HippoRuntime == "HIP": 24 else: 8
+      QDim = QNHead * QHeadDim
+      QKvDim = QNHeadKv * QHeadDim
+      QScale = 1.0'f64 / math.sqrt(float64(QHeadDim))
+    var qH = newSeq[float32](QSl * QDim)
+    var gH = newSeq[float32](QSl * QDim)
+    var kH = newSeq[uint16](QTotal * QKvDim)
+    var vH = newSeq[uint16](QTotal * QKvDim)
+    var iqH = newSeq[float32](QSl * QNIdxHead * QIdxDim)
+    var pkH = newSeq[float32](QNPools * QIdxDim)
+    for i in 0 ..< qH.len:
+      qH[i] = float32(((i * 7 + 3) mod 17) - 8) * 0.0625'f32
+      gH[i] = float32(((i * 5 + 1) mod 19) - 9) * 0.125'f32
+    for i in 0 ..< kH.len:
+      kH[i] = quant.floatToHalf(float32(((i * 11 + 5) mod 15) - 7) * 0.0625'f32)
+      vH[i] = quant.floatToHalf(float32(((i * 13 + 7) mod 13) - 6) * 0.0625'f32)
+    for i in 0 ..< iqH.len: iqH[i] = float32(((i * 3 + 1) mod 11) - 5) * 0.05'f32
+    for i in 0 ..< pkH.len: pkH[i] = float32(((i * 7 + 2) mod 13) - 6) * 0.05'f32
+    var qB = uploadGpuBuf(addr qH[0], qH.len * 4, stream)
+    var gB = uploadGpuBuf(addr gH[0], gH.len * 4, stream)
+    var kB = uploadGpuBuf(addr kH[0], kH.len * 2, stream)
+    var vB = uploadGpuBuf(addr vH[0], vH.len * 2, stream)
+    var iqB = uploadGpuBuf(addr iqH[0], iqH.len * 4, stream)
+    var pkB = uploadGpuBuf(addr pkH[0], pkH.len * 4, stream)
+    var scB = allocGpuBuf(QSl * QNPools * 4)
+    var selB = allocGpuBuf(QSl * QNTopPools * 4)
+    var qo0 = allocGpuBuf(QSl * QDim * 4)
+    var qo1 = allocGpuBuf(QSl * QDim * 4)
+    gpuQsaSparseAttention(qo0.devPtr, qB.devPtr, kB.devPtr, vB.devPtr, iqB.devPtr, pkB.devPtr,
+                          scB.devPtr, selB.devPtr, QNHead, QNHeadKv, QHeadDim, QNIdxHead, QIdxDim,
+                          QSp, QSl, QKPool, QNPools, QNTopPools, stream)
+    gpuQsaSparseAttention(qo1.devPtr, qB.devPtr, kB.devPtr, vB.devPtr, iqB.devPtr, pkB.devPtr,
+                          scB.devPtr, selB.devPtr, QNHead, QNHeadKv, QHeadDim, QNIdxHead, QIdxDim,
+                          QSp, QSl, QKPool, QNPools, QNTopPools, stream, gate = gB.devPtr)
+    hippoStreamSynchronize(stream)
+    var selH = newSeq[int32](QSl * QNTopPools)
+    var got0 = newSeq[float32](QSl * QDim)
+    var got1 = newSeq[float32](QSl * QDim)
+    hippoMemcpy(addr selH[0], selB.devPtr, selH.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr got0[0], qo0.devPtr, got0.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr got1[0], qo1.devPtr, got1.len * 4, HippoMemcpyDeviceToHost)
+    freeGpuBuf(qB); freeGpuBuf(gB); freeGpuBuf(kB); freeGpuBuf(vB)
+    freeGpuBuf(iqB); freeGpuBuf(pkB); freeGpuBuf(scB); freeGpuBuf(selB); freeGpuBuf(qo0); freeGpuBuf(qo1)
+    for t in [0, 15, 16, QSl div 2, QSl - 1]:
+      let qPos = QSp + t
+      let tailStart = ((qPos + 1) div QKPool) * QKPool
+      var allowedKey = newSeq[bool](qPos + 1)
+      for s in 0 ..< QNTopPools:
+        let p = int(selH[t * QNTopPools + s])
+        if p >= 0 and p < QNPools:
+          for j in 0 ..< QKPool:
+            let kp = p * QKPool + j
+            if kp <= qPos: allowedKey[kp] = true
+      for kp in tailStart .. qPos:
+        allowedKey[kp] = true
+      for h in [0, 3, 4, 8, 15]:
+        let kvh = h div (QNHead div QNHeadKv)
+        let qOff = t * QDim + h * QHeadDim
+        var scores = newSeq[float64](qPos + 1)
+        var mx = -1e30'f64
+        for kp in 0 .. qPos:
+          if not allowedKey[kp]: continue
+          let kOff = kp * QKvDim + kvh * QHeadDim
+          var dot = 0.0'f64
+          for d in 0 ..< QHeadDim:
+            dot += float64(qH[qOff + d]) * float64(quant.halfToFloat(kH[kOff + d]))
+          scores[kp] = dot * QScale
+          if scores[kp] > mx: mx = scores[kp]
+        var sumE = 0.0'f64
+        for kp in 0 .. qPos:
+          if not allowedKey[kp]: continue
+          scores[kp] = math.exp(scores[kp] - mx)
+          sumE += scores[kp]
+        for d in [0, 15, 16, 127, 128, 255]:
+          var acc = 0.0'f64
+          for kp in 0 .. qPos:
+            if not allowedKey[kp]: continue
+            acc += scores[kp] * float64(quant.halfToFloat(vH[kp * QKvDim + kvh * QHeadDim + d]))
+          let exp0 = float32(acc / sumE)
+          let exp1 = float32(float64(exp0) / (1.0'f64 + math.exp(-float64(gH[qOff + d]))))
+          doAssert approxEq(got0[qOff + d], exp0, 2e-3'f32),
+            "opt85 qsa gqa4 nogate mismatch t=" & $t & " h=" & $h & " d=" & $d
+          doAssert approxEq(got1[qOff + d], exp1, 2e-3'f32),
+            "opt85 qsa gqa4 gate mismatch t=" & $t & " h=" & $h & " d=" & $d
 
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
@@ -6932,6 +7184,7 @@ proc main() =
   testOpt82StagedWeightUpload(stream)
   testOpt83HcDownBn64DirectAndWyV32(stream)
   testOpt84FlashWmmaGqa4Bc32(stream)
+  testOpt85Fp16XWmmaAndQsaGqa4Bc32(stream)
 
 when isMainModule:
   main()
