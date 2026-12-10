@@ -1985,3 +1985,29 @@ For each completed experiment record:
   - **`PROFILE pp2000` (`seqLen=977`, `sum=1135.27 ms` vs `1158.26 ms` = `-22.99 ms/chunk`!)**: `PLE (1x)` **`36.39 -> 12.62 ms` (`-23.77 ms/chunk`, `2.88×`!)**; `MoE+Sh (40x)` **`411.03 -> 408.25 ms`**; `DeltaNet (30x)` **`360.92 -> 359.64 ms`**; `HC (81x)` `237.76 ms`; `FullAttn (10x)` `114.39 ms`; `LM Head (1x)` `2.62 ms`.
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`gfx1103`, including `testOpt91CompactStage1MoeDown128Q4KAndPleConv16`), native `gfx1103` `hippo_leap` — all PASS, zero spills.
 - **Verdict:** **PROMOTE**
+
+---
+
+### Opt #92 — Hoisted-256 + `wmmaPackHalf4Dev` + Zero-Extra-LDS `stepK`-Overlapped VGPR `X` Prefetch (`WmmaX32Dev`) for `64×128` Quant GEMMs (`cieldalaes` `pp2000` **`936.5 tok/s` avg / `946.1 tok/s` peak (`3.36×` vs `master`!)**, `pp3200 QSA` -> **`907.4 tok/s` (`3.31×`!)**, `pp512` -> **`728.3 tok/s` (`3.14×`!)**)
+
+- **Hypothesis:** Component ablation of `defineWmmaPrefill64x128Kernel` (`~322 ms/chunk`, `28.4%` of Qwen4-35B-A3B prefill) on `gfx1103` revealed nearly zero overlap between `W` dequant (`42.7 ms` on `Q6_K [2048×4096]`), `X` global loads (`31.5 ms` via `2B`-aligned `wmmaDevMemcpy`), and `16× WMMA` (`23.8 ms`), while `Q6_K`/`Q4_K` reloaded 256-col superblock headers/payloads `2–4×` and wrote `Q6_K` `sW` via 16 scalar `ds_store_b16` ops. Adding:
+  1. **Zero-extra-LDS `stepK`-overlapped VGPR `X` prefetch (`WmmaX32Dev`, `2× uint4` `global_load_b128` -> `4× uint64` `ds_store_b64`):** Issuing next-`Bk=64` `X` global loads into `16` VGPRs immediately before `stepK(0..48)` overlaps DRAM/L2 fetch with all 16 WMMAs while preserving `26,112 B` LDS (`4` blocks/WGP = `2` blocks/CU).
+  2. **Hoisted-256 `linearQ6KWmma64x128F16XKernel` (`124 VGPRs, 8 waves/SIMD, 0 spill`) & `BurstQ` `linearQ4KWmma64x128F16XKernel` (`103 VGPRs, 9 waves/SIMD, 0 spill`):** Hoist `d/sc/ql/qh` (`Q6_K`) and `h0..h3 + qb0..qb3` (`Q4_K`) once per 256-col superblock and pack `sW` via `wmmaPackHalf4Dev` (`__floats2half2_rn` -> `2× v_cvt_pk_f16_f32` + `ds_store_b64`).
+  3. **Upgraded `defineWmmaPrefill64x128Kernel` (`xIsFp16 = true`):** Gives `Q5_K` (`124 VGPRs, 0 spill`) and `Q8_0` (`127 VGPRs, 0 spill`) the same `WmmaX32Dev` `PipeK` overlap.
+  - **Negative findings (microbenchmarked on `gfx1103` & rejected):**
+    - `Stride72 = 72` (`144 B` = `+4` LDS banks/row) caused 4-way LDS bank conflicts on `sX`/`sW` writes (`+8 ms` slower on `Q4_K`). Kept `WmmaStride64 = 68`.
+    - Double-buffered LDS `sW+sX` (`55.3 KB` LDS) halved WGP occupancy (`4 -> 2` blks/WGP) and regressed `Q6_K [2048×4096]` `89 -> 133 ms`. Rejected.
+    - `64×256` (`43.5 KB` LDS, `225 VGPRs, 4 waves/SIMD`) and `128×128` (`146–179 VGPRs`) lost on real non-zero weights due to `2×` lower occupancy vs `64×128`. Rejected.
+- **Changes (`src/hippo_leap/gpu/kernels_quant.nim`, `tests/simple_gpu_kernels.nim`):**
+  - Added `wmmaPackHalf4Dev`, `WmmaX32Dev`, `wmmaLoad32BOutDev`, `wmmaStore32BToLdsDev`, specialized `linearQ4KWmma64x128F16XKernel` (`BurstQ` + `PipeK`) and `linearQ6KWmma64x128F16XKernel` (`Hoist-256` + `PipeK`), and `PipeK` `WmmaX32Dev` in `defineWmmaPrefill64x128Kernel` (`kernels_quant.nim`).
+  - Added `testOpt92Pipelined64x128F16XLinear` (`tests/simple_gpu_kernels.nim`) verifying `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0` FP32 & FP16 outputs with non-aligned `(seqLen=193, nRows=2050)` tails against CPU FP64 ground truth.
+- **Measurements (`cieldalaes` native `gfx1103`, `HSA_OVERRIDE_GFX_VERSION` unset, `racha-qwen4-35b-a3b-v10-Q4_K_XL.gguf`, **0 spills across all touched kernels**, needle `CIELDALAES-V10-1103` exact at `814.9 tok/s` cold):**
+  - **Microbenchmark (`S=977`, bit-exact `0/8,003,584` diffs):** `Q6_K [2048×4096]` (`40×`) `103.91 -> 79.25 ms` (**`-24.66 ms`, `1.31×`**); `Q6_K [8192×2048]` (`13×`) `53.50 -> 44.80 ms` (**`-8.70 ms`**); `Q4_K [8192×2048]` (`27×`) `94.82 -> 84.17 ms` (**`-10.65 ms`**); `Q4_K [4096×2048]` (`30×`) `~52.50 -> 45.49 ms` (**`-7.01 ms`**) -> **`-51.02 ms/chunk` predicted**.
+  - **`pp512` (`521` toks)**: `699.03` (`706.7` peak) -> **`726.51 ± 1.79 tok/s` (`715.4 ms`, peak `728.3 tok/s`, `+27.5 tok/s` / `+3.9%`, `3.14×` vs clean `master`!)**
+  - **`pp2000` (`2,001` toks)**: `901.55` (`908.6` peak) -> **`936.53 ± 9.52 tok/s` (`2,115.1 ms`, peak `946.1 tok/s`, `+35.0 tok/s` / `-87 ms`, `3.36×` vs clean `master` `281.33`!!)**
+  - **`pp3200 QSA` (`3,201` toks)**: `868.44` (`869.3` peak) -> **`905.59 ± 1.85 tok/s` (`3,527.5 ms`, peak `907.4 tok/s`, `+37.2 tok/s` / `-155 ms`, `3.31×` vs clean `master` `274.17`!!)**
+  - **`pp3200 MTP=3` (`100%` accept `23/23`)**: `830.15` -> **`864.06 ± 1.15 tok/s`** (`+33.9 tok/s` / `-154 ms`!), `tg 45.88 ± 0.06 tok/s` GPU.
+  - **`BST B=1` / `MTP=3` / `B=4`**: **`29.09` (`29.2` peak, wall `27.2`) / `34.36` (`34.6` peak, `60.6%` accept `40/66`) / `72.61` (`73.0` peak) tok/s GPU**.
+  - **`PROFILE pp2000` (`seqLen=977`, `sum=1094.32 ms`, compute excl PLE `1122.65 -> 1069.89 ms` = `-52.76 ms/chunk`!)**: `DeltaNet (30x)` **`359.64 -> 322.43 ms` (`-37.21 ms/chunk`, `-10.3%`!)**; `FullAttn (10x)` **`114.39 -> 102.17 ms` (`-12.22 ms/chunk`, `-10.7%`!)**; `MoE+Sh (40x)` **`408.25 -> 406.25 ms` (`-2.00 ms`)**; `HC (81x)` `236.44 ms`; `PLE (1x)` `24.43 ms`; `LM Head (1x)` `2.60 ms`.
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`gfx1103`, including `testOpt92Pipelined64x128F16XLinear`), native `gfx1103` `hippo_leap` — all PASS, zero spills.
+- **Verdict:** **PROMOTE**

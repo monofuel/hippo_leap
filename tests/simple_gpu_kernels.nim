@@ -8447,6 +8447,94 @@ proc testOpt91CompactStage1MoeDown128Q4KAndPleConv16(stream: HippoStream) =
     freeGpuBuf(interB); freeGpuBuf(pairB); freeGpuBuf(cntB); freeGpuBuf(offB)
     freeGpuBuf(actB); freeGpuBuf(sortB); freeGpuBuf(outB)
 
+proc testOpt92Pipelined64x128F16XLinear(stream: HippoStream) =
+  ## Verify Opt #92 hoisted-256 + VGPR-pipelined 64x128 F16-X linear kernels (Q4_K/Q5_K/Q6_K/Q8_0) for FP32 and FP16 outputs with non-aligned tails.
+  when HippoRuntime != "HIP":
+    discard stream
+    return
+  const
+    SeqL = 193
+    NCols = 512
+    NRows = 2050
+  var xF32 = newSeq[float32](SeqL * NCols)
+  for i in 0 ..< xF32.len:
+    xF32[i] = float32(((i * 19 + 7) mod 29) - 14) * 0.03'f32
+  var x32B = uploadGpuBuf(addr xF32[0], xF32.len * 4, stream)
+  var x16B = allocGpuBuf(SeqL * NCols * 2)
+  gpuConvertF32ToF16(x16B.devPtr, x32B.devPtr, SeqL * NCols, stream)
+  var outF32B = allocGpuBuf(SeqL * NRows * 4)
+  var outF16B = allocGpuBuf(SeqL * NRows * 2)
+  var xF16H = newSeq[uint16](SeqL * NCols)
+  hippoStreamSynchronize(stream)
+  hippoMemcpy(addr xF16H[0], x16B.devPtr, xF16H.len * 2, HippoMemcpyDeviceToHost)
+
+  let checkToks = @[0, 1, 63, 64, 127, 128, 191, 192]
+  let checkRows = @[0, 1, 63, 64, 127, 128, 2047, 2048, 2049]
+
+  for qt in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeQ8_0]:
+    let (be, bb) =
+      case qt
+      of GgmlTypeQ4K: (256, 144)
+      of GgmlTypeQ5K: (256, 176)
+      of GgmlTypeQ6K: (256, 210)
+      else: (32, 34)
+    let rowBytes = (NCols div be) * bb
+    var wRaw = newSeq[uint8](NRows * rowBytes)
+    for b in 0 ..< (wRaw.len div bb):
+      let o = b * bb
+      case qt
+      of GgmlTypeQ4K:
+        wRaw[o] = 0x00'u8; wRaw[o + 1] = 0x26'u8
+        wRaw[o + 2] = 0x00'u8; wRaw[o + 3] = 0x22'u8
+        for i in 4 ..< 16: wRaw[o + i] = uint8((b * 3 + i) and 0x1F)
+        for i in 16 ..< 144: wRaw[o + i] = uint8((b * 7 + i * 5) and 0xFF)
+      of GgmlTypeQ5K:
+        wRaw[o] = 0x00'u8; wRaw[o + 1] = 0x26'u8
+        wRaw[o + 2] = 0x00'u8; wRaw[o + 3] = 0x22'u8
+        for i in 4 ..< 16: wRaw[o + i] = uint8((b * 3 + i) and 0x1F)
+        for i in 16 ..< 176: wRaw[o + i] = uint8((b * 11 + i * 5) and 0xFF)
+      of GgmlTypeQ6K:
+        for i in 0 ..< 192: wRaw[o + i] = uint8((b * 5 + i * 3) and 0xFF)
+        for i in 192 ..< 208: wRaw[o + i] = uint8(((b + i) and 0x0F) - 8)
+        wRaw[o + 208] = 0x00'u8; wRaw[o + 209] = 0x22'u8
+      else:
+        wRaw[o] = 0x00'u8; wRaw[o + 1] = 0x26'u8
+        for i in 2 ..< 34: wRaw[o + i] = uint8(((b * 5 + i * 7) and 0x3F) - 32)
+    var wB = uploadGpuBuf(addr wRaw[0], wRaw.len, stream)
+    let mat = GpuQuantMatrix(buf: wB, qType: int32(qt), nCols: NCols, nRows: NRows, sliceBytes: wRaw.len)
+
+    gpuLinear(outF32B.devPtr, x16B.devPtr, mat, SeqL, stream, xIsFp16 = true, outIsFp16 = false)
+    gpuLinear(outF16B.devPtr, x16B.devPtr, mat, SeqL, stream, xIsFp16 = true, outIsFp16 = true)
+    hippoStreamSynchronize(stream)
+
+    var hF32 = newSeq[float32](SeqL * NRows)
+    var hF16 = newSeq[uint16](SeqL * NRows)
+    hippoMemcpy(addr hF32[0], outF32B.devPtr, hF32.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr hF16[0], outF16B.devPtr, hF16.len * 2, HippoMemcpyDeviceToHost)
+
+    var rowTmp = newSeq[float32](NCols)
+    for r in checkRows:
+      let rPtr = cast[ptr UncheckedArray[byte]](addr wRaw[r * rowBytes])
+      case qt
+      of GgmlTypeQ4K: dequantRowQ4K(rPtr, cast[ptr UncheckedArray[float32]](addr rowTmp[0]), NCols)
+      of GgmlTypeQ5K: dequantRowQ5K(rPtr, cast[ptr UncheckedArray[float32]](addr rowTmp[0]), NCols)
+      of GgmlTypeQ6K: dequantRowQ6K(rPtr, cast[ptr UncheckedArray[float32]](addr rowTmp[0]), NCols)
+      else: dequantRowQ8_0(rPtr, cast[ptr UncheckedArray[float32]](addr rowTmp[0]), NCols)
+      for t in checkToks:
+        var acc = 0.0'f64
+        for c in 0 ..< NCols:
+          acc += float64(rowTmp[c]) * float64(quant.halfToFloat(xF16H[t * NCols + c]))
+        let refV = float32(acc)
+        let got32 = hF32[t * NRows + r]
+        let got16 = quant.halfToFloat(hF16[t * NRows + r])
+        doAssert approxEq(got32, refV, max(1.5e-2'f32, abs(refV) * 1.5e-2'f32)),
+          "opt92 F32 out mismatch qt=" & $qt & " t=" & $t & " r=" & $r
+        doAssert approxEq(got16, refV, max(2e-2'f32, abs(refV) * 2e-2'f32)),
+          "opt92 F16 out mismatch qt=" & $qt & " t=" & $t & " r=" & $r
+    freeGpuBuf(wB)
+
+  freeGpuBuf(x32B); freeGpuBuf(x16B); freeGpuBuf(outF32B); freeGpuBuf(outF16B)
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -8518,6 +8606,7 @@ proc main() =
   testOpt89HcDown4M128FusedMoeRedAndFp16BlockOut(stream)
   testOpt90DeltaNetCompactQsaWmmaConv16HcLoFp16AndSwizzle(stream)
   testOpt91CompactStage1MoeDown128Q4KAndPleConv16(stream)
+  testOpt92Pipelined64x128F16XLinear(stream)
 
 when isMainModule:
   main()
