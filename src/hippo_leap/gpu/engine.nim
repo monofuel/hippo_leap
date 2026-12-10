@@ -401,6 +401,8 @@ proc initWorkspace(ws: var GpuWorkspace, hp: HParams, maxSeqLen, maxContextLen: 
 
   if hp.hcMult > 0:
     ensureGpuBuf(ws.hcState, maxSeqLen * hcDim * sizeof(float32))
+    if maxSeqLen >= 64:
+      ensureGpuBuf(ws.hcStateBf16, maxSeqLen * hcDim * sizeof(uint16))
     ensureGpuBuf(ws.hcScratch, maxSeqLen * max(hcDim, qkvGateDim) * sizeof(float32))
     ensureGpuBuf(ws.hcInject, maxSeqLen * hp.hcMult * sizeof(float32))
     if hp.nextnPredictLayers > 0:
@@ -2992,6 +2994,12 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
     timeOp(hcMs, stream):
       gpuHcInit(engine.ws.hcState.devPtr, engine.ws.act0.devPtr, hp.hcMult, hp.nEmb, seqLen, stream)
 
+    let useBf16Hc = (not isBatch) and (not useDevPos) and (not allTokenLogits) and
+                    seqLen >= 64 and hp.nEmb == 2048 and hp.nLayer >= 2 and
+                    engine.ws.hcStateBf16.devPtr != nil and
+                    engine.ws.hcStateBf16.sizeBytes >= seqLen * hp.hcMult * hp.nEmb * sizeof(uint16)
+
+    var hcInBf16 = false
     var attnXnPrecomputed = false
     var attnXnIsFp16 = false
     var finalXnPrecomputed = false
@@ -3047,10 +3055,19 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
                                        lw.hcFfnUp, seqLen, wantInject = true,
                                        engine.ws.scratch1.sizeBytes)
       timeOp(hcMs, stream):
-        gpuHcCombineGroupedRmsNorm(engine.ws.hcScratch.devPtr, engine.ws.hcState.devPtr,
-                                   engine.ws.scratch0.devPtr, engine.ws.hcInject.devPtr,
-                                   lw.hcFfnNorm.devPtr, hp.hcMult, hp.nEmb, seqLen, hp.rmsEps, stream,
-                                   outFp16 = ffnXnIsFp16, blockOutFp16 = attnOutF16)
+        if useBf16Hc:
+          let resInPtr = if hcInBf16: engine.ws.hcStateBf16.devPtr else: engine.ws.hcState.devPtr
+          gpuHcCombineGroupedRmsNorm(engine.ws.hcScratch.devPtr, engine.ws.hcStateBf16.devPtr,
+                                     engine.ws.scratch0.devPtr, engine.ws.hcInject.devPtr,
+                                     lw.hcFfnNorm.devPtr, hp.hcMult, hp.nEmb, seqLen, hp.rmsEps, stream,
+                                     outFp16 = ffnXnIsFp16, blockOutFp16 = attnOutF16,
+                                     resHcIn = resInPtr, resInBf16 = hcInBf16, resOutBf16 = true)
+          hcInBf16 = true
+        else:
+          gpuHcCombineGroupedRmsNorm(engine.ws.hcScratch.devPtr, engine.ws.hcState.devPtr,
+                                     engine.ws.scratch0.devPtr, engine.ws.hcInject.devPtr,
+                                     lw.hcFfnNorm.devPtr, hp.hcMult, hp.nEmb, seqLen, hp.rmsEps, stream,
+                                     outFp16 = ffnXnIsFp16, blockOutFp16 = attnOutF16)
 
       let skipFfnF32Out = hcX16Ptr != nil and lw.moeRouterW.buf.devPtr != nil and (not hasShLora) and
                           lw.moeShUp.buf.devPtr != nil and lw.moeShGateScalar.devPtr != nil and
@@ -3082,11 +3099,21 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
           attnXnIsFp16 = canUseFp16HcXn(hp, nextLw.hcAttnDownInject, nextLw.hcAttnDown,
                                         nextLw.hcAttnInject, nextLw.hcAttnUp, seqLen,
                                         wantInject = true, engine.ws.scratch1.sizeBytes)
-          gpuHcCombineGroupedRmsNorm(engine.ws.hcScratch.devPtr, engine.ws.hcState.devPtr,
-                                     engine.ws.scratch0.devPtr, engine.ws.hcInject.devPtr,
-                                     nextLw.hcAttnNorm.devPtr,
-                                     hp.hcMult, hp.nEmb, seqLen, hp.rmsEps, stream,
-                                     outFp16 = attnXnIsFp16, blockOutFp16 = ffnOutF16)
+          if useBf16Hc:
+            gpuHcCombineGroupedRmsNorm(engine.ws.hcScratch.devPtr, engine.ws.hcStateBf16.devPtr,
+                                       engine.ws.scratch0.devPtr, engine.ws.hcInject.devPtr,
+                                       nextLw.hcAttnNorm.devPtr,
+                                       hp.hcMult, hp.nEmb, seqLen, hp.rmsEps, stream,
+                                       outFp16 = attnXnIsFp16, blockOutFp16 = ffnOutF16,
+                                       resHcIn = (if hcInBf16: engine.ws.hcStateBf16.devPtr else: engine.ws.hcState.devPtr),
+                                       resInBf16 = hcInBf16, resOutBf16 = true)
+            hcInBf16 = true
+          else:
+            gpuHcCombineGroupedRmsNorm(engine.ws.hcScratch.devPtr, engine.ws.hcState.devPtr,
+                                       engine.ws.scratch0.devPtr, engine.ws.hcInject.devPtr,
+                                       nextLw.hcAttnNorm.devPtr,
+                                       hp.hcMult, hp.nEmb, seqLen, hp.rmsEps, stream,
+                                       outFp16 = attnXnIsFp16, blockOutFp16 = ffnOutF16)
           attnXnPrecomputed = true
         elif l == hp.nLayer - 1 and not skipLmHead and (seqLen == 1 or allTokenLogits):
           gpuHcCombineGroupedRmsNorm(engine.ws.hcScratch.devPtr, engine.ws.hcState.devPtr,
@@ -3097,9 +3124,16 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
           finalXnPrecomputed = true
           attnXnIsFp16 = false
         else:
-          gpuHcCombine(engine.ws.hcState.devPtr, engine.ws.scratch0.devPtr,
-                       engine.ws.hcInject.devPtr, hp.hcMult, hp.nEmb, seqLen, stream,
-                       blockOutFp16 = ffnOutF16)
+          if hcInBf16:
+            gpuHcCombine(engine.ws.hcState.devPtr, engine.ws.scratch0.devPtr,
+                         engine.ws.hcInject.devPtr, hp.hcMult, hp.nEmb, seqLen, stream,
+                         blockOutFp16 = ffnOutF16,
+                         resHcIn = engine.ws.hcStateBf16.devPtr, resInBf16 = true)
+            hcInBf16 = false
+          else:
+            gpuHcCombine(engine.ws.hcState.devPtr, engine.ws.scratch0.devPtr,
+                         engine.ws.hcInject.devPtr, hp.hcMult, hp.nEmb, seqLen, stream,
+                         blockOutFp16 = ffnOutF16)
           attnXnPrecomputed = false
           attnXnIsFp16 = false
 

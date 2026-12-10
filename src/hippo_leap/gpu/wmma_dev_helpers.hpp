@@ -15,6 +15,31 @@ static __device__ __forceinline__ unsigned long long wmmaPackHalf4Dev(float a, f
   return lo | (hi << 32);
 }
 
+static __device__ __forceinline__ void wmmaStoreF32x4Dev(float* p, float a, float b, float c, float d) {
+  float4 v;
+  v.x = a;
+  v.y = b;
+  v.z = c;
+  v.w = d;
+  *reinterpret_cast<float4*>(p) = v;
+}
+
+static __device__ __forceinline__ unsigned long long wmmaPackBf16x4Dev(float a, float b, float c, float d) {
+  unsigned int ua = __float_as_uint(a);
+  unsigned int ub = __float_as_uint(b);
+  unsigned int uc = __float_as_uint(c);
+  unsigned int ud = __float_as_uint(d);
+  unsigned long long b0 = (ua + 0x7FFFu + ((ua >> 16) & 1u)) >> 16;
+  unsigned long long b1 = (ub + 0x7FFFu + ((ub >> 16) & 1u)) >> 16;
+  unsigned long long b2 = (uc + 0x7FFFu + ((uc >> 16) & 1u)) >> 16;
+  unsigned long long b3 = (ud + 0x7FFFu + ((ud >> 16) & 1u)) >> 16;
+  return b0 | (b1 << 16) | (b2 << 32) | (b3 << 48);
+}
+
+static __device__ __forceinline__ float wmmaBf16ToF32Dev(unsigned short h) {
+  return __uint_as_float(((unsigned int)h) << 16);
+}
+
 struct WmmaX32Dev {
   uint4 a;
   uint4 b;

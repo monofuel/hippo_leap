@@ -4345,7 +4345,11 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
   type
     WmmaX32Dev* {.importc: "WmmaX32Dev", header: WmmaDevHelpersHeader.} = object
     WmmaX16Dev* {.importc: "WmmaX16Dev", header: WmmaDevHelpersHeader.} = object
+  proc wmmaPackHalf2Dev*(a, b: cfloat): uint32 {.importc: "wmmaPackHalf2Dev", header: WmmaDevHelpersHeader.}
   proc wmmaPackHalf4Dev*(a, b, c, d: cfloat): uint64 {.importc: "wmmaPackHalf4Dev", header: WmmaDevHelpersHeader.}
+  proc wmmaStoreF32x4Dev*(p: ptr cfloat, a, b, c, d: cfloat) {.importc: "wmmaStoreF32x4Dev", header: WmmaDevHelpersHeader.}
+  proc wmmaPackBf16x4Dev*(a, b, c, d: cfloat): uint64 {.importc: "wmmaPackBf16x4Dev", header: WmmaDevHelpersHeader.}
+  proc wmmaBf16ToF32Dev*(h: uint16): cfloat {.importc: "wmmaBf16ToF32Dev", header: WmmaDevHelpersHeader.}
   proc wmmaLoad32BOutDev*(dst: ptr WmmaX32Dev, src: ptr uint16, valid: cint) {.importc: "wmmaLoad32BOutDev", header: WmmaDevHelpersHeader.}
   proc wmmaStore32BToLdsDev*(dst: ptr uint16, v: ptr WmmaX32Dev) {.importc: "wmmaStore32BToLdsDev", header: WmmaDevHelpersHeader.}
   proc wmmaLoad16BOutDev*(dst: ptr WmmaX16Dev, src: ptr uint16, valid: cint) {.importc: "wmmaLoad16BOutDev", header: WmmaDevHelpersHeader.}

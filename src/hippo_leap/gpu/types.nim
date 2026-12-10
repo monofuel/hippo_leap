@@ -196,6 +196,7 @@ type
     act1*: GpuBuf
     xFp16*: GpuBuf
     hcState*: GpuBuf
+    hcStateBf16*: GpuBuf
     hcScratch*: GpuBuf
     hcInject*: GpuBuf
     mtpPendingH*: GpuBuf

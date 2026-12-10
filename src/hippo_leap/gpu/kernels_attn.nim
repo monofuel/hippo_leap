@@ -8,7 +8,7 @@ when not defined(cpp):
 import
   std/math,
   hippo,
-  ./[types, kernels_norm]
+  ./[types, kernels_norm, kernels_quant]
 
 # ---------------------------------------------------------------------------
 # RoPE kernel (supports both NeoX half-split and standard adjacent pairs)
@@ -1416,10 +1416,10 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
 
   template faPackFragP(fragP: var HippoWmmaHalf16, laneHi: cint,
                        p0, p1, p2, p3, p4, p5, p6, p7: cfloat) =
-    let m0 = cast[cint](uint32(hippoFloatToHalf(p0)) or (uint32(hippoFloatToHalf(p1)) shl 16'u32))
-    let m1 = cast[cint](uint32(hippoFloatToHalf(p2)) or (uint32(hippoFloatToHalf(p3)) shl 16'u32))
-    let m2 = cast[cint](uint32(hippoFloatToHalf(p4)) or (uint32(hippoFloatToHalf(p5)) shl 16'u32))
-    let m3 = cast[cint](uint32(hippoFloatToHalf(p6)) or (uint32(hippoFloatToHalf(p7)) shl 16'u32))
+    let m0 = cast[cint](wmmaPackHalf2Dev(p0, p1))
+    let m1 = cast[cint](wmmaPackHalf2Dev(p2, p3))
+    let m2 = cast[cint](wmmaPackHalf2Dev(p4, p5))
+    let m3 = cast[cint](wmmaPackHalf2Dev(p6, p7))
     let r0 = hippoShflXor(m0, 16); let r1 = hippoShflXor(m1, 16)
     let r2 = hippoShflXor(m2, 16); let r3 = hippoShflXor(m3, 16)
     let ev0 = cast[uint32](if laneHi == 0'i32: m0 else: r0)

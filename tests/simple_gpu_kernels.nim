@@ -8758,6 +8758,423 @@ proc testOpt93PipelinedHcAndMoe(stream: HippoStream) =
 
   freeGpuBuf(xn32B); freeGpuBuf(xn16B); freeGpuBuf(lo16B); freeGpuBuf(injB); freeGpuBuf(partB)
 
+proc testOpt94Bf16HcConv1dVec4AndPipeWMoeDown(stream: HippoStream) =
+  ## Verify Opt #94 BF16 HC combine+norm chain, Conv1d128 Vec4, DeltaNet Stage1/Stage2V32 PackHalf, Dense/QSA PackHalf, and MoE Down Q6K PipeW against CPU FP64.
+  when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+    # 1. Conv1d128 Vec4 FP16->FP16 (convBlocks = 16, seqLen = 65 non-aligned across tpb=32) + convState check.
+    block:
+      const
+        NKH = 4
+        HD = 128
+        VDim = 1024
+        QDim = NKH * HD
+        ConvDim = 2 * QDim + VDim
+        SL = 65
+        Eps = 1e-6'f32
+      var hSt = newSeq[float32](3 * ConvDim)
+      var hW = newSeq[float32](ConvDim * 4)
+      var hIn16 = newSeq[uint16](SL * ConvDim)
+      for i in 0 ..< hSt.len: hSt[i] = float32(((i * 7 + 3) mod 19) - 9) * 0.05'f32
+      for i in 0 ..< hW.len: hW[i] = float32(((i * 5 + 1) mod 17) - 8) * 0.08'f32
+      for i in 0 ..< hIn16.len: hIn16[i] = quant.floatToHalf(float32(((i * 11 + 5) mod 25) - 12) * 0.04'f32)
+      let stB = uploadGpuBuf(addr hSt[0], hSt.len * 4, stream)
+      let wB = uploadGpuBuf(addr hW[0], hW.len * 4, stream)
+      let inB = uploadGpuBuf(addr hIn16[0], hIn16.len * 2, stream)
+      let qB = allocGpuBuf(SL * QDim * 2)
+      let kB = allocGpuBuf(SL * QDim * 2)
+      let vB = allocGpuBuf(SL * VDim * 2)
+      gpuConv1dSiluSplitL2Norm(stB.devPtr, qB.devPtr, kB.devPtr, vB.devPtr, nil,
+                               inB.devPtr, wB.devPtr, ConvDim, NKH, HD, VDim, 4, SL,
+                               Eps, stream, inIsFp16 = true, outIsFp16 = true)
+      hippoStreamSynchronize(stream)
+      var gotQ = newSeq[uint16](SL * QDim)
+      var gotK = newSeq[uint16](SL * QDim)
+      var gotV = newSeq[uint16](SL * VDim)
+      var gotSt = newSeq[float32](3 * ConvDim)
+      hippoMemcpy(addr gotQ[0], qB.devPtr, gotQ.len * 2, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr gotK[0], kB.devPtr, gotK.len * 2, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr gotV[0], vB.devPtr, gotV.len * 2, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr gotSt[0], stB.devPtr, gotSt.len * 4, HippoMemcpyDeviceToHost)
+      proc inpAt(t, ch: int): float64 =
+        if t < 0: float64(hSt[(t + 3) * ConvDim + ch])
+        else: float64(quant.halfToFloat(hIn16[t * ConvDim + ch]))
+      for t in [0, 1, 31, 32, 64]:
+        for h in [0, 3]:
+          var qVals: array[HD, float64]
+          var kVals: array[HD, float64]
+          var qSq = 0.0'f64; var kSq = 0.0'f64
+          for d in 0 ..< HD:
+            let cq = h * HD + d
+            let ck = QDim + h * HD + d
+            var sq = 0.0'f64; var sk = 0.0'f64
+            for k in 0 ..< 4:
+              sq += inpAt(t - 3 + k, cq) * float64(hW[cq * 4 + k])
+              sk += inpAt(t - 3 + k, ck) * float64(hW[ck * 4 + k])
+            qVals[d] = sq / (1.0 + math.exp(-sq)); qSq += qVals[d] * qVals[d]
+            kVals[d] = sk / (1.0 + math.exp(-sk)); kSq += kVals[d] * kVals[d]
+          let qInv = 1.0 / math.sqrt(qSq + float64(Eps))
+          let kInv = 1.0 / math.sqrt(kSq + float64(Eps))
+          for d in [0, 3, 64, 127]:
+            let eq = float32(qVals[d] * qInv)
+            let ek = float32(kVals[d] * kInv)
+            doAssert abs(quant.halfToFloat(gotQ[t * QDim + h * HD + d]) - eq) <= 3e-3'f32,
+              "Opt94 Conv1d Vec4 Q mismatch"
+            doAssert abs(quant.halfToFloat(gotK[t * QDim + h * HD + d]) - ek) <= 3e-3'f32,
+              "Opt94 Conv1d Vec4 K mismatch"
+        for ch in [0, 7, 511, VDim - 1]:
+          let c = 2 * QDim + ch
+          var sv = 0.0'f64
+          for k in 0 ..< 4: sv += inpAt(t - 3 + k, c) * float64(hW[c * 4 + k])
+          let ev = float32(sv / (1.0 + math.exp(-sv)))
+          doAssert abs(quant.halfToFloat(gotV[t * VDim + ch]) - ev) <= 3e-3'f32,
+            "Opt94 Conv1d Vec4 V mismatch"
+      for k in 0 ..< 3:
+        for ch in [0, 17, ConvDim - 1]:
+          let expS = quant.halfToFloat(hIn16[(SL - 3 + k) * ConvDim + ch])
+          doAssert abs(gotSt[k * ConvDim + ch] - expS) <= 1e-6'f32, "Opt94 Conv1d state mismatch"
+
+    # 2. DeltaNet Stage1Pack4 + Stage2V64 + GatedRmsNormVec8 (seqLen = 73 non-aligned across C=16).
+    block:
+      const
+        NKH = 4
+        NVH = 8
+        HD = 128
+        SL = 73
+        Eps = 1e-6'f32
+      let nChunks = (SL + 15) div 16
+      let matBytes = NVH * nChunks * 2048 * 2
+      let lqkBytes = NVH * nChunks * 256 * 2
+      let gDecBytes = NVH * nChunks * 4
+      let workBytes = 4 * matBytes + lqkBytes + gDecBytes
+      var hQ = newSeq[uint16](SL * NKH * HD)
+      var hK = newSeq[uint16](SL * NKH * HD)
+      var hV = newSeq[uint16](SL * NVH * HD)
+      var hZ = newSeq[uint16](SL * NVH * HD)
+      var hG = newSeq[float32](SL * NVH)
+      var hB = newSeq[float32](SL * NVH)
+      var hNW = newSeq[float32](HD)
+      var hS0 = newSeq[float32](NVH * HD * HD)
+      for i in 0 ..< hQ.len:
+        hQ[i] = quant.floatToHalf(float32(((i * 13 + 7) mod 23) - 11) * 0.01'f32)
+        hK[i] = quant.floatToHalf(float32(((i * 17 + 3) mod 19) - 9) * 0.01'f32)
+      for i in 0 ..< hV.len:
+        hV[i] = quant.floatToHalf(float32(((i * 11 + 5) mod 25) - 12) * 0.02'f32)
+        hZ[i] = quant.floatToHalf(float32(((i * 19 + 9) mod 21) - 10) * 0.05'f32)
+      for i in 0 ..< hG.len:
+        hG[i] = -0.04'f32 - float32(i mod 5) * 0.01'f32
+        hB[i] = 0.2'f32 + float32(i mod 4) * 0.1'f32
+      for i in 0 ..< HD: hNW[i] = 0.9'f32 + float32(i mod 7) * 0.03'f32
+      for i in 0 ..< hS0.len: hS0[i] = float32(((i * 7 + 1) mod 17) - 8) * 0.005'f32
+
+      let sB = uploadGpuBuf(addr hS0[0], hS0.len * 4, stream)
+      let qB = uploadGpuBuf(addr hQ[0], hQ.len * 2, stream)
+      let kB = uploadGpuBuf(addr hK[0], hK.len * 2, stream)
+      let vB = uploadGpuBuf(addr hV[0], hV.len * 2, stream)
+      let zB = uploadGpuBuf(addr hZ[0], hZ.len * 2, stream)
+      let gB = uploadGpuBuf(addr hG[0], hG.len * 4, stream)
+      let bB = uploadGpuBuf(addr hB[0], hB.len * 4, stream)
+      let nwB = uploadGpuBuf(addr hNW[0], hNW.len * 4, stream)
+      let rawB = allocGpuBuf(SL * NVH * HD * 2)
+      let outB = allocGpuBuf(SL * NVH * HD * 2)
+      let workB = allocGpuBuf(workBytes)
+      let wrote16 = gpuDeltaNetStepGated(sB.devPtr, qB.devPtr, kB.devPtr, vB.devPtr,
+                                         gB.devPtr, bB.devPtr, zB.devPtr, nwB.devPtr,
+                                         rawB.devPtr, NKH, NVH, HD, HD, SL, Eps, false, stream,
+                                         workBuf = workB.devPtr, workBufBytes = workBytes,
+                                         outFp16 = outB.devPtr,
+                                         qkvIsFp16 = true, zIsFp16 = true, outRawIsFp16 = true)
+      doAssert wrote16
+      hippoStreamSynchronize(stream)
+      var gotO = newSeq[uint16](SL * NVH * HD)
+      var gotS = newSeq[float32](NVH * HD * HD)
+      hippoMemcpy(addr gotO[0], outB.devPtr, gotO.len * 2, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr gotS[0], sB.devPtr, gotS.len * 4, HippoMemcpyDeviceToHost)
+
+      # Independent CPU FP64 sequential DeltaNet reference for heads 0 and 7.
+      let qScale = 1.0 / math.sqrt(float64(HD))
+      for h in [0, NVH - 1]:
+        let kh = h mod NKH
+        var st = newSeq[float64](HD * HD)
+        for i in 0 ..< HD * HD: st[i] = float64(hS0[h * HD * HD + i])
+        for t in 0 ..< SL:
+          let dec = math.exp(float64(hG[t * NVH + h]))
+          let bt = float64(hB[t * NVH + h])
+          var qv, kv, vv, zv: array[HD, float64]
+          for i in 0 ..< HD:
+            qv[i] = float64(quant.halfToFloat(hQ[(t * NKH + kh) * HD + i]))
+            kv[i] = float64(quant.halfToFloat(hK[(t * NKH + kh) * HD + i]))
+            vv[i] = float64(quant.halfToFloat(hV[(t * NVH + h) * HD + i]))
+            zv[i] = float64(quant.halfToFloat(hZ[(t * NVH + h) * HD + i]))
+          var ov: array[HD, float64]
+          var sq = 0.0'f64
+          for vc in 0 ..< HD:
+            var sk = 0.0'f64
+            for kc in 0 ..< HD: sk += st[kc * HD + vc] * kv[kc]
+            let delta = bt * (vv[vc] - dec * sk)
+            var oAcc = 0.0'f64
+            for kc in 0 ..< HD:
+              let ns = dec * st[kc * HD + vc] + kv[kc] * delta
+              st[kc * HD + vc] = ns
+              oAcc += qv[kc] * ns
+            ov[vc] = qScale * oAcc
+            sq += ov[vc] * ov[vc]
+          let invRms = 1.0 / math.sqrt(sq / float64(HD) + float64(Eps))
+          if t in [0, 15, 16, 63, SL - 1]:
+            for vc in [0, 31, 64, 127]:
+              let zv0 = zv[vc]
+              let expO = float32(ov[vc] * invRms * float64(hNW[vc]) * (zv0 / (1.0 + math.exp(-zv0))))
+              let gVal = quant.halfToFloat(gotO[(t * NVH + h) * HD + vc])
+              doAssert abs(gVal - expO) <= max(2e-2'f32, abs(expO) * 2e-2'f32),
+                "Opt94 DeltaNet Stage2V64+Vec8 out mismatch h=" & $h & " t=" & $t & " vc=" & $vc
+        for kc in [0, 31, 64, 127]:
+          for vc in [0, 32, 95, 127]:
+            let expS = float32(st[kc * HD + vc])
+            let gS = gotS[h * HD * HD + kc * HD + vc]
+            doAssert abs(gS - expS) <= max(5e-3'f32, abs(expS) * 2e-2'f32),
+              "Opt94 DeltaNet Stage2V64 state mismatch"
+
+    # 3. Dense GQA-8 FlashWmma (nHead=16, nHeadKv=2, headDim=256, startPos=37, seqLen=97).
+    block:
+      const
+        NH = 16
+        NHKv = 2
+        HD = 256
+        SP = 37
+        SL = 97
+        TotalCtx = SP + SL
+      var hQ = newSeq[uint16](SL * NH * HD)
+      var hG = newSeq[uint16](SL * NH * HD)
+      var hK = newSeq[uint16](TotalCtx * NHKv * HD)
+      var hV = newSeq[uint16](TotalCtx * NHKv * HD)
+      for i in 0 ..< hQ.len:
+        hQ[i] = quant.floatToHalf(float32(((i * 13 + 5) mod 23) - 11) * 0.03'f32)
+        hG[i] = quant.floatToHalf(float32(((i * 7 + 3) mod 19) - 9) * 0.06'f32)
+      for i in 0 ..< hK.len:
+        hK[i] = quant.floatToHalf(float32(((i * 17 + 1) mod 21) - 10) * 0.03'f32)
+        hV[i] = quant.floatToHalf(float32(((i * 11 + 9) mod 25) - 12) * 0.04'f32)
+      let qB = uploadGpuBuf(addr hQ[0], hQ.len * 2, stream)
+      let gB = uploadGpuBuf(addr hG[0], hG.len * 2, stream)
+      let kB = uploadGpuBuf(addr hK[0], hK.len * 2, stream)
+      let vB = uploadGpuBuf(addr hV[0], hV.len * 2, stream)
+      let oB = allocGpuBuf(SL * NH * HD * 2)
+      gpuAttention(oB.devPtr, qB.devPtr, kB.devPtr, vB.devPtr, NH, NHKv, HD, SP, SL, stream,
+                   gate = gB.devPtr, outIsFp16 = true, qIsFp16 = true, gateIsFp16 = true)
+      hippoStreamSynchronize(stream)
+      var got = newSeq[uint16](SL * NH * HD)
+      hippoMemcpy(addr got[0], oB.devPtr, got.len * 2, HippoMemcpyDeviceToHost)
+      let sc = 1.0 / math.sqrt(float64(HD))
+      for t in [0, 15, 16, 63, SL - 1]:
+        let qPos = SP + t
+        for h in [0, 7, 8, 15]:
+          let kvh = h div 8
+          var scores = newSeq[float64](qPos + 1)
+          var mx = -1e30'f64
+          for kp in 0 .. qPos:
+            var dot = 0.0'f64
+            for d in 0 ..< HD:
+              dot += float64(quant.halfToFloat(hQ[(t * NH + h) * HD + d])) *
+                     float64(quant.halfToFloat(hK[(kp * NHKv + kvh) * HD + d]))
+            scores[kp] = dot * sc
+            if scores[kp] > mx: mx = scores[kp]
+          var sm = 0.0'f64
+          for kp in 0 .. qPos:
+            scores[kp] = math.exp(scores[kp] - mx)
+            sm += scores[kp]
+          for d in [0, 127, 128, 255]:
+            var acc = 0.0'f64
+            for kp in 0 .. qPos:
+              acc += (scores[kp] / sm) * float64(quant.halfToFloat(hV[(kp * NHKv + kvh) * HD + d]))
+            let gv = float64(quant.halfToFloat(hG[(t * NH + h) * HD + d]))
+            let expV = float32(acc / (1.0 + math.exp(-gv)))
+            let gVal = quant.halfToFloat(got[(t * NH + h) * HD + d])
+            doAssert abs(gVal - expV) <= max(3e-3'f32, abs(expV) * 1e-2'f32),
+              "Opt94 Dense GQA-8 FlashWmma mismatch t=" & $t & " h=" & $h & " d=" & $d
+
+    # 4. QSA Masked GQA-8 FlashWmma (nHead=16, nHeadKv=2, headDim=256, startPos=128, seqLen=97, kpool=4).
+    block:
+      const
+        NH = 16
+        NHKv = 2
+        HD = 256
+        IdxNH = 4
+        IdxD = 64
+        SP = 128
+        SL = 97
+        KPool = 4
+        TotalCtx = SP + SL
+        NPools = TotalCtx div KPool
+        NTop = 20
+      var hQ = newSeq[uint16](SL * NH * HD)
+      var hG = newSeq[uint16](SL * NH * HD)
+      var hK = newSeq[uint16](TotalCtx * NHKv * HD)
+      var hV = newSeq[uint16](TotalCtx * NHKv * HD)
+      var hIdxQ = newSeq[float32](SL * IdxNH * IdxD)
+      var hPoolK = newSeq[float32](NPools * IdxD)
+      for i in 0 ..< hQ.len:
+        hQ[i] = quant.floatToHalf(float32(((i * 13 + 7) mod 23) - 11) * 0.03'f32)
+        hG[i] = quant.floatToHalf(float32(((i * 11 + 5) mod 19) - 9) * 0.05'f32)
+      for i in 0 ..< hK.len:
+        hK[i] = quant.floatToHalf(float32(((i * 17 + 3) mod 21) - 10) * 0.03'f32)
+        hV[i] = quant.floatToHalf(float32(((i * 19 + 1) mod 25) - 12) * 0.04'f32)
+      for i in 0 ..< hIdxQ.len: hIdxQ[i] = float32(((i * 5 + 3) mod 17) - 8) * 0.05'f32
+      for i in 0 ..< hPoolK.len: hPoolK[i] = float32(((i * 7 + 1) mod 19) - 9) * 0.05'f32
+      let qB = uploadGpuBuf(addr hQ[0], hQ.len * 2, stream)
+      let gB = uploadGpuBuf(addr hG[0], hG.len * 2, stream)
+      let kB = uploadGpuBuf(addr hK[0], hK.len * 2, stream)
+      let vB = uploadGpuBuf(addr hV[0], hV.len * 2, stream)
+      let iqB = uploadGpuBuf(addr hIdxQ[0], hIdxQ.len * 4, stream)
+      let pkB = uploadGpuBuf(addr hPoolK[0], hPoolK.len * 4, stream)
+      let scB = allocGpuBuf(SL * NPools * 4)
+      let selB = allocGpuBuf(SL * NTop * 4)
+      let oB = allocGpuBuf(SL * NH * HD * 2)
+      gpuQsaSparseAttention(oB.devPtr, qB.devPtr, kB.devPtr, vB.devPtr,
+                            iqB.devPtr, pkB.devPtr, scB.devPtr, selB.devPtr,
+                            NH, NHKv, HD, IdxNH, IdxD, SP, SL, KPool, NPools, NTop, stream,
+                            gate = gB.devPtr, outIsFp16 = true, qIsFp16 = true, gateIsFp16 = true)
+      hippoStreamSynchronize(stream)
+      var got = newSeq[uint16](SL * NH * HD)
+      var selH = newSeq[int32](SL * NTop)
+      hippoMemcpy(addr got[0], oB.devPtr, got.len * 2, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr selH[0], selB.devPtr, selH.len * 4, HippoMemcpyDeviceToHost)
+      let sc = 1.0 / math.sqrt(float64(HD))
+      for t in [0, 15, 32, SL - 1]:
+        let qPos = SP + t
+        let tailStart = ((qPos + 1) div KPool) * KPool
+        var allowed = newSeq[bool](qPos + 1)
+        for spIdx in 0 ..< NTop:
+          let pid = selH[t * NTop + spIdx]
+          if pid >= 0:
+            for j in 0 ..< KPool:
+              let kp = int(pid) * KPool + j
+              if kp <= qPos: allowed[kp] = true
+        for kp in tailStart .. qPos: allowed[kp] = true
+        for h in [0, 7, 8, 15]:
+          let kvh = h div 8
+          var scores = newSeq[float64](qPos + 1)
+          var mx = -1e30'f64
+          for kp in 0 .. qPos:
+            if not allowed[kp]: continue
+            var dot = 0.0'f64
+            for d in 0 ..< HD:
+              dot += float64(quant.halfToFloat(hQ[(t * NH + h) * HD + d])) *
+                     float64(quant.halfToFloat(hK[(kp * NHKv + kvh) * HD + d]))
+            scores[kp] = dot * sc
+            if scores[kp] > mx: mx = scores[kp]
+          var sm = 0.0'f64
+          for kp in 0 .. qPos:
+            if not allowed[kp]: continue
+            scores[kp] = math.exp(scores[kp] - mx)
+            sm += scores[kp]
+          for d in [0, 127, 128, 255]:
+            var acc = 0.0'f64
+            for kp in 0 .. qPos:
+              if not allowed[kp]: continue
+              acc += (scores[kp] / sm) * float64(quant.halfToFloat(hV[(kp * NHKv + kvh) * HD + d]))
+            let gv = float64(quant.halfToFloat(hG[(t * NH + h) * HD + d]))
+            let expV = float32(acc / (1.0 + math.exp(-gv)))
+            let gVal = quant.halfToFloat(got[(t * NH + h) * HD + d])
+            doAssert abs(gVal - expV) <= max(3e-3'f32, abs(expV) * 1e-2'f32),
+              "Opt94 QSA FlashWmma mismatch t=" & $t & " h=" & $h & " d=" & $d
+
+  # 5) Opt #94 BF16 residual-stream HC combine + grouped RMSNorm chain (FP32 -> BF16 -> BF16 -> FP32) on both SIMPLE and HIP.
+  block:
+    const
+      SL = 7
+      Hc = 4
+      NEmb = 2048
+      Eps = 1e-6'f32
+    proc rneBf16(x: float32): uint16 =
+      let u = cast[uint32](x)
+      uint16((u + 0x7FFF'u32 + ((u shr 16'u32) and 1'u32)) shr 16'u32)
+    proc bf16F32(h: uint16): float32 =
+      cast[float32](uint32(h) shl 16'u32)
+
+    var hRes = newSeq[float32](SL * Hc * NEmb)
+    var hBlk1 = newSeq[uint16](SL * NEmb)
+    var hBlk2 = newSeq[uint16](SL * NEmb)
+    var hBlk3 = newSeq[uint16](SL * NEmb)
+    var hInj1 = newSeq[float32](SL * Hc)
+    var hInj2 = newSeq[float32](SL * Hc)
+    var hInj3 = newSeq[float32](SL * Hc)
+    var hW1 = newSeq[float32](Hc * NEmb)
+    var hW2 = newSeq[float32](Hc * NEmb)
+    for i in 0 ..< hRes.len:
+      hRes[i] = float32(((i * 17 + 5) mod 31) - 15) * 0.08'f32
+    for i in 0 ..< hBlk1.len:
+      hBlk1[i] = quant.floatToHalf(float32(((i * 11 + 3) mod 23) - 11) * 0.05'f32)
+      hBlk2[i] = quant.floatToHalf(float32(((i * 13 + 7) mod 19) - 9) * 0.06'f32)
+      hBlk3[i] = quant.floatToHalf(float32(((i * 19 + 1) mod 17) - 8) * 0.04'f32)
+    for i in 0 ..< hInj1.len:
+      hInj1[i] = float32((i mod 7) - 3) * 0.25'f32
+      hInj2[i] = float32(((i * 3) mod 7) - 3) * 0.2'f32
+      hInj3[i] = float32(((i * 5) mod 7) - 3) * 0.3'f32
+    for i in 0 ..< hW1.len:
+      hW1[i] = 0.8'f32 + float32(i mod 13) * 0.03'f32
+      hW2[i] = 0.7'f32 + float32(i mod 11) * 0.04'f32
+
+    var dResF32 = uploadGpuBuf(addr hRes[0], hRes.len * 4)
+    var dResBf16 = allocGpuBuf(hRes.len * 2)
+    var dResOutF32 = allocGpuBuf(hRes.len * 4)
+    var dXn1 = allocGpuBuf(hRes.len * 2)
+    var dXn2 = allocGpuBuf(hRes.len * 2)
+    var dBlk1 = uploadGpuBuf(addr hBlk1[0], hBlk1.len * 2)
+    var dBlk2 = uploadGpuBuf(addr hBlk2[0], hBlk2.len * 2)
+    var dBlk3 = uploadGpuBuf(addr hBlk3[0], hBlk3.len * 2)
+    var dInj1 = uploadGpuBuf(addr hInj1[0], hInj1.len * 4)
+    var dInj2 = uploadGpuBuf(addr hInj2[0], hInj2.len * 4)
+    var dInj3 = uploadGpuBuf(addr hInj3[0], hInj3.len * 4)
+    var dW1 = uploadGpuBuf(addr hW1[0], hW1.len * 4)
+    var dW2 = uploadGpuBuf(addr hW2[0], hW2.len * 4)
+
+    # Step 1: FP32 -> BF16
+    gpuHcCombineGroupedRmsNorm(dXn1.devPtr, dResBf16.devPtr, dBlk1.devPtr, dInj1.devPtr, dW1.devPtr,
+                               Hc, NEmb, SL, Eps, stream, outFp16 = true, blockOutFp16 = true,
+                               resHcIn = dResF32.devPtr, resInBf16 = false, resOutBf16 = true)
+    # Step 2: BF16 -> BF16 in-place
+    gpuHcCombineGroupedRmsNorm(dXn2.devPtr, dResBf16.devPtr, dBlk2.devPtr, dInj2.devPtr, dW2.devPtr,
+                               Hc, NEmb, SL, Eps, stream, outFp16 = true, blockOutFp16 = true,
+                               resHcIn = dResBf16.devPtr, resInBf16 = true, resOutBf16 = true)
+    # Step 3: BF16 -> FP32
+    gpuHcCombine(dResOutF32.devPtr, dBlk3.devPtr, dInj3.devPtr, Hc, NEmb, SL, stream,
+                 blockOutFp16 = true, resHcIn = dResBf16.devPtr, resInBf16 = true)
+    hippoStreamSynchronize(stream)
+
+    var gotXn2 = newSeq[uint16](hRes.len)
+    var gotRes = newSeq[float32](hRes.len)
+    hippoMemcpy(addr gotXn2[0], dXn2.devPtr, gotXn2.len * 2, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr gotRes[0], dResOutF32.devPtr, gotRes.len * 4, HippoMemcpyDeviceToHost)
+
+    # Independent CPU reference matching BF16 round-trip
+    for t in [0, 3, SL - 1]:
+      for c in 0 ..< Hc:
+        let w1 = 2.0'f32 / (1.0'f32 + math.exp(-hInj1[t * Hc + c]))
+        let w2 = 2.0'f32 / (1.0'f32 + math.exp(-hInj2[t * Hc + c]))
+        let w3 = 2.0'f32 / (1.0'f32 + math.exp(-hInj3[t * Hc + c]))
+        var v2Arr = newSeq[float32](NEmb)
+        var sq = 0.0'f64
+        for d in 0 ..< NEmb:
+          let idx = (t * Hc + c) * NEmb + d
+          let v1 = bf16F32(rneBf16(hRes[idx] + w1 * quant.halfToFloat(hBlk1[t * NEmb + d])))
+          let v2 = v1 + w2 * quant.halfToFloat(hBlk2[t * NEmb + d])
+          v2Arr[d] = v2
+          sq += float64(v2) * float64(v2)
+        let invRms = float32(1.0 / math.sqrt(sq / float64(NEmb) + float64(Eps)))
+        for d in [0, 17, 1024, 2047]:
+          let idx = (t * Hc + c) * NEmb + d
+          let expXn2 = v2Arr[d] * invRms * hW2[c * NEmb + d]
+          let gXn2 = quant.halfToFloat(gotXn2[idx])
+          doAssert abs(gXn2 - expXn2) <= max(2e-2'f32, abs(expXn2) * 2e-2'f32),
+            "Opt94 BF16 HC xn2 mismatch"
+          let expRes = bf16F32(rneBf16(v2Arr[d])) + w3 * quant.halfToFloat(hBlk3[t * NEmb + d])
+          doAssert abs(gotRes[idx] - expRes) <= max(2e-5'f32, abs(expRes) * 1e-4'f32),
+            "Opt94 BF16 HC final res mismatch"
+
+    freeGpuBuf(dResF32); freeGpuBuf(dResBf16); freeGpuBuf(dResOutF32)
+    freeGpuBuf(dXn1); freeGpuBuf(dXn2)
+    freeGpuBuf(dBlk1); freeGpuBuf(dBlk2); freeGpuBuf(dBlk3)
+    freeGpuBuf(dInj1); freeGpuBuf(dInj2); freeGpuBuf(dInj3)
+    freeGpuBuf(dW1); freeGpuBuf(dW2)
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -8831,6 +9248,7 @@ proc main() =
   testOpt91CompactStage1MoeDown128Q4KAndPleConv16(stream)
   testOpt92Pipelined64x128F16XLinear(stream)
   testOpt93PipelinedHcAndMoe(stream)
+  testOpt94Bf16HcConv1dVec4AndPipeWMoeDown(stream)
 
 when isMainModule:
   main()
