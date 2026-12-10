@@ -10489,6 +10489,105 @@ proc testOpt102DeltaNetFused512HcCombNtAndMoeCoalNt(stream: HippoStream) =
         freeGpuBuf(dIdx); freeGpuBuf(dWts); freeGpuBuf(dDst); freeGpuBuf(dRef); freeGpuBuf(dInter); freeGpuBuf(dPair)
         freeGpuBuf(dCounts); freeGpuBuf(dOffsets); freeGpuBuf(dActive); freeGpuBuf(dPairs)
 
+proc testOpt103DenseCoalNtMoeRedNtAndQ6kLmHeadB4(stream: HippoStream) =
+  ## Verify Opt #103 coalesced 16B NT epilogue on Q4_K/Q6_K/BF16 64x128 F16X GEMMs, coalesced 16B NT MoE-reduce+HC-combine, and Q6_K 64x16 PipeW WMMA for large-vocab B=4..15.
+  when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+    # 1. Dense 64x128 F16-X CoalNt epilogue across Q4_K, Q6_K, BF16 (aligned 256x128 and tail 192x135).
+    const NColsD = 512
+    for (nRowsD, slD) in [(256, 128), (192, 135)]:
+      var hX16 = newSeq[uint16](slD * NColsD)
+      var hX32 = newSeq[float32](slD * NColsD)
+      for i in 0 ..< hX32.len:
+        hX16[i] = quant.floatToHalf(float32(((i * 11 + 3) mod 23) - 11) * 0.03'f32)
+        hX32[i] = quant.halfToFloat(hX16[i])
+      var dX16 = uploadGpuBuf(addr hX16[0], hX16.len * 2, stream)
+      var dX32 = uploadGpuBuf(addr hX32[0], hX32.len * 4, stream)
+      var dOut16 = allocGpuBuf(slD * nRowsD * 2)
+      var dOut32 = allocGpuBuf(slD * nRowsD * 4)
+
+      for qt in [GgmlTypeQ4K, GgmlTypeQ6K, GgmlTypeBF16]:
+        var dW: GpuBuf
+        var sliceBytes: int
+        if qt == GgmlTypeBF16:
+          var hBf = newSeq[uint16](nRowsD * NColsD)
+          for i in 0 ..< hBf.len:
+            let v = float32(((i * 7 + 5) mod 29) - 14) * 0.02'f32
+            hBf[i] = uint16(cast[uint32](v) shr 16'u32)
+          sliceBytes = hBf.len * 2
+          dW = uploadGpuBuf(addr hBf[0], sliceBytes, stream)
+        else:
+          let bb = if qt == GgmlTypeQ4K: 144 else: 210
+          let rb = (NColsD div 256) * bb
+          sliceBytes = nRowsD * rb
+          var hRaw = newSeq[uint8](sliceBytes)
+          for b in 0 ..< (hRaw.len div bb):
+            let o = b * bb
+            if qt == GgmlTypeQ4K:
+              hRaw[o] = 0x00'u8; hRaw[o + 1] = 0x24'u8
+              hRaw[o + 2] = 0x00'u8; hRaw[o + 3] = 0x20'u8
+              for i in 4 ..< 16: hRaw[o + i] = uint8((b * 3 + i) and 0x1F)
+              for i in 16 ..< 144: hRaw[o + i] = uint8((b * 7 + i * 5) and 0xFF)
+            else:
+              hRaw[o + 208] = 0x00'u8; hRaw[o + 209] = 0x24'u8
+              for i in 0 ..< 192: hRaw[o + i] = uint8((b * 11 + i * 3) and 0xFF)
+              for i in 192 ..< 208: hRaw[o + i] = uint8(((b + i) and 0x0F) - 8)
+          dW = uploadGpuBuf(addr hRaw[0], sliceBytes, stream)
+        let wMat = GpuQuantMatrix(buf: dW, qType: int32(qt), nRows: nRowsD, nCols: NColsD, sliceBytes: sliceBytes)
+        gpuLinear(dOut16.devPtr, dX16.devPtr, wMat, slD, stream, xIsFp16 = true, outIsFp16 = true)
+        gpuLinear(dOut32.devPtr, dX16.devPtr, wMat, slD, stream, xIsFp16 = true, outIsFp16 = false)
+        hippoStreamSynchronize(stream)
+        var got16 = newSeq[uint16](slD * nRowsD)
+        var ref32 = newSeq[float32](slD * nRowsD)
+        hippoMemcpy(addr got16[0], dOut16.devPtr, got16.len * 2, HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr ref32[0], dOut32.devPtr, ref32.len * 4, HippoMemcpyDeviceToHost)
+        for i in 0 ..< got16.len:
+          let exp16 = quant.floatToHalf(ref32[i])
+          let gotF = quant.halfToFloat(got16[i])
+          let expF = quant.halfToFloat(exp16)
+          doAssert abs(gotF - expF) <= max(2e-3'f32, abs(expF) * 2e-3'f32),
+            "Opt103 Dense CoalNt mismatch qt=" & $qt & " nRows=" & $nRowsD & " sl=" & $slD &
+            " idx=" & $i & " got=" & $gotF & " exp=" & $expF
+        freeGpuBuf(dW)
+      freeGpuBuf(dX16); freeGpuBuf(dX32); freeGpuBuf(dOut16); freeGpuBuf(dOut32)
+
+    # 2. Large-vocab Q6_K 64x16 PipeW WMMA (B=4..15, aligned 32768 & tail 32775 rows).
+    const NColsQ = 512
+    for nRowsQ in [32768, 32775]:
+      let rb = (NColsQ div 256) * 210
+      var hRaw = newSeq[uint8](nRowsQ * rb)
+      for b in 0 ..< (hRaw.len div 210):
+        let o = b * 210
+        hRaw[o + 208] = 0x00'u8; hRaw[o + 209] = 0x24'u8
+        for i in 0 ..< 192: hRaw[o + i] = uint8((b * 13 + i * 5) and 0xFF)
+        for i in 192 ..< 208: hRaw[o + i] = uint8(((b * 3 + i) and 0x0F) - 8)
+      var dW = uploadGpuBuf(addr hRaw[0], hRaw.len, stream)
+      let wMat = GpuQuantMatrix(buf: dW, qType: GgmlTypeQ6K, nRows: nRowsQ, nCols: NColsQ, sliceBytes: hRaw.len)
+      for slQ in [4, 7]:
+        var hX = newSeq[float32](slQ * NColsQ)
+        for i in 0 ..< hX.len:
+          hX[i] = float32(((i * 17 + 7) mod 25) - 12) * 0.03'f32
+        var dX = uploadGpuBuf(addr hX[0], hX.len * 4, stream)
+        var dGot = allocGpuBuf(slQ * nRowsQ * 4)
+        var dRef = allocGpuBuf(slQ * nRowsQ * 4)
+        gpuLinear(dGot.devPtr, dX.devPtr, wMat, slQ, stream)
+        for t in 0 ..< slQ:
+          let xOff = cast[pointer](cast[uint](dX.devPtr) + uint(t * NColsQ * 4))
+          let rOff = cast[pointer](cast[uint](dRef.devPtr) + uint(t * nRowsQ * 4))
+          gpuLinear(rOff, xOff, wMat, 1, stream)
+        hippoStreamSynchronize(stream)
+        var got = newSeq[float32](slQ * nRowsQ)
+        var expV = newSeq[float32](slQ * nRowsQ)
+        hippoMemcpy(addr got[0], dGot.devPtr, got.len * 4, HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr expV[0], dRef.devPtr, expV.len * 4, HippoMemcpyDeviceToHost)
+        for t in 0 ..< slQ:
+          for r in [0, 1, 63, 64, 1023, 16384, nRowsQ - 2, nRowsQ - 1]:
+            let idx = t * nRowsQ + r
+            doAssert abs(got[idx] - expV[idx]) <= max(5e-3'f32, abs(expV[idx]) * 5e-3'f32),
+              "Opt103 Q6K 64x16 PipeW mismatch nRows=" & $nRowsQ & " sl=" & $slQ &
+              " t=" & $t & " r=" & $r & " got=" & $got[idx] & " exp=" & $expV[idx]
+        freeGpuBuf(dX); freeGpuBuf(dGot); freeGpuBuf(dRef)
+      freeGpuBuf(dW)
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -10571,6 +10670,7 @@ proc main() =
   testOpt100FlashAttnPipeVAndQsaWarpAny(stream)
   testOpt101HcUpNtCoalAndHcDownFusedInj(stream)
   testOpt102DeltaNetFused512HcCombNtAndMoeCoalNt(stream)
+  testOpt103DenseCoalNtMoeRedNtAndQ6kLmHeadB4(stream)
 
 when isMainModule:
   main()

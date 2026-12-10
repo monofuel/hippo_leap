@@ -5684,36 +5684,35 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
   proc moeReduceShGateHcCombineNorm2048Bf16Kernel(
       xnOut, resHcOut, resHcIn, pairOut, shOutFp16, inpFp16, gateW, inject, normW: ptr cfloat,
       hc, topK: cint, eps: cfloat) {.hippoGlobal.} =
-    ## Opt #95: Fused TopK BF16 pair reduction + Shared Expert sigmoid gate + BF16 HC combine + grouped RMSNorm2048 (FP16 xnOut, 44 VGPRs, 0 spill).
+    ## Opt #103: Coalesced 128-bit NT fused TopK BF16 pair reduction + Shared Expert sigmoid gate + BF16 HC combine + grouped RMSNorm2048 (37 VGPRs, 0 spill, Occ 16).
     var sWarp {.hippoShared.}: array[8, cfloat]
     let tok = cint(blockIdx.x)
     let tid = cint(threadIdx.x)
     let warpId = tid shr 5'i32
     let lane = tid and 31'i32
+    let i0 = tid * 8'i32
+    let base = tok * 2048'i32 + i0
     let x16 = cast[ptr UncheckedArray[uint16]](inpFp16)
     let gw = cast[ptr UncheckedArray[cfloat]](gateW)
-    let base = tok * 2048'i32
-    let i0 = tid * 4'i32
-    let i1 = i0 + 1024'i32
 
     var b0, b1, b2, b3, b4, b5, b6, b7: cfloat
     when declared(hippoLoadF32x4):
       hippoLoadF32x4(addr gw[i0], b0, b1, b2, b3)
-      hippoLoadF32x4(addr gw[i1], b4, b5, b6, b7)
+      hippoLoadF32x4(addr gw[i0 + 4'i32], b4, b5, b6, b7)
     else:
       b0 = gw[i0]; b1 = gw[i0 + 1'i32]; b2 = gw[i0 + 2'i32]; b3 = gw[i0 + 3'i32]
-      b4 = gw[i1]; b5 = gw[i1 + 1'i32]; b6 = gw[i1 + 2'i32]; b7 = gw[i1 + 3'i32]
-    let px0 = cast[ptr uint64](addr x16[base + i0])[]
-    let px1 = cast[ptr uint64](addr x16[base + i1])[]
-    var dot = hippoFmaf(hippoHalfToFloat(uint16(px0 and 0xFFFF'u64)), b0,
-              hippoFmaf(hippoHalfToFloat(uint16((px0 shr 16'u64) and 0xFFFF'u64)), b1,
-              hippoFmaf(hippoHalfToFloat(uint16((px0 shr 32'u64) and 0xFFFF'u64)), b2,
-              hippoFmaf(hippoHalfToFloat(uint16(px0 shr 48'u64)), b3,
-              hippoFmaf(hippoHalfToFloat(uint16(px1 and 0xFFFF'u64)), b4,
-              hippoFmaf(hippoHalfToFloat(uint16((px1 shr 16'u64) and 0xFFFF'u64)), b5,
-              hippoFmaf(hippoHalfToFloat(uint16((px1 shr 32'u64) and 0xFFFF'u64)), b6,
-                        hippoHalfToFloat(uint16(px1 shr 48'u64)) * b7)))))))
-    dot = warpReduceSum(dot)
+      b4 = gw[i0 + 4'i32]; b5 = gw[i0 + 5'i32]; b6 = gw[i0 + 6'i32]; b7 = gw[i0 + 7'i32]
+    var xt {.noinit.}: WmmaX16Dev
+    wmmaLoad16BNtDev(addr xt, addr x16[base])
+    let xp = cast[ptr UncheckedArray[uint16]](addr xt)
+    var dot = hippoFmaf(hippoHalfToFloat(xp[0]), b0,
+              hippoFmaf(hippoHalfToFloat(xp[1]), b1,
+              hippoFmaf(hippoHalfToFloat(xp[2]), b2,
+              hippoFmaf(hippoHalfToFloat(xp[3]), b3,
+              hippoFmaf(hippoHalfToFloat(xp[4]), b4,
+              hippoFmaf(hippoHalfToFloat(xp[5]), b5,
+              hippoFmaf(hippoHalfToFloat(xp[6]), b6, hippoHalfToFloat(xp[7]) * b7)))))))
+    dot = wmmaWarpAllReduceSumSwizzleDev(dot)
     if lane == 0'i32:
       sWarp[warpId] = dot
     hippoSyncthreads()
@@ -5722,91 +5721,77 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
     let scale = 1.0'f32 / (1.0'f32 + hippoExpf(-tot))
 
     let sh16 = cast[ptr UncheckedArray[uint16]](shOutFp16)
-    let ps0 = cast[ptr uint64](addr sh16[base + i0])[]
-    let ps1 = cast[ptr uint64](addr sh16[base + i1])[]
-    var s0 = hippoHalfToFloat(uint16(ps0 and 0xFFFF'u64)) * scale
-    var s1 = hippoHalfToFloat(uint16((ps0 shr 16'u64) and 0xFFFF'u64)) * scale
-    var s2 = hippoHalfToFloat(uint16((ps0 shr 32'u64) and 0xFFFF'u64)) * scale
-    var s3 = hippoHalfToFloat(uint16(ps0 shr 48'u64)) * scale
-    var s4 = hippoHalfToFloat(uint16(ps1 and 0xFFFF'u64)) * scale
-    var s5 = hippoHalfToFloat(uint16((ps1 shr 16'u64) and 0xFFFF'u64)) * scale
-    var s6 = hippoHalfToFloat(uint16((ps1 shr 32'u64) and 0xFFFF'u64)) * scale
-    var s7 = hippoHalfToFloat(uint16(ps1 shr 48'u64)) * scale
+    var st {.noinit.}: WmmaX16Dev
+    wmmaLoad16BNtDev(addr st, addr sh16[base])
+    let sp = cast[ptr UncheckedArray[uint16]](addr st)
+    var s0 = hippoHalfToFloat(sp[0]) * scale
+    var s1 = hippoHalfToFloat(sp[1]) * scale
+    var s2 = hippoHalfToFloat(sp[2]) * scale
+    var s3 = hippoHalfToFloat(sp[3]) * scale
+    var s4 = hippoHalfToFloat(sp[4]) * scale
+    var s5 = hippoHalfToFloat(sp[5]) * scale
+    var s6 = hippoHalfToFloat(sp[6]) * scale
+    var s7 = hippoHalfToFloat(sp[7]) * scale
 
-    when declared(hippoLoadU64):
-      let pU8 = cast[ptr UncheckedArray[uint8]](pairOut)
-      var k = 0'i32
-      while k < topK:
-        let pBase = int64((tok * topK + k) * 2048'i32) * 2'i64
-        let q0 = hippoLoadU64(addr pU8[pBase + int64(i0) * 2'i64])
-        let q1 = hippoLoadU64(addr pU8[pBase + int64(i1) * 2'i64])
-        let u0 = uint32(q0 and 0xFFFFFFFF'u64); let u1 = uint32(q0 shr 32'u64)
-        let u2 = uint32(q1 and 0xFFFFFFFF'u64); let u3 = uint32(q1 shr 32'u64)
-        s0 = s0 + cast[cfloat](u0 shl 16'u32); s1 = s1 + cast[cfloat](u0 and 0xFFFF0000'u32)
-        s2 = s2 + cast[cfloat](u1 shl 16'u32); s3 = s3 + cast[cfloat](u1 and 0xFFFF0000'u32)
-        s4 = s4 + cast[cfloat](u2 shl 16'u32); s5 = s5 + cast[cfloat](u2 and 0xFFFF0000'u32)
-        s6 = s6 + cast[cfloat](u3 shl 16'u32); s7 = s7 + cast[cfloat](u3 and 0xFFFF0000'u32)
-        k = k + 1'i32
-    else:
-      let pU16 = cast[ptr UncheckedArray[uint16]](pairOut)
-      var k = 0'i32
-      while k < topK:
-        let pb = (tok * topK + k) * 2048'i32
-        s0 = s0 + cast[cfloat](uint32(pU16[pb + i0 + 0'i32]) shl 16'u32)
-        s1 = s1 + cast[cfloat](uint32(pU16[pb + i0 + 1'i32]) shl 16'u32)
-        s2 = s2 + cast[cfloat](uint32(pU16[pb + i0 + 2'i32]) shl 16'u32)
-        s3 = s3 + cast[cfloat](uint32(pU16[pb + i0 + 3'i32]) shl 16'u32)
-        s4 = s4 + cast[cfloat](uint32(pU16[pb + i1 + 0'i32]) shl 16'u32)
-        s5 = s5 + cast[cfloat](uint32(pU16[pb + i1 + 1'i32]) shl 16'u32)
-        s6 = s6 + cast[cfloat](uint32(pU16[pb + i1 + 2'i32]) shl 16'u32)
-        s7 = s7 + cast[cfloat](uint32(pU16[pb + i1 + 3'i32]) shl 16'u32)
-        k = k + 1'i32
+    let p16 = cast[ptr UncheckedArray[uint16]](pairOut)
+    var k = 0'i32
+    while k < topK:
+      var pt {.noinit.}: WmmaX16Dev
+      wmmaLoad16BNtDev(addr pt, addr p16[(tok * topK + k) * 2048'i32 + i0])
+      let pp = cast[ptr UncheckedArray[uint16]](addr pt)
+      s0 = s0 + wmmaBf16ToF32Dev(pp[0]); s1 = s1 + wmmaBf16ToF32Dev(pp[1])
+      s2 = s2 + wmmaBf16ToF32Dev(pp[2]); s3 = s3 + wmmaBf16ToF32Dev(pp[3])
+      s4 = s4 + wmmaBf16ToF32Dev(pp[4]); s5 = s5 + wmmaBf16ToF32Dev(pp[5])
+      s6 = s6 + wmmaBf16ToF32Dev(pp[6]); s7 = s7 + wmmaBf16ToF32Dev(pp[7])
+      k = k + 1'i32
 
     let injArr = cast[ptr UncheckedArray[cfloat]](inject)
     let wArr = cast[ptr UncheckedArray[cfloat]](normW)
-    let rInU64 = cast[ptr UncheckedArray[uint64]](resHcIn)
-    let rOutU64 = cast[ptr UncheckedArray[uint64]](resHcOut)
-    let xOutU64 = cast[ptr UncheckedArray[uint64]](xnOut)
+    let rIn16 = cast[ptr UncheckedArray[uint16]](resHcIn)
+    let rOut16 = cast[ptr UncheckedArray[uint16]](resHcOut)
+    let xOut16 = cast[ptr UncheckedArray[uint16]](xnOut)
 
     var c = 0'i32
     while c < hc:
       let wInj = 2.0'f32 / (1.0'f32 + hippoExpf(-injArr[tok * hc + c]))
-      let hcBase = (tok * hc + c) * 2048'i32
-      let wBase = c * 2048'i32
-      let pr0 = rInU64[(hcBase + i0) shr 2'i32]
-      let pr1 = rInU64[(hcBase + i1) shr 2'i32]
-      let v0 = hippoFmaf(wInj, s0, wmmaBf16ToF32Dev(uint16(pr0 and 0xFFFF'u64)))
-      let v1 = hippoFmaf(wInj, s1, wmmaBf16ToF32Dev(uint16((pr0 shr 16'u64) and 0xFFFF'u64)))
-      let v2 = hippoFmaf(wInj, s2, wmmaBf16ToF32Dev(uint16((pr0 shr 32'u64) and 0xFFFF'u64)))
-      let v3 = hippoFmaf(wInj, s3, wmmaBf16ToF32Dev(uint16(pr0 shr 48'u64)))
-      let v4 = hippoFmaf(wInj, s4, wmmaBf16ToF32Dev(uint16(pr1 and 0xFFFF'u64)))
-      let v5 = hippoFmaf(wInj, s5, wmmaBf16ToF32Dev(uint16((pr1 shr 16'u64) and 0xFFFF'u64)))
-      let v6 = hippoFmaf(wInj, s6, wmmaBf16ToF32Dev(uint16((pr1 shr 32'u64) and 0xFFFF'u64)))
-      let v7 = hippoFmaf(wInj, s7, wmmaBf16ToF32Dev(uint16(pr1 shr 48'u64)))
-      rOutU64[(hcBase + i0) shr 2'i32] = wmmaPackBf16x4Dev(v0, v1, v2, v3)
-      rOutU64[(hcBase + i1) shr 2'i32] = wmmaPackBf16x4Dev(v4, v5, v6, v7)
-      var sq = hippoFmaf(v0, v0, hippoFmaf(v1, v1, hippoFmaf(v2, v2, hippoFmaf(v3, v3,
+      let hcBase = (tok * hc + c) * 2048'i32 + i0
+      let wBase = c * 2048'i32 + i0
+      var rt {.noinit.}: WmmaX16Dev
+      wmmaLoad16BNtDev(addr rt, addr rIn16[hcBase])
+      let rp = cast[ptr UncheckedArray[uint16]](addr rt)
+      let v0 = hippoFmaf(wInj, s0, wmmaBf16ToF32Dev(rp[0]))
+      let v1 = hippoFmaf(wInj, s1, wmmaBf16ToF32Dev(rp[1]))
+      let v2 = hippoFmaf(wInj, s2, wmmaBf16ToF32Dev(rp[2]))
+      let v3 = hippoFmaf(wInj, s3, wmmaBf16ToF32Dev(rp[3]))
+      let v4 = hippoFmaf(wInj, s4, wmmaBf16ToF32Dev(rp[4]))
+      let v5 = hippoFmaf(wInj, s5, wmmaBf16ToF32Dev(rp[5]))
+      let v6 = hippoFmaf(wInj, s6, wmmaBf16ToF32Dev(rp[6]))
+      let v7 = hippoFmaf(wInj, s7, wmmaBf16ToF32Dev(rp[7]))
+      wmmaStore16BNtDev(addr rOut16[hcBase],
+                        wmmaPackBf16x4Dev(v0, v1, v2, v3),
+                        wmmaPackBf16x4Dev(v4, v5, v6, v7))
+      let sq = hippoFmaf(v0, v0, hippoFmaf(v1, v1, hippoFmaf(v2, v2, hippoFmaf(v3, v3,
                hippoFmaf(v4, v4, hippoFmaf(v5, v5, hippoFmaf(v6, v6, v7 * v7)))))))
-      sq = warpReduceSum(sq)
+      let ws = wmmaWarpAllReduceSumSwizzleDev(sq)
+      hippoSyncthreads()
       if lane == 0'i32:
-        sWarp[warpId] = sq
+        sWarp[warpId] = ws
       hippoSyncthreads()
       let sqTot = (sWarp[0] + sWarp[1] + sWarp[2] + sWarp[3]) +
                   (sWarp[4] + sWarp[5] + sWarp[6] + sWarp[7])
       let invRms = hippoRsqrtf(sqTot * (1.0'f32 / 2048.0'f32) + eps)
       var nw0, nw1, nw2, nw3, nw4, nw5, nw6, nw7: cfloat
       when declared(hippoLoadF32x4):
-        hippoLoadF32x4(addr wArr[wBase + i0], nw0, nw1, nw2, nw3)
-        hippoLoadF32x4(addr wArr[wBase + i1], nw4, nw5, nw6, nw7)
+        hippoLoadF32x4(addr wArr[wBase], nw0, nw1, nw2, nw3)
+        hippoLoadF32x4(addr wArr[wBase + 4'i32], nw4, nw5, nw6, nw7)
       else:
-        nw0 = wArr[wBase + i0]; nw1 = wArr[wBase + i0 + 1'i32]
-        nw2 = wArr[wBase + i0 + 2'i32]; nw3 = wArr[wBase + i0 + 3'i32]
-        nw4 = wArr[wBase + i1]; nw5 = wArr[wBase + i1 + 1'i32]
-        nw6 = wArr[wBase + i1 + 2'i32]; nw7 = wArr[wBase + i1 + 3'i32]
-      xOutU64[(hcBase + i0) shr 2'i32] = wmmaPackHalf4Dev(
-        v0 * invRms * nw0, v1 * invRms * nw1, v2 * invRms * nw2, v3 * invRms * nw3)
-      xOutU64[(hcBase + i1) shr 2'i32] = wmmaPackHalf4Dev(
-        v4 * invRms * nw4, v5 * invRms * nw5, v6 * invRms * nw6, v7 * invRms * nw7)
+        nw0 = wArr[wBase]; nw1 = wArr[wBase + 1'i32]
+        nw2 = wArr[wBase + 2'i32]; nw3 = wArr[wBase + 3'i32]
+        nw4 = wArr[wBase + 4'i32]; nw5 = wArr[wBase + 5'i32]
+        nw6 = wArr[wBase + 6'i32]; nw7 = wArr[wBase + 7'i32]
+      wmmaStore16BNtDev(addr xOut16[hcBase],
+                        wmmaPackHalf4Dev(v0 * invRms * nw0, v1 * invRms * nw1, v2 * invRms * nw2, v3 * invRms * nw3),
+                        wmmaPackHalf4Dev(v4 * invRms * nw4, v5 * invRms * nw5, v6 * invRms * nw6, v7 * invRms * nw7))
       c = c + 1'i32
 
 var gMoeCuCount = -1
