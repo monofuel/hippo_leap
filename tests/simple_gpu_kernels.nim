@@ -6508,6 +6508,121 @@ proc testOpt80Fp16InterBf16PairHcXnAndPleFusion(stream: HippoStream) =
     for i in 0 ..< hF.len:
       doAssert approxEq(hF[i], hR[i], tol), "opt80 half-size pairOut mismatch"
 
+proc testOpt81MoeDownGroupedTile4(stream: HippoStream) =
+  ## Verify grouped Tile4 MoE+Sh Down (Q4_K, Q6_K, Q4_K+Q8_0, Q5_K+Q8_0, Q6_K+Q8_0) matches gpuMoeDownSumWithSh.
+  when HippoWarpSize >= 32:
+    const
+      NExps = 16
+      TopK = 4
+      DIn = 512
+      DOut = 77
+      MaxSl = 4
+      TotalSlots = TopK + 1
+
+    proc makeQuantBuf(qt: int32, nRows, nCols, nSlices: int): GpuQuantMatrix =
+      let (be, bb) =
+        case qt
+        of GgmlTypeQ4K: (256, 144)
+        of GgmlTypeQ5K: (256, 176)
+        of GgmlTypeQ6K: (256, 210)
+        else: (32, 34)
+      let sliceBytes = nRows * (nCols div be) * bb
+      var data = newSeq[uint8](nSlices * sliceBytes)
+      for b in 0 ..< (data.len div bb):
+        let o = b * bb
+        case qt
+        of GgmlTypeQ4K:
+          data[o] = 0x00'u8; data[o + 1] = 0x26'u8; data[o + 2] = 0x00'u8; data[o + 3] = 0x22'u8
+          for i in 4 ..< 16: data[o + i] = uint8((b * 3 + i) and 0x1F)
+          for i in 16 ..< 144: data[o + i] = uint8((b * 7 + i * 5) and 0xFF)
+        of GgmlTypeQ5K:
+          data[o] = 0x00'u8; data[o + 1] = 0x26'u8; data[o + 2] = 0x00'u8; data[o + 3] = 0x22'u8
+          for i in 4 ..< 16: data[o + i] = uint8((b * 3 + i) and 0x1F)
+          for i in 16 ..< 176: data[o + i] = uint8((b * 11 + i * 3) and 0xFF)
+        of GgmlTypeQ6K:
+          for i in 0 ..< 192: data[o + i] = uint8((b * 5 + i * 3) and 0xFF)
+          for i in 192 ..< 208: data[o + i] = uint8(((b + i) mod 13) - 6)
+          data[o + 208] = 0x00'u8; data[o + 209] = 0x24'u8
+        else:
+          data[o] = 0x00'u8; data[o + 1] = 0x26'u8
+          for i in 2 ..< 34: data[o + i] = uint8(((b * 5 + i * 7) and 0x3F) - 32)
+      GpuQuantMatrix(buf: uploadGpuBuf(addr data[0], data.len, stream),
+                     qType: qt, nCols: nCols, nRows: nRows, sliceBytes: sliceBytes)
+
+    let pairs = [
+      (int32(GgmlTypeQ4K), int32(GgmlTypeQ4K)),
+      (int32(GgmlTypeQ6K), int32(GgmlTypeQ6K)),
+      (int32(GgmlTypeQ4K), int32(GgmlTypeQ8_0)),
+      (int32(GgmlTypeQ5K), int32(GgmlTypeQ8_0)),
+      (int32(GgmlTypeQ6K), int32(GgmlTypeQ8_0)),
+    ]
+    for (rQt, sQt) in pairs:
+      for outRows in [DOut, 128]:
+        var dExps = makeQuantBuf(rQt, outRows, DIn, NExps)
+        var shD = makeQuantBuf(sQt, outRows, DIn, 1)
+        defer:
+          freeGpuBuf(dExps.buf); freeGpuBuf(shD.buf)
+        for sl in [2, 3, 4]:
+          var interH = newSeq[float32](sl * TotalSlots * DIn)
+          for i in 0 ..< interH.len: interH[i] = float32(((i * 9 + 5) mod 21) - 10) * 0.03'f32
+          var idxH = newSeq[int32](sl * TopK)
+          var wtH = newSeq[float32](sl * TotalSlots)
+          for t in 0 ..< sl:
+            idxH[t * TopK + 0] = 2'i32
+            idxH[t * TopK + 1] = int32(4 + (t mod 2))
+            idxH[t * TopK + 2] = int32(7 + t)
+            idxH[t * TopK + 3] = int32((11 + t * 2) mod NExps)
+            for k in 0 ..< TopK: wtH[t * TotalSlots + k] = 0.25'f32
+            wtH[t * TotalSlots + TopK] = 0.65'f32
+          var metaH = newSeq[int32](1 + (1 + sl * TopK) * 6)
+          var nG = 0'i32
+          metaH[1] = -1'i32; metaH[2] = sl.int32
+          for t in 0 ..< sl: metaH[3 + t] = int32((t shl 8) or TopK)
+          inc nG
+          var seen = newSeq[int32](NExps)
+          for i in 0 ..< NExps: seen[i] = -1'i32
+          for t in 0 ..< sl:
+            for k in 0 ..< TopK:
+              let e = idxH[t * TopK + k]
+              if seen[e] < 0:
+                let g = nG; seen[e] = g; inc nG
+                let mb = 1 + int(g) * 6
+                metaH[mb] = e; metaH[mb + 1] = 1; metaH[mb + 2] = int32((t shl 8) or k)
+              else:
+                let mb = 1 + int(seen[e]) * 6
+                let c = metaH[mb + 1]
+                metaH[mb + 2 + int(c)] = int32((t shl 8) or k)
+                metaH[mb + 1] = c + 1
+          metaH[0] = nG
+          var interB = uploadGpuBuf(addr interH[0], interH.len * 4, stream)
+          var idxB = uploadGpuBuf(addr idxH[0], idxH.len * 4, stream)
+          var wtB = uploadGpuBuf(addr wtH[0], wtH.len * 4, stream)
+          var metaB = uploadGpuBuf(addr metaH[0], metaH.len * 4, stream)
+          let pairBytes = sl * TotalSlots * outRows * 4
+          var pairB = allocGpuBuf(pairBytes)
+          var outRef = allocGpuBuf(sl * outRows * 4)
+          var outGrp = allocGpuBuf(sl * outRows * 4)
+          defer:
+            freeGpuBuf(interB); freeGpuBuf(idxB); freeGpuBuf(wtB); freeGpuBuf(metaB)
+            freeGpuBuf(pairB); freeGpuBuf(outRef); freeGpuBuf(outGrp)
+          doAssert canMoeDownGroupedTile4WithSh(dExps, shD, TopK, sl, pairBytes)
+          doAssert not canMoeDownGroupedTile4WithSh(dExps, shD, TopK, sl, pairBytes - 4)
+          gpuMoeDownSumWithSh(outRef.devPtr, interB.devPtr, idxB.devPtr, wtB.devPtr,
+                              dExps, shD, TopK, sl, stream)
+          gpuMoeDownSumGroupedTile4WithSh(outGrp.devPtr, pairB.devPtr, interB.devPtr,
+                                          wtB.devPtr, metaB.devPtr, dExps, shD, TopK, sl, stream)
+          hippoStreamSynchronize(stream)
+          var hRef = newSeq[float32](sl * outRows)
+          var hGrp = newSeq[float32](sl * outRows)
+          hippoMemcpy(addr hRef[0], outRef.devPtr, hRef.len * 4, HippoMemcpyDeviceToHost)
+          hippoMemcpy(addr hGrp[0], outGrp.devPtr, hGrp.len * 4, HippoMemcpyDeviceToHost)
+          for i in 0 ..< hRef.len:
+            let tol = max(5e-4'f32, abs(hRef[i]) * 5e-4'f32)
+            doAssert approxEq(hGrp[i], hRef[i], tol),
+              "opt81 grouped down mismatch r=" & $rQt & " s=" & $sQt & " sl=" & $sl & " rows=" & $outRows
+  else:
+    discard stream
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -6568,6 +6683,7 @@ proc main() =
   testOpt78WaveAlignedSplitKAndCoal4(stream)
   testOpt79MoeFlat64(stream)
   testOpt80Fp16InterBf16PairHcXnAndPleFusion(stream)
+  testOpt81MoeDownGroupedTile4(stream)
 
 when isMainModule:
   main()

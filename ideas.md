@@ -1714,3 +1714,23 @@ For each completed experiment record:
     - **`-d:profileHippo -d:profilePrefill` (`seqLen=977`)**: `3,562.67 -> 3,383.04 ms` (`-179.6 ms/chunk`: `HC 815.39 -> 695.63 ms (-119.8 ms)`, `MoE+Sh 1,164.14 -> 1,112.11 ms (-52.0 ms)`, `PLE 28.02 -> 25.61 ms`).
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` on ALL THREE GPUs (`gfx1100`, `gfx1151`, `gfx1103`), `make build-hippo` — all PASS.
 - **Verdict:** **PROMOTE**
+
+---
+
+### Opt #81 — Small-Batch (`seqLen in 2..4`) Grouped Tile4 MoE+Sh Down (`Q4_K`/`Q5_K`/`Q6_K` + `Q4_K`/`Q6_K`/`Q8_0` shared, `cieldalaes` `B=4` `56.47` -> **`61.47 tok/s` `+8.9%`**!)
+
+- **Hypothesis:** `gpuMoeGateUpSiluGroupedTile4WithSh` (Opt #68) already reused `grpMeta` (populated inline by `gpuMoeRouterTopKWithShGate` for `seqLen in 2..4`) to read the shared expert and overlapping routed experts once, but `gpuMoeDownSumWithSh` still ran ungrouped per-token (`36` slot reads at `B=4` / `MTP=3` instead of `nGroups ~ 13..25`). On `cieldalaes` (`gfx1103`, 2 MB L2, zero MALL), every redundant Down expert read thrashes straight to ~79 GB/s DDR5. Adding 2-rows-per-warp grouped Tile4 MoE+Sh Down kernels (`Q4_K+Q4_K`, `Q6_K+Q6_K`, `Q4_K+Q8_0`, `Q5_K+Q8_0`, `Q6_K+Q8_0`, low-VGPR 4-float Q6_K chunks + `q6kDualRowDot` for `cnt==1`) writing deterministic per-slot outputs into the free `engine.ws.scratch1` (`288 KB` in L2) followed by vectorized `float4` `moeReduceTile4SlotsVec4Kernel` eliminates redundant Down expert reads across `B=2..4` and `MTP=1..3` while staying 100% deterministic and HIP-Graph safe.
+- **Changes (`src/hippo_leap/gpu/kernels_moe.nim`, `src/hippo_leap/gpu/engine.nim`, `tests/simple_gpu_kernels.nim`):**
+  - Added `canMoeDownGroupedTile4WithSh` and `gpuMoeDownSumGroupedTile4WithSh` (`moeDownGroupedTile4{Q4K,Q6K,Q4K_Q8_0,Q5K_Q8_0,Q6K_Q8_0}Kernel` + `moeReduceTile4Slots{Vec4,Scalar}Kernel`) in `kernels_moe.nim`.
+  - Wired into `runMoeFfn` (`engine.nim`) whenever `useGroupedTile4` and `canMoeDownGroupedTile4WithSh(..., engine.ws.scratch1.sizeBytes)` hold.
+  - Added `testOpt81MoeDownGroupedTile4` in `tests/simple_gpu_kernels.nim` testing all 5 quant pairs across `seqLen in [2, 3, 4]` and both aligned (`128`) and odd (`77`) row counts.
+- **Measurements (`cieldalaes` native `gfx1103`, `HSA_OVERRIDE_GFX_VERSION` unset, `racha-qwen4-35b-a3b-v10-Q4_K_XL.gguf`, 1.8 s NVMe load):**
+  - Microbenchmarks (`20L` each, `B=4`, warm clocks):
+    - `Q6_K` 2-Row Grouped Down: `uniq=12` `7.93 -> 5.35 ms` (`1.48×`), `uniq=16` `7.95 -> 6.06 ms` (`1.31×`), `uniq=20` `7.89 -> 6.27 ms` (`1.26×`), `uniq=24` `7.80 -> 6.89 ms` (`1.13×`), `uniq=28` `7.86 -> 7.34 ms` (`1.07×`), `uniq=32` `7.75 -> 7.86 ms` (`0.99×`, `maxDiff=2.9e-06`).
+    - `Q4_K` 2-Row Grouped Down: `uniq=16` `5.56 -> 4.31 ms` (`1.29×`), `uniq=20` `5.45 -> 4.53 ms` (`1.20×`), `uniq=24` `5.40 -> 4.99 ms` (`1.08×`), `uniq=28` `5.47 -> 5.49 ms` (`1.00×`, `maxDiff=3.1e-05`).
+  - Real end-to-end 35B `v10-Q4_K_XL` (100% bit-exact `--mtp 0` vs `--mtp 3` greedy parity on `BST`; 2,438-tok 3-chunk needle `CIELDALAES-V10-1103` exact):
+    - **`BST B=4` (`seqLen = 4`)**: `56.47 ± 0.04` -> **`61.47 ± 0.26 tok/s` GPU (`+5.00 tok/s` / `+8.9%`!! Peak `61.7 tok/s`)**
+    - **`pp3200 MTP=3` (`100%` accept)**: `39.11` -> **`39.41 ± 0.03 tok/s` GPU (`+0.8%`)**
+    - **`pp2000` / `pp3200 QSA`**: `296.06` / `288.51 tok/s` (no regression).
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`gfx1103`, including `testOpt81MoeDownGroupedTile4`), `make build-hippo` — all PASS.
+- **Verdict:** **PROMOTE**

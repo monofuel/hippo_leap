@@ -2515,9 +2515,17 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
       gpuMoeGateUpSiluWithSh(engine.ws.moeInter.devPtr, xNorm, engine.ws.moeIndices.devPtr,
                              lw.moeGateExps, lw.moeUpExps, lw.moeShGate, lw.moeShUp,
                              hp.nExpertsUsed, seqLen, stream)
-    gpuMoeDownSumWithSh(engine.ws.scratch0.devPtr, engine.ws.moeInter.devPtr,
-                        engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
-                        lw.moeDownExps, lw.moeShDown, hp.nExpertsUsed, seqLen, stream)
+    if useGroupedTile4 and
+       canMoeDownGroupedTile4WithSh(lw.moeDownExps, lw.moeShDown, hp.nExpertsUsed, seqLen,
+                                    engine.ws.scratch1.sizeBytes):
+      gpuMoeDownSumGroupedTile4WithSh(engine.ws.scratch0.devPtr, engine.ws.scratch1.devPtr,
+                                      engine.ws.moeInter.devPtr, engine.ws.moeWeights.devPtr,
+                                      grpMetaPtr, lw.moeDownExps, lw.moeShDown,
+                                      hp.nExpertsUsed, seqLen, stream)
+    else:
+      gpuMoeDownSumWithSh(engine.ws.scratch0.devPtr, engine.ws.moeInter.devPtr,
+                          engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
+                          lw.moeDownExps, lw.moeShDown, hp.nExpertsUsed, seqLen, stream)
     return
 
   gpuLinear(engine.ws.scratch1.devPtr, xNorm, lw.moeRouterW, seqLen, stream)

@@ -5804,3 +5804,511 @@ proc gpuMoeGateUpSiluGroupedTile4WithSh*(interOut, x, grpMeta: pointer,
     else:
       hippoLaunchKernel(moeGateUpSiluGroupedTile4Q5K_Q8_0Kernel, gridDim = grid, blockDim = blk, stream = stream,
                         args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, mPtr, nc, nr, tk, gsb, usb))
+
+# ---------------------------------------------------------------------------
+# Opt #81: Small-batch (seqLen in 2..4) Grouped Tile4 MoE+Sh Down + Reduce.
+# Reuses grpMeta populated inline by moeRouterTopKWithShGateF32Tile4Kernel
+# (zero extra routing, static grid, 100% HIP-Graph safe) so the shared expert
+# and every overlapping routed expert load Down weights ONCE across <= 4 tokens.
+# ---------------------------------------------------------------------------
+
+when HippoWarpSize >= 32:
+  template emitGroupedDownPair(dstArr, wtsArr: ptr UncheckedArray[cfloat],
+                               sIdx, nRows, row0, row1: cint, hasR1: bool,
+                               lane: cint, va, vb: cfloat) =
+    let r0 = warpReduceSum(va)
+    let r1 = warpReduceSum(vb)
+    if lane == 0'i32:
+      let wt = wtsArr[sIdx]
+      dstArr[sIdx * nRows + row0] = r0 * wt
+      if hasR1:
+        dstArr[sIdx * nRows + row1] = r1 * wt
+
+  template moeGroupedDownQ4K2RowBody(dstArr, xArr, wtsArr: ptr UncheckedArray[cfloat],
+                                     w: ptr UncheckedArray[uint8],
+                                     rb0, rb1: int64, nCols, nRows, row0, row1: cint, hasR1: bool,
+                                     lane, cnt, sIdx0, sIdx1, sIdx2, sIdx3: cint) =
+    let nBlocks = nCols div 256'i32
+    let blkPar = lane shr 4'i32
+    let sub2 = (lane shr 2'i32) and 3'i32
+    let gLane = lane and 3'i32
+    let qOff = int64(16'i32 + sub2 * 32'i32 + gLane * 8'i32)
+    let xOff = sub2 * 64'i32 + gLane * 8'i32
+    let xB0 = sIdx0 * nCols; let xB1 = sIdx1 * nCols
+    let xB2 = sIdx2 * nCols; let xB3 = sIdx3 * nCols
+    var a0 = 0.0'f32; var a1 = 0.0'f32; var a2 = 0.0'f32; var a3 = 0.0'f32
+    var b0 = 0.0'f32; var b1 = 0.0'f32; var b2 = 0.0'f32; var b3 = 0.0'f32
+    var blkIdx = 0'i32
+    while blkIdx < nBlocks:
+      let curBlk = blkIdx + blkPar
+      let bo = int64(curBlk) * 144'i64
+      let xb = curBlk * 256'i32 + xOff
+      let p0 = rb0 + bo; let p1 = rb1 + bo
+      when declared(hippoLoadU64):
+        let h0a = hippoLoadU64(addr w[p0]); let h0b = hippoLoadU64(addr w[p0 + 8'i64]); let q0_64 = hippoLoadU64(addr w[p0 + qOff])
+        let h1a = hippoLoadU64(addr w[p1]); let h1b = hippoLoadU64(addr w[p1 + 8'i64]); let q1_64 = hippoLoadU64(addr w[p1 + qOff])
+        let ddm0 = uint32(h0a and 0xFFFFFFFF'u64); let sw00 = uint32(h0a shr 32'u64)
+        let sw01 = uint32(h0b and 0xFFFFFFFF'u64); let sw02 = uint32(h0b shr 32'u64)
+        let qa0 = uint32(q0_64 and 0xFFFFFFFF'u64); let qb0 = uint32(q0_64 shr 32'u64)
+        let ddm1 = uint32(h1a and 0xFFFFFFFF'u64); let sw10 = uint32(h1a shr 32'u64)
+        let sw11 = uint32(h1b and 0xFFFFFFFF'u64); let sw12 = uint32(h1b shr 32'u64)
+        let qa1 = uint32(q1_64 and 0xFFFFFFFF'u64); let qb1 = uint32(q1_64 shr 32'u64)
+      else:
+        let ddm0 = hippoLoadU32(addr w[p0]); let sw00 = hippoLoadU32(addr w[p0 + 4'i64])
+        let sw01 = hippoLoadU32(addr w[p0 + 8'i64]); let sw02 = hippoLoadU32(addr w[p0 + 12'i64])
+        let qa0 = hippoLoadU32(addr w[p0 + qOff]); let qb0 = hippoLoadU32(addr w[p0 + qOff + 4'i64])
+        let ddm1 = hippoLoadU32(addr w[p1]); let sw10 = hippoLoadU32(addr w[p1 + 4'i64])
+        let sw11 = hippoLoadU32(addr w[p1 + 8'i64]); let sw12 = hippoLoadU32(addr w[p1 + 12'i64])
+        let qa1 = hippoLoadU32(addr w[p1 + qOff]); let qb1 = hippoLoadU32(addr w[p1 + qOff + 4'i64])
+      let d0 = hippoHalfToFloat(uint16(ddm0 and 0xFFFF'u32)); let dm0 = hippoHalfToFloat(uint16(ddm0 shr 16))
+      var sc00, mn00, sc01, mn01: uint32
+      getScaleMinK4PairWords(sub2, sw00, sw01, sw02, sc00, mn00, sc01, mn01)
+      let ds00 = d0 * cfloat(sc00); let md00 = -(dm0 * cfloat(mn00))
+      let ds01 = d0 * cfloat(sc01); let md01 = -(dm0 * cfloat(mn01))
+      let d1 = hippoHalfToFloat(uint16(ddm1 and 0xFFFF'u32)); let dm1 = hippoHalfToFloat(uint16(ddm1 shr 16))
+      var sc10, mn10, sc11, mn11: uint32
+      getScaleMinK4PairWords(sub2, sw10, sw11, sw12, sc10, mn10, sc11, mn11)
+      let ds10 = d1 * cfloat(sc10); let md10 = -(dm1 * cfloat(mn10))
+      let ds11 = d1 * cfloat(sc11); let md11 = -(dm1 * cfloat(mn11))
+      template doT(xBase: cint, acc0, acc1: var cfloat) =
+        block:
+          var v0, v1, v2, v3, v4, v5, v6, v7: cfloat
+          loadX4(xArr, xBase + xb, v0, v1, v2, v3); loadX4(xArr, xBase + xb + 4'i32, v4, v5, v6, v7)
+          let xLo = ((v0 + v1) + (v2 + v3)) + ((v4 + v5) + (v6 + v7))
+          template dotLo(qa, qb: uint32): cfloat =
+            hippoFmaf(cfloat(qa and 0x0F'u32), v0,
+            hippoFmaf(cfloat((qa shr 8'u32) and 0x0F'u32), v1,
+            hippoFmaf(cfloat((qa shr 16'u32) and 0x0F'u32), v2,
+            hippoFmaf(cfloat((qa shr 24'u32) and 0x0F'u32), v3,
+            hippoFmaf(cfloat(qb and 0x0F'u32), v4,
+            hippoFmaf(cfloat((qb shr 8'u32) and 0x0F'u32), v5,
+            hippoFmaf(cfloat((qb shr 16'u32) and 0x0F'u32), v6, cfloat((qb shr 24'u32) and 0x0F'u32) * v7)))))))
+          acc0 = hippoFmaf(ds00, dotLo(qa0, qb0), hippoFmaf(md00, xLo, acc0))
+          acc1 = hippoFmaf(ds10, dotLo(qa1, qb1), hippoFmaf(md10, xLo, acc1))
+          loadX4(xArr, xBase + xb + 32'i32, v0, v1, v2, v3); loadX4(xArr, xBase + xb + 36'i32, v4, v5, v6, v7)
+          let xHi = ((v0 + v1) + (v2 + v3)) + ((v4 + v5) + (v6 + v7))
+          template dotHi(qa, qb: uint32): cfloat =
+            hippoFmaf(cfloat((qa shr 4'u32) and 0x0F'u32), v0,
+            hippoFmaf(cfloat((qa shr 12'u32) and 0x0F'u32), v1,
+            hippoFmaf(cfloat((qa shr 20'u32) and 0x0F'u32), v2,
+            hippoFmaf(cfloat(qa shr 28'u32), v3,
+            hippoFmaf(cfloat((qb shr 4'u32) and 0x0F'u32), v4,
+            hippoFmaf(cfloat((qb shr 12'u32) and 0x0F'u32), v5,
+            hippoFmaf(cfloat((qb shr 20'u32) and 0x0F'u32), v6, cfloat(qb shr 28'u32) * v7)))))))
+          acc0 = hippoFmaf(ds01, dotHi(qa0, qb0), hippoFmaf(md01, xHi, acc0))
+          acc1 = hippoFmaf(ds11, dotHi(qa1, qb1), hippoFmaf(md11, xHi, acc1))
+      if cnt == 4'i32:
+        doT(xB0, a0, b0); doT(xB1, a1, b1); doT(xB2, a2, b2); doT(xB3, a3, b3)
+      else:
+        doT(xB0, a0, b0)
+        if cnt > 1'i32: doT(xB1, a1, b1)
+        if cnt > 2'i32: doT(xB2, a2, b2)
+      blkIdx = blkIdx + 2'i32
+    emitGroupedDownPair(dstArr, wtsArr, sIdx0, nRows, row0, row1, hasR1, lane, a0, b0)
+    if cnt > 1'i32: emitGroupedDownPair(dstArr, wtsArr, sIdx1, nRows, row0, row1, hasR1, lane, a1, b1)
+    if cnt > 2'i32: emitGroupedDownPair(dstArr, wtsArr, sIdx2, nRows, row0, row1, hasR1, lane, a2, b2)
+    if cnt > 3'i32: emitGroupedDownPair(dstArr, wtsArr, sIdx3, nRows, row0, row1, hasR1, lane, a3, b3)
+
+  template moeGroupedDownQ5K2RowBody(dstArr, xArr, wtsArr: ptr UncheckedArray[cfloat],
+                                     w: ptr UncheckedArray[uint8],
+                                     rb0, rb1: int64, nCols, nRows, row0, row1: cint, hasR1: bool,
+                                     lane, cnt, sIdx0, sIdx1, sIdx2, sIdx3: cint) =
+    let nBlocks = nCols div 256'i32
+    let blkPar = lane shr 4'i32
+    let sub2 = (lane shr 2'i32) and 3'i32
+    let gLane = lane and 3'i32
+    let hOff = int64(16'i32 + gLane * 8'i32)
+    let qOff = int64(48'i32 + sub2 * 32'i32 + gLane * 8'i32)
+    let xOff = sub2 * 64'i32 + gLane * 8'i32
+    let shLo = uint32(sub2 * 2'i32)
+    let shHi = shLo + 1'u32
+    let xB0 = sIdx0 * nCols; let xB1 = sIdx1 * nCols
+    let xB2 = sIdx2 * nCols; let xB3 = sIdx3 * nCols
+    var a0 = 0.0'f32; var a1 = 0.0'f32; var a2 = 0.0'f32; var a3 = 0.0'f32
+    var b0 = 0.0'f32; var b1 = 0.0'f32; var b2 = 0.0'f32; var b3 = 0.0'f32
+    var blkIdx = 0'i32
+    while blkIdx < nBlocks:
+      let curBlk = blkIdx + blkPar
+      let bo = int64(curBlk) * 176'i64
+      let xb = curBlk * 256'i32 + xOff
+      let p0 = rb0 + bo; let p1 = rb1 + bo
+      when declared(hippoLoadU64):
+        let h0a = hippoLoadU64(addr w[p0]); let h0b = hippoLoadU64(addr w[p0 + 8'i64])
+        let qh0_64 = hippoLoadU64(addr w[p0 + hOff]); let q0_64 = hippoLoadU64(addr w[p0 + qOff])
+        let h1a = hippoLoadU64(addr w[p1]); let h1b = hippoLoadU64(addr w[p1 + 8'i64])
+        let qh1_64 = hippoLoadU64(addr w[p1 + hOff]); let q1_64 = hippoLoadU64(addr w[p1 + qOff])
+        let ddm0 = uint32(h0a and 0xFFFFFFFF'u64); let sw00 = uint32(h0a shr 32'u64)
+        let sw01 = uint32(h0b and 0xFFFFFFFF'u64); let sw02 = uint32(h0b shr 32'u64)
+        let qha0 = uint32(qh0_64 and 0xFFFFFFFF'u64); let qhb0 = uint32(qh0_64 shr 32'u64)
+        let qa0 = uint32(q0_64 and 0xFFFFFFFF'u64); let qb0 = uint32(q0_64 shr 32'u64)
+        let ddm1 = uint32(h1a and 0xFFFFFFFF'u64); let sw10 = uint32(h1a shr 32'u64)
+        let sw11 = uint32(h1b and 0xFFFFFFFF'u64); let sw12 = uint32(h1b shr 32'u64)
+        let qha1 = uint32(qh1_64 and 0xFFFFFFFF'u64); let qhb1 = uint32(qh1_64 shr 32'u64)
+        let qa1 = uint32(q1_64 and 0xFFFFFFFF'u64); let qb1 = uint32(q1_64 shr 32'u64)
+      else:
+        let ddm0 = hippoLoadU32(addr w[p0]); let sw00 = hippoLoadU32(addr w[p0 + 4'i64])
+        let sw01 = hippoLoadU32(addr w[p0 + 8'i64]); let sw02 = hippoLoadU32(addr w[p0 + 12'i64])
+        let qha0 = hippoLoadU32(addr w[p0 + hOff]); let qhb0 = hippoLoadU32(addr w[p0 + hOff + 4'i64])
+        let qa0 = hippoLoadU32(addr w[p0 + qOff]); let qb0 = hippoLoadU32(addr w[p0 + qOff + 4'i64])
+        let ddm1 = hippoLoadU32(addr w[p1]); let sw10 = hippoLoadU32(addr w[p1 + 4'i64])
+        let sw11 = hippoLoadU32(addr w[p1 + 8'i64]); let sw12 = hippoLoadU32(addr w[p1 + 12'i64])
+        let qha1 = hippoLoadU32(addr w[p1 + hOff]); let qhb1 = hippoLoadU32(addr w[p1 + hOff + 4'i64])
+        let qa1 = hippoLoadU32(addr w[p1 + qOff]); let qb1 = hippoLoadU32(addr w[p1 + qOff + 4'i64])
+      let d0 = hippoHalfToFloat(uint16(ddm0 and 0xFFFF'u32)); let dm0 = hippoHalfToFloat(uint16(ddm0 shr 16))
+      var sc00, mn00, sc01, mn01: uint32
+      getScaleMinK4PairWords(sub2, sw00, sw01, sw02, sc00, mn00, sc01, mn01)
+      let ds00 = d0 * cfloat(sc00); let md00 = -(dm0 * cfloat(mn00))
+      let ds01 = d0 * cfloat(sc01); let md01 = -(dm0 * cfloat(mn01))
+      let d1 = hippoHalfToFloat(uint16(ddm1 and 0xFFFF'u32)); let dm1 = hippoHalfToFloat(uint16(ddm1 shr 16))
+      var sc10, mn10, sc11, mn11: uint32
+      getScaleMinK4PairWords(sub2, sw10, sw11, sw12, sc10, mn10, sc11, mn11)
+      let ds10 = d1 * cfloat(sc10); let md10 = -(dm1 * cfloat(mn10))
+      let ds11 = d1 * cfloat(sc11); let md11 = -(dm1 * cfloat(mn11))
+      template doT(xBase: cint, acc0, acc1: var cfloat) =
+        block:
+          var v0, v1, v2, v3, v4, v5, v6, v7: cfloat
+          loadX4(xArr, xBase + xb, v0, v1, v2, v3); loadX4(xArr, xBase + xb + 4'i32, v4, v5, v6, v7)
+          let xLo = ((v0 + v1) + (v2 + v3)) + ((v4 + v5) + (v6 + v7))
+          template dot5Lo(qa, qb, qha, qhb: uint32): cfloat =
+            hippoFmaf(cfloat((qa and 0x0F'u32) or (((qha shr shLo) and 1'u32) shl 4'u32)), v0,
+            hippoFmaf(cfloat(((qa shr 8'u32) and 0x0F'u32) or ((((qha shr 8'u32) shr shLo) and 1'u32) shl 4'u32)), v1,
+            hippoFmaf(cfloat(((qa shr 16'u32) and 0x0F'u32) or ((((qha shr 16'u32) shr shLo) and 1'u32) shl 4'u32)), v2,
+            hippoFmaf(cfloat(((qa shr 24'u32) and 0x0F'u32) or ((((qha shr 24'u32) shr shLo) and 1'u32) shl 4'u32)), v3,
+            hippoFmaf(cfloat((qb and 0x0F'u32) or (((qhb shr shLo) and 1'u32) shl 4'u32)), v4,
+            hippoFmaf(cfloat(((qb shr 8'u32) and 0x0F'u32) or ((((qhb shr 8'u32) shr shLo) and 1'u32) shl 4'u32)), v5,
+            hippoFmaf(cfloat(((qb shr 16'u32) and 0x0F'u32) or ((((qhb shr 16'u32) shr shLo) and 1'u32) shl 4'u32)), v6,
+                      cfloat(((qb shr 24'u32) and 0x0F'u32) or ((((qhb shr 24'u32) shr shLo) and 1'u32) shl 4'u32)) * v7)))))))
+          acc0 = hippoFmaf(ds00, dot5Lo(qa0, qb0, qha0, qhb0), hippoFmaf(md00, xLo, acc0))
+          acc1 = hippoFmaf(ds10, dot5Lo(qa1, qb1, qha1, qhb1), hippoFmaf(md10, xLo, acc1))
+          loadX4(xArr, xBase + xb + 32'i32, v0, v1, v2, v3); loadX4(xArr, xBase + xb + 36'i32, v4, v5, v6, v7)
+          let xHi = ((v0 + v1) + (v2 + v3)) + ((v4 + v5) + (v6 + v7))
+          template dot5Hi(qa, qb, qha, qhb: uint32): cfloat =
+            hippoFmaf(cfloat(((qa shr 4'u32) and 0x0F'u32) or (((qha shr shHi) and 1'u32) shl 4'u32)), v0,
+            hippoFmaf(cfloat(((qa shr 12'u32) and 0x0F'u32) or ((((qha shr 8'u32) shr shHi) and 1'u32) shl 4'u32)), v1,
+            hippoFmaf(cfloat(((qa shr 20'u32) and 0x0F'u32) or ((((qha shr 16'u32) shr shHi) and 1'u32) shl 4'u32)), v2,
+            hippoFmaf(cfloat((qa shr 28'u32) or ((((qha shr 24'u32) shr shHi) and 1'u32) shl 4'u32)), v3,
+            hippoFmaf(cfloat(((qb shr 4'u32) and 0x0F'u32) or (((qhb shr shHi) and 1'u32) shl 4'u32)), v4,
+            hippoFmaf(cfloat(((qb shr 12'u32) and 0x0F'u32) or ((((qhb shr 8'u32) shr shHi) and 1'u32) shl 4'u32)), v5,
+            hippoFmaf(cfloat(((qb shr 20'u32) and 0x0F'u32) or ((((qhb shr 16'u32) shr shHi) and 1'u32) shl 4'u32)), v6,
+                      cfloat((qb shr 28'u32) or ((((qhb shr 24'u32) shr shHi) and 1'u32) shl 4'u32)) * v7)))))))
+          acc0 = hippoFmaf(ds01, dot5Hi(qa0, qb0, qha0, qhb0), hippoFmaf(md01, xHi, acc0))
+          acc1 = hippoFmaf(ds11, dot5Hi(qa1, qb1, qha1, qhb1), hippoFmaf(md11, xHi, acc1))
+      if cnt == 4'i32:
+        doT(xB0, a0, b0); doT(xB1, a1, b1); doT(xB2, a2, b2); doT(xB3, a3, b3)
+      else:
+        doT(xB0, a0, b0)
+        if cnt > 1'i32: doT(xB1, a1, b1)
+        if cnt > 2'i32: doT(xB2, a2, b2)
+      blkIdx = blkIdx + 2'i32
+    emitGroupedDownPair(dstArr, wtsArr, sIdx0, nRows, row0, row1, hasR1, lane, a0, b0)
+    if cnt > 1'i32: emitGroupedDownPair(dstArr, wtsArr, sIdx1, nRows, row0, row1, hasR1, lane, a1, b1)
+    if cnt > 2'i32: emitGroupedDownPair(dstArr, wtsArr, sIdx2, nRows, row0, row1, hasR1, lane, a2, b2)
+    if cnt > 3'i32: emitGroupedDownPair(dstArr, wtsArr, sIdx3, nRows, row0, row1, hasR1, lane, a3, b3)
+
+  template moeGroupedDownQ6K2RowBody(dstArr, xArr, wtsArr: ptr UncheckedArray[cfloat],
+                                     w: ptr UncheckedArray[uint8],
+                                     rb0, rb1: int64, nCols, nRows, row0, row1: cint, hasR1: bool,
+                                     lane, cnt, sIdx0, sIdx1, sIdx2, sIdx3: cint) =
+    let nBlocks = nCols div 256'i32
+    if cnt == 1'i32:
+      let xRow = cast[ptr UncheckedArray[cfloat]](addr xArr[sIdx0 * nCols])
+      var v0 = 0.0'f32; var v1 = 0.0'f32
+      q6kDualRowDot(w, w, xRow, rb0, rb1, nBlocks, lane, 32'i32, v0, v1)
+      emitGroupedDownPair(dstArr, wtsArr, sIdx0, nRows, row0, row1, hasR1, lane, v0, v1)
+    else:
+      let half = lane shr 4'i32
+      let sub = (lane shr 3'i32) and 1'i32
+      let blkPar = (lane shr 2'i32) and 1'i32
+      let lOff = sub * 16'i32 + (lane and 3'i32) * 4'i32
+      let xB0 = sIdx0 * nCols; let xB1 = sIdx1 * nCols
+      let xB2 = sIdx2 * nCols; let xB3 = sIdx3 * nCols
+      var a0 = 0.0'f32; var a1 = 0.0'f32; var a2 = 0.0'f32; var a3 = 0.0'f32
+      var b0 = 0.0'f32; var b1 = 0.0'f32; var b2 = 0.0'f32; var b3 = 0.0'f32
+      var blkIdx = 0'i32
+      while blkIdx < nBlocks:
+        let curBlk = blkIdx + blkPar
+        let bo = int64(curBlk) * 210'i64
+        let xb = curBlk * 256'i32 + half * 128'i32 + lOff
+        template doRow(rb: int64, o0, o1, o2, o3: var cfloat) =
+          block:
+            let bs = rb + bo
+            let ql0w = hippoLoadU32(addr w[bs + int64(half * 64'i32 + lOff)])
+            let ql1w = hippoLoadU32(addr w[bs + int64(half * 64'i32 + 32'i32 + lOff)])
+            let qhw = hippoLoadU32(addr w[bs + 128'i64 + int64(half * 32'i32 + lOff)])
+            let scBase = bs + 192'i64 + int64(half * 8'i32 + sub)
+            let dScale = hippoHalfToFloat(uint16(w[bs + 208'i64]) or (uint16(w[bs + 209'i64]) shl 8))
+            let s0 = dScale * cfloat(cast[int8](w[scBase]))
+            let s1 = dScale * cfloat(cast[int8](w[scBase + 2'i64]))
+            let s2 = dScale * cfloat(cast[int8](w[scBase + 4'i64]))
+            let s3 = dScale * cfloat(cast[int8](w[scBase + 6'i64]))
+            template dot4Chunk(qlw, qhSh, qlSh: uint32, sc: cfloat, xOff: cint) =
+              block:
+                let w0 = sc * cfloat(cint(((qlw shr qlSh) and 0x0F'u32) or (((qhw shr qhSh) and 3'u32) shl 4'u32)) - 32'i32)
+                let w1 = sc * cfloat(cint((((qlw shr 8'u32) shr qlSh) and 0x0F'u32) or ((((qhw shr 8'u32) shr qhSh) and 3'u32) shl 4'u32)) - 32'i32)
+                let w2 = sc * cfloat(cint((((qlw shr 16'u32) shr qlSh) and 0x0F'u32) or ((((qhw shr 16'u32) shr qhSh) and 3'u32) shl 4'u32)) - 32'i32)
+                let w3 = sc * cfloat(cint((((qlw shr 24'u32) shr qlSh) and 0x0F'u32) or ((((qhw shr 24'u32) shr qhSh) and 3'u32) shl 4'u32)) - 32'i32)
+                template oneT(base: cint, acc: var cfloat) =
+                  var v0, v1, v2, v3: cfloat
+                  loadX4(xArr, base + xb + xOff, v0, v1, v2, v3)
+                  acc = hippoFmaf(w0, v0, hippoFmaf(w1, v1, hippoFmaf(w2, v2, hippoFmaf(w3, v3, acc))))
+                if cnt == 4'i32:
+                  oneT(xB0, o0); oneT(xB1, o1); oneT(xB2, o2); oneT(xB3, o3)
+                elif cnt == 2'i32:
+                  oneT(xB0, o0); oneT(xB1, o1)
+                else:
+                  oneT(xB0, o0); oneT(xB1, o1); oneT(xB2, o2)
+            dot4Chunk(ql0w, 0'u32, 0'u32, s0, 0'i32)
+            dot4Chunk(ql1w, 2'u32, 0'u32, s1, 32'i32)
+            dot4Chunk(ql0w, 4'u32, 4'u32, s2, 64'i32)
+            dot4Chunk(ql1w, 6'u32, 4'u32, s3, 96'i32)
+        doRow(rb0, a0, a1, a2, a3)
+        doRow(rb1, b0, b1, b2, b3)
+        blkIdx = blkIdx + 2'i32
+      emitGroupedDownPair(dstArr, wtsArr, sIdx0, nRows, row0, row1, hasR1, lane, a0, b0)
+      emitGroupedDownPair(dstArr, wtsArr, sIdx1, nRows, row0, row1, hasR1, lane, a1, b1)
+      if cnt > 2'i32: emitGroupedDownPair(dstArr, wtsArr, sIdx2, nRows, row0, row1, hasR1, lane, a2, b2)
+      if cnt > 3'i32: emitGroupedDownPair(dstArr, wtsArr, sIdx3, nRows, row0, row1, hasR1, lane, a3, b3)
+
+  template moeGroupedDownQ8_0_2RowBody(dstArr, xArr, wtsArr: ptr UncheckedArray[cfloat],
+                                       w: ptr UncheckedArray[uint8],
+                                       rb0, rb1: int64, nCols, nRows, row0, row1: cint, hasR1: bool,
+                                       lane, cnt, sIdx0, sIdx1, sIdx2, sIdx3: cint) =
+    let nBlocks = nCols div 32'i32
+    let blkPar = lane shr 2'i32
+    let subOff = (lane and 3'i32) * 8'i32
+    let xB0 = sIdx0 * nCols; let xB1 = sIdx1 * nCols
+    let xB2 = sIdx2 * nCols; let xB3 = sIdx3 * nCols
+    var a0 = 0.0'f32; var a1 = 0.0'f32; var a2 = 0.0'f32; var a3 = 0.0'f32
+    var b0 = 0.0'f32; var b1 = 0.0'f32; var b2 = 0.0'f32; var b3 = 0.0'f32
+    var blkIdx = 0'i32
+    while blkIdx < nBlocks:
+      let curBlk = blkIdx + blkPar
+      let bo = int64(curBlk) * 34'i64
+      let xb = curBlk * 32'i32 + subOff
+      let p0 = rb0 + bo; let p1 = rb1 + bo
+      let d0 = hippoHalfToFloat(uint16(w[p0]) or (uint16(w[p0 + 1'i64]) shl 8))
+      let d1 = hippoHalfToFloat(uint16(w[p1]) or (uint16(w[p1 + 1'i64]) shl 8))
+      when declared(hippoLoadU64):
+        let q0_64 = hippoLoadU64(addr w[p0 + 2'i64 + int64(subOff)])
+        let qa0 = uint32(q0_64 and 0xFFFFFFFF'u64); let qb0 = uint32(q0_64 shr 32'u64)
+        let q1_64 = hippoLoadU64(addr w[p1 + 2'i64 + int64(subOff)])
+        let qa1 = uint32(q1_64 and 0xFFFFFFFF'u64); let qb1 = uint32(q1_64 shr 32'u64)
+      else:
+        let qa0 = hippoLoadU32(addr w[p0 + 2'i64 + int64(subOff)])
+        let qb0 = hippoLoadU32(addr w[p0 + 6'i64 + int64(subOff)])
+        let qa1 = hippoLoadU32(addr w[p1 + 2'i64 + int64(subOff)])
+        let qb1 = hippoLoadU32(addr w[p1 + 6'i64 + int64(subOff)])
+      template doT(xBase: cint, acc0, acc1: var cfloat) =
+        block:
+          var v0, v1, v2, v3, v4, v5, v6, v7: cfloat
+          loadX4(xArr, xBase + xb, v0, v1, v2, v3); loadX4(xArr, xBase + xb + 4'i32, v4, v5, v6, v7)
+          let dot0 = hippoFmaf(cfloat(cast[int8](qa0 and 0xFF'u32)), v0,
+                     hippoFmaf(cfloat(cast[int8]((qa0 shr 8'u32) and 0xFF'u32)), v1,
+                     hippoFmaf(cfloat(cast[int8]((qa0 shr 16'u32) and 0xFF'u32)), v2,
+                     hippoFmaf(cfloat(cast[int8](qa0 shr 24'u32)), v3,
+                     hippoFmaf(cfloat(cast[int8](qb0 and 0xFF'u32)), v4,
+                     hippoFmaf(cfloat(cast[int8]((qb0 shr 8'u32) and 0xFF'u32)), v5,
+                     hippoFmaf(cfloat(cast[int8]((qb0 shr 16'u32) and 0xFF'u32)), v6,
+                               cfloat(cast[int8](qb0 shr 24'u32)) * v7)))))))
+          let dot1 = hippoFmaf(cfloat(cast[int8](qa1 and 0xFF'u32)), v0,
+                     hippoFmaf(cfloat(cast[int8]((qa1 shr 8'u32) and 0xFF'u32)), v1,
+                     hippoFmaf(cfloat(cast[int8]((qa1 shr 16'u32) and 0xFF'u32)), v2,
+                     hippoFmaf(cfloat(cast[int8](qa1 shr 24'u32)), v3,
+                     hippoFmaf(cfloat(cast[int8](qb1 and 0xFF'u32)), v4,
+                     hippoFmaf(cfloat(cast[int8]((qb1 shr 8'u32) and 0xFF'u32)), v5,
+                     hippoFmaf(cfloat(cast[int8]((qb1 shr 16'u32) and 0xFF'u32)), v6,
+                               cfloat(cast[int8](qb1 shr 24'u32)) * v7)))))))
+          acc0 = hippoFmaf(d0, dot0, acc0)
+          acc1 = hippoFmaf(d1, dot1, acc1)
+      if cnt == 4'i32:
+        doT(xB0, a0, b0); doT(xB1, a1, b1); doT(xB2, a2, b2); doT(xB3, a3, b3)
+      else:
+        doT(xB0, a0, b0)
+        if cnt > 1'i32: doT(xB1, a1, b1)
+        if cnt > 2'i32: doT(xB2, a2, b2)
+      blkIdx = blkIdx + 8'i32
+    emitGroupedDownPair(dstArr, wtsArr, sIdx0, nRows, row0, row1, hasR1, lane, a0, b0)
+    if cnt > 1'i32: emitGroupedDownPair(dstArr, wtsArr, sIdx1, nRows, row0, row1, hasR1, lane, a1, b1)
+    if cnt > 2'i32: emitGroupedDownPair(dstArr, wtsArr, sIdx2, nRows, row0, row1, hasR1, lane, a2, b2)
+    if cnt > 3'i32: emitGroupedDownPair(dstArr, wtsArr, sIdx3, nRows, row0, row1, hasR1, lane, a3, b3)
+
+  template defineMoeDownGroupedTile4SameKernel(procName: untyped, blkBytes: static int, bodyTmpl: untyped) =
+    proc procName(pairOut, interData, weightsData: ptr cfloat,
+                  wDownExps, wShDown: ptr uint8,
+                  grpMeta: ptr int32,
+                  nCols, nRows, topK: cint, dsb: int64) {.hippoGlobal.} =
+      ## Grouped Tile4 same-quant 2-row/warp MoE+Sh Down (loads each unique/shared expert once for <= 4 tokens).
+      let meta = cast[ptr UncheckedArray[int32]](grpMeta)
+      let g = cint(blockIdx.y)
+      if g >= meta[0]: return
+      let tid = cint(threadIdx.x); let warpId = tid shr 5'i32; let lane = tid and 31'i32
+      let row0 = (cint(blockIdx.x) * RowsPerBlock.cint + warpId) * 2'i32
+      if row0 >= nRows: return
+      let row1 = row0 + 1'i32
+      let hasR1 = row1 < nRows
+      let mBase = 1'i32 + g * 6'i32
+      let expId = meta[mBase]; let cnt = meta[mBase + 1'i32]
+      let totalSlots = topK + 1'i32
+      let ts0 = meta[mBase + 2'i32]
+      let ts1 = if cnt > 1'i32: meta[mBase + 3'i32] else: ts0
+      let ts2 = if cnt > 2'i32: meta[mBase + 4'i32] else: ts0
+      let ts3 = if cnt > 3'i32: meta[mBase + 5'i32] else: ts0
+      let sIdx0 = (ts0 shr 8'i32) * totalSlots + (ts0 and 0xFF'i32)
+      let sIdx1 = (ts1 shr 8'i32) * totalSlots + (ts1 and 0xFF'i32)
+      let sIdx2 = (ts2 shr 8'i32) * totalSlots + (ts2 and 0xFF'i32)
+      let sIdx3 = (ts3 shr 8'i32) * totalSlots + (ts3 and 0xFF'i32)
+      let isSh = expId < 0'i32
+      let w = cast[ptr UncheckedArray[uint8]](if isSh: wShDown else: wDownExps)
+      let rowStride = int64(nCols div 256'i32) * int64(blkBytes)
+      let rb0 = (if isSh: 0'i64 else: int64(expId) * dsb) + int64(row0) * rowStride
+      let rb1 = if hasR1: rb0 + rowStride else: rb0
+      bodyTmpl(cast[ptr UncheckedArray[cfloat]](pairOut), cast[ptr UncheckedArray[cfloat]](interData),
+               cast[ptr UncheckedArray[cfloat]](weightsData), w, rb0, rb1,
+               nCols, nRows, row0, row1, hasR1, lane, cnt, sIdx0, sIdx1, sIdx2, sIdx3)
+
+  template defineMoeDownGroupedTile4MixedQ8ShKernel(procName: untyped, rBlkBytes: static int, rBodyTmpl: untyped) =
+    proc procName(pairOut, interData, weightsData: ptr cfloat,
+                  wDownExps, wShDown: ptr uint8,
+                  grpMeta: ptr int32,
+                  nCols, nRows, topK: cint, dsb: int64) {.hippoGlobal.} =
+      ## Grouped Tile4 mixed-quant (routed Q4_K/Q5_K/Q6_K + Q8_0 shared) 2-row/warp MoE+Sh Down.
+      let meta = cast[ptr UncheckedArray[int32]](grpMeta)
+      let g = cint(blockIdx.y)
+      if g >= meta[0]: return
+      let tid = cint(threadIdx.x); let warpId = tid shr 5'i32; let lane = tid and 31'i32
+      let row0 = (cint(blockIdx.x) * RowsPerBlock.cint + warpId) * 2'i32
+      if row0 >= nRows: return
+      let row1 = row0 + 1'i32
+      let hasR1 = row1 < nRows
+      let mBase = 1'i32 + g * 6'i32
+      let expId = meta[mBase]; let cnt = meta[mBase + 1'i32]
+      let totalSlots = topK + 1'i32
+      let ts0 = meta[mBase + 2'i32]
+      let ts1 = if cnt > 1'i32: meta[mBase + 3'i32] else: ts0
+      let ts2 = if cnt > 2'i32: meta[mBase + 4'i32] else: ts0
+      let ts3 = if cnt > 3'i32: meta[mBase + 5'i32] else: ts0
+      let sIdx0 = (ts0 shr 8'i32) * totalSlots + (ts0 and 0xFF'i32)
+      let sIdx1 = (ts1 shr 8'i32) * totalSlots + (ts1 and 0xFF'i32)
+      let sIdx2 = (ts2 shr 8'i32) * totalSlots + (ts2 and 0xFF'i32)
+      let sIdx3 = (ts3 shr 8'i32) * totalSlots + (ts3 and 0xFF'i32)
+      let dstArr = cast[ptr UncheckedArray[cfloat]](pairOut)
+      let xArr = cast[ptr UncheckedArray[cfloat]](interData)
+      let wtsArr = cast[ptr UncheckedArray[cfloat]](weightsData)
+      if expId < 0'i32:
+        let shStride = int64(nCols div 32'i32) * 34'i64
+        let rb0 = int64(row0) * shStride
+        let rb1 = if hasR1: rb0 + shStride else: rb0
+        moeGroupedDownQ8_0_2RowBody(dstArr, xArr, wtsArr, cast[ptr UncheckedArray[uint8]](wShDown),
+                                    rb0, rb1, nCols, nRows, row0, row1, hasR1,
+                                    lane, cnt, sIdx0, sIdx1, sIdx2, sIdx3)
+      else:
+        let rStride = int64(nCols div 256'i32) * int64(rBlkBytes)
+        let rb0 = int64(expId) * dsb + int64(row0) * rStride
+        let rb1 = if hasR1: rb0 + rStride else: rb0
+        rBodyTmpl(dstArr, xArr, wtsArr, cast[ptr UncheckedArray[uint8]](wDownExps),
+                  rb0, rb1, nCols, nRows, row0, row1, hasR1,
+                  lane, cnt, sIdx0, sIdx1, sIdx2, sIdx3)
+
+  defineMoeDownGroupedTile4SameKernel(moeDownGroupedTile4Q4KKernel, 144, moeGroupedDownQ4K2RowBody)
+  defineMoeDownGroupedTile4SameKernel(moeDownGroupedTile4Q6KKernel, 210, moeGroupedDownQ6K2RowBody)
+  defineMoeDownGroupedTile4MixedQ8ShKernel(moeDownGroupedTile4Q4K_Q8_0Kernel, 144, moeGroupedDownQ4K2RowBody)
+  defineMoeDownGroupedTile4MixedQ8ShKernel(moeDownGroupedTile4Q5K_Q8_0Kernel, 176, moeGroupedDownQ5K2RowBody)
+  defineMoeDownGroupedTile4MixedQ8ShKernel(moeDownGroupedTile4Q6K_Q8_0Kernel, 210, moeGroupedDownQ6K2RowBody)
+
+  proc moeReduceTile4SlotsVec4Kernel(dstOut, pairIn: ptr cfloat, nRows, totalSlots: cint) {.hippoGlobal.} =
+    ## Deterministic float4 reduction across totalSlots = topK + 1 for grouped Tile4 MoE Down.
+    let tok = cint(blockIdx.y)
+    let r4 = (cint(blockIdx.x) * GpuBlockSize.cint + cint(threadIdx.x)) * 4'i32
+    if r4 >= nRows: return
+    let p = cast[ptr UncheckedArray[cfloat]](pairIn)
+    let d = cast[ptr UncheckedArray[cfloat]](dstOut)
+    var s0 = 0.0'f32; var s1 = 0.0'f32; var s2 = 0.0'f32; var s3 = 0.0'f32
+    let baseTok = tok * totalSlots * nRows + r4
+    var sl = 0'i32
+    while sl < totalSlots:
+      var v0, v1, v2, v3: cfloat
+      loadX4(p, baseTok + sl * nRows, v0, v1, v2, v3)
+      s0 = s0 + v0; s1 = s1 + v1; s2 = s2 + v2; s3 = s3 + v3
+      sl = sl + 1'i32
+    let oBase = tok * nRows + r4
+    d[oBase] = s0; d[oBase + 1'i32] = s1; d[oBase + 2'i32] = s2; d[oBase + 3'i32] = s3
+
+  proc moeReduceTile4SlotsScalarKernel(dstOut, pairIn: ptr cfloat, nRows, totalSlots: cint) {.hippoGlobal.} =
+    ## Deterministic scalar reduction across totalSlots = topK + 1 for arbitrary nRows.
+    let tok = cint(blockIdx.y)
+    let r = cint(blockIdx.x) * GpuBlockSize.cint + cint(threadIdx.x)
+    if r >= nRows: return
+    let p = cast[ptr UncheckedArray[cfloat]](pairIn)
+    let d = cast[ptr UncheckedArray[cfloat]](dstOut)
+    var s = 0.0'f32
+    let baseTok = tok * totalSlots * nRows + r
+    var sl = 0'i32
+    while sl < totalSlots:
+      s = s + p[baseTok + sl * nRows]
+      sl = sl + 1'i32
+    d[tok * nRows + r] = s
+
+proc canMoeDownGroupedTile4WithSh*(downExps, shDown: GpuQuantMatrix,
+                                   topK, seqLen, pairOutBytes: int): bool =
+  ## Return true when small-batch (seqLen in 2..4) grouped Tile4 MoE+Sh Down is supported.
+  when HippoWarpSize >= 32:
+    if seqLen < 2 or seqLen > 4 or topK <= 0 or seqLen * topK > 64 or
+       shDown.nRows != downExps.nRows or downExps.nCols < 512 or (downExps.nCols and 511) != 0:
+      return false
+    let needBytes = seqLen * (topK + 1) * downExps.nRows * sizeof(float32)
+    if needBytes <= 0 or needBytes > pairOutBytes:
+      return false
+    let rType = downExps.qType; let sType = shDown.qType
+    (rType == GgmlTypeQ4K and sType == GgmlTypeQ4K) or
+      (rType == GgmlTypeQ6K and sType == GgmlTypeQ6K) or
+      (rType == GgmlTypeQ4K and sType == GgmlTypeQ8_0) or
+      (rType == GgmlTypeQ5K and sType == GgmlTypeQ8_0) or
+      (rType == GgmlTypeQ6K and sType == GgmlTypeQ8_0)
+  else:
+    discard downExps; discard shDown; discard topK; discard seqLen; discard pairOutBytes
+    false
+
+proc gpuMoeDownSumGroupedTile4WithSh*(dstOut, pairOut, interBuf, weights, grpMeta: pointer,
+                                      downExps, shDown: GpuQuantMatrix,
+                                      topK, seqLen: int, stream: HippoStream) =
+  ## Launch grouped Tile4 MoE+Sh Down reading each unique/shared expert once, then deterministic slot reduce.
+  when HippoWarpSize >= 32:
+    let maxGroups = 1 + seqLen * topK
+    let rpb = RowsPerBlock * 2
+    let gridDown = newDim3(((downExps.nRows + rpb - 1) div rpb).uint32, maxGroups.uint32)
+    let blk = newDim3(GpuBlockSize.uint32)
+    var pPtr = pairOut; var iPtr = interBuf; var wPtr = weights; var mPtr = grpMeta
+    var dPtr = downExps.buf.devPtr; var sdPtr = shDown.buf.devPtr
+    var nc = downExps.nCols.cint; var nr = downExps.nRows.cint; var tk = topK.cint
+    var dsb = downExps.sliceBytes.int64
+    let rType = downExps.qType; let sType = shDown.qType
+    if rType == GgmlTypeQ4K and sType == GgmlTypeQ4K:
+      hippoLaunchKernel(moeDownGroupedTile4Q4KKernel, gridDim = gridDown, blockDim = blk, stream = stream,
+                        args = hippoArgs(pPtr, iPtr, wPtr, dPtr, sdPtr, mPtr, nc, nr, tk, dsb))
+    elif rType == GgmlTypeQ6K and sType == GgmlTypeQ6K:
+      hippoLaunchKernel(moeDownGroupedTile4Q6KKernel, gridDim = gridDown, blockDim = blk, stream = stream,
+                        args = hippoArgs(pPtr, iPtr, wPtr, dPtr, sdPtr, mPtr, nc, nr, tk, dsb))
+    elif rType == GgmlTypeQ4K and sType == GgmlTypeQ8_0:
+      hippoLaunchKernel(moeDownGroupedTile4Q4K_Q8_0Kernel, gridDim = gridDown, blockDim = blk, stream = stream,
+                        args = hippoArgs(pPtr, iPtr, wPtr, dPtr, sdPtr, mPtr, nc, nr, tk, dsb))
+    elif rType == GgmlTypeQ5K and sType == GgmlTypeQ8_0:
+      hippoLaunchKernel(moeDownGroupedTile4Q5K_Q8_0Kernel, gridDim = gridDown, blockDim = blk, stream = stream,
+                        args = hippoArgs(pPtr, iPtr, wPtr, dPtr, sdPtr, mPtr, nc, nr, tk, dsb))
+    else:
+      hippoLaunchKernel(moeDownGroupedTile4Q6K_Q8_0Kernel, gridDim = gridDown, blockDim = blk, stream = stream,
+                        args = hippoArgs(pPtr, iPtr, wPtr, dPtr, sdPtr, mPtr, nc, nr, tk, dsb))
+
+    var oPtr = dstOut
+    var ts = (topK + 1).cint
+    if (downExps.nRows and 3) == 0:
+      let nVec = downExps.nRows div 4
+      let gridRed = newDim3(((nVec + GpuBlockSize - 1) div GpuBlockSize).uint32, seqLen.uint32)
+      hippoLaunchKernel(moeReduceTile4SlotsVec4Kernel, gridDim = gridRed, blockDim = blk, stream = stream,
+                        args = hippoArgs(oPtr, pPtr, nr, ts))
+    else:
+      let gridRed = newDim3(((downExps.nRows + GpuBlockSize - 1) div GpuBlockSize).uint32, seqLen.uint32)
+      hippoLaunchKernel(moeReduceTile4SlotsScalarKernel, gridDim = gridRed, blockDim = blk, stream = stream,
+                        args = hippoArgs(oPtr, pPtr, nr, ts))
+  else:
+    discard dstOut; discard pairOut; discard interBuf; discard weights; discard grpMeta
+    discard downExps; discard shDown; discard topK; discard seqLen; discard stream
