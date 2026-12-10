@@ -809,13 +809,24 @@ proc deltaNetRecurrentGatedKernel(
 
 when HippoRuntime == "HIP":
   {.emit: """
+typedef float dn_f32x4 __attribute__((ext_vector_type(4)));
 static __device__ __forceinline__ void dnHippoStoreF32x4(float* p, float x, float y, float z, float w) {
   float4 v;
   v.x = x; v.y = y; v.z = z; v.w = w;
   *reinterpret_cast<float4*>(p) = v;
 }
+static __device__ __forceinline__ void dnHippoLoadF32x4Nt(const float* p, float& x, float& y, float& z, float& w) {
+  dn_f32x4 v = __builtin_nontemporal_load(reinterpret_cast<const dn_f32x4*>(p));
+  x = v[0]; y = v[1]; z = v[2]; w = v[3];
+}
+static __device__ __forceinline__ void dnHippoStoreF32x4Nt(float* p, float x, float y, float z, float w) {
+  dn_f32x4 v = {x, y, z, w};
+  __builtin_nontemporal_store(v, reinterpret_cast<dn_f32x4*>(p));
+}
 """.}
   proc dnHippoStoreF32x4(p: ptr cfloat, x, y, z, w: cfloat) {.importcpp: "dnHippoStoreF32x4(@)", nodecl.}
+  proc dnHippoLoadF32x4Nt(p: ptr cfloat, x, y, z, w: var cfloat) {.importcpp: "dnHippoLoadF32x4Nt(@)", nodecl.}
+  proc dnHippoStoreF32x4Nt(p: ptr cfloat, x, y, z, w: cfloat) {.importcpp: "dnHippoStoreF32x4Nt(@)", nodecl.}
 
 when HippoWarpSize >= 32:
   template dnLoad4(arr: ptr UncheckedArray[cfloat], idx: int64,
@@ -824,6 +835,13 @@ when HippoWarpSize >= 32:
       hippoLoadF32x4(addr arr[idx], v0, v1, v2, v3)
     else:
       v0 = arr[idx]; v1 = arr[idx + 1'i64]; v2 = arr[idx + 2'i64]; v3 = arr[idx + 3'i64]
+
+  template dnLoad4Nt(arr: ptr UncheckedArray[cfloat], idx: int64,
+                     v0, v1, v2, v3: var cfloat) =
+    when HippoRuntime == "HIP":
+      dnHippoLoadF32x4Nt(addr arr[idx], v0, v1, v2, v3)
+    else:
+      dnLoad4(arr, idx, v0, v1, v2, v3)
 
   template dnLoad4i(arr: ptr UncheckedArray[cfloat], idx: cint,
                     v0, v1, v2, v3: var cfloat) =
@@ -838,6 +856,13 @@ when HippoWarpSize >= 32:
       dnHippoStoreF32x4(addr arr[idx], v0, v1, v2, v3)
     else:
       arr[idx] = v0; arr[idx + 1'i64] = v1; arr[idx + 2'i64] = v2; arr[idx + 3'i64] = v3
+
+  template dnStore4Nt(arr: ptr UncheckedArray[cfloat], idx: int64,
+                      v0, v1, v2, v3: cfloat) =
+    when HippoRuntime == "HIP":
+      dnHippoStoreF32x4Nt(addr arr[idx], v0, v1, v2, v3)
+    else:
+      dnStore4(arr, idx, v0, v1, v2, v3)
 
   template dnStore4i(arr: ptr UncheckedArray[cfloat], idx: cint,
                      v0, v1, v2, v3: cfloat) =
@@ -898,7 +923,7 @@ when HippoWarpSize >= 32:
         a2 = hippoFmaf(kv, d2, decay * a2); o2 = hippoFmaf(qv, a2, o2)
         a3 = hippoFmaf(kv, d3, decay * a3); o3 = hippoFmaf(qv, a3, o3)
         when storeSInline:
-          dnStore4(S, colBase + rowOff, a0, a1, a2, a3)
+          dnStore4Nt(S, colBase + rowOff, a0, a1, a2, a3)
       updRow(r00, r01, r02, r03, k0, q0, 0'i64)
       updRow(r10, r11, r12, r13, k1, q1, 128'i64)
       updRow(r20, r21, r22, r23, k2, q2, 256'i64)
@@ -910,7 +935,7 @@ when HippoWarpSize >= 32:
 
       if doSnap:
         template wrSnap(a0, a1, a2, a3: cfloat, rowOff: static[int64]) =
-          dnStore4(snapPtr, snapBase + rowOff, a0, a1, a2, a3)
+          dnStore4Nt(snapPtr, snapBase + rowOff, a0, a1, a2, a3)
         wrSnap(r00, r01, r02, r03, 0'i64);   wrSnap(r10, r11, r12, r13, 128'i64)
         wrSnap(r20, r21, r22, r23, 256'i64); wrSnap(r30, r31, r32, r33, 384'i64)
         wrSnap(r40, r41, r42, r43, 512'i64); wrSnap(r50, r51, r52, r53, 640'i64)
@@ -983,14 +1008,14 @@ when HippoWarpSize >= 32:
       r20, r21, r22, r23, r30, r31, r32, r33: cfloat
       r40, r41, r42, r43, r50, r51, r52, r53: cfloat
       r60, r61, r62, r63, r70, r71, r72, r73: cfloat
-    dnLoad4(S, colBase + 0'i64, r00, r01, r02, r03)
-    dnLoad4(S, colBase + 128'i64, r10, r11, r12, r13)
-    dnLoad4(S, colBase + 256'i64, r20, r21, r22, r23)
-    dnLoad4(S, colBase + 384'i64, r30, r31, r32, r33)
-    dnLoad4(S, colBase + 512'i64, r40, r41, r42, r43)
-    dnLoad4(S, colBase + 640'i64, r50, r51, r52, r53)
-    dnLoad4(S, colBase + 768'i64, r60, r61, r62, r63)
-    dnLoad4(S, colBase + 896'i64, r70, r71, r72, r73)
+    dnLoad4Nt(S, colBase + 0'i64, r00, r01, r02, r03)
+    dnLoad4Nt(S, colBase + 128'i64, r10, r11, r12, r13)
+    dnLoad4Nt(S, colBase + 256'i64, r20, r21, r22, r23)
+    dnLoad4Nt(S, colBase + 384'i64, r30, r31, r32, r33)
+    dnLoad4Nt(S, colBase + 512'i64, r40, r41, r42, r43)
+    dnLoad4Nt(S, colBase + 640'i64, r50, r51, r52, r53)
+    dnLoad4Nt(S, colBase + 768'i64, r60, r61, r62, r63)
+    dnLoad4Nt(S, colBase + 896'i64, r70, r71, r72, r73)
 
     dn128F4Step(sK0, sK1, sK2, sK3, sO0, sO1, sO2, sO3, S, q, k, v, gate, beta, z, nw, o,
                 r00, r01, r02, r03, r10, r11, r12, r13,
@@ -1045,14 +1070,14 @@ when HippoWarpSize >= 32:
       r20, r21, r22, r23, r30, r31, r32, r33: cfloat
       r40, r41, r42, r43, r50, r51, r52, r53: cfloat
       r60, r61, r62, r63, r70, r71, r72, r73: cfloat
-    dnLoad4(S, colBase + 0'i64, r00, r01, r02, r03)
-    dnLoad4(S, colBase + 128'i64, r10, r11, r12, r13)
-    dnLoad4(S, colBase + 256'i64, r20, r21, r22, r23)
-    dnLoad4(S, colBase + 384'i64, r30, r31, r32, r33)
-    dnLoad4(S, colBase + 512'i64, r40, r41, r42, r43)
-    dnLoad4(S, colBase + 640'i64, r50, r51, r52, r53)
-    dnLoad4(S, colBase + 768'i64, r60, r61, r62, r63)
-    dnLoad4(S, colBase + 896'i64, r70, r71, r72, r73)
+    dnLoad4Nt(S, colBase + 0'i64, r00, r01, r02, r03)
+    dnLoad4Nt(S, colBase + 128'i64, r10, r11, r12, r13)
+    dnLoad4Nt(S, colBase + 256'i64, r20, r21, r22, r23)
+    dnLoad4Nt(S, colBase + 384'i64, r30, r31, r32, r33)
+    dnLoad4Nt(S, colBase + 512'i64, r40, r41, r42, r43)
+    dnLoad4Nt(S, colBase + 640'i64, r50, r51, r52, r53)
+    dnLoad4Nt(S, colBase + 768'i64, r60, r61, r62, r63)
+    dnLoad4Nt(S, colBase + 896'i64, r70, r71, r72, r73)
 
     var t = 0'i32
     while t < seqLen:
@@ -1072,7 +1097,7 @@ when HippoWarpSize >= 32:
       t = t + 1'i32
 
     template wrFinal(a0, a1, a2, a3: cfloat, rowOff: static[int64]) =
-      dnStore4(S, colBase + rowOff, a0, a1, a2, a3)
+      dnStore4Nt(S, colBase + rowOff, a0, a1, a2, a3)
     wrFinal(r00, r01, r02, r03, 0'i64);   wrFinal(r10, r11, r12, r13, 128'i64)
     wrFinal(r20, r21, r22, r23, 256'i64); wrFinal(r30, r31, r32, r33, 384'i64)
     wrFinal(r40, r41, r42, r43, 512'i64); wrFinal(r50, r51, r52, r53, 640'i64)
@@ -2631,14 +2656,14 @@ when HippoWarpSize >= 32:
       r20, r21, r22, r23, r30, r31, r32, r33: cfloat
       r40, r41, r42, r43, r50, r51, r52, r53: cfloat
       r60, r61, r62, r63, r70, r71, r72, r73: cfloat
-    dnLoad4(S, colBase + 0'i64, r00, r01, r02, r03)
-    dnLoad4(S, colBase + 128'i64, r10, r11, r12, r13)
-    dnLoad4(S, colBase + 256'i64, r20, r21, r22, r23)
-    dnLoad4(S, colBase + 384'i64, r30, r31, r32, r33)
-    dnLoad4(S, colBase + 512'i64, r40, r41, r42, r43)
-    dnLoad4(S, colBase + 640'i64, r50, r51, r52, r53)
-    dnLoad4(S, colBase + 768'i64, r60, r61, r62, r63)
-    dnLoad4(S, colBase + 896'i64, r70, r71, r72, r73)
+    dnLoad4Nt(S, colBase + 0'i64, r00, r01, r02, r03)
+    dnLoad4Nt(S, colBase + 128'i64, r10, r11, r12, r13)
+    dnLoad4Nt(S, colBase + 256'i64, r20, r21, r22, r23)
+    dnLoad4Nt(S, colBase + 384'i64, r30, r31, r32, r33)
+    dnLoad4Nt(S, colBase + 512'i64, r40, r41, r42, r43)
+    dnLoad4Nt(S, colBase + 640'i64, r50, r51, r52, r53)
+    dnLoad4Nt(S, colBase + 768'i64, r60, r61, r62, r63)
+    dnLoad4Nt(S, colBase + 896'i64, r70, r71, r72, r73)
 
     dn128F4Step(sK0, sK1, sK2, sK3, sO0, sO1, sO2, sO3, S, q, k, v, gate, beta, z, nw, o,
                 r00, r01, r02, r03, r10, r11, r12, r13,

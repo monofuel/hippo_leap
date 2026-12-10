@@ -1561,12 +1561,15 @@ type
     vocabSizesPtr: ptr UncheckedArray[uint64]
     offsetsPtr: ptr UncheckedArray[uint64]
     dstBuf: ptr UncheckedArray[float32]
+    dstBuf16: ptr UncheckedArray[uint16]
 
 proc pleLookupRangeWorker(argPtr: pointer): pointer {.cdecl.} =
-  ## Hash n-gram token windows, dequantize PLE rows, and apply scale for a token subrange.
+  ## Hash n-gram token windows, dequantize PLE rows, apply scale, and optionally convert to FP16 for a token subrange.
   let a = cast[ptr PleLookupRangeArg](argPtr)
   var ctxToks: array[16, int64]
+  var tmpRow: array[256, float32]
   let sc = a.scale
+  let writeF16 = a.dstBuf16 != nil
   for i in a.tStart ..< a.tEnd:
     ctxToks[0] = int64(a.tokensPtr[i])
     var cut = false
@@ -1587,21 +1590,31 @@ proc pleLookupRangeWorker(argPtr: pointer): pointer {.cdecl.} =
         let hIdx = hBase + g
         let rowIdx = int((mixed mod a.vocabSizesPtr[hIdx]) + a.offsetsPtr[hIdx])
         let src = cast[ptr UncheckedArray[byte]](addr a.tblPtr[rowIdx * a.rowBytes])
-        let dst = cast[ptr UncheckedArray[float32]](addr a.dstBuf[i * a.flatDim + hIdx * a.headDim])
-        dequantRowHost(src, dst, a.elemType, a.headDim)
-        if sc != 1.0'f32:
-          for d in 0 ..< a.headDim:
-            dst[d] *= sc
+        let elemOff = i * a.flatDim + hIdx * a.headDim
+        if writeF16:
+          let dstTmp = cast[ptr UncheckedArray[float32]](addr tmpRow[0])
+          dequantRowHost(src, dstTmp, a.elemType, a.headDim)
+          if sc != 1.0'f32:
+            for d in 0 ..< a.headDim:
+              a.dstBuf16[elemOff + d] = quant.floatToHalf(tmpRow[d] * sc)
+          else:
+            for d in 0 ..< a.headDim:
+              a.dstBuf16[elemOff + d] = quant.floatToHalf(tmpRow[d])
+        else:
+          let dst = cast[ptr UncheckedArray[float32]](addr a.dstBuf[elemOff])
+          dequantRowHost(src, dst, a.elemType, a.headDim)
+          if sc != 1.0'f32:
+            for d in 0 ..< a.headDim:
+              dst[d] *= sc
   nil
 
 proc pleLookupAndUpload(engine: var HippoEngine, hp: HParams,
-                        tokens: openArray[int32], startPos: int, slotIdx = 0) =
+                        tokens: openArray[int32], startPos: int, slotIdx = 0,
+                        outFp16 = false) =
   ## Hash n-gram token windows on host, dequantize 16 PLE rows per token from mmap (parallel for prefill), and upload.
-  if not engine.weights.hasPleTable:
+  if not engine.weights.hasPleTable or tokens.len == 0:
     return
   let seqLen = tokens.len
-  if seqLen == 0:
-    return
   let nGram = hp.pleNgramSize
   let perGram = hp.pleHeadsPerNgram
   let nHeads = (nGram - 1) * perGram
@@ -1609,8 +1622,11 @@ proc pleLookupAndUpload(engine: var HippoEngine, hp: HParams,
   let rowBytes = engine.weights.pleTableRowBytes
   let flatDim = nHeads * headDim
   let totalElems = seqLen * flatDim
-  if engine.hostPleBuf.len < totalElems:
-    engine.hostPleBuf.setLen(totalElems)
+  let useF16 = outFp16 and headDim <= 256
+  let copyBytes = totalElems * (if useF16: sizeof(uint16) else: sizeof(float32))
+  let needF32 = (copyBytes + sizeof(float32) - 1) div sizeof(float32)
+  if engine.hostPleBuf.len < needF32:
+    engine.hostPleBuf.setLen(needF32)
 
   if nGram > 16:
     raise newException(ValueError, "PLE nGram exceeds stack buffer limit")
@@ -1618,6 +1634,9 @@ proc pleLookupAndUpload(engine: var HippoEngine, hp: HParams,
       GgmlTypeQ5_0, GgmlTypeQ5_1, GgmlTypeQ8_0, GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeIQ4NL]:
     raise newException(ValueError, "unsupported host PLE dequant type: " & $engine.weights.pleTableType)
 
+  let hostSrcPtr = addr engine.hostPleBuf[0]
+  let dstF32 = if useF16: nil else: cast[ptr UncheckedArray[float32]](hostSrcPtr)
+  let dstF16 = if useF16: cast[ptr UncheckedArray[uint16]](hostSrcPtr) else: nil
   let prevPtr =
     if startPos > 0:
       if slotIdx == 0: cast[ptr UncheckedArray[int32]](addr engine.prevTokens[0])
@@ -1641,7 +1660,8 @@ proc pleLookupAndUpload(engine: var HippoEngine, hp: HParams,
     multsPtr: cast[ptr UncheckedArray[uint64]](unsafeAddr hp.pleLayerMultipliers[0]),
     vocabSizesPtr: cast[ptr UncheckedArray[uint64]](unsafeAddr hp.pleHeadVocabSizes[0]),
     offsetsPtr: cast[ptr UncheckedArray[uint64]](unsafeAddr hp.pleHeadOffsets[0]),
-    dstBuf: cast[ptr UncheckedArray[float32]](addr engine.hostPleBuf[0]),
+    dstBuf: dstF32,
+    dstBuf16: dstF16,
   )
 
   when defined(posix):
@@ -1675,8 +1695,8 @@ proc pleLookupAndUpload(engine: var HippoEngine, hp: HParams,
     var arg0 = baseArg
     discard pleLookupRangeWorker(addr arg0)
 
-  hippoMemcpyAsync(engine.ws.pleEmb.devPtr, addr engine.hostPleBuf[0],
-                   totalElems * sizeof(float32), HippoMemcpyHostToDevice, engine.ws.stream)
+  hippoMemcpyAsync(engine.ws.pleEmb.devPtr, hostSrcPtr,
+                   copyBytes, HippoMemcpyHostToDevice, engine.ws.stream)
 
 proc pleLookupAndUploadBatch(engine: var HippoEngine, hp: HParams,
                              slots: openArray[int32], tokens: openArray[int32]) =
@@ -1860,7 +1880,7 @@ proc linearWithTempFp16X(engine: HippoEngine, dst, xF32: pointer, w: GpuQuantMat
 
 proc runPleLayer(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                  hp: HParams, seqLen: int, saveSnap = false,
-                 slotIdx = 0, isBatch = false) =
+                 slotIdx = 0, isBatch = false, pleEmbIsFp16 = false) =
   ## Apply Qwen4 Per-Layer Embedding key/value gating and dilated causal conv1d to hcState.
   let stream = engine.ws.stream
   let hc = hp.hcMult
@@ -1875,13 +1895,40 @@ proc runPleLayer(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
   else: nil
 
   let needF16Bytes = seqLen * lw.pleKey.nCols * sizeof(uint16)
+  let canFp16Ple = (not isBatch) and seqLen >= 64 and hp.nEmb == 2048 and
+                   hp.pleConvKernel == 4 and snapPtr == nil and
+                   canLinearWmmaFp16X(lw.pleKey, seqLen) and
+                   canLinearWmmaFp16X(lw.pleValue, seqLen) and
+                   lw.pleKey.nCols == lw.pleValue.nCols and
+                   (pleEmbIsFp16 or (engine.ws.xFp16.devPtr != nil and
+                                     engine.ws.xFp16.sizeBytes >= needF16Bytes))
+  if canFp16Ple:
+    let x16Ptr = if pleEmbIsFp16: engine.ws.pleEmb.devPtr
+                 else:
+                   gpuConvertF32ToF16(engine.ws.xFp16.devPtr, engine.ws.pleEmb.devPtr,
+                                      seqLen * lw.pleKey.nCols, stream)
+                   engine.ws.xFp16.devPtr
+    gpuLinear(s0, x16Ptr, lw.pleKey, seqLen, stream, xIsFp16 = true, outIsFp16 = true)
+    gpuLinear(s1, x16Ptr, lw.pleValue, seqLen, stream, xIsFp16 = true, outIsFp16 = true)
+    gpuPleNormGateNorm(s0, s2, qNorm, s0, engine.ws.hcState.devPtr, s1,
+                       lw.pleNormKey.devPtr, lw.pleNormQuery.devPtr, lw.pleNormConv.devPtr,
+                       hc, hp.nEmb, seqLen, hp.rmsEps, stream, ioFp16 = true)
+    let pleStPtr = slotDevPtr(engine.ssm.pleConvState[pleSlot], slotIdx, engine.ssm.pleConvSlotBytes)
+    gpuPleDilatedConvSiluAdd(pleStPtr, engine.ws.hcState.devPtr, s0, s2, lw.pleConv1dW.devPtr,
+                             hcDim, hp.pleConvKernel, hp.pleNgramSize, seqLen, stream,
+                             snapOut = nil, ioFp16 = true)
+    return
+
   if seqLen >= 64 and canLinearWmmaFp16X(lw.pleKey, seqLen) and
      canLinearWmmaFp16X(lw.pleValue, seqLen) and lw.pleKey.nCols == lw.pleValue.nCols and
-     engine.ws.xFp16.devPtr != nil and engine.ws.xFp16.sizeBytes >= needF16Bytes:
-    gpuConvertF32ToF16(engine.ws.xFp16.devPtr, engine.ws.pleEmb.devPtr,
-                       seqLen * lw.pleKey.nCols, stream)
-    gpuLinear(s0, engine.ws.xFp16.devPtr, lw.pleKey, seqLen, stream, xIsFp16 = true)
-    gpuLinear(s1, engine.ws.xFp16.devPtr, lw.pleValue, seqLen, stream, xIsFp16 = true)
+     (pleEmbIsFp16 or (engine.ws.xFp16.devPtr != nil and engine.ws.xFp16.sizeBytes >= needF16Bytes)):
+    let x16Ptr = if pleEmbIsFp16: engine.ws.pleEmb.devPtr
+                 else:
+                   gpuConvertF32ToF16(engine.ws.xFp16.devPtr, engine.ws.pleEmb.devPtr,
+                                      seqLen * lw.pleKey.nCols, stream)
+                   engine.ws.xFp16.devPtr
+    gpuLinear(s0, x16Ptr, lw.pleKey, seqLen, stream, xIsFp16 = true)
+    gpuLinear(s1, x16Ptr, lw.pleValue, seqLen, stream, xIsFp16 = true)
   else:
     gpuLinearDual(s0, s1, engine.ws.pleEmb.devPtr, lw.pleKey, lw.pleValue, seqLen, stream)
   gpuPleNormGateNorm(s0, s2, qNorm, s0, engine.ws.hcState.devPtr, s1,
@@ -2996,11 +3043,26 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
     gpuSharedExpertGateAdd(engine.ws.scratch0.devPtr, engine.ws.moeDownBuf.devPtr,
                            xNorm, lw.moeShGateScalar.devPtr, hp.nEmb, seqLen, stream)
 
+proc canUploadPleFp16(engine: HippoEngine, hp: HParams, seqLen: int): bool =
+  ## Return true when all PLE layers can consume direct FP16 pleEmb activations for prefill.
+  if seqLen < 64 or engine.weights.pleTableHeadDim > 256 or not engine.weights.hasPleTable:
+    return false
+  var anyPle = false
+  for l in 0 ..< hp.nLayer:
+    let lw = engine.weights.layers[l]
+    if lw.hasPle:
+      anyPle = true
+      if not (canLinearWmmaFp16X(lw.pleKey, seqLen) and
+              canLinearWmmaFp16X(lw.pleValue, seqLen) and
+              lw.pleKey.nCols == lw.pleValue.nCols):
+        return false
+  anyPle
+
 proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
                     seqLen, startPos: int, useDevPos: bool,
                     allTokenLogits = false, saveSsmSnap = false,
                     useSparse = false, slotIdx = 0, isBatch = false,
-                    skipLmHead = false) =
+                    skipLmHead = false, pleEmbIsFp16 = false) =
   ## Run GPU transformer layers from tokenIdBuf (+ pleEmb for qwen4exp), leaving logits in act0.
   let stream = engine.ws.stream
   gpuEmbedding(engine.ws.act0.devPtr, engine.weights.tokEmb,
@@ -3024,7 +3086,8 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
       if lw.hasPle:
         timeOp(pleMs, stream):
           runPleLayer(engine, lw, l, hp, seqLen, saveSnap = saveSsmSnap,
-                      slotIdx = slotIdx, isBatch = isBatch)
+                      slotIdx = slotIdx, isBatch = isBatch,
+                      pleEmbIsFp16 = pleEmbIsFp16)
         attnXnPrecomputed = false
         attnXnIsFp16 = false
 
@@ -3335,11 +3398,14 @@ proc forwardTokensGpu*(engine: var HippoEngine, hp: HParams,
   let stream = engine.ws.stream
   hippoMemcpyAsync(engine.ws.tokenIdBuf.devPtr, unsafeAddr tokens[0],
                    seqLen * sizeof(int32), HippoMemcpyHostToDevice, stream)
+  var pleF16 = false
   if hp.arch == "qwen4exp":
+    pleF16 = canUploadPleFp16(engine, hp, seqLen)
     timeOp(pleMs, stream):
-      pleLookupAndUpload(engine, hp, tokens, startPos)
+      pleLookupAndUpload(engine, hp, tokens, startPos, outFp16 = pleF16)
 
-  forwardGpuBody(engine, hp, seqLen, startPos, useDevPos = false, skipLmHead = skipLmHead)
+  forwardGpuBody(engine, hp, seqLen, startPos, useDevPos = false, skipLmHead = skipLmHead,
+                 pleEmbIsFp16 = pleF16)
 
   if hp.arch == "qwen4exp":
     for tok in tokens:
@@ -4420,13 +4486,15 @@ proc forwardPrefillSlotRangeChunked(engine: var HippoEngine, hp: HParams, slot: 
 
     hippoMemcpyAsync(engine.ws.tokenIdBuf.devPtr, unsafeAddr tokens[pos],
                      cLen * sizeof(int32), HippoMemcpyHostToDevice, stream)
+    var pleF16 = false
     if hp.arch == "qwen4exp":
+      pleF16 = canUploadPleFp16(engine, hp, cLen)
       timeOp(pleMs, stream):
         pleLookupAndUpload(engine, hp, tokens.toOpenArray(pos, cEnd - 1),
-                           startPos = pos, slotIdx = slot)
+                           startPos = pos, slotIdx = slot, outFp16 = pleF16)
 
     forwardGpuBody(engine, hp, cLen, startPos = pos, useDevPos = false,
-                   slotIdx = slot, skipLmHead = not isFinal)
+                   slotIdx = slot, skipLmHead = not isFinal, pleEmbIsFp16 = pleF16)
 
     for ti in pos ..< cEnd:
       engine.slotCachedTokens[slot].add(tokens[ti])
