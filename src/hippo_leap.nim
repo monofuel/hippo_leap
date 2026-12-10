@@ -23,6 +23,9 @@ Serve Options (override environment):
       --parallel <n>         Continuous-batching slots 1..8 (default: 1)
       --lora <path[:scale]>  Initial runtime LoRA adapter
       --lora-dir <dir>       Directory of runtime LoRA adapters
+      --host-emb             Keep token_embd.weight mapped in host RAM (default: auto on discrete GPUs)
+      --no-host-emb          Upload token_embd.weight to GPU VRAM
+      --no-vram-check        Skip preflight discrete-GPU VRAM budget check
 
 Environment:
   HIPPO_LEAP_MODEL           Path to GGUF model file (required for inference)
@@ -31,7 +34,9 @@ Environment:
   HIPPO_LEAP_MAX_TOKENS      Default max tokens per response (default: 256)
   HIPPO_LEAP_MAX_CONTEXT     Max context length (default: 2048)
   HIPPO_LEAP_MTP             MTP draft tokens per step (default: 0)
-  HIPPO_LEAP_PARALLEL        Continuous-batching slots 1..8 (default: 1)"""
+  HIPPO_LEAP_PARALLEL        Continuous-batching slots 1..8 (default: 1)
+  HIPPO_LEAP_HOST_EMB        Host-map token_embd.weight: auto|on|off (default: auto)
+  HIPPO_LEAP_NO_VRAM_CHECK   Set to 1 to skip preflight discrete-GPU VRAM check"""
 
 proc cmdServe(args: seq[string]) =
   ## Start the HTTP inference server, applying CLI flag overrides over environment config.
@@ -66,6 +71,12 @@ proc cmdServe(args: seq[string]) =
     of "--lora-dir":
       inc i
       if i < args.len: cfg.loraDir = args[i]
+    of "--host-emb":
+      cfg.hostEmbMode = hemOn
+    of "--no-host-emb":
+      cfg.hostEmbMode = hemOff
+    of "--no-vram-check":
+      cfg.skipVramCheck = true
     of "-h", "--help":
       echo Usage
       quit(0)

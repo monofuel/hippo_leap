@@ -2,7 +2,7 @@
 
 import
   std/[os, strutils, strformat, times],
-  ./[inference, safetensors]
+  ./[config, inference, safetensors]
 
 const
   ChatUsage = """Usage: hippo_leap chat [options]
@@ -13,6 +13,9 @@ Options:
   --context <int>       Max context length (default: 2048)
   --mtp <int>           MTP speculative draft tokens per step (default: 0, off)
   --lora <path[:scale]> Runtime LoRA adapter (or HIPPO_LEAP_LORA env)
+  --host-emb            Keep token_embd.weight mapped in host RAM (default: auto on discrete GPUs)
+  --no-host-emb         Upload token_embd.weight to GPU VRAM
+  --no-vram-check       Skip preflight discrete-GPU VRAM budget check
 
 Interactive commands:
   /lora                 Show active LoRA adapter
@@ -30,6 +33,9 @@ proc cmdChat*(args: seq[string]) =
   if mtpEnv.len > 0:
     mtpDrafts = parseInt(mtpEnv)
   var loraSpec = getEnv("HIPPO_LEAP_LORA", "")
+  let envCfg = loadConfig()
+  var hostEmbMode = envCfg.hostEmbMode
+  var skipVramCheck = envCfg.skipVramCheck
 
   var i = 0
   while i < args.len:
@@ -64,6 +70,12 @@ proc cmdChat*(args: seq[string]) =
         echo "Error: --lora requires a path[:scale]"
         quit(1)
       loraSpec = args[i]
+    of "--host-emb":
+      hostEmbMode = hemOn
+    of "--no-host-emb":
+      hostEmbMode = hemOff
+    of "--no-vram-check":
+      skipVramCheck = true
     of "--help", "-h":
       echo ChatUsage
       quit(0)
@@ -81,7 +93,8 @@ proc cmdChat*(args: seq[string]) =
     quit(1)
 
   echo "Loading model..."
-  var ctx = loadInferenceContext(modelPath, maxContext, loadMtp = (mtpDrafts > 0))
+  var ctx = loadInferenceContext(modelPath, maxContext, loadMtp = (mtpDrafts > 0),
+                                 hostEmbMode = hostEmbMode, skipVramCheck = skipVramCheck)
   defer: unloadInferenceContext(ctx)
 
   if loraSpec.len > 0:

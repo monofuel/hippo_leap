@@ -2,7 +2,7 @@
 
 import
   std/[locks, options, random, tables, times],
-  ./[model, tokenizer, sampling]
+  ./[config, model, tokenizer, sampling]
 
 const UseHippoEngine* = not defined(backendNaive) and not defined(backendMegakernel)
 
@@ -84,17 +84,22 @@ proc completeUtf8PrefixLen*(s: string): int =
   n
 
 proc loadInferenceContext*(modelPath: string, maxContextLen: int,
-                           loadMtp = true, nSlots = 1): InferenceContext =
+                           loadMtp = true, nSlots = 1,
+                           hostEmbMode = hemAuto,
+                           skipVramCheck = false): InferenceContext =
   ## Load a GGUF model, parse vocab, init KV/SSM caches, and upload weights to GPU.
   result.model = loadModel(modelPath)
   result.vocab = loadVocab(result.model.gguf)
   result.maxContextLen = maxContextLen
   initLock(result.lock)
   when UseHippoEngine:
-    result.engine = initEngine(result.model, maxContextLen, loadMtp = loadMtp, nSlots = nSlots)
+    result.engine = initEngine(result.model, maxContextLen, loadMtp = loadMtp, nSlots = nSlots,
+                               hostEmbMode = hostEmbMode, skipVramCheck = skipVramCheck)
   else:
     discard nSlots
     discard loadMtp
+    discard hostEmbMode
+    discard skipVramCheck
     result.cache = initKvCache(result.model.hparams, maxContextLen)
     loadModelBackend(result.model, result.model.hparams)
   result.loaded = true

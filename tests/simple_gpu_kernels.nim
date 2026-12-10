@@ -10669,6 +10669,62 @@ proc testOpt104PleFp16ShiftRegAndDeltaNetNt(stream: HippoStream) =
     freeGpuBuf(dResRef); freeGpuBuf(dResOpt); freeGpuBuf(dStRef); freeGpuBuf(dStOpt)
     freeGpuBuf(dC32); freeGpuBuf(dC16); freeGpuBuf(dWk); freeGpuBuf(dWq); freeGpuBuf(dWc); freeGpuBuf(dCw)
 
+proc testHostMappedEmbedding(stream: HippoStream) =
+  ## Verify gpuEmbedding reading from a hippoHostRegister mapped read-only host buffer matches VRAM bit-for-bit.
+  const
+    Vocab = 64
+    NEmb = 256
+    SeqLen = 5
+    RowBytes = 144 # Q4_K 256 cols
+    TableBytes = Vocab * RowBytes
+    PageBytes = 4096
+  var rawBuf = newSeq[byte](TableBytes + PageBytes * 2)
+  let baseAddr = cast[uint](addr rawBuf[0])
+  let alignedAddr = ((baseAddr + uint(PageBytes - 1)) div uint(PageBytes)) * uint(PageBytes)
+  let alignedPtr = cast[pointer](alignedAddr)
+  let regLen = ((TableBytes + PageBytes - 1) div PageBytes) * PageBytes
+  let tbl = cast[ptr UncheckedArray[byte]](alignedPtr)
+  for r in 0 ..< Vocab:
+    let o = r * RowBytes
+    tbl[o] = 0x00'u8; tbl[o + 1] = 0x2C'u8
+    tbl[o + 2] = 0x00'u8; tbl[o + 3] = 0x24'u8
+    for i in 4 ..< 16: tbl[o + i] = uint8((r * 7 + i * 3) and 0x3F)
+    for i in 16 ..< RowBytes: tbl[o + i] = uint8((r * 13 + i * 5) and 0xFF)
+
+  var toks = [0'i32, 17'i32, 63'i32, 31'i32, 42'i32]
+  var dToks = uploadGpuBuf(addr toks[0], toks.len * sizeof(int32), stream)
+  var dVramTbl = uploadGpuBuf(alignedPtr, TableBytes, stream)
+  var dRef = allocGpuBuf(SeqLen * NEmb * sizeof(float32))
+  var dGot = allocGpuBuf(SeqLen * NEmb * sizeof(float32))
+  defer:
+    freeGpuBuf(dToks); freeGpuBuf(dVramTbl); freeGpuBuf(dRef); freeGpuBuf(dGot)
+
+  let mVram = GpuQuantMatrix(buf: dVramTbl, nCols: NEmb, nRows: Vocab,
+                             qType: int32(GgmlTypeQ4K), sliceBytes: TableBytes, nSlices: 1)
+  gpuEmbedding(dRef.devPtr, mVram, dToks.devPtr, SeqLen, stream)
+
+  var mappedDevPtr = alignedPtr
+  when declared(hippoHostRegister):
+    hippoHostRegister(alignedPtr, regLen, HippoHostRegisterMapped or HippoHostRegisterReadOnly)
+    mappedDevPtr = hippoHostGetDevicePointer(alignedPtr)
+  defer:
+    when declared(hippoHostUnregister):
+      hippoHostUnregister(alignedPtr)
+
+  let mHost = GpuQuantMatrix(buf: GpuBuf(devPtr: mappedDevPtr, sizeBytes: TableBytes),
+                             nCols: NEmb, nRows: Vocab,
+                             qType: int32(GgmlTypeQ4K), sliceBytes: TableBytes, nSlices: 1)
+  gpuEmbedding(dGot.devPtr, mHost, dToks.devPtr, SeqLen, stream)
+  hippoStreamSynchronize(stream)
+
+  var hRef = newSeq[float32](SeqLen * NEmb)
+  var hGot = newSeq[float32](SeqLen * NEmb)
+  hippoMemcpy(addr hRef[0], dRef.devPtr, hRef.len * sizeof(float32), HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr hGot[0], dGot.devPtr, hGot.len * sizeof(float32), HippoMemcpyDeviceToHost)
+  for i in 0 ..< hRef.len:
+    doAssert hGot[i] == hRef[i],
+      "host-mapped gpuEmbedding mismatch idx=" & $i & " got=" & $hGot[i] & " exp=" & $hRef[i]
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -10753,6 +10809,7 @@ proc main() =
   testOpt102DeltaNetFused512HcCombNtAndMoeCoalNt(stream)
   testOpt103DenseCoalNtMoeRedNtAndQ6kLmHeadB4(stream)
   testOpt104PleFp16ShiftRegAndDeltaNetNt(stream)
+  testHostMappedEmbedding(stream)
 
 when isMainModule:
   main()

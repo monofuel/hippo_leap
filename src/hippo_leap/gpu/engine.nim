@@ -9,7 +9,7 @@ when not defined(cpp):
 import
   std/[algorithm, os, random, strformat, strutils, tables],
   hippo,
-  ../[gguf_loader, model, quant, safetensors, sampling, tensor],
+  ../[config, gguf_loader, model, quant, safetensors, sampling, tensor],
   ./[types, kernels_norm, kernels_quant, kernels_attn, kernels_deltanet, kernels_moe, kernels_qwen4, kernels_lora]
 
 when defined(profileHippo):
@@ -58,6 +58,7 @@ const
   ZeroCopyPageBytes = 4096
   ZeroCopyMergeGapBytes = 262144
   WeightStageChunkBytes = 32 * 1024 * 1024
+  VramHeadroomMinBytes = 256'i64 * 1024'i64 * 1024'i64
   MaxPrefixCheckpoints = 8
   MaxCheckpointKvTokens = 4096
   MinCheckpointTokens = 32
@@ -65,6 +66,10 @@ const
   PrefillChunkSize* = 1024
   GpuCandMaxOut = 1024
   GpuCandMaxBatch = 8
+
+when HippoRuntime == "HIP":
+  proc cHipMemGetInfo(freeBytes, totalBytes: ptr csize_t): cint {.
+    importc: "hipMemGetInfo", header: "<hip/hip_runtime.h>".}
 
 when defined(linux):
   const
@@ -107,6 +112,15 @@ type
     regEnd*: int
     hostPtr*: pointer
     devBase*: pointer
+    onlyTensorName*: string
+
+  VramBudgetEstimate* = object
+    weightsBytes*: int64
+    kvBytes*: int64
+    ssmBytes*: int64
+    workspaceBytes*: int64
+    totalBytes*: int64
+    savedHostEmbBytes*: int64
 
   PrefixCheckpoint* = object
     tokens*: seq[int32]
@@ -170,15 +184,15 @@ type
       sparseBatchDecodeGraphExec*: array[GpuMaxBatchSlots + 1, hipGraphExec_t]
       sparseBatchDecodeGraphReady*: array[GpuMaxBatchSlots + 1, bool]
 
-proc initZeroCopyRegions(engine: var HippoEngine, m: Model): bool =
+proc initZeroCopyRegions(engine: var HippoEngine, m: Model): tuple[fullZeroCopy, dropMmapCache: bool] =
   ## Register GPU-used GGUF mmap ranges on unified-memory APUs for zero-copy weight access.
-  ## Returns true when running on an integrated APU that chose cached hipMalloc over zero-copy.
+  ## Returns (fullZeroCopy, dropMmapCache): dropMmapCache is true on small APUs using cached hipMalloc.
   when HippoRuntime == "HIP" and declared(hippoHostRegister) and not defined(noZeroCopyWeights):
     var prop: HippoDeviceProp
     let dev = hippoGetDevice()
     hippoGetDeviceProperties(prop, dev)
     if (prop.integrated == 0 or prop.canMapHostMemory == 0) and not defined(forceZeroCopyWeights):
-      return false
+      return (false, false)
     # Small RDNA3 APUs (e.g. gfx1103 Phoenix/Hawk Point, cuCount < 16, zero MALL) map
     # hipHostRegister pages uncached (MTYPE_NC), costing 3-4x on WMMA prefill and 9-15% on decode.
     # Prefer cached hipMalloc (VRAM + GTT) whenever GPU weights fit comfortably in host RAM.
@@ -195,7 +209,7 @@ proc initZeroCopyRegions(engine: var HippoEngine, m: Model): bool =
         when defined(linux):
           let ramBytes = linuxTotalRamBytes()
           if ramBytes > 0'i64 and totalGpuWeightBytes <= (ramBytes * 7'i64) div 10'i64:
-            return true
+            return (false, true)
     for s in 0 ..< m.gguf.shards.len:
       let shard = m.gguf.shards[s]
       var spans: seq[(int, int)]
@@ -229,19 +243,78 @@ proc initZeroCopyRegions(engine: var HippoEngine, m: Model): bool =
         let devBase = hippoHostGetDevicePointer(hostPtr)
         engine.zeroCopyRegions.add(ZeroCopyRegion(
           shardIdx: s, regStart: rs, regEnd: re, hostPtr: hostPtr, devBase: devBase))
-    false
+    (engine.zeroCopyRegions.len > 0, false)
   else:
     discard engine
     discard m
+    (false, false)
+
+proc shouldHostMapTokenEmb(m: Model, hostEmbMode: HostEmbMode, fullZeroCopy: bool): bool =
+  ## Return true when token_embd.weight should be zero-copy mapped from host mmap rather than copied to VRAM.
+  if fullZeroCopy:
+    return false
+  if not m.infos.hasKey("token_embd.weight"):
+    return false
+  let tiedOutput = not m.infos.hasKey("output.weight")
+  if tiedOutput:
+    return false
+  when HippoRuntime == "HIP" and declared(hippoHostRegister) and not defined(noZeroCopyWeights):
+    var prop: HippoDeviceProp
+    let dev = hippoGetDevice()
+    hippoGetDeviceProperties(prop, dev)
+    if prop.canMapHostMemory == 0:
+      return false
+    case hostEmbMode
+    of hemOn: true
+    of hemOff: false
+    of hemAuto: prop.integrated == 0
+  else:
+    discard hostEmbMode
     false
 
-proc lookupZeroCopyPtr(engine: HippoEngine, m: Model, info: GgufTensorInfo, totalBytes: int): pointer =
+proc initHostEmbRegion(engine: var HippoEngine, m: Model): int64 =
+  ## Register only token_embd.weight's page-aligned mmap range as mapped read-only host memory; returns saved VRAM bytes.
+  when HippoRuntime == "HIP" and declared(hippoHostRegister) and not defined(noZeroCopyWeights):
+    if not m.infos.hasKey("token_embd.weight"):
+      return 0'i64
+    let info = m.infos["token_embd.weight"]
+    let nCols = int(info.ne[0])
+    let nRows = int(info.ne[1])
+    let nSlices = if info.nDims >= 3'u32: int(info.ne[2]) else: 1
+    let byteLen = nSlices * nRows * rowSizeForType(info.elemType, nCols)
+    let shard = m.gguf.shards[info.shardIdx]
+    let fileOff = int(shard.dataOffset + info.offset)
+    let pStart = (fileOff div ZeroCopyPageBytes) * ZeroCopyPageBytes
+    let pEnd = min(shard.size, ((fileOff + byteLen + ZeroCopyPageBytes - 1) div ZeroCopyPageBytes) * ZeroCopyPageBytes)
+    if pEnd <= pStart:
+      return 0'i64
+    let hostPtr = cast[pointer](addr shard.data[pStart])
+    hippoHostRegister(hostPtr, pEnd - pStart, HippoHostRegisterMapped or HippoHostRegisterReadOnly)
+    let devBase = hippoHostGetDevicePointer(hostPtr)
+    engine.zeroCopyRegions.add(ZeroCopyRegion(
+      shardIdx: info.shardIdx,
+      regStart: pStart,
+      regEnd: pEnd,
+      hostPtr: hostPtr,
+      devBase: devBase,
+      onlyTensorName: "token_embd.weight",
+    ))
+    int64(byteLen)
+  else:
+    discard engine
+    discard m
+    0'i64
+
+proc lookupZeroCopyPtr(engine: HippoEngine, m: Model, name: string,
+                       info: GgufTensorInfo, totalBytes: int): pointer =
   ## Return mapped GPU device pointer if tensor falls inside a registered zero-copy region.
   if engine.zeroCopyRegions.len == 0:
     return nil
   let shard = m.gguf.shards[info.shardIdx]
   let fileOff = int(shard.dataOffset + info.offset)
   for reg in engine.zeroCopyRegions:
+    if reg.onlyTensorName.len > 0 and reg.onlyTensorName != name:
+      continue
     if reg.shardIdx == info.shardIdx and fileOff >= reg.regStart and fileOff + totalBytes <= reg.regEnd:
       return cast[pointer](cast[uint](reg.devBase) + uint(fileOff - reg.regStart))
   nil
@@ -260,7 +333,7 @@ proc uploadQuantMatrix(engine: HippoEngine, m: var Model, name: string,
                        stream: HippoStream,
                        stageA: pointer = nil, stageB: pointer = nil, stageBytes: int = 0,
                        dropMmapCache = false): GpuQuantMatrix =
-  ## Map (on unified-memory APUs) or upload raw quantized 2D/3D weight bytes for GPU kernels.
+  ## Map (on unified-memory APUs or host-mapped token_embd) or upload raw quantized 2D/3D weight bytes for GPU kernels.
   if not m.infos.hasKey(name):
     raise newException(KeyError, "missing weight tensor: " & name)
   let info = m.infos[name]
@@ -270,7 +343,7 @@ proc uploadQuantMatrix(engine: HippoEngine, m: var Model, name: string,
   let rowBytes = rowSizeForType(info.elemType, nCols)
   let sliceBytes = nRows * rowBytes
   let totalBytes = sliceBytes * nSlices
-  let mappedPtr = lookupZeroCopyPtr(engine, m, info, totalBytes)
+  let mappedPtr = lookupZeroCopyPtr(engine, m, name, info, totalBytes)
   let buf = if mappedPtr != nil:
     GpuBuf(devPtr: mappedPtr, sizeBytes: totalBytes)
   else:
@@ -333,6 +406,170 @@ proc isPleLayer(hp: HParams, layer: int): bool =
     if int(pl) == layer:
       return true
   false
+
+proc kvSlotBytesForConfig*(maxContextLen, nHeadKv, headDim: int, kvQuantQ8 = false): int =
+  ## Compute per-slot byte size of one K or V cache buffer (256-byte aligned for Q8_0).
+  let kvDim = nHeadKv * headDim
+  if kvQuantQ8:
+    let rawBytes = maxContextLen * kvDim + maxContextLen * (kvDim div 32) * sizeof(uint16)
+    ((rawBytes + 255) div 256) * 256
+  else:
+    maxContextLen * kvDim * sizeof(uint16)
+
+proc estimateGpuVramBytes*(m: Model, maxContextLen: int, loadMtp: bool, nSlots: int,
+                           hostEmbMapped: bool, kvQuantQ8 = false): VramBudgetEstimate =
+  ## Estimate peak GPU VRAM bytes (weights, KV caches, SSM/PLE states, and peak prefill workspace).
+  let hp = m.hparams
+  let slots = clamp(nSlots, 1, GpuMaxBatchSlots)
+  let mtpPrefix = "blk." & $hp.nLayer & "."
+  let hasMtp = loadMtp and hp.arch == "qwen4exp" and hp.nextnPredictLayers >= 1 and
+               m.infos.hasKey(mtpPrefix & "nextn.eh_proj.weight")
+
+  for info in m.gguf.tensors:
+    if info.name == "per_layer_token_embd.weight" or info.name == "per_layer_token_embd.scale":
+      continue
+    if (not hasMtp) and hp.arch == "qwen4exp" and info.name.startsWith(mtpPrefix):
+      continue
+    var tBytes = 0'i64
+    if info.nDims >= 2'u32:
+      let nCols = int(info.ne[0])
+      let nRows = int(info.ne[1])
+      let nSlices = if info.nDims >= 3'u32: int(info.ne[2]) else: 1
+      tBytes = int64(nSlices) * int64(nRows) * int64(rowSizeForType(info.elemType, nCols))
+    else:
+      tBytes = int64(info.ne[0]) * int64(sizeof(float32))
+    if info.name == "token_embd.weight" and hostEmbMapped:
+      result.savedHostEmbBytes += tBytes
+    else:
+      result.weightsBytes += tBytes
+
+  let perSlotKv = int64(kvSlotBytesForConfig(maxContextLen, hp.nHeadKv, hp.headDim, kvQuantQ8))
+  let idxKBytes = if hp.indexerHeadSize > 0: int64(maxContextLen) * int64(hp.indexerHeadSize) * int64(sizeof(float32)) else: 0'i64
+  let convDim = if hp.ssmInnerSize > 0: hp.ssmInnerSize + 2 * hp.ssmGroupCount * hp.ssmStateSize else: 0
+  let convBytes = int64(max(hp.ssmConvKernel - 1, 1)) * int64(convDim) * int64(sizeof(float32))
+  let nVHeads = if hp.ssmDtRank > 0: hp.ssmDtRank else: hp.ssmGroupCount
+  let recBytes = int64(nVHeads) * int64(hp.ssmStateSize) * int64(hp.ssmStateSize) * int64(sizeof(float32))
+  let pleHist = max((hp.pleConvKernel - 1) * hp.pleNgramSize, 1)
+  let pleConvBytes = int64(pleHist) * int64(max(hp.hcMult * hp.nEmb, 1)) * int64(sizeof(float32))
+
+  var nSsmLayers = 0
+  var nPleLayers = 0
+  for l in 0 ..< hp.nLayer:
+    if isRecurrentLayer(hp, l):
+      inc nSsmLayers
+    else:
+      result.kvBytes += int64(slots) * 2'i64 * perSlotKv
+      if hp.arch == "qwen4exp" and idxKBytes > 0'i64:
+        result.kvBytes += int64(slots) * idxKBytes
+        let cr = if l < hp.compressRatios.len: int(hp.compressRatios[l]) else: 0
+        if cr > 0 and hp.indexerHeadSize <= 256:
+          result.kvBytes += int64(slots) * int64(maxContextLen div cr) * int64(hp.indexerHeadSize) * int64(sizeof(float32))
+    if hp.arch == "qwen4exp" and isPleLayer(hp, l):
+      inc nPleLayers
+
+  if hasMtp:
+    result.kvBytes += 2'i64 * perSlotKv
+    if idxKBytes > 0'i64:
+      result.kvBytes += idxKBytes
+      let cr = if hp.nLayer < hp.compressRatios.len: int(hp.compressRatios[hp.nLayer]) else: 0
+      if cr > 0 and hp.indexerHeadSize <= 256:
+        result.kvBytes += int64(maxContextLen div cr) * int64(hp.indexerHeadSize) * int64(sizeof(float32))
+
+  let ssmPerStep = int64(nSsmLayers) * (convBytes + recBytes) + int64(nPleLayers) * pleConvBytes
+  result.ssmBytes = int64(slots) * ssmPerStep
+  if hasMtp:
+    result.ssmBytes += 3'i64 * ssmPerStep
+
+  let peakSeq = min(max(maxContextLen, 64), PrefillChunkSize)
+  let qDim = max(hp.nHead * hp.headDim, hp.nEmb)
+  let qkvGateDim = convDim + hp.ssmInnerSize
+  let hcDim = if hp.hcMult > 0: hp.hcMult * hp.nEmb else: 0
+  var maxDim = max(max(hp.nEmb, hp.nFfn), max(qDim * 2, qkvGateDim))
+  maxDim = max(maxDim, hcDim * 2)
+  if hp.nExperts > 0:
+    maxDim = max(maxDim, hp.nExperts)
+    maxDim = max(maxDim, hp.sharedExpertFfnDim)
+  let xFp16Dim = max(max(hp.nEmb, qDim), max(hp.ssmInnerSize, max(hp.nFfn, hp.sharedExpertFfnDim)))
+  let act0Bytes = int64(max(peakSeq * hp.nEmb, min(peakSeq, 8) * hp.nVocab)) * int64(sizeof(float32))
+  let act1Bytes = int64(peakSeq) * int64(max(hp.nEmb, qDim)) * int64(sizeof(float32))
+  let x16Bytes = int64(peakSeq) * int64(xFp16Dim) * int64(sizeof(uint16))
+  let scratchBytes = 4'i64 * int64(peakSeq) * int64(maxDim) * int64(sizeof(float32))
+  var wsBytes = act0Bytes + act1Bytes + x16Bytes + scratchBytes
+  if hp.headDim > 0 and hp.headDim <= AttnFlashMaxHeadDim and (hp.headDim and 3) == 0:
+    let splitSlots = int64(AttnSplitMaxSeq) * int64(hp.nHead) * int64(AttnSplitMaxK)
+    wsBytes += splitSlots * int64(hp.headDim + 2) * int64(sizeof(float32))
+  if hp.nExperts > 0:
+    let moeSlots = hp.nExpertsUsed + 1
+    wsBytes += int64(peakSeq) * int64(moeSlots) * int64(hp.expertFfnDim) * int64(sizeof(float32))
+    wsBytes += int64(peakSeq) * int64(hp.nEmb) * int64(sizeof(float32))
+  if hp.hcMult > 0:
+    wsBytes += int64(peakSeq) * int64(hcDim) * int64(sizeof(float32) + sizeof(uint16))
+    wsBytes += int64(peakSeq) * int64(max(hcDim, qkvGateDim)) * int64(sizeof(float32))
+    wsBytes += int64(peakSeq) * int64(hp.hcMult) * int64(sizeof(float32))
+  if hp.pleNgramSize > 1 and hp.pleHeadsPerNgram > 0 and hp.pleEmbDim > 0:
+    let pleFlatDim = (hp.pleNgramSize - 1) * hp.pleHeadsPerNgram * hp.pleEmbDim
+    wsBytes += int64(peakSeq) * int64(pleFlatDim) * int64(sizeof(float32))
+  if hp.indexerTopK > 0 and hp.indexerHeadSize > 0:
+    var minCompress = 0
+    for c in hp.compressRatios:
+      if int(c) > 0 and (minCompress == 0 or int(c) < minCompress):
+        minCompress = int(c)
+    if minCompress <= 0:
+      minCompress = 1
+    let maxPools = max(maxContextLen div minCompress, 1)
+    let maxTopPools = max(hp.indexerTopK div minCompress, 1)
+    wsBytes += int64(slots) * int64(maxPools) * int64(hp.indexerHeadSize) * int64(sizeof(float32))
+    wsBytes += int64(max(peakSeq, slots)) * int64(maxPools + maxTopPools) * int64(sizeof(float32))
+  result.workspaceBytes = wsBytes
+  result.totalBytes = result.weightsBytes + result.kvBytes + result.ssmBytes + result.workspaceBytes
+
+proc formatVramBudgetError*(est: VramBudgetEstimate, freeBytes, totalBytes: int64,
+                            maxContextLen, nSlots: int, hostEmbMapped, kvQuantQ8: bool): string =
+  ## Format a human-readable preflight VRAM budget error with exact breakdown and remediation hints.
+  const GiB = 1024.0 * 1024.0 * 1024.0
+  let needGiB = float64(est.totalBytes) / GiB
+  let freeGiB = float64(freeBytes) / GiB
+  let totalGiB = float64(totalBytes) / GiB
+  let wGiB = float64(est.weightsBytes) / GiB
+  let kvGiB = float64(est.kvBytes) / GiB
+  let ssmGiB = float64(est.ssmBytes) / GiB
+  let wsGiB = float64(est.workspaceBytes) / GiB
+  result = &"Insufficient GPU VRAM before model load: estimated {needGiB:.2f} GiB exceeds usable free VRAM " &
+           &"({freeGiB:.2f} GiB free / {totalGiB:.2f} GiB total, reserving 0.25 GiB runtime headroom).\n" &
+           &"  Breakdown (context={maxContextLen}, slots={nSlots}): " &
+           &"weights={wGiB:.2f} GiB, kv={kvGiB:.2f} GiB, ssm={ssmGiB:.2f} GiB, peak_workspace={wsGiB:.2f} GiB"
+  if hostEmbMapped and est.savedHostEmbBytes > 0'i64:
+    let savedMiB = int((est.savedHostEmbBytes + 512'i64 * 1024'i64) div (1024'i64 * 1024'i64))
+    result.add(&" (token_embd host-mapped, saved {savedMiB} MiB)")
+  result.add("\n  Suggestions: reduce --context or --parallel")
+  if not hostEmbMapped:
+    result.add(", enable --host-emb")
+  if not kvQuantQ8:
+    result.add(", use --kv-quant q8_0 when available")
+  result.add(", use a smaller quant (e.g. Q4_K_M), or bypass with --no-vram-check.")
+
+proc checkDiscreteVramBudget(m: Model, maxContextLen: int, loadMtp: bool, nSlots: int,
+                             hostEmbMapped, kvQuantQ8, skipVramCheck: bool) =
+  ## Fail fast on discrete GPUs when estimated VRAM exceeds hipMemGetInfo free VRAM minus headroom.
+  if skipVramCheck:
+    return
+  when HippoRuntime == "HIP":
+    var prop: HippoDeviceProp
+    let dev = hippoGetDevice()
+    hippoGetDeviceProperties(prop, dev)
+    if prop.integrated != 0:
+      return
+    var freeB, totalB: csize_t
+    if cHipMemGetInfo(addr freeB, addr totalB) != 0'i32:
+      return
+    let est = estimateGpuVramBytes(m, maxContextLen, loadMtp, nSlots, hostEmbMapped, kvQuantQ8)
+    let avail = int64(freeB) - VramHeadroomMinBytes
+    if est.totalBytes > avail:
+      raise newException(ValueError, formatVramBudgetError(
+        est, int64(freeB), int64(totalB), maxContextLen, nSlots, hostEmbMapped, kvQuantQ8))
+  else:
+    discard m; discard maxContextLen; discard loadMtp; discard nSlots
+    discard hostEmbMapped; discard kvQuantQ8
 
 proc initWorkspace(ws: var GpuWorkspace, hp: HParams, maxSeqLen, maxContextLen: int,
                    nSlots = 1) =
@@ -860,20 +1097,32 @@ proc restorePrefixCheckpoint(engine: var HippoEngine, hp: HParams, ckptIdx: int,
     else:
       engine.prevTokens.setLen(0)
 
-proc initEngine*(m: var Model, maxContextLen: int, loadMtp = true, nSlots = 1): HippoEngine =
-  ## Map (on unified-memory APUs) or upload model weights and initialize workspace and caches.
+proc initEngine*(m: var Model, maxContextLen: int, loadMtp = true, nSlots = 1,
+                 hostEmbMode = hemAuto, skipVramCheck = false): HippoEngine =
+  ## Map (on unified-memory APUs or host-mapped token_embd) or upload model weights and initialize workspace and caches.
   let hp = m.hparams
   if hp.arch notin ["", "llama", "qwen3", "qwen35", "qwen35moe", "qwen4exp"]:
     raise newException(ValueError, "unsupported architecture in HippoEngine: " & hp.arch)
 
+  let (fullZeroCopy, dropMmapCache) = initZeroCopyRegions(result, m)
+  let wantHostEmb = shouldHostMapTokenEmb(m, hostEmbMode, fullZeroCopy)
+  if not fullZeroCopy:
+    checkDiscreteVramBudget(m, maxContextLen, loadMtp, nSlots,
+                            hostEmbMapped = wantHostEmb, kvQuantQ8 = false,
+                            skipVramCheck = skipVramCheck)
+
   initWorkspace(result.ws, hp, maxSeqLen = 64, maxContextLen = maxContextLen, nSlots = nSlots)
-  let dropMmapCache = initZeroCopyRegions(result, m)
+  if wantHostEmb:
+    let savedBytes = initHostEmbRegion(result, m)
+    if savedBytes > 0'i64:
+      result.weights.tokEmbHostMapped = true
+      result.weights.tokEmbSavedBytes = savedBytes
   let stream = result.ws.stream
   var stageA: pointer = nil
   var stageB: pointer = nil
   var stageBytes = 0
   when HippoRuntime == "HIP" and declared(hippoHostAlloc):
-    if result.zeroCopyRegions.len == 0:
+    if not fullZeroCopy:
       stageA = hippoHostAlloc(WeightStageChunkBytes)
       stageB = hippoHostAlloc(WeightStageChunkBytes)
       stageBytes = WeightStageChunkBytes

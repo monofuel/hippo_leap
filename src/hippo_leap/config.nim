@@ -3,6 +3,11 @@ import
   ./common
 
 type
+  HostEmbMode* = enum
+    hemAuto
+    hemOn
+    hemOff
+
   ServerConfig* = object
     port*: int
     address*: string
@@ -13,6 +18,17 @@ type
     parallelSlots*: int
     loraPath*: string
     loraDir*: string
+    hostEmbMode*: HostEmbMode
+    skipVramCheck*: bool
+
+proc parseHostEmbMode*(s: string): HostEmbMode =
+  ## Parse host-mapped token embedding mode from CLI/env ("auto", "on"/"1"/"true", "off"/"0"/"false").
+  case s.strip().toLowerAscii()
+  of "", "auto": hemAuto
+  of "1", "on", "true", "yes": hemOn
+  of "0", "off", "false", "no": hemOff
+  else:
+    raise newException(ValueError, "invalid host embedding mode '" & s & "' (expected auto, on, or off)")
 
 proc defaultConfig*(): ServerConfig =
   ## Return the default server configuration.
@@ -26,6 +42,8 @@ proc defaultConfig*(): ServerConfig =
     parallelSlots: 1,
     loraPath: "",
     loraDir: "",
+    hostEmbMode: hemAuto,
+    skipVramCheck: false,
   )
 
 proc loadConfig*(): ServerConfig =
@@ -58,3 +76,9 @@ proc loadConfig*(): ServerConfig =
   let loraDirEnv = getEnv("HIPPO_LEAP_LORA_DIR", "")
   if loraDirEnv.len > 0:
     result.loraDir = loraDirEnv
+  let hostEmbEnv = getEnv("HIPPO_LEAP_HOST_EMB", "")
+  if hostEmbEnv.len > 0:
+    result.hostEmbMode = parseHostEmbMode(hostEmbEnv)
+  let noVramEnv = getEnv("HIPPO_LEAP_NO_VRAM_CHECK", "").strip().toLowerAscii()
+  if noVramEnv in ["1", "true", "yes", "on"]:
+    result.skipVramCheck = true

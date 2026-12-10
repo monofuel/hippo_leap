@@ -139,6 +139,8 @@ type
 
   GpuModelWeights* = object
     tokEmb*: GpuQuantMatrix
+    tokEmbHostMapped*: bool
+    tokEmbSavedBytes*: int64
     outputNorm*: GpuBuf
     outputWeight*: GpuQuantMatrix
     tiedOutput*: bool

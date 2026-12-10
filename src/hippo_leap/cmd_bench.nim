@@ -2,7 +2,7 @@
 
 import
   std/[os, options, strutils, strformat, math, times],
-  ./[inference, safetensors, sampling, tokenizer]
+  ./[config, inference, safetensors, sampling, tokenizer]
 
 const
   BenchUsage = """Usage: hippo_leap bench [options]
@@ -21,6 +21,9 @@ Options:
   --lora <path[:scale]>      Runtime LoRA adapter (repeatable; use "base" for no LoRA)
   --reasoning-effort <lvl>   Qwen4 reasoning effort (off/none, low, high, xhigh)
   --prefix-cache             Enable KV/SSM prefix caching across runs (default: off)
+  --host-emb                 Keep token_embd.weight mapped in host RAM (default: auto on discrete GPUs)
+  --no-host-emb              Upload token_embd.weight to GPU VRAM
+  --no-vram-check            Skip preflight discrete-GPU VRAM budget check
   --raw                      Send prompt verbatim without chat template"""
 
 proc cmdBench*(args: seq[string]) =
@@ -38,6 +41,9 @@ proc cmdBench*(args: seq[string]) =
   var prefixCache = false
   var reasoningEffort = ""
   var loraSpecs: seq[string]
+  let envCfg = loadConfig()
+  var hostEmbMode = envCfg.hostEmbMode
+  var skipVramCheck = envCfg.skipVramCheck
 
   var i = 0
   while i < args.len:
@@ -116,6 +122,12 @@ proc cmdBench*(args: seq[string]) =
       reasoningEffort = args[i]
     of "--prefix-cache":
       prefixCache = true
+    of "--host-emb":
+      hostEmbMode = hemOn
+    of "--no-host-emb":
+      hostEmbMode = hemOff
+    of "--no-vram-check":
+      skipVramCheck = true
     of "--raw":
       rawPrompt = true
     of "--help", "-h":
@@ -137,13 +149,18 @@ proc cmdBench*(args: seq[string]) =
   echo "Loading model..."
   stdout.flushFile()
   let tLoad0 = epochTime()
-  var ctx = loadInferenceContext(modelPath, maxContext, loadMtp = (mtpDrafts > 0), nSlots = batchSize)
+  var ctx = loadInferenceContext(modelPath, maxContext, loadMtp = (mtpDrafts > 0), nSlots = batchSize,
+                                 hostEmbMode = hostEmbMode, skipVramCheck = skipVramCheck)
   defer: unloadInferenceContext(ctx)
   setPrefixCacheEnabled(ctx, prefixCache)
   let loadSec = epochTime() - tLoad0
 
   let modelName = modelPath.extractFilename()
   echo &"Model: {modelName} (loaded in {loadSec:.1f}s)"
+  when UseHippoEngine:
+    if ctx.engine.weights.tokEmbHostMapped:
+      let savedMiB = int((ctx.engine.weights.tokEmbSavedBytes + 512'i64 * 1024'i64) div (1024'i64 * 1024'i64))
+      echo &"Host-mapped token_embd.weight: enabled (saved {savedMiB} MiB VRAM)"
   echo &"Prompt: \"{prompt}\""
   echo &"Max tokens: {maxTokens}"
   echo &"Context: {maxContext}"

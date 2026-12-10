@@ -31,10 +31,16 @@ proc runServer*(cfg: ServerConfig) =
     let effectiveSlots = when UseHippoEngine: clamp(cfg.parallelSlots, 1, 8) else: 1
     ctx = loadInferenceContext(cfg.modelPath, cfg.maxContextLen,
                                loadMtp = (cfg.mtpDrafts > 0),
-                               nSlots = effectiveSlots)
+                               nSlots = effectiveSlots,
+                               hostEmbMode = cfg.hostEmbMode,
+                               skipVramCheck = cfg.skipVramCheck)
     inferCtx = addr ctx
     inferBaseModelId = extractFilename(cfg.modelPath)
     echo &"Model loaded in {epochTime() - t0:.1f}s: {inferBaseModelId} ({ctx.model.hparams.arch}, {ctx.model.hparams.nLayer} layers, {ctx.model.hparams.nVocab} vocab)"
+    when UseHippoEngine:
+      if ctx.engine.weights.tokEmbHostMapped:
+        let savedMiB = int((ctx.engine.weights.tokEmbSavedBytes + 512'i64 * 1024'i64) div (1024'i64 * 1024'i64))
+        echo &"Host-mapped token_embd.weight enabled (saved {savedMiB} MiB VRAM)"
     if cfg.mtpDrafts > 0:
       echo &"MTP speculative decoding enabled: {cfg.mtpDrafts} draft tokens/step"
     when UseHippoEngine:
