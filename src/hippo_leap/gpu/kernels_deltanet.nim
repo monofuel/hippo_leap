@@ -1186,6 +1186,7 @@ when HippoWarpSize >= 32:
     const
       DnWyStride128 = 136
       DnWyStride16 = 24
+      DnWyStride16C = 16
 
     template dnWyUnroll8(iSym: untyped, body: untyped) =
       block:
@@ -1198,19 +1199,22 @@ when HippoWarpSize >= 32:
         gDecOut: ptr cfloat,
         qData, kData, vData, gateData, betaData: ptr cfloat,
         nKHeads, nVHeads, seqLen, nChunks, qkvFp16Flag: cint) {.hippoGlobal.} =
-      ## Stage 1: parallel across (h, chunkIdx) with warp scan, coalesced U64 kDecT/qDec, transposed sWT/sVT, and optional FP16 QKV input.
+      ## Stage 1: parallel across (h, chunkIdx) with compact 18.2KB aliased LDS, warp scan, coalesced U64 kDecT/qDec, and optional FP16 QKV input.
       var sK {.hippoShared.}: array[16 * DnWyStride128, uint16]
-      var sQ {.hippoShared.}: array[16 * DnWyStride128, uint16]
       var sV {.hippoShared.}: array[16 * DnWyStride128, uint16]
-      var sWT {.hippoShared.}: array[128 * DnWyStride16, uint16]
-      var sVT {.hippoShared.}: array[128 * DnWyStride16, uint16]
-      var sT {.hippoShared.}: array[16 * DnWyStride16, uint16]
-      var sPart {.hippoShared.}: array[4 * 16 * DnWyStride16, cfloat]
+      var sScratch {.hippoShared.}: array[4352, uint16]
+      var sT {.hippoShared.}: array[16 * DnWyStride16C, uint16]
       var sG {.hippoShared.}: array[16, cfloat]
       var sB {.hippoShared.}: array[16, cfloat]
       var sEg {.hippoShared.}: array[16, cfloat]
       var sEd {.hippoShared.}: array[16, cfloat]
       var sBg {.hippoShared.}: array[16, cfloat]
+
+      # Phase 1 aliases sQ[16*136 u16] + sPart[4*16*16 f32]; Phase 2 aliases sWT[128*16 u16] + sVT[128*16 u16].
+      let sQ = cast[ptr UncheckedArray[uint16]](addr sScratch[0])
+      let sPart = cast[ptr UncheckedArray[cfloat]](addr sScratch[2176])
+      let sWT = cast[ptr UncheckedArray[uint16]](addr sScratch[0])
+      let sVT = cast[ptr UncheckedArray[uint16]](addr sScratch[2048])
 
       let h = cint(blockIdx.x)
       let cIdx = cint(blockIdx.y)
@@ -1300,10 +1304,10 @@ when HippoWarpSize >= 32:
           else: wmmaLoadFrag16Vec(fA, addr sQ[rowBase + ko])
           acc = hippoWmmaF32_16x16x16_f16(fA, fB, acc)
         stepG4(0); stepG4(16); stepG4(32); stepG4(48)
-        let wBase = int(warpId) * 16 * DnWyStride16
+        let wBase = int(warpId) * 256
         dnWyUnroll8(i):
           let m = laneHi + cint(i * 2)
-          sPart[wBase + int(m) * DnWyStride16 + int(lane16)] = hippoWmmaGetF32(acc, i)
+          sPart[wBase + int(m) * 16 + int(lane16)] = hippoWmmaGetF32(acc, i)
       hippoSyncthreads()
 
       let lqkDst = cast[ptr UncheckedArray[uint16]](lqkOut)
@@ -1312,14 +1316,14 @@ when HippoWarpSize >= 32:
         var j = tid
         while j < 256'i32:
           let m = j shr 4'i32; let n = j and 15'i32
-          let off = int(m) * DnWyStride16 + int(n)
-          let kk = sPart[off] + sPart[16 * DnWyStride16 + off]
-          let qk = sPart[32 * DnWyStride16 + off] + sPart[48 * DnWyStride16 + off]
+          let off = int(m) * 16 + int(n)
+          let kk = sPart[off] + sPart[256 + off]
+          let qk = sPart[512 + off] + sPart[768 + off]
           let dec = if m >= n and m < cLen: hippoExpf(sG[m] - sG[n]) else: 0.0'f32
           sPart[off] = if m > n and m < cLen: sB[m] * dec * kk
                        elif m == n: 1.0'f32
                        else: 0.0'f32
-          lqkDst[lqkBase + int(m) * 16 + int(n)] = hippoFloatToHalf(dec * qk)
+          lqkDst[lqkBase + off] = hippoFloatToHalf(dec * qk)
           j = j + 128'i32
       hippoSyncthreads()
 
@@ -1329,7 +1333,6 @@ when HippoWarpSize >= 32:
       if warpId == 0'i32:
         if lane < 16'i32:
           let j = lane
-          let tOff = 16 * DnWyStride16
           var r = 0'i32
           while r < 16'i32:
             var tv = 0.0'f32
@@ -1338,12 +1341,12 @@ when HippoWarpSize >= 32:
               var sum = 0.0'f32
               var p = j
               while p < r:
-                sum = hippoFmaf(sPart[int(r) * DnWyStride16 + int(p)],
-                                sPart[tOff + int(p) * DnWyStride16 + int(j)], sum)
+                sum = hippoFmaf(sPart[int(r) * 16 + int(p)],
+                                sPart[256 + int(p) * 16 + int(j)], sum)
                 p = p + 1'i32
               tv = -sum
-            sPart[tOff + int(r) * DnWyStride16 + int(j)] = tv
-            sT[int(r) * DnWyStride16 + int(j)] = hippoFloatToHalf(tv)
+            sPart[256 + int(r) * 16 + int(j)] = tv
+            sT[int(r) * DnWyStride16C + int(j)] = hippoFloatToHalf(tv)
             r = r + 1'i32
       else:
         let subTid = tid - 32'i32
@@ -1360,40 +1363,43 @@ when HippoWarpSize >= 32:
           let pkQ = uint64(h0) or (uint64(h1) shl 16'u64) or (uint64(h2) shl 32'u64) or (uint64(h3) shl 48'u64)
           cast[ptr uint64](addr qDecDst[chunkElemBase + int64(ti) * 128'i64 + int64(col)])[] = pkQ
           qIdx = qIdx + 96'i32
-        var kIdx = subTid
-        while kIdx < 512'i32:
-          let ki = kIdx shr 2'i32
-          let t4 = (kIdx and 3'i32) * 4'i32
-          let dstBase = int(ki) * DnWyStride16 + int(t4)
-          let kv0 = hippoHalfToFloat(sK[int(t4 + 0'i32) * DnWyStride128 + int(ki)])
-          let kv1 = hippoHalfToFloat(sK[int(t4 + 1'i32) * DnWyStride128 + int(ki)])
-          let kv2 = hippoHalfToFloat(sK[int(t4 + 2'i32) * DnWyStride128 + int(ki)])
-          let kv3 = hippoHalfToFloat(sK[int(t4 + 3'i32) * DnWyStride128 + int(ki)])
-          wmmaStoreHalf4U64(sWT, dstBase,
-            kv0 * sBg[t4 + 0'i32], kv1 * sBg[t4 + 1'i32],
-            kv2 * sBg[t4 + 2'i32], kv3 * sBg[t4 + 3'i32])
-          wmmaStoreHalf4U64(sVT, dstBase,
-            hippoHalfToFloat(sV[int(t4 + 0'i32) * DnWyStride128 + int(ki)]) * sB[t4 + 0'i32],
-            hippoHalfToFloat(sV[int(t4 + 1'i32) * DnWyStride128 + int(ki)]) * sB[t4 + 1'i32],
-            hippoHalfToFloat(sV[int(t4 + 2'i32) * DnWyStride128 + int(ki)]) * sB[t4 + 2'i32],
-            hippoHalfToFloat(sV[int(t4 + 3'i32) * DnWyStride128 + int(ki)]) * sB[t4 + 3'i32])
-          let kd0 = hippoFloatToHalf(kv0 * sEd[t4 + 0'i32])
-          let kd1 = hippoFloatToHalf(kv1 * sEd[t4 + 1'i32])
-          let kd2 = hippoFloatToHalf(kv2 * sEd[t4 + 2'i32])
-          let kd3 = hippoFloatToHalf(kv3 * sEd[t4 + 3'i32])
-          let pkK = uint64(kd0) or (uint64(kd1) shl 16'u64) or (uint64(kd2) shl 32'u64) or (uint64(kd3) shl 48'u64)
-          cast[ptr uint64](addr kDecDst[chunkElemBase + int64(ki) * 16'i64 + int64(t4)])[] = pkK
-          kIdx = kIdx + 96'i32
+      hippoSyncthreads()
+
+      # Both sQ and sPart are now dead, so all 128 threads populate aliased sWT/sVT and kDecOut.
+      var kIdx = tid
+      while kIdx < 512'i32:
+        let ki = kIdx shr 2'i32
+        let t4 = (kIdx and 3'i32) * 4'i32
+        let dstBase = int(ki) * DnWyStride16C + int(t4)
+        let kv0 = hippoHalfToFloat(sK[int(t4 + 0'i32) * DnWyStride128 + int(ki)])
+        let kv1 = hippoHalfToFloat(sK[int(t4 + 1'i32) * DnWyStride128 + int(ki)])
+        let kv2 = hippoHalfToFloat(sK[int(t4 + 2'i32) * DnWyStride128 + int(ki)])
+        let kv3 = hippoHalfToFloat(sK[int(t4 + 3'i32) * DnWyStride128 + int(ki)])
+        wmmaStoreHalf4U64(sWT, dstBase,
+          kv0 * sBg[t4 + 0'i32], kv1 * sBg[t4 + 1'i32],
+          kv2 * sBg[t4 + 2'i32], kv3 * sBg[t4 + 3'i32])
+        wmmaStoreHalf4U64(sVT, dstBase,
+          hippoHalfToFloat(sV[int(t4 + 0'i32) * DnWyStride128 + int(ki)]) * sB[t4 + 0'i32],
+          hippoHalfToFloat(sV[int(t4 + 1'i32) * DnWyStride128 + int(ki)]) * sB[t4 + 1'i32],
+          hippoHalfToFloat(sV[int(t4 + 2'i32) * DnWyStride128 + int(ki)]) * sB[t4 + 2'i32],
+          hippoHalfToFloat(sV[int(t4 + 3'i32) * DnWyStride128 + int(ki)]) * sB[t4 + 3'i32])
+        let kd0 = hippoFloatToHalf(kv0 * sEd[t4 + 0'i32])
+        let kd1 = hippoFloatToHalf(kv1 * sEd[t4 + 1'i32])
+        let kd2 = hippoFloatToHalf(kv2 * sEd[t4 + 2'i32])
+        let kd3 = hippoFloatToHalf(kv3 * sEd[t4 + 3'i32])
+        let pkK = uint64(kd0) or (uint64(kd1) shl 16'u64) or (uint64(kd2) shl 32'u64) or (uint64(kd3) shl 48'u64)
+        cast[ptr uint64](addr kDecDst[chunkElemBase + int64(ki) * 16'i64 + int64(t4)])[] = pkK
+        kIdx = kIdx + 128'i32
       hippoSyncthreads()
 
       let wWyDst = cast[ptr UncheckedArray[uint16]](wWyOut)
       let u0Dst = cast[ptr UncheckedArray[uint16]](u0Out)
       var fT {.noinit.}: HippoWmmaHalf16
-      wmmaLoadFrag16Vec(fT, addr sT[int(lane16) * DnWyStride16])
+      wmmaLoadFrag16Vec(fT, addr sT[int(lane16) * DnWyStride16C])
       var fB0 {.noinit.}: HippoWmmaHalf16
       var fB1 {.noinit.}: HippoWmmaHalf16
-      let k0Base = int(kWarpBase + lane16) * DnWyStride16
-      let k1Base = int(kWarpBase + 16'i32 + lane16) * DnWyStride16
+      let k0Base = int(kWarpBase + lane16) * DnWyStride16C
+      let k1Base = int(kWarpBase + 16'i32 + lane16) * DnWyStride16C
       wmmaLoadFrag16Vec(fB0, addr sWT[k0Base])
       wmmaLoadFrag16Vec(fB1, addr sWT[k1Base])
       let w0 = hippoWmmaF32_16x16x16_f16(fT, fB0, hippoWmmaZeroF32())

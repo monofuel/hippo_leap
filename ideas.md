@@ -1956,3 +1956,32 @@ For each completed experiment record:
   - **`PROFILE pp2000` (`seqLen=977`, `sum=1158.26 ms` vs `1212.71 ms` = `-54.45 ms/chunk`!)**: `DeltaNet (30x)` **`401.27 -> 360.92 ms` (`-40.35 ms/chunk`, `-10.1%`!)**; `HC (81x)` **`243.39 -> 234.18 ms` (`-9.21 ms/chunk`)**; `MoE+Sh (40x)` `414.21 -> 411.03 ms`; `FullAttn (10x)` `114.66 -> 113.15 ms` (plus `-25.5 ms` on QSA chunks); `PLE (1x)` `36.39 ms`; `LM Head (1x)` `2.59 ms`.
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`gfx1103`, including `testOpt90DeltaNetCompactQsaWmmaConv16HcLoFp16AndSwizzle`), native `gfx1103` `hippo_leap` — all PASS, zero spills.
 - **Verdict:** **PROMOTE**
+
+---
+
+### Opt #91 — 8-Thread Parallel `PLE` Lookup + FP16-X `PLE` WMMA + `pleConv16` (`2.88×` PLE!), Zero-Spill `MoE Down 128×64 Q4_K`, & Compact-LDS `DeltaNet Stage1` (`cieldalaes` `pp2000` **`901.6 tok/s` avg / `908.6 tok/s` peak (`3.23×` vs `master`!)**, `pp3200 QSA` -> **`869.3 tok/s` (`3.17×`!)**, `pp512` -> **`706.7 tok/s` (`3.05×`!)**)
+
+- **Hypothesis:** Profiling after Opt #90 (`1,158.26 ms/chunk`) pinpointed three orthogonal wins across `PLE`, `MoE Down`, and `DeltaNet Stage1`:
+  1. **8-Thread Parallel `pleLookupAndUpload` + Fused Scale (`engine.nim`):** `per_layer_token_embd.weight` is an `11 GB` host-mmap'd `IQ4_NL` table with `MADV_RANDOM`. Running `pleLookupAndUpload` on 1 CPU thread serialized NVMe page faults (`5,395 ms` cold random 150k vocab!) and performed a separate `8 MB` scaling pass. Fusing `pleTableScale` into each row dequant and dispatching up to 8 POSIX `pthread` workers for `seqLen >= 64` (zero GC, raw pointers only; decode `< 64` stays single-threaded) cuts warm host PLE from `3.24–6.56 ms -> 0.96–1.43 ms` (`3.4–4.6×`) and slashes cold real-world TTFT by `6–8×`.
+  2. **FP16-X `runPleLayer` WMMA (`engine.nim`) + `pleConv16` (`kernels_qwen4.nim`):** `runPleLayer` previously called `gpuLinearDual` (falling through to FP32-X `gpuLinear` twice on `pleKey [8192×2048]` and `pleValue [2048×2048]`). Converting `pleEmb -> ws.xFp16` once for `seqLen >= 64` and launching `gpuLinear(..., xIsFp16 = true)` cuts GPU PLE projections `9.58 -> 5.05 ms` (`1.90×`). Parameterizing `pleDilatedConvSiluAddPrefillKernel` to `toksPerBlk = 16` for `seqLen >= 64` cuts redundant conv weight loads `4×` (`17 VGPRs, 0 spill`). Combined `PLE (1x)` drops **`36.39 -> 12.62 ms` (`2.88×`, `-23.77 ms/chunk`!)**.
+  3. **Zero-Spill `moeDownFlat128x64PairQ4KKernel` (`kernels_moe.nim`):** Splitting `M = 2048` into `16` M-blocks of `128×64` (`2×2` WMMA/warp, `100 VGPRs, 26,624 B LDS, 0 spill`) halves `interBuf` (`sX`) loads and grid blocks vs `64×64`, dispatched when `useFlat64 and downExps.qType == GgmlTypeQ4K and downExps.nRows >= 256 and (downExps.nRows and 127) == 0`.
+  4. **Compact-LDS `deltaNet128WyStage1Kernel` (`kernels_deltanet.nim`):** Aliasing `sWT` + `sVT` (`2 × 128 × 16 × 2 B = 8,192 B`) over dead `sQ + sPart` (`4,352 + 4,096 B`) drops LDS from **`32,576 B -> 18,240 B`** (`67 VGPRs, 0 spill`, `3×` occupancy: `1 -> 3 blocks/CU`, `23.68 -> 20.73 ms` microbench).
+  - **Negative findings (benchmarked on `gfx1103` & rejected):**
+    - `__builtin_nontemporal_load` (`SLC=1` L2-bypass) on `MoE GateUp`/`Down` Q4_K/Q6_K weights regressed `1.4–2.0×` (`362 -> 541 ms`, `148 -> 292 ms`) because bypassing L0/L1/L2 breaks 128B cache-line reuse across `sp = 0..3`. Rejected.
+    - `moeDownFlat128x64Coal4Q6KKernel` (`28.1 KB` LDS, `104 VGPRs`, `2` blocks/CU) regressed vs `Down64 Q6K` (`17.9 KB` LDS, `70 VGPRs`, `3` blocks/CU). Rejected.
+    - `wmmaStoreHalf4U64` inside `if wIsUp == 0` / `else` branches of `defineMoeGateUpFlatQ4K` duplicated `hippoFloatToHalf` and 64-bit packing on both branches, regressing `pp512` (`-5.3 tok/s`) and `MoE+Sh` (`+5.5 ms/chunk`); scalar `sWg`/`sWu`/`sW` stores with hoisted `v0..v7` dropped `moeDownFlat128x64PairQ4KKernel` from `119 -> 100 VGPRs` and beat `U64`. Rejected.
+- **Changes (`src/hippo_leap/gpu/{engine,kernels_deltanet,kernels_moe,kernels_qwen4}.nim`, `tests/simple_gpu_kernels.nim`):**
+  - Added 8-thread POSIX `pthread` `pleLookupRangeWorker` with fused `pleTableScale` and FP16-X `runPleLayer` WMMA prefill (`engine.nim`).
+  - Parameterized `toksPerBlk = 16` (`seqLen >= 64`) in `pleDilatedConvSiluAddPrefillKernel` (`kernels_qwen4.nim`).
+  - Compacted `deltaNet128WyStage1Kernel` LDS `32,576 -> 18,240 B` (`kernels_deltanet.nim`).
+  - Added `moeDownFlat128x64PairQ4KKernel` (`100 VGPRs, 0 spill`) and wired dispatch in `gpuMoePrefillGrouped` (`kernels_moe.nim`).
+  - Added `testOpt91CompactStage1MoeDown128Q4KAndPleConv16` (`tests/simple_gpu_kernels.nim`).
+- **Measurements (`cieldalaes` native `gfx1103`, `HSA_OVERRIDE_GFX_VERSION` unset, `racha-qwen4-35b-a3b-v10-Q4_K_XL.gguf`, **0 spills across all touched kernels**, needle `CIELDALAES-V10-1103` exact at `759.7–779.3 tok/s` cold):**
+  - **`pp512` (`521` toks)**: **`706.7 tok/s` peak** (`737.2 ms`, runs 2–3 `706.7 / 705.9`, 3-run avg `699.03 ± 10.31`, **`3.05×` vs clean `master`!**)
+  - **`pp2000` (`2,001` toks)**: `890.78` -> **`901.55 ± 6.51 tok/s`** (`2,202.3 ms`, **peak `908.6 tok/s`!! `3.23×` vs clean `master` `281.33`!!**)
+  - **`pp3200 QSA` (`3,201` toks)**: `849.71` -> **`868.44 ± 0.61 tok/s`** (`3,682.3 ms`, **peak `869.3 tok/s`, `+18.7 tok/s` / `-57 ms`!! `3.17×` vs clean `master` `274.17`!!**)
+  - **`pp3200 MTP=3` (`100%` accept `23/23`)**: `819.38` -> **`830.15 ± 0.34 tok/s`** (`+10.8 tok/s` / `-50 ms`!), `tg 45.99 ± 0.02 tok/s` GPU.
+  - **`BST B=1` / `MTP=3` / `B=4`**: **`29.17 ± 0.00` (`29.2` peak, wall `27.3`) / `34.37` (`34.6` peak, `60.6%` accept `40/66`) / `72.77` (`73.1` peak) tok/s GPU**.
+  - **`PROFILE pp2000` (`seqLen=977`, `sum=1135.27 ms` vs `1158.26 ms` = `-22.99 ms/chunk`!)**: `PLE (1x)` **`36.39 -> 12.62 ms` (`-23.77 ms/chunk`, `2.88×`!)**; `MoE+Sh (40x)` **`411.03 -> 408.25 ms`**; `DeltaNet (30x)` **`360.92 -> 359.64 ms`**; `HC (81x)` `237.76 ms`; `FullAttn (10x)` `114.39 ms`; `LM Head (1x)` `2.62 ms`.
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`gfx1103`, including `testOpt91CompactStage1MoeDown128Q4KAndPleConv16`), native `gfx1103` `hippo_leap` — all PASS, zero spills.
+- **Verdict:** **PROMOTE**

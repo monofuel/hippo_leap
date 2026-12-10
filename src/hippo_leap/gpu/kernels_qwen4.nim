@@ -5130,8 +5130,8 @@ proc pleDilatedConvSiluAddKernel(convState, resHc, gated, convIn, convW, snapOut
     t = t + 1'i32
 
 proc pleDilatedConvSiluAddPrefillKernel(convState, resHc, gated, convIn, convW: ptr cfloat,
-                                        hcDim, kern, dil, seqLen: cint) {.hippoGlobal.} =
-  ## Token-parallel (4 tok/blk) dilated causal depthwise conv1d + SiLU + residual add for prefill.
+                                        hcDim, kern, dil, seqLen, toksPerBlk: cint) {.hippoGlobal.} =
+  ## Token-parallel (toksPerBlk tok/blk) dilated causal depthwise conv1d + SiLU + residual add for prefill.
   let ch = cint(blockIdx.x * blockDim.x + threadIdx.x)
   if ch >= hcDim:
     return
@@ -5142,14 +5142,14 @@ proc pleDilatedConvSiluAddPrefillKernel(convState, resHc, gated, convIn, convW: 
   let w = cast[ptr UncheckedArray[cfloat]](convW)
   let hist = (kern - 1'i32) * dil
   let wBase = ch * kern
-  let tBase = cint(blockIdx.y) * 4'i32
+  let tBase = cint(blockIdx.y) * toksPerBlk
   if kern == 4'i32:
     let w0 = w[wBase]
     let w1 = w[wBase + 1'i32]
     let w2 = w[wBase + 2'i32]
     let w3 = w[wBase + 3'i32]
     var dt = 0'i32
-    while dt < 4'i32:
+    while dt < toksPerBlk:
       let t = tBase + dt
       if t >= seqLen:
         break
@@ -5170,7 +5170,7 @@ proc pleDilatedConvSiluAddPrefillKernel(convState, resHc, gated, convIn, convW: 
       dt = dt + 1'i32
   else:
     var dt = 0'i32
-    while dt < 4'i32:
+    while dt < toksPerBlk:
       let t = tBase + dt
       if t >= seqLen:
         break
@@ -5220,9 +5220,10 @@ proc gpuPleDilatedConvSiluAdd*(convState, resHc, gated, convIn, convW: pointer,
   var stp = convState; var rp = resHc; var gp = gated; var ip = convIn; var wp = convW
   var hd = hcDim.cint; var k = kern.cint; var d = dil.cint; var sl = seqLen.cint
   if seqLen >= 16 and snapOut == nil:
-    let gridP = newDim3(chBlks, ((seqLen + 3) div 4).uint32)
+    var tpb = if seqLen >= 64: 16'i32 else: 4'i32
+    let gridP = newDim3(chBlks, ((seqLen + int(tpb) - 1) div int(tpb)).uint32)
     hippoLaunchKernel(pleDilatedConvSiluAddPrefillKernel, gridDim = gridP, blockDim = blk,
-                      stream = stream, args = hippoArgs(stp, rp, gp, ip, wp, hd, k, d, sl))
+                      stream = stream, args = hippoArgs(stp, rp, gp, ip, wp, hd, k, d, sl, tpb))
     var hist = cint((kern - 1) * dil)
     if hist > 0'i32:
       hippoLaunchKernel(pleDilatedConvUpdateStateKernel, gridDim = newDim3(chBlks), blockDim = blk,
