@@ -1754,3 +1754,24 @@ For each completed experiment record:
   - **`BST B=4` (`seqLen = 4`)**: `61.47` -> **`72.11 ± 0.42 tok/s` GPU (peak `72.5 tok/s`, `+17.3%` vs Opt #81, `+27.7%` vs clean `master` `56.47`!!)**
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`gfx1103`, including `testOpt82StagedWeightUpload`), `make build-hippo` — all PASS.
 - **Verdict:** **PROMOTE**
+
+---
+
+### Opt #83 — Direct-Epilogue `BN=64` HC Down+Inject WMMA + `V32` DeltaNet WY Stage2 (`cieldalaes` `pp2000` `618.6` -> **`670.5 tok/s` (`+8.4%`)**, `pp3200 QSA` -> **`635.6 tok/s` (`+5.4%`)**, `HC (81x)` **`-118.1 ms/chunk`**!)
+
+- **Hypothesis:** After Opt #82 eliminated uncached zero-copy stalls on `cieldalaes` (`gfx1103`), `HC (81x)` (`385.68 ms`, 22.7%) and `DeltaNet (30x)` (`579.31 ms`, 34.1%) became the top prefill bottlenecks.
+  1. **`HC Down+Inject` `BN=64` Direct Epilogue (`kernels_qwen4.nim`):** When `kSplits == 1 and seqLen >= 256` (true on small-CU iGPUs like `cieldalaes` `cu=6` across `S=512..1024`, zero impact on `azem`/`high-steel` where `kSplits > 1`), doubling token tile width from `BN=32` to `BN=64` halves `wDown`/`wInject` DRAM reads & dequantization ALU and fuses the `1/hc` scale + SiLU + inject split directly into the WMMA epilogue — eliminating `partOut` DRAM traffic and the entire `hcDownInjSplitReduceKernel` launch (`1.75×–2.99×` on `Q4_K` / `Q6_K+Q4_K` in microbenchmarks).
+  2. **`DeltaNet WY Stage2 V32` (`kernels_deltanet.nim`):** On GPUs with `cu < 32` (`cieldalaes` `cu=6`, `azem` `cu=20`; leaving `high-steel` `cu=48` on `V16`), widening Stage 2 from `16` to `32` V-columns/block (`grid = (nVHeads, 4)`) halves `wWy`/`qDec`/`kDec`/`lqk` DRAM & LDS reads with bit-exact (`maxDiff = 0.0`) output.
+- **Changes (`src/hippo_leap/gpu/kernels_qwen4.nim`, `src/hippo_leap/gpu/kernels_deltanet.nim`, `tests/simple_gpu_kernels.nim`):**
+  - Added `defineHcDownInj1MBlk64DirectKernel` (`Q4_K`, `Q5_K`, `Q6_K+Q4_K`, `Q6_K`, `Q8_0` × FP32/FP16 `xn`) and dispatched in `gpuHcDownInjectSiluPrefillWmma` when `kSplits == 1 and seqLen >= 256`.
+  - Added `deltaNet128WyStage2V32Kernel` + `getDeltaNetCuCount()` and dispatched in `gpuDeltaNetStepGated` when `headKDim == 128 and headVDim == 128 and seqLen >= 64 and getDeltaNetCuCount() < 32`.
+  - Added `testOpt83HcDownBn64DirectAndWyV32` verifying all 5 HC quant pairs × FP32/FP16 `xn` at odd `seqLen = 403` (1-slice `partB` forcing `kSplits == 1` on all GPUs) and DeltaNet WY V32 at odd `seqLen = 193` vs non-WY reference.
+- **Measurements (`cieldalaes` native `gfx1103`, `HSA_OVERRIDE_GFX_VERSION` unset, `racha-qwen4-35b-a3b-v10-Q4_K_XL.gguf`, 5.0–6.3 s load, needle `CIELDALAES-V10-1103` verified exact at `574.8 tok/s` cold vs `475.2 tok/s` = `+21.0%`):**
+  - **`pp512` (`521` toks)**: `562.40` -> **`576.32 ± 1.66 tok/s` (`901.4 ms`, peak `578.0 tok/s`, `+2.5%`, `2.60×` vs clean `master` `221.67`!)**
+  - **`pp2000` (`2,001` toks)**: `618.59` -> **`670.46 ± 1.95 tok/s` (`2,975.8 ms`, peak `672.4 tok/s`, `+8.4%` / `-231 ms`, `2.38×` vs clean `master` `281.33`!)**
+  - **`pp3200 QSA` (`3,201` toks)**: `603.25` -> **`635.59 ± 0.76 tok/s` (`5,030.2 ms`, peak `636.4 tok/s`, `+5.4%` / `-273 ms`, `2.32×` vs clean `master` `274.17`!)**
+  - **`pp3200 MTP=3` (`100%` accept)**: `pp 568.54 -> 605.34 ± 0.54 tok/s` (`+6.5%`), `tg 45.66 ± 0.01 tok/s` GPU.
+  - **`BST B=1` / `MTP=3` / `B=4`**: peak `28.7` / `33.8` (`60.6%` accept) / `72.4 tok/s` GPU (no regression).
+  - **`PROFILE pp2000` (`seqLen=977`)**: `HC (81x)` **`385.68 -> 267.62 ms` (`-118.06 ms/chunk`, `-30.6%`!)**; `DeltaNet (30x)` **`579.31 -> 558.76 ms` (`-20.55 ms/chunk`)**.
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`gfx1103`, including `testOpt83HcDownBn64DirectAndWyV32`), `make build-hippo` — all PASS.
+- **Verdict:** **PROMOTE**
