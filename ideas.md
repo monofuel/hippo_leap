@@ -1900,3 +1900,30 @@ For each completed experiment record:
   - **`PROFILE pp2000` (`seqLen=977`, `sum=1271.69 ms` vs `1310.36 ms` = `-38.67 ms/chunk`)**: `DeltaNet (30x)` **`439.82 -> 410.11 ms` (`-29.71 ms/chunk`, `-6.8%`!)**; `FullAttn (10x)` **`119.90 -> 115.02 ms` (`-4.88 ms/chunk`, `-4.1%`)**.
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`gfx1103`, including `testOpt88Fp16Intermediates`), native `gfx1103` `hippo_leap` — all PASS, zero spills.
 - **Verdict:** **PROMOTE**
+
+---
+
+### Opt #89 — Zero-Spill `HC Down 4MBlk128` (`2.91×` Q4K / `1.44×` Q6K), Fused `MoE+ShGate` Reduce, FP16-X `F32 Router` & `DeltaNet BA`, FP16 `blockOut` HC Combine, & Skip-FP32 `HC Up` (`cieldalaes` `pp2000` **`854.4 tok/s` avg / `862.6 tok/s` peak (`3.07×` vs `master`!)**, `pp3200 QSA` -> **`821.1 tok/s` (`2.99×`!)**, `pp512` -> **`683.2 tok/s`**!)
+
+- **Hypothesis:** Full-binary `-Rpass-analysis=kernel-resource-usage` analysis after Opt #88 showed `hcDownInj1MBlk{32,64Dir}` (`188–376 B/lane` VGPR spill) was the **last remaining hot prefill kernel with register spills**, while `MoE+Sh (40x)` and `HC (81x)` still paid 150+ redundant FP32 memory round-trips per chunk on DDR5-bound `cieldalaes`:
+  1. **Zero-Spill `hcDownInj4MBlk128` (`kernels_qwen4.nim`):** Splitting `M=256` into 4 M-blocks of `64×128` (`+1` inject block = `5 × ceil(S/128)` blocks, `Coal4_256` + `wmmaLoadFrag16Vec` + `wmmaDevMemcpy`, only 4 accumulators) drops VGPRs to **`85–91, 0 spill, 10 waves/SIMD`** and speeds up `Q4_K` by **`2.91×`** (`189.6 -> 65.1 ms`) and `Q6_K` by **`1.44×`** (`94.1 -> 65.3 ms`). Dispatched when `xnIsFp16 and seqLen >= 256 and (mBlocks4 * nBlocks128 >= cu or kSplits == 1)` (safe on `cieldalaes` `cu=12`, `azem` `cu=40` for `S >= 977`, and leaves `high-steel` `cu=96` on Split-K).
+  2. **Fused `moeReduceTopKWithShGate2048Kernel` (`kernels_moe.nim`, `engine.nim`):** Computes `sigmoid(dot(xF16, gateW)) * shOutF16` + BF16 TopK pair sum in one `23 VGPR, 0 spill` launch (`1.63×`, `-14 ms/chunk` in microbench), writing `scratch0` directly in FP16 (`-40` launches/chunk + zero FP32 `moeDownBuf`/`scratch0`/`xNorm` traffic).
+  3. **`linearF32Wmma64x64F16XKernel` (`kernels_quant.nim`) & `DeltaNet BA` FP16-X (`kernels_qwen4.nim`):** Moves the 40× `F32 [256×2048]` MoE router (`97 VGPRs, 0 spill`) and 30× `DeltaNet BetaAlpha` (`60–68 VGPRs, 0 spill`) onto `ws.xFp16`, removing the last FP32 `act1` readers in `MoE` and `DeltaNet`.
+  4. **FP16 `blockOut` in `HC Combine` (`80×`) & Skip-FP32 `act1` write in `HC Up` (`70×`) (`kernels_qwen4.nim`, `engine.nim`):** Writes `ssmOut`/`wo`/`MoE` `scratch0` directly as FP16 (`blockOutFp16 = true` in `hcCombineGroupedRmsNorm2048*` and `hcCombineKernel`) and skips the unused FP32 `act1` write in `hcUpGatedMeanWmma*` when all downstream consumers read `xFp16`.
+  - **Negative findings (microbenchmarked on `gfx1103` & rejected):**
+    - `hcDown64Vec` (`1MBlk` + `wmmaLoadFrag16Vec`, `712–764 B/lane` spill), `hcDown32Dir` (`288–316 B/lane` spill), and `hcDown2M64` (`128×64`, `596–604 B/lane` spill) all regressed badly vs `hcDown4M128` (`0 spill`). Rejected.
+- **Changes (`src/hippo_leap/gpu/{kernels_quant,kernels_moe,kernels_qwen4,engine}.nim`, `tests/simple_gpu_kernels.nim`):**
+  - Added `linearF32Wmma64x64F16XKernel` (`wmmaStoreTile2x2Epilogue`) and enabled `GgmlTypeF32` in `canLinearWmmaFp16X*` / `gpuLinear*` (`kernels_quant.nim`).
+  - Added `moeReduceTopKWithShGate2048Kernel`, `canMoePrefillFlatWithShGate*`, and optional fused shared-gate + `outIsFp16` to `gpuMoePrefillGrouped*` (`kernels_moe.nim`).
+  - Added `defineHcDownInj4MBlk128Kernel` (all 5 quant combos), `blockOutFp16` on `gpuHcCombine*`, `xIsFp16` + `canDeltaNetBaWmmaFp16X*` on `gpuDeltaNetBetaAlphaGateQuant*`, and `skipF32Out` on `gpuHcUpGatedMeanQuant*` (`kernels_qwen4.nim`).
+  - Wired all 5 optimizations in `runHcMix`, `runGatedAttention`, `runDeltaNet`, `runMoeFfn`, and `forwardGpuBody` (`engine.nim`).
+  - Added `testOpt89HcDown4M128FusedMoeRedAndFp16BlockOut` in `tests/simple_gpu_kernels.nim`.
+- **Measurements (`cieldalaes` native `gfx1103`, `HSA_OVERRIDE_GFX_VERSION` unset, `racha-qwen4-35b-a3b-v10-Q4_K_XL.gguf`, 4.7–5.5 s load, **0 spills across ALL hot prefill kernels**, needle `CIELDALAES-V10-1103` verified exact at `740.3 tok/s` cold):**
+  - **`pp512` (`521` toks)**: `648.40` -> **`682.60 ± 0.56 tok/s` (`762.6 ms`, peak `683.2 tok/s`, `+5.3%`, `2.95×` vs clean `master`!)**
+  - **`pp2000` (`2,001` toks)**: `819.59` -> **`854.39 ± 8.23 tok/s` (`2,319.7 ms`, **peak `862.6 tok/s`, `+4.2%` / `-113 ms`, `3.07×` vs clean `master` `281.33`!!**)**
+  - **`pp3200 QSA` (`3,201` toks)**: `783.34` -> **`820.69 ± 0.39 tok/s` (`3,898.5 ms`, **peak `821.1 tok/s`, `+4.8%` / `-169 ms`, `2.99×` vs clean `master` `274.17`!!**)**
+  - **`pp3200 MTP=3` (`100%` accept `23/23`)**: `pp 756.37` -> **`781.81 ± 3.29 tok/s` (peak `785.1`, `+3.4%` / `-155 ms`!)**, `tg 45.83 ± 0.01 tok/s` GPU.
+  - **`BST B=1` / `MTP=3` / `B=4`**: **`29.1` peak / `34.3` peak (`60.6%` accept `40/66`) / `73.1` peak tok/s GPU** (`B=1` wall `27.2 tok/s`, zero decode regression).
+  - **`PROFILE pp2000` (`seqLen=977`, `sum=1212.71 ms` vs `1271.69 ms` = `-58.98 ms/chunk`!)**: `HC (81x)` **`272.28 -> 243.39 ms` (`-28.89 ms/chunk`, `-10.6%`!)**; `MoE+Sh (40x)` **`432.66 -> 414.21 ms` (`-18.45 ms/chunk`, `-4.3%`!)**; `DeltaNet (30x)` **`410.11 -> 401.27 ms` (`-8.84 ms/chunk`)**; `PLE (1x)` `39.03 -> 36.60 ms`; `FullAttn (10x)` `115.02 -> 114.66 ms`.
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`gfx1103`, including `testOpt89HcDown4M128FusedMoeRedAndFp16BlockOut`), native `gfx1103` `hippo_leap` — all PASS, zero spills.
+- **Verdict:** **PROMOTE**
