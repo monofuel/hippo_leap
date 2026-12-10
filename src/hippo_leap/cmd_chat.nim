@@ -15,6 +15,7 @@ Options:
   --lora <path[:scale]> Runtime LoRA adapter (or HIPPO_LEAP_LORA env)
   --host-emb            Keep token_embd.weight mapped in host RAM (default: auto on discrete GPUs)
   --no-host-emb         Upload token_embd.weight to GPU VRAM
+  --kv-quant <f16|q8_0> KV cache storage quantization (default: f16)
   --no-vram-check       Skip preflight discrete-GPU VRAM budget check
 
 Interactive commands:
@@ -35,6 +36,7 @@ proc cmdChat*(args: seq[string]) =
   var loraSpec = getEnv("HIPPO_LEAP_LORA", "")
   let envCfg = loadConfig()
   var hostEmbMode = envCfg.hostEmbMode
+  var kvQuantQ8 = envCfg.kvQuantQ8
   var skipVramCheck = envCfg.skipVramCheck
 
   var i = 0
@@ -74,6 +76,12 @@ proc cmdChat*(args: seq[string]) =
       hostEmbMode = hemOn
     of "--no-host-emb":
       hostEmbMode = hemOff
+    of "--kv-quant":
+      inc i
+      if i >= args.len:
+        echo "Error: --kv-quant requires f16 or q8_0"
+        quit(1)
+      kvQuantQ8 = parseKvQuantQ8(args[i])
     of "--no-vram-check":
       skipVramCheck = true
     of "--help", "-h":
@@ -94,7 +102,8 @@ proc cmdChat*(args: seq[string]) =
 
   echo "Loading model..."
   var ctx = loadInferenceContext(modelPath, maxContext, loadMtp = (mtpDrafts > 0),
-                                 hostEmbMode = hostEmbMode, skipVramCheck = skipVramCheck)
+                                 hostEmbMode = hostEmbMode, skipVramCheck = skipVramCheck,
+                                 kvQuantQ8 = kvQuantQ8)
   defer: unloadInferenceContext(ctx)
 
   if loraSpec.len > 0:

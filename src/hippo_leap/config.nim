@@ -19,6 +19,7 @@ type
     loraPath*: string
     loraDir*: string
     hostEmbMode*: HostEmbMode
+    kvQuantQ8*: bool
     skipVramCheck*: bool
 
 proc parseHostEmbMode*(s: string): HostEmbMode =
@@ -29,6 +30,14 @@ proc parseHostEmbMode*(s: string): HostEmbMode =
   of "0", "off", "false", "no": hemOff
   else:
     raise newException(ValueError, "invalid host embedding mode '" & s & "' (expected auto, on, or off)")
+
+proc parseKvQuantQ8*(s: string): bool =
+  ## Parse KV cache quantization format from CLI/env ("f16"/"fp16" -> false, "q8_0"/"q8" -> true).
+  case s.strip().toLowerAscii()
+  of "", "f16", "fp16": false
+  of "q8_0", "q8": true
+  else:
+    raise newException(ValueError, "invalid KV cache quantization '" & s & "' (expected f16 or q8_0)")
 
 proc defaultConfig*(): ServerConfig =
   ## Return the default server configuration.
@@ -43,6 +52,7 @@ proc defaultConfig*(): ServerConfig =
     loraPath: "",
     loraDir: "",
     hostEmbMode: hemAuto,
+    kvQuantQ8: false,
     skipVramCheck: false,
   )
 
@@ -79,6 +89,9 @@ proc loadConfig*(): ServerConfig =
   let hostEmbEnv = getEnv("HIPPO_LEAP_HOST_EMB", "")
   if hostEmbEnv.len > 0:
     result.hostEmbMode = parseHostEmbMode(hostEmbEnv)
+  let kvQuantEnv = getEnv("HIPPO_LEAP_KV_QUANT", "")
+  if kvQuantEnv.len > 0:
+    result.kvQuantQ8 = parseKvQuantQ8(kvQuantEnv)
   let noVramEnv = getEnv("HIPPO_LEAP_NO_VRAM_CHECK", "").strip().toLowerAscii()
   if noVramEnv in ["1", "true", "yes", "on"]:
     result.skipVramCheck = true

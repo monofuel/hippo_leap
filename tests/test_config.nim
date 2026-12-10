@@ -14,6 +14,7 @@ proc testDefaultConfig() =
   doAssert cfg.loraPath == ""
   doAssert cfg.loraDir == ""
   doAssert cfg.hostEmbMode == hemAuto
+  doAssert cfg.kvQuantQ8 == false
   doAssert cfg.skipVramCheck == false
   echo "[OK] defaultConfig returns expected defaults"
 
@@ -28,6 +29,7 @@ proc testEnvOverride() =
   putEnv("HIPPO_LEAP_LORA", "/tmp/adapter")
   putEnv("HIPPO_LEAP_LORA_DIR", "/tmp/adapters")
   putEnv("HIPPO_LEAP_HOST_EMB", "on")
+  putEnv("HIPPO_LEAP_KV_QUANT", "q8_0")
   putEnv("HIPPO_LEAP_NO_VRAM_CHECK", "1")
   let cfg = loadConfig()
   doAssert cfg.port == 9090
@@ -39,6 +41,7 @@ proc testEnvOverride() =
   doAssert cfg.loraPath == "/tmp/adapter"
   doAssert cfg.loraDir == "/tmp/adapters"
   doAssert cfg.hostEmbMode == hemOn
+  doAssert cfg.kvQuantQ8 == true
   doAssert cfg.skipVramCheck == true
   delEnv("HIPPO_LEAP_PORT")
   delEnv("HIPPO_LEAP_ADDRESS")
@@ -49,10 +52,13 @@ proc testEnvOverride() =
   delEnv("HIPPO_LEAP_LORA")
   delEnv("HIPPO_LEAP_LORA_DIR")
   delEnv("HIPPO_LEAP_HOST_EMB")
+  delEnv("HIPPO_LEAP_KV_QUANT")
   delEnv("HIPPO_LEAP_NO_VRAM_CHECK")
   doAssert parseHostEmbMode("auto") == hemAuto
   doAssert parseHostEmbMode("1") == hemOn
   doAssert parseHostEmbMode("off") == hemOff
+  doAssert parseKvQuantQ8("f16") == false
+  doAssert parseKvQuantQ8("q8_0") == true
   echo "[OK] loadConfig reads environment variables"
 
 when isMainModule:

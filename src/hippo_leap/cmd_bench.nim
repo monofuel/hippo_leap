@@ -23,6 +23,7 @@ Options:
   --prefix-cache             Enable KV/SSM prefix caching across runs (default: off)
   --host-emb                 Keep token_embd.weight mapped in host RAM (default: auto on discrete GPUs)
   --no-host-emb              Upload token_embd.weight to GPU VRAM
+  --kv-quant <f16|q8_0>      KV cache storage quantization (default: f16)
   --no-vram-check            Skip preflight discrete-GPU VRAM budget check
   --raw                      Send prompt verbatim without chat template"""
 
@@ -43,6 +44,7 @@ proc cmdBench*(args: seq[string]) =
   var loraSpecs: seq[string]
   let envCfg = loadConfig()
   var hostEmbMode = envCfg.hostEmbMode
+  var kvQuantQ8 = envCfg.kvQuantQ8
   var skipVramCheck = envCfg.skipVramCheck
 
   var i = 0
@@ -126,6 +128,12 @@ proc cmdBench*(args: seq[string]) =
       hostEmbMode = hemOn
     of "--no-host-emb":
       hostEmbMode = hemOff
+    of "--kv-quant":
+      inc i
+      if i >= args.len:
+        echo "Error: --kv-quant requires f16 or q8_0"
+        quit(1)
+      kvQuantQ8 = parseKvQuantQ8(args[i])
     of "--no-vram-check":
       skipVramCheck = true
     of "--raw":
@@ -150,7 +158,8 @@ proc cmdBench*(args: seq[string]) =
   stdout.flushFile()
   let tLoad0 = epochTime()
   var ctx = loadInferenceContext(modelPath, maxContext, loadMtp = (mtpDrafts > 0), nSlots = batchSize,
-                                 hostEmbMode = hostEmbMode, skipVramCheck = skipVramCheck)
+                                 hostEmbMode = hostEmbMode, skipVramCheck = skipVramCheck,
+                                 kvQuantQ8 = kvQuantQ8)
   defer: unloadInferenceContext(ctx)
   setPrefixCacheEnabled(ctx, prefixCache)
   let loadSec = epochTime() - tLoad0
@@ -161,6 +170,8 @@ proc cmdBench*(args: seq[string]) =
     if ctx.engine.weights.tokEmbHostMapped:
       let savedMiB = int((ctx.engine.weights.tokEmbSavedBytes + 512'i64 * 1024'i64) div (1024'i64 * 1024'i64))
       echo &"Host-mapped token_embd.weight: enabled (saved {savedMiB} MiB VRAM)"
+    if ctx.engine.kv.kvQuantQ8:
+      echo "KV cache quant: q8_0"
   echo &"Prompt: \"{prompt}\""
   echo &"Max tokens: {maxTokens}"
   echo &"Context: {maxContext}"

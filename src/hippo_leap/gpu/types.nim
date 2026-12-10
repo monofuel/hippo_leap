@@ -172,7 +172,9 @@ type
     headDim*: int
     nSlots*: int
     slotCurLen*: seq[int]
+    kvQuantQ8*: bool
     kvSlotBytes*: int
+    kvScaleOffBytes*: int
     idxKSlotBytes*: int
     idxKPoolSlotBytes*: seq[int]
 

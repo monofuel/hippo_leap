@@ -114,6 +114,124 @@ proc gpuRopeDevPos*(data, posBuf: pointer, nHeads, headDim, ropeDim, seqLen: int
 # FP16 KV cache store: converts F32 [seqLen, kvDim] -> FP16 cache[startPos ..< startPos + seqLen, kvDim]
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Split-layout Q8_0 KV cache helpers (int8[maxCtx * kvDim] + fp16 scales at +kvScaleOffBytes)
+# ---------------------------------------------------------------------------
+
+template kvQuantStoreGroupQ8*(cacheBase: pointer, scaleOffBytes: int64,
+                              dstElemOff: int64, valExpr: cfloat,
+                              tid: int, active: bool, sAbs: untyped) =
+  ## Quantize 32 consecutive elements across lanes 0..31 of a warp into int8 + FP16 scale.
+  ## All threads in the block must reach this template when HippoWarpSize < 32.
+  block:
+    let v = if active: valExpr else: 0.0'f32
+    var m = if active: hippoFabsf(v) else: 0.0'f32
+    when HippoWarpSize >= 32:
+      m = hippoFmaxf(m, shflXor(m, 16'i32))
+      m = hippoFmaxf(m, shflXor(m, 8'i32))
+      m = hippoFmaxf(m, shflXor(m, 4'i32))
+      m = hippoFmaxf(m, shflXor(m, 2'i32))
+      m = hippoFmaxf(m, shflXor(m, 1'i32))
+    else:
+      hippoSyncthreads()
+      sAbs[tid] = m
+      hippoSyncthreads()
+      let gBase = tid and (not 31)
+      var gi = 0
+      m = 0.0'f32
+      while gi < 32:
+        m = hippoFmaxf(m, sAbs[gBase + gi])
+        gi += 1
+      hippoSyncthreads()
+    if active:
+      let sc = m * (1.0'f32 / 127.0'f32)
+      let invSc = if m > 0.0'f32: 127.0'f32 / m else: 0.0'f32
+      let qf = v * invSc
+      let qi = cint(if qf >= 0.0'f32: qf + 0.5'f32 else: qf - 0.5'f32)
+      let qc = if qi > 127'i32: 127'i32 elif qi < -127'i32: -127'i32 else: qi
+      cast[ptr UncheckedArray[int8]](cacheBase)[dstElemOff] = int8(qc)
+      if (tid and 31) == 0:
+        let scArr = cast[ptr UncheckedArray[uint16]](cast[uint](cacheBase) + uint(scaleOffBytes))
+        scArr[dstElemOff shr 5] = hippoFloatToHalf(sc)
+
+template kvLoadElemQ8*(cacheBase: pointer, scaleOffBytes: int64, elemOff: int64): cfloat =
+  ## Dequantize a single Q8_0 KV element from split-layout cache.
+  block:
+    let q = cast[ptr UncheckedArray[int8]](cacheBase)[elemOff]
+    let scArr = cast[ptr UncheckedArray[uint16]](cast[uint](cacheBase) + uint(scaleOffBytes))
+    cfloat(q) * hippoHalfToFloat(scArr[elemOff shr 5])
+
+template kvLoadHalf4Q8*(cacheBase: pointer, scaleOffBytes: int64, elemOff: int64): uint64 =
+  ## Load 4 consecutive 4-byte-aligned Q8_0 KV elements and dequantize to 4 packed FP16s (uint64).
+  block:
+    let q4 =
+      when declared(hippoLoadU32):
+        hippoLoadU32(addr cast[ptr UncheckedArray[uint8]](cacheBase)[elemOff])
+      else:
+        cast[ptr uint32](addr cast[ptr UncheckedArray[uint8]](cacheBase)[elemOff])[]
+    let scArr = cast[ptr UncheckedArray[uint16]](cast[uint](cacheBase) + uint(scaleOffBytes))
+    let sc = hippoHalfToFloat(scArr[elemOff shr 5])
+    let f0 = cfloat(cast[int8](uint8(q4 and 0xFF'u32))) * sc
+    let f1 = cfloat(cast[int8](uint8((q4 shr 8'u32) and 0xFF'u32))) * sc
+    let f2 = cfloat(cast[int8](uint8((q4 shr 16'u32) and 0xFF'u32))) * sc
+    let f3 = cfloat(cast[int8](uint8(q4 shr 24'u32))) * sc
+    when declared(wmmaPackHalf4Dev):
+      wmmaPackHalf4Dev(f0, f1, f2, f3)
+    else:
+      uint64(hippoFloatToHalf(f0)) or
+      (uint64(hippoFloatToHalf(f1)) shl 16'u64) or
+      (uint64(hippoFloatToHalf(f2)) shl 32'u64) or
+      (uint64(hippoFloatToHalf(f3)) shl 48'u64)
+
+proc storeKvPosQ8Kernel(kCache, vCache: ptr uint8, kSrc, vSrc: ptr cfloat, posPtr: ptr cint,
+                        kvDim, seqLen: cint, kvScaleOffBytes: int64) {.hippoGlobal.} =
+  ## Append K/V vectors as split-layout Q8_0 to cache reading startPos from a device pointer.
+  var sAbs {.hippoShared.}: array[GpuBlockSize, cfloat]
+  let startPos = posPtr[]
+  let tid = int(threadIdx.x)
+  let warpInBlk = cint(tid shr 5)
+  let lane = cint(tid and 31)
+  let blkIdx = cint(blockIdx.x) * GpuWarpsPerBlock.cint + warpInBlk
+  let blocksPerTok = kvDim shr 5'i32
+  let totalBlocks = seqLen * blocksPerTok
+  let active = blkIdx < totalBlocks
+  var srcOff = 0'i32
+  var dstOff = 0'i64
+  if active:
+    let t = blkIdx div blocksPerTok
+    let bInTok = blkIdx mod blocksPerTok
+    let col = (bInTok shl 5'i32) + lane
+    srcOff = t * kvDim + col
+    dstOff = int64(startPos + t) * int64(kvDim) + int64(col)
+  let kVal = if active: cast[ptr UncheckedArray[cfloat]](kSrc)[srcOff] else: 0.0'f32
+  let vVal = if active: cast[ptr UncheckedArray[cfloat]](vSrc)[srcOff] else: 0.0'f32
+  kvQuantStoreGroupQ8(kCache, kvScaleOffBytes, dstOff, kVal, tid, active, sAbs)
+  kvQuantStoreGroupQ8(vCache, kvScaleOffBytes, dstOff, vVal, tid, active, sAbs)
+
+proc storeKvQ8Kernel(kCache, vCache: ptr uint8, kSrc, vSrc: ptr cfloat,
+                     kvDim, startPos, seqLen: cint, kvScaleOffBytes: int64) {.hippoGlobal.} =
+  ## Append K/V vectors as split-layout Q8_0 to the layer KV cache starting at startPos.
+  var sAbs {.hippoShared.}: array[GpuBlockSize, cfloat]
+  let tid = int(threadIdx.x)
+  let warpInBlk = cint(tid shr 5)
+  let lane = cint(tid and 31)
+  let blkIdx = cint(blockIdx.x) * GpuWarpsPerBlock.cint + warpInBlk
+  let blocksPerTok = kvDim shr 5'i32
+  let totalBlocks = seqLen * blocksPerTok
+  let active = blkIdx < totalBlocks
+  var srcOff = 0'i32
+  var dstOff = 0'i64
+  if active:
+    let t = blkIdx div blocksPerTok
+    let bInTok = blkIdx mod blocksPerTok
+    let col = (bInTok shl 5'i32) + lane
+    srcOff = t * kvDim + col
+    dstOff = int64(startPos + t) * int64(kvDim) + int64(col)
+  let kVal = if active: cast[ptr UncheckedArray[cfloat]](kSrc)[srcOff] else: 0.0'f32
+  let vVal = if active: cast[ptr UncheckedArray[cfloat]](vSrc)[srcOff] else: 0.0'f32
+  kvQuantStoreGroupQ8(kCache, kvScaleOffBytes, dstOff, kVal, tid, active, sAbs)
+  kvQuantStoreGroupQ8(vCache, kvScaleOffBytes, dstOff, vVal, tid, active, sAbs)
+
 proc storeKvPosKernel(kCache, vCache: ptr uint16, kSrc, vSrc: ptr cfloat, posPtr: ptr cint,
                       kvDim, seqLen: cint) {.hippoGlobal.} =
   ## Append K/V vectors as FP16 to cache reading startPos from a device pointer.
@@ -131,15 +249,23 @@ proc storeKvPosKernel(kCache, vCache: ptr uint16, kSrc, vSrc: ptr cfloat, posPtr
     hippoFloatToHalf(cast[ptr UncheckedArray[cfloat]](vSrc)[idx])
 
 proc gpuStoreKvDevPos*(kCache, vCache, kSrc, vSrc, posBuf: pointer,
-                       kvDim, seqLen: int, stream: HippoStream) =
-  ## Append seqLen token K/V vectors as FP16 reading startPos from posBuf (HIP Graph compatible).
-  let total = seqLen * kvDim
-  let grid = newDim3(((total + GpuBlockSize - 1) div GpuBlockSize).uint32)
+                       kvDim, seqLen: int, stream: HippoStream,
+                       kvScaleOffBytes = 0) =
+  ## Append seqLen token K/V vectors as FP16 or Q8_0 reading startPos from posBuf (HIP Graph compatible).
   let blk = newDim3(GpuBlockSize.uint32)
   var kc = kCache; var vc = vCache; var ks = kSrc; var vs = vSrc; var pp = posBuf
   var kd = kvDim.cint; var sl = seqLen.cint
-  hippoLaunchKernel(storeKvPosKernel, gridDim = grid, blockDim = blk,
-                    stream = stream, args = hippoArgs(kc, vc, ks, vs, pp, kd, sl))
+  if kvScaleOffBytes > 0:
+    let totalBlocks = seqLen * (kvDim div 32)
+    let grid = newDim3(((totalBlocks + GpuWarpsPerBlock - 1) div GpuWarpsPerBlock).uint32)
+    var scOff = int64(kvScaleOffBytes)
+    hippoLaunchKernel(storeKvPosQ8Kernel, gridDim = grid, blockDim = blk,
+                      stream = stream, args = hippoArgs(kc, vc, ks, vs, pp, kd, sl, scOff))
+  else:
+    let total = seqLen * kvDim
+    let grid = newDim3(((total + GpuBlockSize - 1) div GpuBlockSize).uint32)
+    hippoLaunchKernel(storeKvPosKernel, gridDim = grid, blockDim = blk,
+                      stream = stream, args = hippoArgs(kc, vc, ks, vs, pp, kd, sl))
 
 proc storeKvKernel(kCache, vCache: ptr uint16, kSrc, vSrc: ptr cfloat,
                    kvDim, startPos, seqLen: cint) {.hippoGlobal.} =
@@ -157,15 +283,23 @@ proc storeKvKernel(kCache, vCache: ptr uint16, kSrc, vSrc: ptr cfloat,
     hippoFloatToHalf(cast[ptr UncheckedArray[cfloat]](vSrc)[idx])
 
 proc gpuStoreKv*(kCache, vCache, kSrc, vSrc: pointer,
-                 kvDim, startPos, seqLen: int, stream: HippoStream) =
-  ## Append seqLen token K/V vectors as FP16 to the layer KV cache starting at startPos.
-  let total = seqLen * kvDim
-  let grid = newDim3(((total + GpuBlockSize - 1) div GpuBlockSize).uint32)
+                 kvDim, startPos, seqLen: int, stream: HippoStream,
+                 kvScaleOffBytes = 0) =
+  ## Append seqLen token K/V vectors as FP16 or Q8_0 to the layer KV cache starting at startPos.
   let blk = newDim3(GpuBlockSize.uint32)
   var kc = kCache; var vc = vCache; var ks = kSrc; var vs = vSrc
   var kd = kvDim.cint; var sp = startPos.cint; var sl = seqLen.cint
-  hippoLaunchKernel(storeKvKernel, gridDim = grid, blockDim = blk,
-                    stream = stream, args = hippoArgs(kc, vc, ks, vs, kd, sp, sl))
+  if kvScaleOffBytes > 0:
+    let totalBlocks = seqLen * (kvDim div 32)
+    let grid = newDim3(((totalBlocks + GpuWarpsPerBlock - 1) div GpuWarpsPerBlock).uint32)
+    var scOff = int64(kvScaleOffBytes)
+    hippoLaunchKernel(storeKvQ8Kernel, gridDim = grid, blockDim = blk,
+                      stream = stream, args = hippoArgs(kc, vc, ks, vs, kd, sp, sl, scOff))
+  else:
+    let total = seqLen * kvDim
+    let grid = newDim3(((total + GpuBlockSize - 1) div GpuBlockSize).uint32)
+    hippoLaunchKernel(storeKvKernel, gridDim = grid, blockDim = blk,
+                      stream = stream, args = hippoArgs(kc, vc, ks, vs, kd, sp, sl))
 
 # ---------------------------------------------------------------------------
 # Fused Q-prep (optional DeinterleaveQGate + optional RMSNorm + RoPE) and
@@ -364,6 +498,60 @@ proc prepKvRmsRopeStorePosKernel(kCache, vCache: ptr uint16, kSrc, vSrc, kNormW:
     cast[ptr UncheckedArray[uint16]](vCache)[dstOff] =
       hippoFloatToHalf(cast[ptr UncheckedArray[cfloat]](vSrc)[srcBase + d])
 
+proc prepKvRmsRopeStoreQ8Kernel(kCache, vCache: ptr uint8, kSrc, vSrc, kNormW: ptr cfloat,
+                                nHeadKv, headDim, ropeDim, startPos: cint,
+                                kvScaleOffBytes: int64,
+                                eps, freqBase: cfloat, neoxFlag: cint) {.hippoGlobal.} =
+  ## Fused K RMSNorm (optional) + K RoPE + split-layout Q8_0 K/V cache store for headDim <= 256.
+  when HippoWarpSize >= 32:
+    var sSq {.hippoShared.}: array[GpuWarpsPerBlock, cfloat]
+  else:
+    var sSq {.hippoShared.}: array[GpuBlockSize, cfloat]
+  var sHead {.hippoShared.}: array[GpuBlockSize, cfloat]
+  let h = cint(blockIdx.x)
+  let t = cint(blockIdx.y)
+  let tid = int(threadIdx.x)
+  let d = cint(tid)
+  let kvDim = nHeadKv * headDim
+  let srcBase = (t * nHeadKv + h) * headDim
+  let active = d < headDim
+  let kVal = if active: cast[ptr UncheckedArray[cfloat]](kSrc)[srcBase + d] else: 0.0'f32
+  let kRot = headRmsNormAndRopeBody(kVal, kNormW, tid, d, headDim, ropeDim,
+                                    cfloat(startPos + t), eps, freqBase, neoxFlag,
+                                    sSq, sHead)
+  let vVal = if active: cast[ptr UncheckedArray[cfloat]](vSrc)[srcBase + d] else: 0.0'f32
+  let dstOff = int64(startPos + t) * int64(kvDim) + int64(h * headDim + d)
+  kvQuantStoreGroupQ8(kCache, kvScaleOffBytes, dstOff, kRot, tid, active, sHead)
+  kvQuantStoreGroupQ8(vCache, kvScaleOffBytes, dstOff, vVal, tid, active, sHead)
+
+proc prepKvRmsRopeStorePosQ8Kernel(kCache, vCache: ptr uint8, kSrc, vSrc, kNormW: ptr cfloat,
+                                   posPtr: ptr cint,
+                                   nHeadKv, headDim, ropeDim: cint,
+                                   kvScaleOffBytes: int64,
+                                   eps, freqBase: cfloat, neoxFlag: cint) {.hippoGlobal.} =
+  ## Graph-captureable fused K RMSNorm + K RoPE + Q8_0 K/V cache store reading startPos from posPtr.
+  when HippoWarpSize >= 32:
+    var sSq {.hippoShared.}: array[GpuWarpsPerBlock, cfloat]
+  else:
+    var sSq {.hippoShared.}: array[GpuBlockSize, cfloat]
+  var sHead {.hippoShared.}: array[GpuBlockSize, cfloat]
+  let startPos = posPtr[]
+  let h = cint(blockIdx.x)
+  let t = cint(blockIdx.y)
+  let tid = int(threadIdx.x)
+  let d = cint(tid)
+  let kvDim = nHeadKv * headDim
+  let srcBase = (t * nHeadKv + h) * headDim
+  let active = d < headDim
+  let kVal = if active: cast[ptr UncheckedArray[cfloat]](kSrc)[srcBase + d] else: 0.0'f32
+  let kRot = headRmsNormAndRopeBody(kVal, kNormW, tid, d, headDim, ropeDim,
+                                    cfloat(startPos + t), eps, freqBase, neoxFlag,
+                                    sSq, sHead)
+  let vVal = if active: cast[ptr UncheckedArray[cfloat]](vSrc)[srcBase + d] else: 0.0'f32
+  let dstOff = int64(startPos + t) * int64(kvDim) + int64(h * headDim + d)
+  kvQuantStoreGroupQ8(kCache, kvScaleOffBytes, dstOff, kRot, tid, active, sHead)
+  kvQuantStoreGroupQ8(vCache, kvScaleOffBytes, dstOff, vVal, tid, active, sHead)
+
 proc gpuPrepQGateRmsRope*(qOut, gateOut, srcIn, normW: pointer,
                           nHeads, headDim, ropeDim, startPos, seqLen: int,
                           hasQGate: bool, eps, freqBase: float32, neox: bool,
@@ -399,28 +587,40 @@ proc gpuPrepQGateRmsRopeDevPos*(qOut, gateOut, srcIn, normW, posBuf: pointer,
 proc gpuPrepKvRmsRopeStore*(kCache, vCache, kSrc, vSrc, kNormW: pointer,
                             nHeadKv, headDim, ropeDim, startPos, seqLen: int,
                             eps, freqBase: float32, neox: bool,
-                            stream: HippoStream) =
-  ## Fused optional K RMSNorm + K RoPE + FP16 K/V cache store (requires headDim <= 256).
+                            stream: HippoStream,
+                            kvScaleOffBytes = 0) =
+  ## Fused optional K RMSNorm + K RoPE + FP16 or Q8_0 K/V cache store (requires headDim <= 256).
   let grid = newDim3(nHeadKv.uint32, seqLen.uint32)
   let blk = newDim3(GpuBlockSize.uint32)
   var kc = kCache; var vc = vCache; var ks = kSrc; var vs = vSrc; var nw = kNormW
   var nhk = nHeadKv.cint; var hd = headDim.cint; var rd = ropeDim.cint; var stp = startPos.cint
   var e = eps.cfloat; var fb = freqBase.cfloat; var nf = (if neox: 1'i32 else: 0'i32)
-  hippoLaunchKernel(prepKvRmsRopeStoreKernel, gridDim = grid, blockDim = blk,
-                    stream = stream, args = hippoArgs(kc, vc, ks, vs, nw, nhk, hd, rd, stp, e, fb, nf))
+  if kvScaleOffBytes > 0:
+    var scOff = int64(kvScaleOffBytes)
+    hippoLaunchKernel(prepKvRmsRopeStoreQ8Kernel, gridDim = grid, blockDim = blk,
+                      stream = stream, args = hippoArgs(kc, vc, ks, vs, nw, nhk, hd, rd, stp, scOff, e, fb, nf))
+  else:
+    hippoLaunchKernel(prepKvRmsRopeStoreKernel, gridDim = grid, blockDim = blk,
+                      stream = stream, args = hippoArgs(kc, vc, ks, vs, nw, nhk, hd, rd, stp, e, fb, nf))
 
 proc gpuPrepKvRmsRopeStoreDevPos*(kCache, vCache, kSrc, vSrc, kNormW, posBuf: pointer,
                                   nHeadKv, headDim, ropeDim, seqLen: int,
                                   eps, freqBase: float32, neox: bool,
-                                  stream: HippoStream) =
-  ## Graph-captureable fused optional K RMSNorm + K RoPE + FP16 K/V cache store.
+                                  stream: HippoStream,
+                                  kvScaleOffBytes = 0) =
+  ## Graph-captureable fused optional K RMSNorm + K RoPE + FP16 or Q8_0 K/V cache store.
   let grid = newDim3(nHeadKv.uint32, seqLen.uint32)
   let blk = newDim3(GpuBlockSize.uint32)
   var kc = kCache; var vc = vCache; var ks = kSrc; var vs = vSrc; var nw = kNormW; var pb = posBuf
   var nhk = nHeadKv.cint; var hd = headDim.cint; var rd = ropeDim.cint
   var e = eps.cfloat; var fb = freqBase.cfloat; var nf = (if neox: 1'i32 else: 0'i32)
-  hippoLaunchKernel(prepKvRmsRopeStorePosKernel, gridDim = grid, blockDim = blk,
-                    stream = stream, args = hippoArgs(kc, vc, ks, vs, nw, pb, nhk, hd, rd, e, fb, nf))
+  if kvScaleOffBytes > 0:
+    var scOff = int64(kvScaleOffBytes)
+    hippoLaunchKernel(prepKvRmsRopeStorePosQ8Kernel, gridDim = grid, blockDim = blk,
+                      stream = stream, args = hippoArgs(kc, vc, ks, vs, nw, pb, nhk, hd, rd, scOff, e, fb, nf))
+  else:
+    hippoLaunchKernel(prepKvRmsRopeStorePosKernel, gridDim = grid, blockDim = blk,
+                      stream = stream, args = hippoArgs(kc, vc, ks, vs, nw, pb, nhk, hd, rd, e, fb, nf))
 
 # ---------------------------------------------------------------------------
 # Causal GQA attention over FP16 KV cache (register-resident Q + warp-shuffle reduce)
@@ -582,6 +782,147 @@ proc attentionCausalPosKernel(dst, qData: ptr cfloat, kCache, vCache: ptr uint16
   if d2 < headDim: outArr[qBase + d2] = acc2 * invSum
   if d3 < headDim: outArr[qBase + d3] = acc3 * invSum
 
+template attnStepQ8*(kpExpr: cint, stepIdxExpr: cint,
+                     kvDim, kvHead, headDim, tid: untyped,
+                     d0, d1, d2, d3: cint,
+                     q0, q1, q2, q3: cfloat,
+                     kBasePtr, vBasePtr: pointer, kvScaleOffBytes: int64,
+                     sBuf: untyped, scale: cfloat,
+                     maxScore, sumExp, acc0, acc1, acc2, acc3: var cfloat) =
+  ## Score a single split-layout Q8_0 KV position and update online-softmax accumulators.
+  let kBase = int64(kpExpr) * int64(kvDim) + int64(kvHead * headDim)
+  var dot = 0.0'f32
+  if d0 < headDim: dot = hippoFmaf(q0, kvLoadElemQ8(kBasePtr, kvScaleOffBytes, kBase + int64(d0)), dot)
+  if d1 < headDim: dot = hippoFmaf(q1, kvLoadElemQ8(kBasePtr, kvScaleOffBytes, kBase + int64(d1)), dot)
+  if d2 < headDim: dot = hippoFmaf(q2, kvLoadElemQ8(kBasePtr, kvScaleOffBytes, kBase + int64(d2)), dot)
+  if d3 < headDim: dot = hippoFmaf(q3, kvLoadElemQ8(kBasePtr, kvScaleOffBytes, kBase + int64(d3)), dot)
+
+  var totalDot = 0.0'f32
+  when HippoWarpSize >= 32:
+    let slotBase = int(stepIdxExpr and 1'i32) * GpuWarpsPerBlock
+    let lane = tid and 31
+    let warpId = tid shr 5
+    let wSum = warpReduceSum(dot)
+    if lane == 0:
+      sBuf[slotBase + warpId] = wSum
+    hippoSyncthreads()
+    if warpId == 0:
+      var bVal = if lane < GpuWarpsPerBlock: sBuf[slotBase + lane] else: 0.0'f32
+      bVal = warpReduceSum(bVal)
+      if lane == 0:
+        sBuf[slotBase] = bVal
+    hippoSyncthreads()
+    totalDot = sBuf[slotBase]
+  else:
+    sBuf[tid] = dot
+    hippoSyncthreads()
+    blockReduceSumShared(sBuf, tid, GpuBlockSize)
+    totalDot = sBuf[0]
+
+  let score = totalDot * scale
+  let newMax = hippoFmaxf(maxScore, score)
+  let oldScale = hippoExpf(maxScore - newMax)
+  let curWeight = hippoExpf(score - newMax)
+  sumExp = sumExp * oldScale + curWeight
+  maxScore = newMax
+
+  if d0 < headDim: acc0 = hippoFmaf(curWeight, kvLoadElemQ8(vBasePtr, kvScaleOffBytes, kBase + int64(d0)), acc0 * oldScale)
+  if d1 < headDim: acc1 = hippoFmaf(curWeight, kvLoadElemQ8(vBasePtr, kvScaleOffBytes, kBase + int64(d1)), acc1 * oldScale)
+  if d2 < headDim: acc2 = hippoFmaf(curWeight, kvLoadElemQ8(vBasePtr, kvScaleOffBytes, kBase + int64(d2)), acc2 * oldScale)
+  if d3 < headDim: acc3 = hippoFmaf(curWeight, kvLoadElemQ8(vBasePtr, kvScaleOffBytes, kBase + int64(d3)), acc3 * oldScale)
+  when HippoWarpSize < 32:
+    hippoSyncthreads()
+
+proc attentionCausalQ8Kernel(dst, qData: ptr cfloat, kCache, vCache: ptr uint8,
+                             nHead, nHeadKv, headDim, startPos: cint,
+                             kvScaleOffBytes: int64, scale: cfloat) {.hippoGlobal.} =
+  ## Causal online-softmax GQA attention over split-layout Q8_0 KV cache (fallback / SIMPLE).
+  when HippoWarpSize >= 32:
+    var sBuf {.hippoShared.}: array[GpuWarpsPerBlock * 2, cfloat]
+  else:
+    var sBuf {.hippoShared.}: array[GpuBlockSize, cfloat]
+  let h = cint(blockIdx.x)
+  let t = cint(blockIdx.y)
+  let tid = int(threadIdx.x)
+  let kvGroup = nHead div nHeadKv
+  let kvHead = h div kvGroup
+  let kvDim = nHeadKv * headDim
+  let qDim = nHead * headDim
+  let qBase = t * qDim + h * headDim
+  let maxKeyPos = startPos + t
+  let qArr = cast[ptr UncheckedArray[cfloat]](qData)
+  let outArr = cast[ptr UncheckedArray[cfloat]](dst)
+
+  let d0 = cint(tid)
+  let d1 = d0 + GpuBlockSize.cint
+  let d2 = d1 + GpuBlockSize.cint
+  let d3 = d2 + GpuBlockSize.cint
+  let q0 = if d0 < headDim: qArr[qBase + d0] else: 0.0'f32
+  let q1 = if d1 < headDim: qArr[qBase + d1] else: 0.0'f32
+  let q2 = if d2 < headDim: qArr[qBase + d2] else: 0.0'f32
+  let q3 = if d3 < headDim: qArr[qBase + d3] else: 0.0'f32
+
+  var acc0 = 0.0'f32; var acc1 = 0.0'f32; var acc2 = 0.0'f32; var acc3 = 0.0'f32
+  var maxScore = -1e30'f32; var sumExp = 0.0'f32
+  var kp = 0'i32
+  while kp <= maxKeyPos:
+    attnStepQ8(kp, kp, kvDim, kvHead, headDim, tid, d0, d1, d2, d3,
+               q0, q1, q2, q3, kCache, vCache, kvScaleOffBytes, sBuf, scale,
+               maxScore, sumExp, acc0, acc1, acc2, acc3)
+    kp = kp + 1'i32
+
+  let invSum = 1.0'f32 / sumExp
+  if d0 < headDim: outArr[qBase + d0] = acc0 * invSum
+  if d1 < headDim: outArr[qBase + d1] = acc1 * invSum
+  if d2 < headDim: outArr[qBase + d2] = acc2 * invSum
+  if d3 < headDim: outArr[qBase + d3] = acc3 * invSum
+
+proc attentionCausalPosQ8Kernel(dst, qData: ptr cfloat, kCache, vCache: ptr uint8,
+                                posPtr: ptr cint,
+                                nHead, nHeadKv, headDim: cint,
+                                kvScaleOffBytes: int64, scale: cfloat) {.hippoGlobal.} =
+  ## Causal online-softmax GQA attention over Q8_0 KV cache reading startPos from posPtr.
+  when HippoWarpSize >= 32:
+    var sBuf {.hippoShared.}: array[GpuWarpsPerBlock * 2, cfloat]
+  else:
+    var sBuf {.hippoShared.}: array[GpuBlockSize, cfloat]
+  let startPos = posPtr[]
+  let h = cint(blockIdx.x)
+  let t = cint(blockIdx.y)
+  let tid = int(threadIdx.x)
+  let kvGroup = nHead div nHeadKv
+  let kvHead = h div kvGroup
+  let kvDim = nHeadKv * headDim
+  let qDim = nHead * headDim
+  let qBase = t * qDim + h * headDim
+  let maxKeyPos = startPos + t
+  let qArr = cast[ptr UncheckedArray[cfloat]](qData)
+  let outArr = cast[ptr UncheckedArray[cfloat]](dst)
+
+  let d0 = cint(tid)
+  let d1 = d0 + GpuBlockSize.cint
+  let d2 = d1 + GpuBlockSize.cint
+  let d3 = d2 + GpuBlockSize.cint
+  let q0 = if d0 < headDim: qArr[qBase + d0] else: 0.0'f32
+  let q1 = if d1 < headDim: qArr[qBase + d1] else: 0.0'f32
+  let q2 = if d2 < headDim: qArr[qBase + d2] else: 0.0'f32
+  let q3 = if d3 < headDim: qArr[qBase + d3] else: 0.0'f32
+
+  var acc0 = 0.0'f32; var acc1 = 0.0'f32; var acc2 = 0.0'f32; var acc3 = 0.0'f32
+  var maxScore = -1e30'f32; var sumExp = 0.0'f32
+  var kp = 0'i32
+  while kp <= maxKeyPos:
+    attnStepQ8(kp, kp, kvDim, kvHead, headDim, tid, d0, d1, d2, d3,
+               q0, q1, q2, q3, kCache, vCache, kvScaleOffBytes, sBuf, scale,
+               maxScore, sumExp, acc0, acc1, acc2, acc3)
+    kp = kp + 1'i32
+
+  let invSum = 1.0'f32 / sumExp
+  if d0 < headDim: outArr[qBase + d0] = acc0 * invSum
+  if d1 < headDim: outArr[qBase + d1] = acc1 * invSum
+  if d2 < headDim: outArr[qBase + d2] = acc2 * invSum
+  if d3 < headDim: outArr[qBase + d3] = acc3 * invSum
+
 const
   AttnFlashMaxHeadDim* = 256
   AttnSplitMaxSeq* = 8
@@ -667,6 +1008,78 @@ when HippoWarpSize >= 32:
         a5 = hippoFmaf(curWeight, hippoHalfToFloat(vArr[kBase + b1 + 1'i32]), a5 * oldScale)
         a6 = hippoFmaf(curWeight, hippoHalfToFloat(vArr[kBase + b1 + 2'i32]), a6 * oldScale)
         a7 = hippoFmaf(curWeight, hippoHalfToFloat(vArr[kBase + b1 + 3'i32]), a7 * oldScale)
+
+  template attnWarpStepQ8*(kpExpr: cint,
+                           kvDim, kvHeadOff, b0, b1: cint,
+                           has0, has1: bool,
+                           q0, q1, q2, q3, q4, q5, q6, q7: cfloat,
+                           kBasePtr, vBasePtr: pointer, kvScaleOffBytes: int64,
+                           scale: cfloat,
+                           wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7: var cfloat) =
+    ## Score one split-layout Q8_0 KV position inside a single wave32 with zero block barriers.
+    let kBase = int64(kpExpr) * int64(kvDim) + int64(kvHeadOff)
+    let kScArr = cast[ptr UncheckedArray[uint16]](cast[uint](kBasePtr) + uint(kvScaleOffBytes))
+    let vScArr = cast[ptr UncheckedArray[uint16]](cast[uint](vBasePtr) + uint(kvScaleOffBytes))
+    var dot = 0.0'f32
+    if has0:
+      let off0 = kBase + int64(b0)
+      let pk0 =
+        when declared(hippoLoadU32):
+          hippoLoadU32(addr cast[ptr UncheckedArray[uint8]](kBasePtr)[off0])
+        else:
+          cast[ptr uint32](addr cast[ptr UncheckedArray[uint8]](kBasePtr)[off0])[]
+      let kSc0 = hippoHalfToFloat(kScArr[off0 shr 5])
+      var d0 = q0 * cfloat(cast[int8](uint8(pk0 and 0xFF'u32)))
+      d0 = hippoFmaf(q1, cfloat(cast[int8](uint8((pk0 shr 8'u32) and 0xFF'u32))), d0)
+      d0 = hippoFmaf(q2, cfloat(cast[int8](uint8((pk0 shr 16'u32) and 0xFF'u32))), d0)
+      d0 = hippoFmaf(q3, cfloat(cast[int8](uint8(pk0 shr 24'u32))), d0)
+      dot = hippoFmaf(kSc0, d0, dot)
+    if has1:
+      let off1 = kBase + int64(b1)
+      let pk1 =
+        when declared(hippoLoadU32):
+          hippoLoadU32(addr cast[ptr UncheckedArray[uint8]](kBasePtr)[off1])
+        else:
+          cast[ptr uint32](addr cast[ptr UncheckedArray[uint8]](kBasePtr)[off1])[]
+      let kSc1 = hippoHalfToFloat(kScArr[off1 shr 5])
+      var d1 = q4 * cfloat(cast[int8](uint8(pk1 and 0xFF'u32)))
+      d1 = hippoFmaf(q5, cfloat(cast[int8](uint8((pk1 shr 8'u32) and 0xFF'u32))), d1)
+      d1 = hippoFmaf(q6, cfloat(cast[int8](uint8((pk1 shr 16'u32) and 0xFF'u32))), d1)
+      d1 = hippoFmaf(q7, cfloat(cast[int8](uint8(pk1 shr 24'u32))), d1)
+      dot = hippoFmaf(kSc1, d1, dot)
+
+    let totalDot = warpAllReduceSum(dot)
+    let score = totalDot * scale
+    let newMax = hippoFmaxf(wMax, score)
+    let oldScale = hippoExpf(wMax - newMax)
+    let curWeight = hippoExpf(score - newMax)
+    wSum = wSum * oldScale + curWeight
+    wMax = newMax
+
+    if has0:
+      let off0 = kBase + int64(b0)
+      let pv0 =
+        when declared(hippoLoadU32):
+          hippoLoadU32(addr cast[ptr UncheckedArray[uint8]](vBasePtr)[off0])
+        else:
+          cast[ptr uint32](addr cast[ptr UncheckedArray[uint8]](vBasePtr)[off0])[]
+      let w0 = curWeight * hippoHalfToFloat(vScArr[off0 shr 5])
+      a0 = hippoFmaf(w0, cfloat(cast[int8](uint8(pv0 and 0xFF'u32))), a0 * oldScale)
+      a1 = hippoFmaf(w0, cfloat(cast[int8](uint8((pv0 shr 8'u32) and 0xFF'u32))), a1 * oldScale)
+      a2 = hippoFmaf(w0, cfloat(cast[int8](uint8((pv0 shr 16'u32) and 0xFF'u32))), a2 * oldScale)
+      a3 = hippoFmaf(w0, cfloat(cast[int8](uint8(pv0 shr 24'u32))), a3 * oldScale)
+    if has1:
+      let off1 = kBase + int64(b1)
+      let pv1 =
+        when declared(hippoLoadU32):
+          hippoLoadU32(addr cast[ptr UncheckedArray[uint8]](vBasePtr)[off1])
+        else:
+          cast[ptr uint32](addr cast[ptr UncheckedArray[uint8]](vBasePtr)[off1])[]
+      let w1 = curWeight * hippoHalfToFloat(vScArr[off1 shr 5])
+      a4 = hippoFmaf(w1, cfloat(cast[int8](uint8(pv1 and 0xFF'u32))), a4 * oldScale)
+      a5 = hippoFmaf(w1, cfloat(cast[int8](uint8((pv1 shr 8'u32) and 0xFF'u32))), a5 * oldScale)
+      a6 = hippoFmaf(w1, cfloat(cast[int8](uint8((pv1 shr 16'u32) and 0xFF'u32))), a6 * oldScale)
+      a7 = hippoFmaf(w1, cfloat(cast[int8](uint8(pv1 shr 24'u32))), a7 * oldScale)
 
   template attnWarpMergeLds*(warpId, lane, tid: int, headDim, b0, b1: cint,
                              has0, has1: bool,
@@ -941,6 +1354,236 @@ when HippoWarpSize >= 32:
       attnWarpStepFp16(kp, kvDim, kvHeadOff, b0, b1, has0, has1,
                        q0, q1, q2, q3, q4, q5, q6, q7, kArr, vArr, scale,
                        wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7)
+      kp = kp + step
+
+    var gMax, totalSum, totalAcc: cfloat
+    attnWarpMergeLds(warpId, lane, tid, headDim, b0, b1, has0, has1,
+                     wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7,
+                     sMax, sSum, sAcc, gMax, totalSum, totalAcc)
+    let slot = (t * nHead + h) * nSplits + s
+    if cint(tid) < headDim:
+      if tid == 0:
+        pMax[slot] = gMax
+        pSum[slot] = totalSum
+      pAcc[slot * headDim + cint(tid)] = totalAcc
+
+  proc attentionCausal8WarpQ8Kernel(dst, qData: ptr cfloat, kCache, vCache: ptr uint8,
+                                    nHead, nHeadKv, headDim, startPos: cint,
+                                    kvScaleOffBytes: int64, scale: cfloat) {.hippoGlobal.} =
+    ## Zero-inner-barrier 8-warp Flash-Decoding GQA attention over split-layout Q8_0 KV cache.
+    var sMax {.hippoShared.}: array[GpuWarpsPerBlock, cfloat]
+    var sSum {.hippoShared.}: array[GpuWarpsPerBlock, cfloat]
+    var sAcc {.hippoShared.}: array[GpuWarpsPerBlock * AttnFlashMaxHeadDim, cfloat]
+    let h = cint(blockIdx.x)
+    let t = cint(blockIdx.y)
+    let tid = int(threadIdx.x)
+    let warpId = tid shr 5
+    let lane = tid and 31
+    let kvGroup = nHead div nHeadKv
+    let kvHead = h div kvGroup
+    let kvDim = nHeadKv * headDim
+    let kvHeadOff = kvHead * headDim
+    let qDim = nHead * headDim
+    let qBase = t * qDim + h * headDim
+    let maxKeyPos = startPos + t
+    let qArr = cast[ptr UncheckedArray[cfloat]](qData)
+    let outArr = cast[ptr UncheckedArray[cfloat]](dst)
+
+    let b0 = cint(lane * 4)
+    let b1 = cint(128 + lane * 4)
+    let has0 = b0 < headDim
+    let has1 = b1 < headDim
+    let q0 = if has0: qArr[qBase + b0] else: 0.0'f32
+    let q1 = if has0: qArr[qBase + b0 + 1'i32] else: 0.0'f32
+    let q2 = if has0: qArr[qBase + b0 + 2'i32] else: 0.0'f32
+    let q3 = if has0: qArr[qBase + b0 + 3'i32] else: 0.0'f32
+    let q4 = if has1: qArr[qBase + b1] else: 0.0'f32
+    let q5 = if has1: qArr[qBase + b1 + 1'i32] else: 0.0'f32
+    let q6 = if has1: qArr[qBase + b1 + 2'i32] else: 0.0'f32
+    let q7 = if has1: qArr[qBase + b1 + 3'i32] else: 0.0'f32
+
+    var a0 = 0.0'f32; var a1 = 0.0'f32; var a2 = 0.0'f32; var a3 = 0.0'f32
+    var a4 = 0.0'f32; var a5 = 0.0'f32; var a6 = 0.0'f32; var a7 = 0.0'f32
+    var wMax = -1e30'f32; var wSum = 0.0'f32
+    var kp = cint(warpId)
+    while kp <= maxKeyPos:
+      attnWarpStepQ8(kp, kvDim, kvHeadOff, b0, b1, has0, has1,
+                     q0, q1, q2, q3, q4, q5, q6, q7, kCache, vCache, kvScaleOffBytes, scale,
+                     wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7)
+      kp = kp + GpuWarpsPerBlock.cint
+
+    var gMax, totalSum, totalAcc: cfloat
+    attnWarpMergeLds(warpId, lane, tid, headDim, b0, b1, has0, has1,
+                     wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7,
+                     sMax, sSum, sAcc, gMax, totalSum, totalAcc)
+    if cint(tid) < headDim:
+      outArr[qBase + cint(tid)] = if totalSum > 0.0'f32: totalAcc / totalSum else: 0.0'f32
+
+  proc attentionCausalPos8WarpQ8Kernel(dst, qData: ptr cfloat, kCache, vCache: ptr uint8,
+                                       posPtr: ptr cint,
+                                       nHead, nHeadKv, headDim: cint,
+                                       kvScaleOffBytes: int64, scale: cfloat) {.hippoGlobal.} =
+    ## Zero-inner-barrier 8-warp Flash-Decoding GQA attention over Q8_0 KV cache reading startPos from posPtr.
+    var sMax {.hippoShared.}: array[GpuWarpsPerBlock, cfloat]
+    var sSum {.hippoShared.}: array[GpuWarpsPerBlock, cfloat]
+    var sAcc {.hippoShared.}: array[GpuWarpsPerBlock * AttnFlashMaxHeadDim, cfloat]
+    let startPos = posPtr[]
+    let h = cint(blockIdx.x)
+    let t = cint(blockIdx.y)
+    let tid = int(threadIdx.x)
+    let warpId = tid shr 5
+    let lane = tid and 31
+    let kvGroup = nHead div nHeadKv
+    let kvHead = h div kvGroup
+    let kvDim = nHeadKv * headDim
+    let kvHeadOff = kvHead * headDim
+    let qDim = nHead * headDim
+    let qBase = t * qDim + h * headDim
+    let maxKeyPos = startPos + t
+    let qArr = cast[ptr UncheckedArray[cfloat]](qData)
+    let outArr = cast[ptr UncheckedArray[cfloat]](dst)
+
+    let b0 = cint(lane * 4)
+    let b1 = cint(128 + lane * 4)
+    let has0 = b0 < headDim
+    let has1 = b1 < headDim
+    let q0 = if has0: qArr[qBase + b0] else: 0.0'f32
+    let q1 = if has0: qArr[qBase + b0 + 1'i32] else: 0.0'f32
+    let q2 = if has0: qArr[qBase + b0 + 2'i32] else: 0.0'f32
+    let q3 = if has0: qArr[qBase + b0 + 3'i32] else: 0.0'f32
+    let q4 = if has1: qArr[qBase + b1] else: 0.0'f32
+    let q5 = if has1: qArr[qBase + b1 + 1'i32] else: 0.0'f32
+    let q6 = if has1: qArr[qBase + b1 + 2'i32] else: 0.0'f32
+    let q7 = if has1: qArr[qBase + b1 + 3'i32] else: 0.0'f32
+
+    var a0 = 0.0'f32; var a1 = 0.0'f32; var a2 = 0.0'f32; var a3 = 0.0'f32
+    var a4 = 0.0'f32; var a5 = 0.0'f32; var a6 = 0.0'f32; var a7 = 0.0'f32
+    var wMax = -1e30'f32; var wSum = 0.0'f32
+    var kp = cint(warpId)
+    while kp <= maxKeyPos:
+      attnWarpStepQ8(kp, kvDim, kvHeadOff, b0, b1, has0, has1,
+                     q0, q1, q2, q3, q4, q5, q6, q7, kCache, vCache, kvScaleOffBytes, scale,
+                     wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7)
+      kp = kp + GpuWarpsPerBlock.cint
+
+    var gMax, totalSum, totalAcc: cfloat
+    attnWarpMergeLds(warpId, lane, tid, headDim, b0, b1, has0, has1,
+                     wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7,
+                     sMax, sSum, sAcc, gMax, totalSum, totalAcc)
+    if cint(tid) < headDim:
+      outArr[qBase + cint(tid)] = if totalSum > 0.0'f32: totalAcc / totalSum else: 0.0'f32
+
+  proc attentionCausalSplitQ8Kernel(partAcc, partMax, partSum, qData: ptr cfloat,
+                                    kCache, vCache: ptr uint8,
+                                    nHead, nHeadKv, headDim, startPos, nSplits: cint,
+                                    kvScaleOffBytes: int64, scale: cfloat) {.hippoGlobal.} =
+    ## Split-K 8-warp Flash-Decoding phase 1 over split-layout Q8_0 KV cache.
+    var sMax {.hippoShared.}: array[GpuWarpsPerBlock, cfloat]
+    var sSum {.hippoShared.}: array[GpuWarpsPerBlock, cfloat]
+    var sAcc {.hippoShared.}: array[GpuWarpsPerBlock * AttnFlashMaxHeadDim, cfloat]
+    let h = cint(blockIdx.x)
+    let t = cint(blockIdx.y)
+    let s = cint(blockIdx.z)
+    let tid = int(threadIdx.x)
+    let warpId = tid shr 5
+    let lane = tid and 31
+    let kvGroup = nHead div nHeadKv
+    let kvHead = h div kvGroup
+    let kvDim = nHeadKv * headDim
+    let kvHeadOff = kvHead * headDim
+    let qDim = nHead * headDim
+    let qBase = t * qDim + h * headDim
+    let maxKeyPos = startPos + t
+    let qArr = cast[ptr UncheckedArray[cfloat]](qData)
+    let pAcc = cast[ptr UncheckedArray[cfloat]](partAcc)
+    let pMax = cast[ptr UncheckedArray[cfloat]](partMax)
+    let pSum = cast[ptr UncheckedArray[cfloat]](partSum)
+
+    let b0 = cint(lane * 4)
+    let b1 = cint(128 + lane * 4)
+    let has0 = b0 < headDim
+    let has1 = b1 < headDim
+    let q0 = if has0: qArr[qBase + b0] else: 0.0'f32
+    let q1 = if has0: qArr[qBase + b0 + 1'i32] else: 0.0'f32
+    let q2 = if has0: qArr[qBase + b0 + 2'i32] else: 0.0'f32
+    let q3 = if has0: qArr[qBase + b0 + 3'i32] else: 0.0'f32
+    let q4 = if has1: qArr[qBase + b1] else: 0.0'f32
+    let q5 = if has1: qArr[qBase + b1 + 1'i32] else: 0.0'f32
+    let q6 = if has1: qArr[qBase + b1 + 2'i32] else: 0.0'f32
+    let q7 = if has1: qArr[qBase + b1 + 3'i32] else: 0.0'f32
+
+    var a0 = 0.0'f32; var a1 = 0.0'f32; var a2 = 0.0'f32; var a3 = 0.0'f32
+    var a4 = 0.0'f32; var a5 = 0.0'f32; var a6 = 0.0'f32; var a7 = 0.0'f32
+    var wMax = -1e30'f32; var wSum = 0.0'f32
+    let step = nSplits * GpuWarpsPerBlock.cint
+    var kp = s * GpuWarpsPerBlock.cint + cint(warpId)
+    while kp <= maxKeyPos:
+      attnWarpStepQ8(kp, kvDim, kvHeadOff, b0, b1, has0, has1,
+                     q0, q1, q2, q3, q4, q5, q6, q7, kCache, vCache, kvScaleOffBytes, scale,
+                     wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7)
+      kp = kp + step
+
+    var gMax, totalSum, totalAcc: cfloat
+    attnWarpMergeLds(warpId, lane, tid, headDim, b0, b1, has0, has1,
+                     wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7,
+                     sMax, sSum, sAcc, gMax, totalSum, totalAcc)
+    let slot = (t * nHead + h) * nSplits + s
+    if cint(tid) < headDim:
+      if tid == 0:
+        pMax[slot] = gMax
+        pSum[slot] = totalSum
+      pAcc[slot * headDim + cint(tid)] = totalAcc
+
+  proc attentionCausalPosSplitQ8Kernel(partAcc, partMax, partSum, qData: ptr cfloat,
+                                       kCache, vCache: ptr uint8,
+                                       posPtr: ptr cint,
+                                       nHead, nHeadKv, headDim, nSplits: cint,
+                                       kvScaleOffBytes: int64, scale: cfloat) {.hippoGlobal.} =
+    ## Split-K 8-warp Flash-Decoding phase 1 over Q8_0 KV cache reading startPos from posPtr.
+    var sMax {.hippoShared.}: array[GpuWarpsPerBlock, cfloat]
+    var sSum {.hippoShared.}: array[GpuWarpsPerBlock, cfloat]
+    var sAcc {.hippoShared.}: array[GpuWarpsPerBlock * AttnFlashMaxHeadDim, cfloat]
+    let startPos = posPtr[]
+    let h = cint(blockIdx.x)
+    let t = cint(blockIdx.y)
+    let s = cint(blockIdx.z)
+    let tid = int(threadIdx.x)
+    let warpId = tid shr 5
+    let lane = tid and 31
+    let kvGroup = nHead div nHeadKv
+    let kvHead = h div kvGroup
+    let kvDim = nHeadKv * headDim
+    let kvHeadOff = kvHead * headDim
+    let qDim = nHead * headDim
+    let qBase = t * qDim + h * headDim
+    let maxKeyPos = startPos + t
+    let qArr = cast[ptr UncheckedArray[cfloat]](qData)
+    let pAcc = cast[ptr UncheckedArray[cfloat]](partAcc)
+    let pMax = cast[ptr UncheckedArray[cfloat]](partMax)
+    let pSum = cast[ptr UncheckedArray[cfloat]](partSum)
+
+    let b0 = cint(lane * 4)
+    let b1 = cint(128 + lane * 4)
+    let has0 = b0 < headDim
+    let has1 = b1 < headDim
+    let q0 = if has0: qArr[qBase + b0] else: 0.0'f32
+    let q1 = if has0: qArr[qBase + b0 + 1'i32] else: 0.0'f32
+    let q2 = if has0: qArr[qBase + b0 + 2'i32] else: 0.0'f32
+    let q3 = if has0: qArr[qBase + b0 + 3'i32] else: 0.0'f32
+    let q4 = if has1: qArr[qBase + b1] else: 0.0'f32
+    let q5 = if has1: qArr[qBase + b1 + 1'i32] else: 0.0'f32
+    let q6 = if has1: qArr[qBase + b1 + 2'i32] else: 0.0'f32
+    let q7 = if has1: qArr[qBase + b1 + 3'i32] else: 0.0'f32
+
+    var a0 = 0.0'f32; var a1 = 0.0'f32; var a2 = 0.0'f32; var a3 = 0.0'f32
+    var a4 = 0.0'f32; var a5 = 0.0'f32; var a6 = 0.0'f32; var a7 = 0.0'f32
+    var wMax = -1e30'f32; var wSum = 0.0'f32
+    let step = nSplits * GpuWarpsPerBlock.cint
+    var kp = s * GpuWarpsPerBlock.cint + cint(warpId)
+    while kp <= maxKeyPos:
+      attnWarpStepQ8(kp, kvDim, kvHeadOff, b0, b1, has0, has1,
+                     q0, q1, q2, q3, q4, q5, q6, q7, kCache, vCache, kvScaleOffBytes, scale,
+                     wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7)
       kp = kp + step
 
     var gMax, totalSum, totalAcc: cfloat
@@ -1267,6 +1910,199 @@ when HippoWarpSize >= 32:
       pAcc[accBase + b1] = a4; pAcc[accBase + b1 + 1'i32] = a5
       pAcc[accBase + b1 + 2'i32] = a6; pAcc[accBase + b1 + 3'i32] = a7
 
+    template gqa8LdsDenseLoopQ8*(kBasePtr, vBasePtr, kvScaleOffBytes, sK, sV, lane, warpId, kvDim, kvHeadOff,
+                                 b0, b1, q0, q1, q2, q3, q4, q5, q6, q7, scale,
+                                 wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7,
+                                 kStart, kEnd: untyped) =
+      ## Cooperative 8-KV uint64 LDS dense range loop for GQA-8 headDim=256 FlashDecoding over Q8_0 KV cache.
+      block:
+        let myW0 = warpId * Gqa8LdsStrideU64 + lane
+        let myW1 = myW0 + 32
+        var kpBase = kStart
+        while kpBase < kEnd:
+          let myKp = kpBase + cint(warpId)
+          if myKp < kEnd:
+            let kb = int64(myKp) * int64(kvDim) + int64(kvHeadOff)
+            sK[myW0] = kvLoadHalf4Q8(kBasePtr, kvScaleOffBytes, kb + int64(b0))
+            sK[myW1] = kvLoadHalf4Q8(kBasePtr, kvScaleOffBytes, kb + int64(b1))
+            sV[myW0] = kvLoadHalf4Q8(vBasePtr, kvScaleOffBytes, kb + int64(b0))
+            sV[myW1] = kvLoadHalf4Q8(vBasePtr, kvScaleOffBytes, kb + int64(b1))
+          hippoSyncthreads()
+          let rem = kEnd - kpBase
+          if rem >= 8'i32:
+            gqa8LdsScoreTile8(sK, sV, lane, q0, q1, q2, q3, q4, q5, q6, q7, scale,
+                              wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7)
+          else:
+            let tl = int(rem)
+            var m = 0
+            while m < tl:
+              gqa8LdsScoreOne(sK, sV, lane, m, q0, q1, q2, q3, q4, q5, q6, q7, scale,
+                              wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7)
+              m += 1
+          hippoSyncthreads()
+          kpBase = kpBase + 8'i32
+
+    proc attentionCausalGqa8LdsSplitQ8Kernel(partAcc, partMax, partSum, qData: ptr cfloat,
+                                             kCache, vCache: ptr uint8,
+                                             nHead, nHeadKv, headDim, startPos, nSplits: cint,
+                                             kvScaleOffBytes: int64, scale: cfloat) {.hippoGlobal.} =
+      ## GQA-8 cooperative LDS-T8 split-K FlashDecoding over split-layout Q8_0 KV cache (headDim=256).
+      var sK {.hippoShared.}: array[8 * Gqa8LdsStrideU64, uint64]
+      var sV {.hippoShared.}: array[8 * Gqa8LdsStrideU64, uint64]
+      let kvHead = cint(blockIdx.x)
+      let t = cint(blockIdx.y)
+      let s = cint(blockIdx.z)
+      let tid = int(threadIdx.x)
+      let warpId = tid shr 5
+      let lane = tid and 31
+      let h = kvHead * 8'i32 + cint(warpId)
+      let maxKeyPos = startPos + t
+      let kvDim = nHeadKv * headDim
+      let kvHeadOff = kvHead * headDim
+      let qBase = (t * nHead + h) * headDim
+      let qArr = cast[ptr UncheckedArray[cfloat]](qData)
+      let pAcc = cast[ptr UncheckedArray[cfloat]](partAcc)
+      let pMax = cast[ptr UncheckedArray[cfloat]](partMax)
+      let pSum = cast[ptr UncheckedArray[cfloat]](partSum)
+
+      let b0 = cint(lane * 4)
+      let b1 = cint(128 + lane * 4)
+      let q0 = qArr[qBase + b0]; let q1 = qArr[qBase + b0 + 1'i32]
+      let q2 = qArr[qBase + b0 + 2'i32]; let q3 = qArr[qBase + b0 + 3'i32]
+      let q4 = qArr[qBase + b1]; let q5 = qArr[qBase + b1 + 1'i32]
+      let q6 = qArr[qBase + b1 + 2'i32]; let q7 = qArr[qBase + b1 + 3'i32]
+      var a0 = 0.0'f32; var a1 = 0.0'f32; var a2 = 0.0'f32; var a3 = 0.0'f32
+      var a4 = 0.0'f32; var a5 = 0.0'f32; var a6 = 0.0'f32; var a7 = 0.0'f32
+      var wMax = -1e30'f32; var wSum = 0.0'f32
+
+      let nKeys = maxKeyPos + 1'i32
+      let chunk = (nKeys + nSplits - 1'i32) div nSplits
+      let kStart = s * chunk
+      var kEnd = kStart + chunk
+      if kEnd > nKeys: kEnd = nKeys
+      gqa8LdsDenseLoopQ8(kCache, vCache, kvScaleOffBytes, sK, sV, lane, warpId, kvDim, kvHeadOff,
+                         b0, b1, q0, q1, q2, q3, q4, q5, q6, q7, scale,
+                         wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7, kStart, kEnd)
+
+      let slot = (t * nHead + h) * nSplits + s
+      if lane == 0:
+        pMax[slot] = wMax; pSum[slot] = wSum
+      let accBase = slot * headDim
+      pAcc[accBase + b0] = a0; pAcc[accBase + b0 + 1'i32] = a1
+      pAcc[accBase + b0 + 2'i32] = a2; pAcc[accBase + b0 + 3'i32] = a3
+      pAcc[accBase + b1] = a4; pAcc[accBase + b1 + 1'i32] = a5
+      pAcc[accBase + b1 + 2'i32] = a6; pAcc[accBase + b1 + 3'i32] = a7
+
+    proc attentionCausalPosGqa8LdsSplitQ8Kernel(partAcc, partMax, partSum, qData: ptr cfloat,
+                                                kCache, vCache: ptr uint8,
+                                                posPtr: ptr cint,
+                                                nHead, nHeadKv, headDim, nSplits: cint,
+                                                kvScaleOffBytes: int64, scale: cfloat) {.hippoGlobal.} =
+      ## GQA-8 cooperative LDS-T8 split-K FlashDecoding over Q8_0 KV cache reading startPos from posPtr[].
+      var sK {.hippoShared.}: array[8 * Gqa8LdsStrideU64, uint64]
+      var sV {.hippoShared.}: array[8 * Gqa8LdsStrideU64, uint64]
+      let kvHead = cint(blockIdx.x)
+      let t = cint(blockIdx.y)
+      let s = cint(blockIdx.z)
+      let tid = int(threadIdx.x)
+      let warpId = tid shr 5
+      let lane = tid and 31
+      let h = kvHead * 8'i32 + cint(warpId)
+      let startPos = posPtr[]
+      let maxKeyPos = startPos + t
+      let kvDim = nHeadKv * headDim
+      let kvHeadOff = kvHead * headDim
+      let qBase = (t * nHead + h) * headDim
+      let qArr = cast[ptr UncheckedArray[cfloat]](qData)
+      let pAcc = cast[ptr UncheckedArray[cfloat]](partAcc)
+      let pMax = cast[ptr UncheckedArray[cfloat]](partMax)
+      let pSum = cast[ptr UncheckedArray[cfloat]](partSum)
+
+      let b0 = cint(lane * 4)
+      let b1 = cint(128 + lane * 4)
+      let q0 = qArr[qBase + b0]; let q1 = qArr[qBase + b0 + 1'i32]
+      let q2 = qArr[qBase + b0 + 2'i32]; let q3 = qArr[qBase + b0 + 3'i32]
+      let q4 = qArr[qBase + b1]; let q5 = qArr[qBase + b1 + 1'i32]
+      let q6 = qArr[qBase + b1 + 2'i32]; let q7 = qArr[qBase + b1 + 3'i32]
+      var a0 = 0.0'f32; var a1 = 0.0'f32; var a2 = 0.0'f32; var a3 = 0.0'f32
+      var a4 = 0.0'f32; var a5 = 0.0'f32; var a6 = 0.0'f32; var a7 = 0.0'f32
+      var wMax = -1e30'f32; var wSum = 0.0'f32
+
+      let nKeys = maxKeyPos + 1'i32
+      let chunk = (nKeys + nSplits - 1'i32) div nSplits
+      let kStart = s * chunk
+      var kEnd = kStart + chunk
+      if kEnd > nKeys: kEnd = nKeys
+      gqa8LdsDenseLoopQ8(kCache, vCache, kvScaleOffBytes, sK, sV, lane, warpId, kvDim, kvHeadOff,
+                         b0, b1, q0, q1, q2, q3, q4, q5, q6, q7, scale,
+                         wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7, kStart, kEnd)
+
+      let slot = (t * nHead + h) * nSplits + s
+      if lane == 0:
+        pMax[slot] = wMax; pSum[slot] = wSum
+      let accBase = slot * headDim
+      pAcc[accBase + b0] = a0; pAcc[accBase + b0 + 1'i32] = a1
+      pAcc[accBase + b0 + 2'i32] = a2; pAcc[accBase + b0 + 3'i32] = a3
+      pAcc[accBase + b1] = a4; pAcc[accBase + b1 + 1'i32] = a5
+      pAcc[accBase + b1 + 2'i32] = a6; pAcc[accBase + b1 + 3'i32] = a7
+
+    proc attentionBatchedGqa8LdsSplitQ8Kernel(partAcc, partMax, partSum, qData: ptr cfloat,
+                                              kCache, vCache: ptr uint8,
+                                              posArr, slotArr: ptr cint,
+                                              nHead, nHeadKv, headDim, nSplits: cint,
+                                              kvSlotBytes, kvScaleOffBytes: int64,
+                                              scale: cfloat) {.hippoGlobal.} =
+      ## Batched multi-slot GQA-8 cooperative LDS-T8 split-K FlashDecoding over Q8_0 KV cache.
+      var sK {.hippoShared.}: array[8 * Gqa8LdsStrideU64, uint64]
+      var sV {.hippoShared.}: array[8 * Gqa8LdsStrideU64, uint64]
+      let kvHead = cint(blockIdx.x)
+      let t = cint(blockIdx.y)
+      let s = cint(blockIdx.z)
+      let tid = int(threadIdx.x)
+      let warpId = tid shr 5
+      let lane = tid and 31
+      let h = kvHead * 8'i32 + cint(warpId)
+      let maxKeyPos = cast[ptr UncheckedArray[cint]](posArr)[t]
+      let slotIdx = cast[ptr UncheckedArray[cint]](slotArr)[t]
+      let kvDim = nHeadKv * headDim
+      let kvHeadOff = kvHead * headDim
+      let slotByteOff = int64(slotIdx) * kvSlotBytes
+      let qBase = (t * nHead + h) * headDim
+      let qArr = cast[ptr UncheckedArray[cfloat]](qData)
+      let kSlot = cast[pointer](cast[uint](kCache) + uint(slotByteOff))
+      let vSlot = cast[pointer](cast[uint](vCache) + uint(slotByteOff))
+      let pAcc = cast[ptr UncheckedArray[cfloat]](partAcc)
+      let pMax = cast[ptr UncheckedArray[cfloat]](partMax)
+      let pSum = cast[ptr UncheckedArray[cfloat]](partSum)
+
+      let b0 = cint(lane * 4)
+      let b1 = cint(128 + lane * 4)
+      let q0 = qArr[qBase + b0]; let q1 = qArr[qBase + b0 + 1'i32]
+      let q2 = qArr[qBase + b0 + 2'i32]; let q3 = qArr[qBase + b0 + 3'i32]
+      let q4 = qArr[qBase + b1]; let q5 = qArr[qBase + b1 + 1'i32]
+      let q6 = qArr[qBase + b1 + 2'i32]; let q7 = qArr[qBase + b1 + 3'i32]
+      var a0 = 0.0'f32; var a1 = 0.0'f32; var a2 = 0.0'f32; var a3 = 0.0'f32
+      var a4 = 0.0'f32; var a5 = 0.0'f32; var a6 = 0.0'f32; var a7 = 0.0'f32
+      var wMax = -1e30'f32; var wSum = 0.0'f32
+
+      let nKeys = maxKeyPos + 1'i32
+      let chunk = (nKeys + nSplits - 1'i32) div nSplits
+      let kStart = s * chunk
+      var kEnd = kStart + chunk
+      if kEnd > nKeys: kEnd = nKeys
+      gqa8LdsDenseLoopQ8(kSlot, vSlot, kvScaleOffBytes, sK, sV, lane, warpId, kvDim, kvHeadOff,
+                         b0, b1, q0, q1, q2, q3, q4, q5, q6, q7, scale,
+                         wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7, kStart, kEnd)
+
+      let pSlot = (t * nHead + h) * nSplits + s
+      if lane == 0:
+        pMax[pSlot] = wMax; pSum[pSlot] = wSum
+      let accBase = pSlot * headDim
+      pAcc[accBase + b0] = a0; pAcc[accBase + b0 + 1'i32] = a1
+      pAcc[accBase + b0 + 2'i32] = a2; pAcc[accBase + b0 + 3'i32] = a3
+      pAcc[accBase + b1] = a4; pAcc[accBase + b1 + 1'i32] = a5
+      pAcc[accBase + b1 + 2'i32] = a6; pAcc[accBase + b1 + 3'i32] = a7
+
 when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
   const
     FaWmmaBc = 16
@@ -1414,6 +2250,36 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         sV[dstRowOff + int(c) + 2] = 0'u16; sV[dstRowOff + int(c) + 3] = 0'u16
         c = c + colStep.cint
 
+  template faLoadKvTileQ8(sK, sV: untyped, kBasePtr, vBasePtr: pointer,
+                          kvScaleOffBytes: int64,
+                          kBase, maxKeyInBlock, kvDim, kvHeadOff, headDim,
+                          loadRow0, loadColBase: cint, colStep, kvStride: static int) =
+    let kp = kBase + loadRow0
+    let dstRowOff = int(loadRow0) * kvStride
+    if kp <= maxKeyInBlock:
+      let srcBase = int64(kp) * int64(kvDim) + int64(kvHeadOff)
+      var c = loadColBase
+      while c < headDim:
+        let pk = kvLoadHalf4Q8(kBasePtr, kvScaleOffBytes, srcBase + int64(c))
+        let pv = kvLoadHalf4Q8(vBasePtr, kvScaleOffBytes, srcBase + int64(c))
+        sK[dstRowOff + int(c) + 0] = uint16(pk and 0xFFFF'u64)
+        sK[dstRowOff + int(c) + 1] = uint16((pk shr 16'u64) and 0xFFFF'u64)
+        sK[dstRowOff + int(c) + 2] = uint16((pk shr 32'u64) and 0xFFFF'u64)
+        sK[dstRowOff + int(c) + 3] = uint16(pk shr 48'u64)
+        sV[dstRowOff + int(c) + 0] = uint16(pv and 0xFFFF'u64)
+        sV[dstRowOff + int(c) + 1] = uint16((pv shr 16'u64) and 0xFFFF'u64)
+        sV[dstRowOff + int(c) + 2] = uint16((pv shr 32'u64) and 0xFFFF'u64)
+        sV[dstRowOff + int(c) + 3] = uint16(pv shr 48'u64)
+        c = c + colStep.cint
+    else:
+      var c = loadColBase
+      while c < headDim:
+        sK[dstRowOff + int(c) + 0] = 0'u16; sK[dstRowOff + int(c) + 1] = 0'u16
+        sK[dstRowOff + int(c) + 2] = 0'u16; sK[dstRowOff + int(c) + 3] = 0'u16
+        sV[dstRowOff + int(c) + 0] = 0'u16; sV[dstRowOff + int(c) + 1] = 0'u16
+        sV[dstRowOff + int(c) + 2] = 0'u16; sV[dstRowOff + int(c) + 3] = 0'u16
+        c = c + colStep.cint
+
   template faPackFragP(fragP: var HippoWmmaHalf16, laneHi: cint,
                        p0, p1, p2, p3, p4, p5, p6, p7: cfloat) =
     let m0 = cast[cint](wmmaPackHalf2Dev(p0, p1))
@@ -1439,12 +2305,8 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
     hippoWmmaSetF16(fragP, 12, uint16(ev3 and 0xFFFF'u32)); hippoWmmaSetF16(fragP, 13, uint16(od3 and 0xFFFF'u32))
     hippoWmmaSetF16(fragP, 14, uint16(ev3 shr 16'u32)); hippoWmmaSetF16(fragP, 15, uint16(od3 shr 16'u32))
 
-  template defineAttnFlashWmma2DKernel(procName: untyped, qGroups: static int,
-                                       rowShift, colMask, colStep: static int) =
-    proc procName(dst, qData, gateData: ptr cfloat, kCache, vCache: ptr uint16,
-                  nHead, nHeadKv, headDim, startPos, seqLen: cint,
-                  scale: cfloat) {.hippoGlobal.} =
-      ## RDNA3/3.5 WMMA FlashAttention-2 causal prefill (Br = qGroups*16, 2D split, headDim <= 256).
+  template attnFlashWmma2DBody(qGroups, rowShift, colMask, colStep: static int,
+                               kvQ8: static bool, kvScaleOffBytes: int64) {.dirty.} =
       var sK {.hippoShared.}: array[FaWmmaBc * FaWmmaKvStride256, uint16]
       var sV {.hippoShared.}: array[FaWmmaBc * FaWmmaKvStride256, uint16]
       var sS {.hippoShared.}: array[qGroups * 2 * 256, cfloat]
@@ -1479,8 +2341,9 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       let dTiles = ((if dOff + halfD <= headDim: dOff + halfD else: headDim) - dOff + 15'i32) div 16'i32
 
       let qArr = cast[ptr UncheckedArray[cfloat]](qData)
-      let kArr = cast[ptr UncheckedArray[uint16]](kCache)
-      let vArr = cast[ptr UncheckedArray[uint16]](vCache)
+      when not kvQ8:
+        let kArr = cast[ptr UncheckedArray[uint16]](kCache)
+        let vArr = cast[ptr UncheckedArray[uint16]](vCache)
       let outArr = cast[ptr UncheckedArray[cfloat]](dst)
 
       let qBase = qTok * qDim + h * headDim
@@ -1514,8 +2377,12 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
 
       var kBase = 0'i32
       while kBase <= maxKeyInBlock:
-        faLoadKvTile(sK, sV, kArr, vArr, kBase, maxKeyInBlock, kvDim, kvHeadOff, headDim,
-                     loadRow0, loadColBase, colStep, FaWmmaKvStride256)
+        when kvQ8:
+          faLoadKvTileQ8(sK, sV, kCache, vCache, kvScaleOffBytes, kBase, maxKeyInBlock, kvDim, kvHeadOff, headDim,
+                         loadRow0, loadColBase, colStep, FaWmmaKvStride256)
+        else:
+          faLoadKvTile(sK, sV, kArr, vArr, kBase, maxKeyInBlock, kvDim, kvHeadOff, headDim,
+                       loadRow0, loadColBase, colStep, FaWmmaKvStride256)
         hippoSyncthreads()
 
         let warpActive = kBase <= warpMaxQPos
@@ -1603,15 +2470,28 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         if dTiles > 6'i32: faStoreAcc(outArr, gateArr, hasGate, outBase, dOff + 96'i32 + laneHi, headDim, o6, invSum)
         if dTiles > 7'i32: faStoreAcc(outArr, gateArr, hasGate, outBase, dOff + 112'i32 + laneHi, headDim, o7, invSum)
 
+  template defineAttnFlashWmma2DKernel(procName: untyped, qGroups: static int,
+                                       rowShift, colMask, colStep: static int) {.dirty.} =
+    proc procName(dst, qData, gateData: ptr cfloat, kCache, vCache: ptr uint16,
+                  nHead, nHeadKv, headDim, startPos, seqLen: cint,
+                  scale: cfloat) {.hippoGlobal.} =
+      ## RDNA3/3.5 WMMA FlashAttention-2 causal prefill (Br = qGroups*16, 2D split, headDim <= 256).
+      attnFlashWmma2DBody(qGroups, rowShift, colMask, colStep, false, 0'i64)
+
+  template defineAttnFlashWmma2DQ8Kernel(procName: untyped, qGroups: static int,
+                                         rowShift, colMask, colStep: static int) {.dirty.} =
+    proc procName(dst, qData, gateData: ptr cfloat, kCache, vCache: ptr uint8,
+                  nHead, nHeadKv, headDim, startPos, seqLen: cint,
+                  kvScaleOffBytes: int64, scale: cfloat) {.hippoGlobal.} =
+      ## RDNA3/3.5 WMMA FlashAttention-2 causal prefill over Q8_0 KV cache (Br = qGroups*16, headDim <= 256).
+      attnFlashWmma2DBody(qGroups, rowShift, colMask, colStep, true, kvScaleOffBytes)
+
   defineAttnFlashWmma2DKernel(attentionFlashWmma32Kernel, 2, 3, 7, 32)
   defineAttnFlashWmma2DKernel(attentionFlashWmma64Kernel, 4, 4, 15, 64)
+  defineAttnFlashWmma2DQ8Kernel(attentionFlashWmma32Q8Kernel, 2, 3, 7, 32)
+  defineAttnFlashWmma2DQ8Kernel(attentionFlashWmma64Q8Kernel, 4, 4, 15, 64)
 
-  {.push stackTrace: off, checks: off.}
-  proc attentionFlashWmmaGqa4Bc32Kernel(dst, qData, gateData: ptr cfloat, kCache, vCache: ptr uint16,
-                                        nHead, nHeadKv, startPos, seqLen: cint,
-                                        scaleLog2: cfloat, qIsFp16, gateIsFp16, outIsFp16: cint)
-      {.exportc, codegenDecl: "__global__ __launch_bounds__(256, 1) $# $#$#".} =
-    ## Opt #100: GQA-4 Bc=32 with kvHead-major descending grid, PipeV overlap, VtStride=34, bank-free sS, 128-bit Q16 loads, and fast sigmoid.
+  template attnFlashWmmaGqa4Bc32Body(kvQ8: static bool, kvScaleOffBytes: int64) {.dirty.} =
     var sK {.hippoShared.}: array[32 * FaWmmaKvStride256, uint16]
     var sVT {.hippoShared.}: array[256 * FaWmmaVtStride32, uint16]
     var sS {.hippoShared.}: array[4 * 2 * 2 * 256, cfloat]
@@ -1643,8 +2523,9 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
     let dOff = cint(warpD * 128)
 
     let qArr = cast[ptr UncheckedArray[cfloat]](qData)
-    let kArr = cast[ptr UncheckedArray[uint16]](kCache)
-    let vArr = cast[ptr UncheckedArray[uint16]](vCache)
+    when not kvQ8:
+      let kArr = cast[ptr UncheckedArray[uint16]](kCache)
+      let vArr = cast[ptr UncheckedArray[uint16]](vCache)
     let outArr = cast[ptr UncheckedArray[cfloat]](dst)
 
     let qBase = qTok * qDim + h * 256'i32
@@ -1706,8 +2587,8 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       let kp1 = kBase + lr1
       let ok0 = kp0 <= maxKeyInBlock
       let ok1 = kp1 <= maxKeyInBlock
-      let src0 = kp0 * kvDim + kvHeadOff
-      let src1 = kp1 * kvDim + kvHeadOff
+      let src0 = int64(kp0) * int64(kvDim) + int64(kvHeadOff)
+      let src1 = int64(kp1) * int64(kvDim) + int64(kvHeadOff)
       let skRow0 = int(lr0) * FaWmmaKvStride256
       let skRow1 = int(lr1) * FaWmmaKvStride256
 
@@ -1715,7 +2596,10 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         if ok0:
           for pass in 0 ..< 4:
             let c = loadCol0 + cint(pass * 64)
-            cast[ptr uint64](addr sK[skRow0 + int(c)])[] = hippoLoadU64(cast[ptr uint8](addr kArr[src0 + c]))
+            when kvQ8:
+              cast[ptr uint64](addr sK[skRow0 + int(c)])[] = kvLoadHalf4Q8(kCache, kvScaleOffBytes, src0 + int64(c))
+            else:
+              cast[ptr uint64](addr sK[skRow0 + int(c)])[] = hippoLoadU64(cast[ptr uint8](addr kArr[src0 + int64(c)]))
         else:
           for pass in 0 ..< 4:
             let c = loadCol0 + cint(pass * 64)
@@ -1723,7 +2607,10 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         if ok1:
           for pass in 0 ..< 4:
             let c = loadCol0 + cint(pass * 64)
-            cast[ptr uint64](addr sK[skRow1 + int(c)])[] = hippoLoadU64(cast[ptr uint8](addr kArr[src1 + c]))
+            when kvQ8:
+              cast[ptr uint64](addr sK[skRow1 + int(c)])[] = kvLoadHalf4Q8(kCache, kvScaleOffBytes, src1 + int64(c))
+            else:
+              cast[ptr uint64](addr sK[skRow1 + int(c)])[] = hippoLoadU64(cast[ptr uint8](addr kArr[src1 + int64(c)]))
         else:
           for pass in 0 ..< 4:
             let c = loadCol0 + cint(pass * 64)
@@ -1733,27 +2620,43 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         var v00, v01, v02, v03: uint64
         var v10, v11, v12, v13: uint64
         if ok0:
-          v00 = hippoLoadU64(cast[ptr uint8](addr vArr[src0 + loadCol0 + 0'i32]))
-          v01 = hippoLoadU64(cast[ptr uint8](addr vArr[src0 + loadCol0 + 64'i32]))
-          v02 = hippoLoadU64(cast[ptr uint8](addr vArr[src0 + loadCol0 + 128'i32]))
-          v03 = hippoLoadU64(cast[ptr uint8](addr vArr[src0 + loadCol0 + 192'i32]))
+          when kvQ8:
+            v00 = kvLoadHalf4Q8(vCache, kvScaleOffBytes, src0 + int64(loadCol0 + 0'i32))
+            v01 = kvLoadHalf4Q8(vCache, kvScaleOffBytes, src0 + int64(loadCol0 + 64'i32))
+            v02 = kvLoadHalf4Q8(vCache, kvScaleOffBytes, src0 + int64(loadCol0 + 128'i32))
+            v03 = kvLoadHalf4Q8(vCache, kvScaleOffBytes, src0 + int64(loadCol0 + 192'i32))
+          else:
+            v00 = hippoLoadU64(cast[ptr uint8](addr vArr[src0 + int64(loadCol0 + 0'i32)]))
+            v01 = hippoLoadU64(cast[ptr uint8](addr vArr[src0 + int64(loadCol0 + 64'i32)]))
+            v02 = hippoLoadU64(cast[ptr uint8](addr vArr[src0 + int64(loadCol0 + 128'i32)]))
+            v03 = hippoLoadU64(cast[ptr uint8](addr vArr[src0 + int64(loadCol0 + 192'i32)]))
         else:
           v00 = 0'u64; v01 = 0'u64; v02 = 0'u64; v03 = 0'u64
         if ok1:
-          v10 = hippoLoadU64(cast[ptr uint8](addr vArr[src1 + loadCol0 + 0'i32]))
-          v11 = hippoLoadU64(cast[ptr uint8](addr vArr[src1 + loadCol0 + 64'i32]))
-          v12 = hippoLoadU64(cast[ptr uint8](addr vArr[src1 + loadCol0 + 128'i32]))
-          v13 = hippoLoadU64(cast[ptr uint8](addr vArr[src1 + loadCol0 + 192'i32]))
+          when kvQ8:
+            v10 = kvLoadHalf4Q8(vCache, kvScaleOffBytes, src1 + int64(loadCol0 + 0'i32))
+            v11 = kvLoadHalf4Q8(vCache, kvScaleOffBytes, src1 + int64(loadCol0 + 64'i32))
+            v12 = kvLoadHalf4Q8(vCache, kvScaleOffBytes, src1 + int64(loadCol0 + 128'i32))
+            v13 = kvLoadHalf4Q8(vCache, kvScaleOffBytes, src1 + int64(loadCol0 + 192'i32))
+          else:
+            v10 = hippoLoadU64(cast[ptr uint8](addr vArr[src1 + int64(loadCol0 + 0'i32)]))
+            v11 = hippoLoadU64(cast[ptr uint8](addr vArr[src1 + int64(loadCol0 + 64'i32)]))
+            v12 = hippoLoadU64(cast[ptr uint8](addr vArr[src1 + int64(loadCol0 + 128'i32)]))
+            v13 = hippoLoadU64(cast[ptr uint8](addr vArr[src1 + int64(loadCol0 + 192'i32)]))
         else:
           v10 = 0'u64; v11 = 0'u64; v12 = 0'u64; v13 = 0'u64
       else:
-        template loadHalfFallback(okF: bool, srcB: cint, skR: int, lrV: cint) =
+        template loadHalfFallback(okF: bool, srcB: int64, skR: int, lrV: cint) =
           if okF:
             for pass in 0 ..< 4:
               let c = loadCol0 + cint(pass * 64)
               for j in 0 ..< 4:
-                sK[skR + int(c) + j] = kArr[srcB + c + cint(j)]
-                sVT[(int(c) + j) * FaWmmaVtStride32 + int(lrV)] = vArr[srcB + c + cint(j)]
+                when kvQ8:
+                  sK[skR + int(c) + j] = hippoFloatToHalf(kvLoadElemQ8(kCache, kvScaleOffBytes, srcB + int64(c + cint(j))))
+                  sVT[(int(c) + j) * FaWmmaVtStride32 + int(lrV)] = hippoFloatToHalf(kvLoadElemQ8(vCache, kvScaleOffBytes, srcB + int64(c + cint(j))))
+                else:
+                  sK[skR + int(c) + j] = kArr[srcB + int64(c + cint(j))]
+                  sVT[(int(c) + j) * FaWmmaVtStride32 + int(lrV)] = vArr[srcB + int64(c + cint(j))]
           else:
             for pass in 0 ..< 4:
               let c = loadCol0 + cint(pass * 64)
@@ -1904,12 +2807,25 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         store32(dOff + 80'i32 + laneHi, o5)
         store32(dOff + 96'i32 + laneHi, o6)
         store32(dOff + 112'i32 + laneHi, o7)
+
+  {.push stackTrace: off, checks: off.}
+  proc attentionFlashWmmaGqa4Bc32Kernel(dst, qData, gateData: ptr cfloat, kCache, vCache: ptr uint16,
+                                        nHead, nHeadKv, startPos, seqLen: cint,
+                                        scaleLog2: cfloat, qIsFp16, gateIsFp16, outIsFp16: cint)
+      {.exportc, codegenDecl: "__global__ __launch_bounds__(256, 1) $# $#$#".} =
+    ## Opt #100: GQA-4 Bc=32 with kvHead-major descending grid, PipeV overlap, VtStride=34, bank-free sS, 128-bit Q16 loads, and fast sigmoid.
+    attnFlashWmmaGqa4Bc32Body(false, 0'i64)
+
+  proc attentionFlashWmmaGqa4Bc32Q8Kernel(dst, qData, gateData: ptr cfloat, kCache, vCache: ptr uint8,
+                                          nHead, nHeadKv, startPos, seqLen: cint,
+                                          kvScaleOffBytes: int64,
+                                          scaleLog2: cfloat, qIsFp16, gateIsFp16, outIsFp16: cint)
+      {.exportc, codegenDecl: "__global__ __launch_bounds__(256, 1) $# $#$#".} =
+    ## GQA-4 Bc=32 FlashAttention-2 prefill over split-layout Q8_0 KV cache (PipeV overlap + 128-bit Q16 + fast sigmoid).
+    attnFlashWmmaGqa4Bc32Body(true, kvScaleOffBytes)
   {.pop.}
 
-  proc attentionFlashWmma64D128Kernel(dst, qData, gateData: ptr cfloat, kCache, vCache: ptr uint16,
-                                      nHead, nHeadKv, headDim, startPos, seqLen: cint,
-                                      scale: cfloat) {.hippoGlobal.} =
-    ## RDNA3/3.5 WMMA FlashAttention-2 causal prefill for headDim <= 128 (Br=64, 4 warps = 4Q x 1D, zero sS barrier).
+  template attnFlashWmma64D128Body(kvQ8: static bool, kvScaleOffBytes: int64) {.dirty.} =
     var sK {.hippoShared.}: array[FaWmmaBc * FaWmmaKvStride128, uint16]
     var sV {.hippoShared.}: array[FaWmmaBc * FaWmmaKvStride128, uint16]
 
@@ -1937,8 +2853,9 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
     let dTiles = (headDim + 15'i32) div 16'i32
 
     let qArr = cast[ptr UncheckedArray[cfloat]](qData)
-    let kArr = cast[ptr UncheckedArray[uint16]](kCache)
-    let vArr = cast[ptr UncheckedArray[uint16]](vCache)
+    when not kvQ8:
+      let kArr = cast[ptr UncheckedArray[uint16]](kCache)
+      let vArr = cast[ptr UncheckedArray[uint16]](vCache)
     let outArr = cast[ptr UncheckedArray[cfloat]](dst)
 
     let qBase = qTok * qDim + h * headDim
@@ -1969,8 +2886,12 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
 
     var kBase = 0'i32
     while kBase <= maxKeyInBlock:
-      faLoadKvTile(sK, sV, kArr, vArr, kBase, maxKeyInBlock, kvDim, kvHeadOff, headDim,
-                   loadRow0, loadColBase, 32, FaWmmaKvStride128)
+      when kvQ8:
+        faLoadKvTileQ8(sK, sV, kCache, vCache, kvScaleOffBytes, kBase, maxKeyInBlock, kvDim, kvHeadOff, headDim,
+                       loadRow0, loadColBase, 32, FaWmmaKvStride128)
+      else:
+        faLoadKvTile(sK, sV, kArr, vArr, kBase, maxKeyInBlock, kvDim, kvHeadOff, headDim,
+                     loadRow0, loadColBase, 32, FaWmmaKvStride128)
       hippoSyncthreads()
 
       if kBase <= warpMaxQPos:
@@ -2053,16 +2974,31 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       if dTiles > 6'i32: faStoreAcc(outArr, gateArr, hasGate, outBase, 96'i32 + laneHi, headDim, o6, invSum)
       if dTiles > 7'i32: faStoreAcc(outArr, gateArr, hasGate, outBase, 112'i32 + laneHi, headDim, o7, invSum)
 
+  proc attentionFlashWmma64D128Kernel(dst, qData, gateData: ptr cfloat, kCache, vCache: ptr uint16,
+                                      nHead, nHeadKv, headDim, startPos, seqLen: cint,
+                                      scale: cfloat) {.hippoGlobal.} =
+    ## RDNA3/3.5 WMMA FlashAttention-2 causal prefill for headDim <= 128 (Br=64, 4 warps = 4Q x 1D, zero sS barrier).
+    attnFlashWmma64D128Body(false, 0'i64)
+
+  proc attentionFlashWmma64D128Q8Kernel(dst, qData, gateData: ptr cfloat, kCache, vCache: ptr uint8,
+                                        nHead, nHeadKv, headDim, startPos, seqLen: cint,
+                                        kvScaleOffBytes: int64, scale: cfloat) {.hippoGlobal.} =
+    ## RDNA3/3.5 WMMA FlashAttention-2 causal prefill over Q8_0 KV cache for headDim <= 128.
+    attnFlashWmma64D128Body(true, kvScaleOffBytes)
+
 proc gpuAttentionDevPos*(dst, q, kCache, vCache, posBuf: pointer,
                          nHead, nHeadKv, headDim, seqLen: int,
                          stream: HippoStream,
                          partAcc: pointer = nil, partMax: pointer = nil, partSum: pointer = nil,
-                         gate: pointer = nil) =
-  ## Run causal GQA attention over FP16 KV cache reading startPos from device posBuf (optional fused gate).
+                         gate: pointer = nil,
+                         kvScaleOffBytes = 0) =
+  ## Run causal GQA attention over FP16 or Q8_0 KV cache reading startPos from device posBuf (optional fused gate).
   let blk = newDim3(GpuBlockSize.uint32)
   var dPtr = dst; var qPtr = q; var kcPtr = kCache; var vcPtr = vCache; var pPtr = posBuf
   var nh = nHead.cint; var nhk = nHeadKv.cint; var hd = headDim.cint
   var sc = cfloat(1.0 / math.sqrt(float(headDim)))
+  let isQ8 = kvScaleOffBytes > 0
+  var scOff = int64(kvScaleOffBytes)
   when HippoWarpSize >= 32:
     if headDim <= AttnFlashMaxHeadDim and (headDim and 3) == 0:
       if partAcc != nil and partMax != nil and partSum != nil and seqLen <= AttnSplitMaxSeq:
@@ -2070,35 +3006,57 @@ proc gpuAttentionDevPos*(dst, q, kCache, vCache, posBuf: pointer,
         when declared(hippoLoadU64):
           if headDim == 256 and nHeadKv > 0 and nHead == nHeadKv * 8:
             var nsp = 16'i32
-            hippoLaunchKernel(attentionCausalPosGqa8LdsSplitKernel,
-                              gridDim = newDim3(nHeadKv.uint32, seqLen.uint32, nsp.uint32),
-                              blockDim = blk, stream = stream,
-                              args = hippoArgs(pa, pm, ps, qPtr, kcPtr, vcPtr, pPtr, nh, nhk, hd, nsp, sc))
+            if isQ8:
+              hippoLaunchKernel(attentionCausalPosGqa8LdsSplitQ8Kernel,
+                                gridDim = newDim3(nHeadKv.uint32, seqLen.uint32, nsp.uint32),
+                                blockDim = blk, stream = stream,
+                                args = hippoArgs(pa, pm, ps, qPtr, kcPtr, vcPtr, pPtr, nh, nhk, hd, nsp, scOff, sc))
+            else:
+              hippoLaunchKernel(attentionCausalPosGqa8LdsSplitKernel,
+                                gridDim = newDim3(nHeadKv.uint32, seqLen.uint32, nsp.uint32),
+                                blockDim = blk, stream = stream,
+                                args = hippoArgs(pa, pm, ps, qPtr, kcPtr, vcPtr, pPtr, nh, nhk, hd, nsp, sc))
             hippoLaunchKernel(attentionSplitCombineKernel,
                               gridDim = newDim3(nHead.uint32, seqLen.uint32),
                               blockDim = blk, stream = stream,
                               args = hippoArgs(dPtr, pa, pm, ps, gp, nh, hd, nsp))
             return
         var nsp = (if seqLen == 1: 8'i32 else: 4'i32)
-        hippoLaunchKernel(attentionCausalPosSplitKernel,
-                          gridDim = newDim3(nHead.uint32, seqLen.uint32, nsp.uint32),
-                          blockDim = blk, stream = stream,
-                          args = hippoArgs(pa, pm, ps, qPtr, kcPtr, vcPtr, pPtr, nh, nhk, hd, nsp, sc))
+        if isQ8:
+          hippoLaunchKernel(attentionCausalPosSplitQ8Kernel,
+                            gridDim = newDim3(nHead.uint32, seqLen.uint32, nsp.uint32),
+                            blockDim = blk, stream = stream,
+                            args = hippoArgs(pa, pm, ps, qPtr, kcPtr, vcPtr, pPtr, nh, nhk, hd, nsp, scOff, sc))
+        else:
+          hippoLaunchKernel(attentionCausalPosSplitKernel,
+                            gridDim = newDim3(nHead.uint32, seqLen.uint32, nsp.uint32),
+                            blockDim = blk, stream = stream,
+                            args = hippoArgs(pa, pm, ps, qPtr, kcPtr, vcPtr, pPtr, nh, nhk, hd, nsp, sc))
         hippoLaunchKernel(attentionSplitCombineKernel,
                           gridDim = newDim3(nHead.uint32, seqLen.uint32),
                           blockDim = blk, stream = stream,
                           args = hippoArgs(dPtr, pa, pm, ps, gp, nh, hd, nsp))
         return
-      hippoLaunchKernel(attentionCausalPos8WarpKernel,
-                        gridDim = newDim3(nHead.uint32, seqLen.uint32),
-                        blockDim = blk, stream = stream,
-                        args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, pPtr, nh, nhk, hd, sc))
+      if isQ8:
+        hippoLaunchKernel(attentionCausalPos8WarpQ8Kernel,
+                          gridDim = newDim3(nHead.uint32, seqLen.uint32),
+                          blockDim = blk, stream = stream,
+                          args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, pPtr, nh, nhk, hd, scOff, sc))
+      else:
+        hippoLaunchKernel(attentionCausalPos8WarpKernel,
+                          gridDim = newDim3(nHead.uint32, seqLen.uint32),
+                          blockDim = blk, stream = stream,
+                          args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, pPtr, nh, nhk, hd, sc))
       if gate != nil:
         gpuAttnGate(dst, gate, nHead * headDim * seqLen, stream)
       return
   let grid = newDim3(nHead.uint32, seqLen.uint32)
-  hippoLaunchKernel(attentionCausalPosKernel, gridDim = grid, blockDim = blk,
-                    stream = stream, args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, pPtr, nh, nhk, hd, sc))
+  if isQ8:
+    hippoLaunchKernel(attentionCausalPosQ8Kernel, gridDim = grid, blockDim = blk,
+                      stream = stream, args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, pPtr, nh, nhk, hd, scOff, sc))
+  else:
+    hippoLaunchKernel(attentionCausalPosKernel, gridDim = grid, blockDim = blk,
+                      stream = stream, args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, pPtr, nh, nhk, hd, sc))
   if gate != nil:
     gpuAttnGate(dst, gate, nHead * headDim * seqLen, stream)
 
@@ -2117,8 +3075,9 @@ proc gpuAttention*(dst, q, kCache, vCache: pointer,
                    stream: HippoStream,
                    partAcc: pointer = nil, partMax: pointer = nil, partSum: pointer = nil,
                    gate: pointer = nil, outIsFp16 = false,
-                   qIsFp16 = false, gateIsFp16 = false) =
-  ## Run causal online-softmax GQA attention over FP16 KV cache for seqLen query tokens (optional fused gate and FP16 Q/gate/output).
+                   qIsFp16 = false, gateIsFp16 = false,
+                   kvScaleOffBytes = 0) =
+  ## Run causal online-softmax GQA attention over FP16 or Q8_0 KV cache (optional fused gate and FP16 Q/gate/output).
   when not (HippoWarpSize >= 32 and HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16)):
     discard outIsFp16; discard qIsFp16; discard gateIsFp16
   let blk = newDim3(GpuBlockSize.uint32)
@@ -2126,6 +3085,8 @@ proc gpuAttention*(dst, q, kCache, vCache: pointer,
   var nh = nHead.cint; var nhk = nHeadKv.cint; var hd = headDim.cint
   var sp = startPos.cint
   var sc = cfloat(1.0 / math.sqrt(float(headDim)))
+  let isQ8 = kvScaleOffBytes > 0
+  var scOff = int64(kvScaleOffBytes)
   when HippoWarpSize >= 32:
     when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       if headDim >= 16 and headDim <= AttnFlashMaxHeadDim and (headDim and 15) == 0 and
@@ -2133,30 +3094,54 @@ proc gpuAttention*(dst, q, kCache, vCache: pointer,
         var sl = seqLen.cint
         var gp = gate
         if headDim <= 128:
-          hippoLaunchKernel(attentionFlashWmma64D128Kernel,
-                            gridDim = newDim3(nHead.uint32, ((seqLen + 63) div 64).uint32),
-                            blockDim = newDim3(128'u32), stream = stream,
-                            args = hippoArgs(dPtr, qPtr, gp, kcPtr, vcPtr, nh, nhk, hd, sp, sl, sc))
+          if isQ8:
+            hippoLaunchKernel(attentionFlashWmma64D128Q8Kernel,
+                              gridDim = newDim3(nHead.uint32, ((seqLen + 63) div 64).uint32),
+                              blockDim = newDim3(128'u32), stream = stream,
+                              args = hippoArgs(dPtr, qPtr, gp, kcPtr, vcPtr, nh, nhk, hd, sp, sl, scOff, sc))
+          else:
+            hippoLaunchKernel(attentionFlashWmma64D128Kernel,
+                              gridDim = newDim3(nHead.uint32, ((seqLen + 63) div 64).uint32),
+                              blockDim = newDim3(128'u32), stream = stream,
+                              args = hippoArgs(dPtr, qPtr, gp, kcPtr, vcPtr, nh, nhk, hd, sp, sl, sc))
         elif headDim == 256 and nHeadKv > 0 and (nHead and 3) == 0 and
              (nHead div nHeadKv) >= 4 and ((nHead div nHeadKv) and 3) == 0:
           var scLog2 = cfloat(float(sc) * float(FaWmmaLog2E))
           var f16Q = if qIsFp16: 1'i32 else: 0'i32
           var f16G = if gateIsFp16: 1'i32 else: 0'i32
           var f16Out = if outIsFp16: 1'i32 else: 0'i32
-          hippoLaunchKernel(attentionFlashWmmaGqa4Bc32Kernel,
-                            gridDim = newDim3(((seqLen + 15) div 16).uint32, (nHead div 4).uint32),
-                            blockDim = newDim3(256'u32), stream = stream,
-                            args = hippoArgs(dPtr, qPtr, gp, kcPtr, vcPtr, nh, nhk, sp, sl, scLog2, f16Q, f16G, f16Out))
+          if isQ8:
+            hippoLaunchKernel(attentionFlashWmmaGqa4Bc32Q8Kernel,
+                              gridDim = newDim3(((seqLen + 15) div 16).uint32, (nHead div 4).uint32),
+                              blockDim = newDim3(256'u32), stream = stream,
+                              args = hippoArgs(dPtr, qPtr, gp, kcPtr, vcPtr, nh, nhk, sp, sl, scOff, scLog2, f16Q, f16G, f16Out))
+          else:
+            hippoLaunchKernel(attentionFlashWmmaGqa4Bc32Kernel,
+                              gridDim = newDim3(((seqLen + 15) div 16).uint32, (nHead div 4).uint32),
+                              blockDim = newDim3(256'u32), stream = stream,
+                              args = hippoArgs(dPtr, qPtr, gp, kcPtr, vcPtr, nh, nhk, sp, sl, scLog2, f16Q, f16G, f16Out))
         elif seqLen >= 256:
-          hippoLaunchKernel(attentionFlashWmma64Kernel,
-                            gridDim = newDim3(nHead.uint32, ((seqLen + 63) div 64).uint32),
-                            blockDim = newDim3(256'u32), stream = stream,
-                            args = hippoArgs(dPtr, qPtr, gp, kcPtr, vcPtr, nh, nhk, hd, sp, sl, sc))
+          if isQ8:
+            hippoLaunchKernel(attentionFlashWmma64Q8Kernel,
+                              gridDim = newDim3(nHead.uint32, ((seqLen + 63) div 64).uint32),
+                              blockDim = newDim3(256'u32), stream = stream,
+                              args = hippoArgs(dPtr, qPtr, gp, kcPtr, vcPtr, nh, nhk, hd, sp, sl, scOff, sc))
+          else:
+            hippoLaunchKernel(attentionFlashWmma64Kernel,
+                              gridDim = newDim3(nHead.uint32, ((seqLen + 63) div 64).uint32),
+                              blockDim = newDim3(256'u32), stream = stream,
+                              args = hippoArgs(dPtr, qPtr, gp, kcPtr, vcPtr, nh, nhk, hd, sp, sl, sc))
         else:
-          hippoLaunchKernel(attentionFlashWmma32Kernel,
-                            gridDim = newDim3(nHead.uint32, ((seqLen + 31) div 32).uint32),
-                            blockDim = newDim3(128'u32), stream = stream,
-                            args = hippoArgs(dPtr, qPtr, gp, kcPtr, vcPtr, nh, nhk, hd, sp, sl, sc))
+          if isQ8:
+            hippoLaunchKernel(attentionFlashWmma32Q8Kernel,
+                              gridDim = newDim3(nHead.uint32, ((seqLen + 31) div 32).uint32),
+                              blockDim = newDim3(128'u32), stream = stream,
+                              args = hippoArgs(dPtr, qPtr, gp, kcPtr, vcPtr, nh, nhk, hd, sp, sl, scOff, sc))
+          else:
+            hippoLaunchKernel(attentionFlashWmma32Kernel,
+                              gridDim = newDim3(nHead.uint32, ((seqLen + 31) div 32).uint32),
+                              blockDim = newDim3(128'u32), stream = stream,
+                              args = hippoArgs(dPtr, qPtr, gp, kcPtr, vcPtr, nh, nhk, hd, sp, sl, sc))
         return
     if headDim <= AttnFlashMaxHeadDim and (headDim and 3) == 0:
       if partAcc != nil and partMax != nil and partSum != nil and
@@ -2166,35 +3151,57 @@ proc gpuAttention*(dst, q, kCache, vCache: pointer,
           if headDim == 256 and nHeadKv > 0 and nHead == nHeadKv * 8:
             let nKeys = startPos + seqLen
             var nsp = (if nKeys <= 256: 8'i32 elif seqLen == 1 and nKeys >= 1024: 32'i32 else: 16'i32)
-            hippoLaunchKernel(attentionCausalGqa8LdsSplitKernel,
-                              gridDim = newDim3(nHeadKv.uint32, seqLen.uint32, nsp.uint32),
-                              blockDim = blk, stream = stream,
-                              args = hippoArgs(pa, pm, ps, qPtr, kcPtr, vcPtr, nh, nhk, hd, sp, nsp, sc))
+            if isQ8:
+              hippoLaunchKernel(attentionCausalGqa8LdsSplitQ8Kernel,
+                                gridDim = newDim3(nHeadKv.uint32, seqLen.uint32, nsp.uint32),
+                                blockDim = blk, stream = stream,
+                                args = hippoArgs(pa, pm, ps, qPtr, kcPtr, vcPtr, nh, nhk, hd, sp, nsp, scOff, sc))
+            else:
+              hippoLaunchKernel(attentionCausalGqa8LdsSplitKernel,
+                                gridDim = newDim3(nHeadKv.uint32, seqLen.uint32, nsp.uint32),
+                                blockDim = blk, stream = stream,
+                                args = hippoArgs(pa, pm, ps, qPtr, kcPtr, vcPtr, nh, nhk, hd, sp, nsp, sc))
             hippoLaunchKernel(attentionSplitCombineKernel,
                               gridDim = newDim3(nHead.uint32, seqLen.uint32),
                               blockDim = blk, stream = stream,
                               args = hippoArgs(dPtr, pa, pm, ps, gp, nh, hd, nsp))
             return
         var nsp = (if seqLen == 1: 8'i32 else: 4'i32)
-        hippoLaunchKernel(attentionCausalSplitKernel,
-                          gridDim = newDim3(nHead.uint32, seqLen.uint32, nsp.uint32),
-                          blockDim = blk, stream = stream,
-                          args = hippoArgs(pa, pm, ps, qPtr, kcPtr, vcPtr, nh, nhk, hd, sp, nsp, sc))
+        if isQ8:
+          hippoLaunchKernel(attentionCausalSplitQ8Kernel,
+                            gridDim = newDim3(nHead.uint32, seqLen.uint32, nsp.uint32),
+                            blockDim = blk, stream = stream,
+                            args = hippoArgs(pa, pm, ps, qPtr, kcPtr, vcPtr, nh, nhk, hd, sp, nsp, scOff, sc))
+        else:
+          hippoLaunchKernel(attentionCausalSplitKernel,
+                            gridDim = newDim3(nHead.uint32, seqLen.uint32, nsp.uint32),
+                            blockDim = blk, stream = stream,
+                            args = hippoArgs(pa, pm, ps, qPtr, kcPtr, vcPtr, nh, nhk, hd, sp, nsp, sc))
         hippoLaunchKernel(attentionSplitCombineKernel,
                           gridDim = newDim3(nHead.uint32, seqLen.uint32),
                           blockDim = blk, stream = stream,
                           args = hippoArgs(dPtr, pa, pm, ps, gp, nh, hd, nsp))
         return
-      hippoLaunchKernel(attentionCausal8WarpKernel,
-                        gridDim = newDim3(nHead.uint32, seqLen.uint32),
-                        blockDim = blk, stream = stream,
-                        args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, nh, nhk, hd, sp, sc))
+      if isQ8:
+        hippoLaunchKernel(attentionCausal8WarpQ8Kernel,
+                          gridDim = newDim3(nHead.uint32, seqLen.uint32),
+                          blockDim = blk, stream = stream,
+                          args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, nh, nhk, hd, sp, scOff, sc))
+      else:
+        hippoLaunchKernel(attentionCausal8WarpKernel,
+                          gridDim = newDim3(nHead.uint32, seqLen.uint32),
+                          blockDim = blk, stream = stream,
+                          args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, nh, nhk, hd, sp, sc))
       if gate != nil:
         gpuAttnGate(dst, gate, nHead * headDim * seqLen, stream)
       return
   let grid = newDim3(nHead.uint32, seqLen.uint32)
-  hippoLaunchKernel(attentionCausalKernel, gridDim = grid, blockDim = blk,
-                    stream = stream, args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, nh, nhk, hd, sp, sc))
+  if isQ8:
+    hippoLaunchKernel(attentionCausalQ8Kernel, gridDim = grid, blockDim = blk,
+                      stream = stream, args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, nh, nhk, hd, sp, scOff, sc))
+  else:
+    hippoLaunchKernel(attentionCausalKernel, gridDim = grid, blockDim = blk,
+                      stream = stream, args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, nh, nhk, hd, sp, sc))
   if gate != nil:
     gpuAttnGate(dst, gate, nHead * headDim * seqLen, stream)
 
@@ -2439,6 +3446,214 @@ when HippoWarpSize >= 32:
         pSum[pSlot] = totalSum
       pAcc[pSlot * headDim + cint(tid)] = totalAcc
 
+proc prepKvRmsRopeStoreBatchedQ8Kernel(kCache, vCache: ptr uint8, kSrc, vSrc, kNormW: ptr cfloat,
+                                       posArr, slotArr: ptr cint,
+                                       nHeadKv, headDim, ropeDim: cint,
+                                       kvSlotBytes, kvScaleOffBytes: int64,
+                                       eps, freqBase: cfloat, neoxFlag: cint) {.hippoGlobal.} =
+  ## Batched fused K RMSNorm + RoPE + split-layout Q8_0 KV store into each item's (slotArr[t], posArr[t]).
+  when HippoWarpSize >= 32:
+    var sSq {.hippoShared.}: array[GpuWarpsPerBlock, cfloat]
+  else:
+    var sSq {.hippoShared.}: array[GpuBlockSize, cfloat]
+  var sHead {.hippoShared.}: array[GpuBlockSize, cfloat]
+  let h = cint(blockIdx.x)
+  let t = cint(blockIdx.y)
+  let pos = cast[ptr UncheckedArray[cint]](posArr)[t]
+  let slot = cast[ptr UncheckedArray[cint]](slotArr)[t]
+  let tid = int(threadIdx.x)
+  let d = cint(tid)
+  let kvDim = nHeadKv * headDim
+  let srcBase = (t * nHeadKv + h) * headDim
+  let active = d < headDim
+  let kVal = if active: cast[ptr UncheckedArray[cfloat]](kSrc)[srcBase + d] else: 0.0'f32
+  let kRot = headRmsNormAndRopeBody(kVal, kNormW, tid, d, headDim, ropeDim,
+                                    cfloat(pos), eps, freqBase, neoxFlag,
+                                    sSq, sHead)
+  let vVal = if active: cast[ptr UncheckedArray[cfloat]](vSrc)[srcBase + d] else: 0.0'f32
+  let slotByteOff = int64(slot) * kvSlotBytes
+  let kSlot = cast[pointer](cast[uint](kCache) + uint(slotByteOff))
+  let vSlot = cast[pointer](cast[uint](vCache) + uint(slotByteOff))
+  let dstOff = int64(pos) * int64(kvDim) + int64(h * headDim + d)
+  kvQuantStoreGroupQ8(kSlot, kvScaleOffBytes, dstOff, kRot, tid, active, sHead)
+  kvQuantStoreGroupQ8(vSlot, kvScaleOffBytes, dstOff, vVal, tid, active, sHead)
+
+proc attentionBatchedFallbackQ8Kernel(dst, qData: ptr cfloat, kCache, vCache: ptr uint8,
+                                      posArr, slotArr: ptr cint,
+                                      nHead, nHeadKv, headDim: cint,
+                                      kvSlotBytes, kvScaleOffBytes: int64,
+                                      scale: cfloat) {.hippoGlobal.} =
+  ## Batched multi-slot GQA attention fallback over Q8_0 KV cache for SIMPLE CPU or headDim > 256.
+  when HippoWarpSize >= 32:
+    var sBuf {.hippoShared.}: array[GpuWarpsPerBlock * 2, cfloat]
+  else:
+    var sBuf {.hippoShared.}: array[GpuBlockSize, cfloat]
+  let h = cint(blockIdx.x)
+  let t = cint(blockIdx.y)
+  let maxKeyPos = cast[ptr UncheckedArray[cint]](posArr)[t]
+  let slot = cast[ptr UncheckedArray[cint]](slotArr)[t]
+  let tid = int(threadIdx.x)
+  let kvGroup = nHead div nHeadKv
+  let kvHead = h div kvGroup
+  let kvDim = nHeadKv * headDim
+  let qDim = nHead * headDim
+  let qBase = t * qDim + h * headDim
+  let slotByteOff = int64(slot) * kvSlotBytes
+  let kSlot = cast[pointer](cast[uint](kCache) + uint(slotByteOff))
+  let vSlot = cast[pointer](cast[uint](vCache) + uint(slotByteOff))
+  let qArr = cast[ptr UncheckedArray[cfloat]](qData)
+  let outArr = cast[ptr UncheckedArray[cfloat]](dst)
+
+  let d0 = cint(tid)
+  let d1 = d0 + GpuBlockSize.cint
+  let d2 = d1 + GpuBlockSize.cint
+  let d3 = d2 + GpuBlockSize.cint
+  let q0 = if d0 < headDim: qArr[qBase + d0] else: 0.0'f32
+  let q1 = if d1 < headDim: qArr[qBase + d1] else: 0.0'f32
+  let q2 = if d2 < headDim: qArr[qBase + d2] else: 0.0'f32
+  let q3 = if d3 < headDim: qArr[qBase + d3] else: 0.0'f32
+
+  var acc0 = 0.0'f32; var acc1 = 0.0'f32; var acc2 = 0.0'f32; var acc3 = 0.0'f32
+  var maxScore = -1e30'f32; var sumExp = 0.0'f32
+  var kp = 0'i32
+  while kp <= maxKeyPos:
+    attnStepQ8(kp, kp, kvDim, kvHead, headDim, tid, d0, d1, d2, d3,
+               q0, q1, q2, q3, kSlot, vSlot, kvScaleOffBytes, sBuf, scale,
+               maxScore, sumExp, acc0, acc1, acc2, acc3)
+    kp = kp + 1'i32
+
+  let invSum = 1.0'f32 / sumExp
+  if d0 < headDim: outArr[qBase + d0] = acc0 * invSum
+  if d1 < headDim: outArr[qBase + d1] = acc1 * invSum
+  if d2 < headDim: outArr[qBase + d2] = acc2 * invSum
+  if d3 < headDim: outArr[qBase + d3] = acc3 * invSum
+
+when HippoWarpSize >= 32:
+  proc attentionBatched8WarpQ8Kernel(dst, qData: ptr cfloat, kCache, vCache: ptr uint8,
+                                     posArr, slotArr: ptr cint,
+                                     nHead, nHeadKv, headDim: cint,
+                                     kvSlotBytes, kvScaleOffBytes: int64,
+                                     scale: cfloat) {.hippoGlobal.} =
+    ## Batched zero-inner-barrier 8-warp Flash-Decoding GQA attention over Q8_0 KV cache.
+    var sMax {.hippoShared.}: array[GpuWarpsPerBlock, cfloat]
+    var sSum {.hippoShared.}: array[GpuWarpsPerBlock, cfloat]
+    var sAcc {.hippoShared.}: array[GpuWarpsPerBlock * AttnFlashMaxHeadDim, cfloat]
+    let h = cint(blockIdx.x)
+    let t = cint(blockIdx.y)
+    let maxKeyPos = cast[ptr UncheckedArray[cint]](posArr)[t]
+    let slot = cast[ptr UncheckedArray[cint]](slotArr)[t]
+    let tid = int(threadIdx.x)
+    let warpId = tid shr 5
+    let lane = tid and 31
+    let kvGroup = nHead div nHeadKv
+    let kvHead = h div kvGroup
+    let kvDim = nHeadKv * headDim
+    let kvHeadOff = kvHead * headDim
+    let qDim = nHead * headDim
+    let qBase = t * qDim + h * headDim
+    let slotByteOff = int64(slot) * kvSlotBytes
+    let kSlot = cast[pointer](cast[uint](kCache) + uint(slotByteOff))
+    let vSlot = cast[pointer](cast[uint](vCache) + uint(slotByteOff))
+    let qArr = cast[ptr UncheckedArray[cfloat]](qData)
+    let outArr = cast[ptr UncheckedArray[cfloat]](dst)
+
+    let b0 = cint(lane * 4)
+    let b1 = cint(128 + lane * 4)
+    let has0 = b0 < headDim
+    let has1 = b1 < headDim
+    let q0 = if has0: qArr[qBase + b0] else: 0.0'f32
+    let q1 = if has0: qArr[qBase + b0 + 1'i32] else: 0.0'f32
+    let q2 = if has0: qArr[qBase + b0 + 2'i32] else: 0.0'f32
+    let q3 = if has0: qArr[qBase + b0 + 3'i32] else: 0.0'f32
+    let q4 = if has1: qArr[qBase + b1] else: 0.0'f32
+    let q5 = if has1: qArr[qBase + b1 + 1'i32] else: 0.0'f32
+    let q6 = if has1: qArr[qBase + b1 + 2'i32] else: 0.0'f32
+    let q7 = if has1: qArr[qBase + b1 + 3'i32] else: 0.0'f32
+
+    var a0 = 0.0'f32; var a1 = 0.0'f32; var a2 = 0.0'f32; var a3 = 0.0'f32
+    var a4 = 0.0'f32; var a5 = 0.0'f32; var a6 = 0.0'f32; var a7 = 0.0'f32
+    var wMax = -1e30'f32; var wSum = 0.0'f32
+    var kp = cint(warpId)
+    while kp <= maxKeyPos:
+      attnWarpStepQ8(kp, kvDim, kvHeadOff, b0, b1, has0, has1,
+                     q0, q1, q2, q3, q4, q5, q6, q7, kSlot, vSlot, kvScaleOffBytes, scale,
+                     wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7)
+      kp = kp + GpuWarpsPerBlock.cint
+
+    var gMax, totalSum, totalAcc: cfloat
+    attnWarpMergeLds(warpId, lane, tid, headDim, b0, b1, has0, has1,
+                     wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7,
+                     sMax, sSum, sAcc, gMax, totalSum, totalAcc)
+    if cint(tid) < headDim:
+      outArr[qBase + cint(tid)] = if totalSum > 0.0'f32: totalAcc / totalSum else: 0.0'f32
+
+  proc attentionBatchedSplitQ8Kernel(partAcc, partMax, partSum, qData: ptr cfloat,
+                                     kCache, vCache: ptr uint8,
+                                     posArr, slotArr: ptr cint,
+                                     nHead, nHeadKv, headDim, nSplits: cint,
+                                     kvSlotBytes, kvScaleOffBytes: int64,
+                                     scale: cfloat) {.hippoGlobal.} =
+    ## Batched Split-K 8-warp Flash-Decoding phase 1 over Q8_0 KV cache.
+    var sMax {.hippoShared.}: array[GpuWarpsPerBlock, cfloat]
+    var sSum {.hippoShared.}: array[GpuWarpsPerBlock, cfloat]
+    var sAcc {.hippoShared.}: array[GpuWarpsPerBlock * AttnFlashMaxHeadDim, cfloat]
+    let h = cint(blockIdx.x)
+    let t = cint(blockIdx.y)
+    let s = cint(blockIdx.z)
+    let maxKeyPos = cast[ptr UncheckedArray[cint]](posArr)[t]
+    let slot = cast[ptr UncheckedArray[cint]](slotArr)[t]
+    let tid = int(threadIdx.x)
+    let warpId = tid shr 5
+    let lane = tid and 31
+    let kvGroup = nHead div nHeadKv
+    let kvHead = h div kvGroup
+    let kvDim = nHeadKv * headDim
+    let kvHeadOff = kvHead * headDim
+    let qDim = nHead * headDim
+    let qBase = t * qDim + h * headDim
+    let slotByteOff = int64(slot) * kvSlotBytes
+    let kSlot = cast[pointer](cast[uint](kCache) + uint(slotByteOff))
+    let vSlot = cast[pointer](cast[uint](vCache) + uint(slotByteOff))
+    let qArr = cast[ptr UncheckedArray[cfloat]](qData)
+    let pAcc = cast[ptr UncheckedArray[cfloat]](partAcc)
+    let pMax = cast[ptr UncheckedArray[cfloat]](partMax)
+    let pSum = cast[ptr UncheckedArray[cfloat]](partSum)
+
+    let b0 = cint(lane * 4)
+    let b1 = cint(128 + lane * 4)
+    let has0 = b0 < headDim
+    let has1 = b1 < headDim
+    let q0 = if has0: qArr[qBase + b0] else: 0.0'f32
+    let q1 = if has0: qArr[qBase + b0 + 1'i32] else: 0.0'f32
+    let q2 = if has0: qArr[qBase + b0 + 2'i32] else: 0.0'f32
+    let q3 = if has0: qArr[qBase + b0 + 3'i32] else: 0.0'f32
+    let q4 = if has1: qArr[qBase + b1] else: 0.0'f32
+    let q5 = if has1: qArr[qBase + b1 + 1'i32] else: 0.0'f32
+    let q6 = if has1: qArr[qBase + b1 + 2'i32] else: 0.0'f32
+    let q7 = if has1: qArr[qBase + b1 + 3'i32] else: 0.0'f32
+
+    var a0 = 0.0'f32; var a1 = 0.0'f32; var a2 = 0.0'f32; var a3 = 0.0'f32
+    var a4 = 0.0'f32; var a5 = 0.0'f32; var a6 = 0.0'f32; var a7 = 0.0'f32
+    var wMax = -1e30'f32; var wSum = 0.0'f32
+    let step = nSplits * GpuWarpsPerBlock.cint
+    var kp = s * GpuWarpsPerBlock.cint + cint(warpId)
+    while kp <= maxKeyPos:
+      attnWarpStepQ8(kp, kvDim, kvHeadOff, b0, b1, has0, has1,
+                     q0, q1, q2, q3, q4, q5, q6, q7, kSlot, vSlot, kvScaleOffBytes, scale,
+                     wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7)
+      kp = kp + step
+
+    var gMax, totalSum, totalAcc: cfloat
+    attnWarpMergeLds(warpId, lane, tid, headDim, b0, b1, has0, has1,
+                     wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7,
+                     sMax, sSum, sAcc, gMax, totalSum, totalAcc)
+    let pSlot = (t * nHead + h) * nSplits + s
+    if cint(tid) < headDim:
+      if tid == 0:
+        pMax[pSlot] = gMax
+        pSum[pSlot] = totalSum
+      pAcc[pSlot * headDim + cint(tid)] = totalAcc
+
 proc gpuPrepQGateRmsRopeBatched*(qOut, gateOut, srcIn, normW, posBuf: pointer,
                                  nHeads, headDim, ropeDim, batchSize: int,
                                  hasQGate: bool, eps, freqBase: float32, neox: bool,
@@ -2456,28 +3671,38 @@ proc gpuPrepQGateRmsRopeBatched*(qOut, gateOut, srcIn, normW, posBuf: pointer,
 proc gpuPrepKvRmsRopeStoreBatched*(kCache, vCache, kSrc, vSrc, kNormW, posBuf, slotBuf: pointer,
                                    nHeadKv, headDim, ropeDim, maxContextLen, batchSize: int,
                                    eps, freqBase: float32, neox: bool,
-                                   stream: HippoStream) =
-  ## Batched fused K RMSNorm + RoPE + FP16 KV cache store across independent slots.
+                                   stream: HippoStream,
+                                   kvSlotBytes = 0, kvScaleOffBytes = 0) =
+  ## Batched fused K RMSNorm + RoPE + FP16 or Q8_0 KV cache store across independent slots.
   let grid = newDim3(nHeadKv.uint32, batchSize.uint32)
   let blk = newDim3(GpuBlockSize.uint32)
   var kc = kCache; var vc = vCache; var ks = kSrc; var vs = vSrc; var nw = kNormW
   var pb = posBuf; var sb = slotBuf
-  var nhk = nHeadKv.cint; var hd = headDim.cint; var rd = ropeDim.cint; var mcl = maxContextLen.cint
+  var nhk = nHeadKv.cint; var hd = headDim.cint; var rd = ropeDim.cint
   var e = eps.cfloat; var fb = freqBase.cfloat; var nf = (if neox: 1'i32 else: 0'i32)
-  hippoLaunchKernel(prepKvRmsRopeStoreBatchedKernel, gridDim = grid, blockDim = blk,
-                    stream = stream, args = hippoArgs(kc, vc, ks, vs, nw, pb, sb, nhk, hd, rd, mcl, e, fb, nf))
+  if kvScaleOffBytes > 0:
+    var slB = int64(kvSlotBytes); var scOff = int64(kvScaleOffBytes)
+    hippoLaunchKernel(prepKvRmsRopeStoreBatchedQ8Kernel, gridDim = grid, blockDim = blk,
+                      stream = stream, args = hippoArgs(kc, vc, ks, vs, nw, pb, sb, nhk, hd, rd, slB, scOff, e, fb, nf))
+  else:
+    var mcl = maxContextLen.cint
+    hippoLaunchKernel(prepKvRmsRopeStoreBatchedKernel, gridDim = grid, blockDim = blk,
+                      stream = stream, args = hippoArgs(kc, vc, ks, vs, nw, pb, sb, nhk, hd, rd, mcl, e, fb, nf))
 
 proc gpuAttentionBatched*(dst, q, kCache, vCache, posBuf, slotBuf: pointer,
                           nHead, nHeadKv, headDim, maxContextLen, batchSize: int,
                           stream: HippoStream,
                           partAcc: pointer = nil, partMax: pointer = nil, partSum: pointer = nil,
-                          gate: pointer = nil) =
-  ## Batched multi-slot GQA decode attention over FP16 KV caches with per-item posBuf[t] and slotBuf[t].
+                          gate: pointer = nil,
+                          kvSlotBytes = 0, kvScaleOffBytes = 0) =
+  ## Batched multi-slot GQA decode attention over FP16 or Q8_0 KV caches with per-item posBuf[t] and slotBuf[t].
   let blk = newDim3(GpuBlockSize.uint32)
   var dPtr = dst; var qPtr = q; var kcPtr = kCache; var vcPtr = vCache
   var pPtr = posBuf; var sPtr = slotBuf
   var nh = nHead.cint; var nhk = nHeadKv.cint; var hd = headDim.cint; var mcl = maxContextLen.cint
   var sc = cfloat(1.0 / math.sqrt(float(headDim)))
+  let isQ8 = kvScaleOffBytes > 0
+  var slB = int64(kvSlotBytes); var scOff = int64(kvScaleOffBytes)
   when HippoWarpSize >= 32:
     if headDim <= AttnFlashMaxHeadDim and (headDim and 3) == 0:
       if partAcc != nil and partMax != nil and partSum != nil and batchSize <= AttnSplitMaxSeq:
@@ -2485,35 +3710,59 @@ proc gpuAttentionBatched*(dst, q, kCache, vCache, posBuf, slotBuf: pointer,
         when declared(hippoLoadU64):
           if headDim == 256 and nHeadKv > 0 and nHead == nHeadKv * 8:
             var nsp = 16'i32
-            hippoLaunchKernel(attentionBatchedGqa8LdsSplitKernel,
-                              gridDim = newDim3(nHeadKv.uint32, batchSize.uint32, nsp.uint32),
-                              blockDim = blk, stream = stream,
-                              args = hippoArgs(pa, pm, ps, qPtr, kcPtr, vcPtr, pPtr, sPtr, nh, nhk, hd, mcl, nsp, sc))
+            if isQ8:
+              hippoLaunchKernel(attentionBatchedGqa8LdsSplitQ8Kernel,
+                                gridDim = newDim3(nHeadKv.uint32, batchSize.uint32, nsp.uint32),
+                                blockDim = blk, stream = stream,
+                                args = hippoArgs(pa, pm, ps, qPtr, kcPtr, vcPtr, pPtr, sPtr, nh, nhk, hd, nsp, slB, scOff, sc))
+            else:
+              hippoLaunchKernel(attentionBatchedGqa8LdsSplitKernel,
+                                gridDim = newDim3(nHeadKv.uint32, batchSize.uint32, nsp.uint32),
+                                blockDim = blk, stream = stream,
+                                args = hippoArgs(pa, pm, ps, qPtr, kcPtr, vcPtr, pPtr, sPtr, nh, nhk, hd, mcl, nsp, sc))
             hippoLaunchKernel(attentionSplitCombineKernel,
                               gridDim = newDim3(nHead.uint32, batchSize.uint32),
                               blockDim = blk, stream = stream,
                               args = hippoArgs(dPtr, pa, pm, ps, gp, nh, hd, nsp))
             return
         var nsp = (if batchSize == 1: 8'i32 else: 4'i32)
-        hippoLaunchKernel(attentionBatchedSplitKernel,
-                          gridDim = newDim3(nHead.uint32, batchSize.uint32, nsp.uint32),
-                          blockDim = blk, stream = stream,
-                          args = hippoArgs(pa, pm, ps, qPtr, kcPtr, vcPtr, pPtr, sPtr, nh, nhk, hd, mcl, nsp, sc))
+        if isQ8:
+          hippoLaunchKernel(attentionBatchedSplitQ8Kernel,
+                            gridDim = newDim3(nHead.uint32, batchSize.uint32, nsp.uint32),
+                            blockDim = blk, stream = stream,
+                            args = hippoArgs(pa, pm, ps, qPtr, kcPtr, vcPtr, pPtr, sPtr, nh, nhk, hd, nsp, slB, scOff, sc))
+        else:
+          hippoLaunchKernel(attentionBatchedSplitKernel,
+                            gridDim = newDim3(nHead.uint32, batchSize.uint32, nsp.uint32),
+                            blockDim = blk, stream = stream,
+                            args = hippoArgs(pa, pm, ps, qPtr, kcPtr, vcPtr, pPtr, sPtr, nh, nhk, hd, mcl, nsp, sc))
         hippoLaunchKernel(attentionSplitCombineKernel,
                           gridDim = newDim3(nHead.uint32, batchSize.uint32),
                           blockDim = blk, stream = stream,
                           args = hippoArgs(dPtr, pa, pm, ps, gp, nh, hd, nsp))
         return
-      hippoLaunchKernel(attentionBatched8WarpKernel,
-                        gridDim = newDim3(nHead.uint32, batchSize.uint32),
-                        blockDim = blk, stream = stream,
-                        args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, pPtr, sPtr, nh, nhk, hd, mcl, sc))
+      if isQ8:
+        hippoLaunchKernel(attentionBatched8WarpQ8Kernel,
+                          gridDim = newDim3(nHead.uint32, batchSize.uint32),
+                          blockDim = blk, stream = stream,
+                          args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, pPtr, sPtr, nh, nhk, hd, slB, scOff, sc))
+      else:
+        hippoLaunchKernel(attentionBatched8WarpKernel,
+                          gridDim = newDim3(nHead.uint32, batchSize.uint32),
+                          blockDim = blk, stream = stream,
+                          args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, pPtr, sPtr, nh, nhk, hd, mcl, sc))
       if gate != nil:
         gpuAttnGate(dst, gate, nHead * headDim * batchSize, stream)
       return
-  hippoLaunchKernel(attentionBatchedFallbackKernel,
-                    gridDim = newDim3(nHead.uint32, batchSize.uint32),
-                    blockDim = blk, stream = stream,
-                    args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, pPtr, sPtr, nh, nhk, hd, mcl, sc))
+  if isQ8:
+    hippoLaunchKernel(attentionBatchedFallbackQ8Kernel,
+                      gridDim = newDim3(nHead.uint32, batchSize.uint32),
+                      blockDim = blk, stream = stream,
+                      args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, pPtr, sPtr, nh, nhk, hd, slB, scOff, sc))
+  else:
+    hippoLaunchKernel(attentionBatchedFallbackKernel,
+                      gridDim = newDim3(nHead.uint32, batchSize.uint32),
+                      blockDim = blk, stream = stream,
+                      args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, pPtr, sPtr, nh, nhk, hd, mcl, sc))
   if gate != nil:
     gpuAttnGate(dst, gate, nHead * headDim * batchSize, stream)

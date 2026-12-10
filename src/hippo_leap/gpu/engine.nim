@@ -128,8 +128,13 @@ type
     hasMtp*: bool
     mtpValidLen*: int
     lastHc*: seq[float32]
+    kvQuantQ8*: bool
     kvK*: seq[seq[uint16]]
     kvV*: seq[seq[uint16]]
+    kvKQ8*: seq[seq[byte]]
+    kvVQ8*: seq[seq[byte]]
+    kvKScale*: seq[seq[uint16]]
+    kvVScale*: seq[seq[uint16]]
     idxK*: seq[seq[float32]]
     convState*: seq[seq[byte]]
     recState*: seq[seq[byte]]
@@ -545,7 +550,7 @@ proc formatVramBudgetError*(est: VramBudgetEstimate, freeBytes, totalBytes: int6
   if not hostEmbMapped:
     result.add(", enable --host-emb")
   if not kvQuantQ8:
-    result.add(", use --kv-quant q8_0 when available")
+    result.add(", use --kv-quant q8_0")
   result.add(", use a smaller quant (e.g. Q4_K_M), or bypass with --no-vram-check.")
 
 proc checkDiscreteVramBudget(m: Model, maxContextLen: int, loadMtp: bool, nSlots: int,
@@ -672,8 +677,11 @@ proc slotDevPtr(buf: GpuBuf, slot, slotBytes: int): pointer {.inline.} =
     return buf.devPtr
   cast[pointer](cast[uint](buf.devPtr) + uint(slot * slotBytes))
 
-proc initCaches(engine: var HippoEngine, hp: HParams, maxContextLen: int, nSlots = 1) =
+proc initCaches(engine: var HippoEngine, hp: HParams, maxContextLen: int,
+                nSlots = 1, kvQuantQ8 = false) =
   ## Allocate KV cache buffers for full-attention layers and SSM/PLE states for up to nSlots sequences.
+  if kvQuantQ8 and (hp.headDim and 31) != 0:
+    raise newException(ValueError, &"q8_0 KV cache requires headDim divisible by 32, got {hp.headDim}")
   let slots = clamp(nSlots, 1, GpuMaxBatchSlots)
   engine.maxContextLen = maxContextLen
   engine.nSlots = slots
@@ -681,7 +689,8 @@ proc initCaches(engine: var HippoEngine, hp: HParams, maxContextLen: int, nSlots
   engine.slotCachedTokens = newSeq[seq[int32]](slots)
   engine.slotCachedLoraKey = newSeq[string](slots)
   let totalAttnMapLen = hp.nLayer + (if engine.weights.mtp.present: 1 else: 0)
-  let kvBytes = maxContextLen * hp.nHeadKv * hp.headDim * sizeof(uint16)
+  let kvBytes = kvSlotBytesForConfig(maxContextLen, hp.nHeadKv, hp.headDim, kvQuantQ8)
+  let kvScaleOffBytes = if kvQuantQ8: maxContextLen * hp.nHeadKv * hp.headDim else: 0
   let idxKBytes = if hp.indexerHeadSize > 0: maxContextLen * hp.indexerHeadSize * sizeof(float32) else: 0
   let convDim = if hp.ssmInnerSize > 0:
     hp.ssmInnerSize + 2 * hp.ssmGroupCount * hp.ssmStateSize
@@ -701,6 +710,8 @@ proc initCaches(engine: var HippoEngine, hp: HParams, maxContextLen: int, nSlots
     nSlots: slots,
     slotCurLen: newSeq[int](slots),
     kvSlotBytes: kvBytes,
+    kvQuantQ8: kvQuantQ8,
+    kvScaleOffBytes: kvScaleOffBytes,
     idxKSlotBytes: idxKBytes,
   )
   engine.ssm = GpuSsmState(
@@ -903,12 +914,30 @@ proc savePrefixCheckpoint(engine: var HippoEngine, hp: HParams, slot = 0) =
         # Upgrade existing checkpoint with newly populated MTP state.
         let kvElems = tokCount * engine.kv.nHeadKv * engine.kv.headDim
         hippoStreamSynchronize(engine.ws.stream)
-        engine.prefixCheckpoints[idx].kvK[mtpSlot].setLen(kvElems)
-        engine.prefixCheckpoints[idx].kvV[mtpSlot].setLen(kvElems)
-        hippoMemcpy(addr engine.prefixCheckpoints[idx].kvK[mtpSlot][0],
-                    engine.kv.k[mtpSlot].devPtr, kvElems * sizeof(uint16), HippoMemcpyDeviceToHost)
-        hippoMemcpy(addr engine.prefixCheckpoints[idx].kvV[mtpSlot][0],
-                    engine.kv.v[mtpSlot].devPtr, kvElems * sizeof(uint16), HippoMemcpyDeviceToHost)
+        if engine.kv.kvQuantQ8:
+          let kvScElems = kvElems div 32
+          let scOff = uint(engine.kv.kvScaleOffBytes)
+          engine.prefixCheckpoints[idx].kvKQ8[mtpSlot].setLen(kvElems)
+          engine.prefixCheckpoints[idx].kvVQ8[mtpSlot].setLen(kvElems)
+          engine.prefixCheckpoints[idx].kvKScale[mtpSlot].setLen(kvScElems)
+          engine.prefixCheckpoints[idx].kvVScale[mtpSlot].setLen(kvScElems)
+          hippoMemcpy(addr engine.prefixCheckpoints[idx].kvKQ8[mtpSlot][0],
+                      engine.kv.k[mtpSlot].devPtr, kvElems, HippoMemcpyDeviceToHost)
+          hippoMemcpy(addr engine.prefixCheckpoints[idx].kvVQ8[mtpSlot][0],
+                      engine.kv.v[mtpSlot].devPtr, kvElems, HippoMemcpyDeviceToHost)
+          hippoMemcpy(addr engine.prefixCheckpoints[idx].kvKScale[mtpSlot][0],
+                      cast[pointer](cast[uint](engine.kv.k[mtpSlot].devPtr) + scOff),
+                      kvScElems * sizeof(uint16), HippoMemcpyDeviceToHost)
+          hippoMemcpy(addr engine.prefixCheckpoints[idx].kvVScale[mtpSlot][0],
+                      cast[pointer](cast[uint](engine.kv.v[mtpSlot].devPtr) + scOff),
+                      kvScElems * sizeof(uint16), HippoMemcpyDeviceToHost)
+        else:
+          engine.prefixCheckpoints[idx].kvK[mtpSlot].setLen(kvElems)
+          engine.prefixCheckpoints[idx].kvV[mtpSlot].setLen(kvElems)
+          hippoMemcpy(addr engine.prefixCheckpoints[idx].kvK[mtpSlot][0],
+                      engine.kv.k[mtpSlot].devPtr, kvElems * sizeof(uint16), HippoMemcpyDeviceToHost)
+          hippoMemcpy(addr engine.prefixCheckpoints[idx].kvV[mtpSlot][0],
+                      engine.kv.v[mtpSlot].devPtr, kvElems * sizeof(uint16), HippoMemcpyDeviceToHost)
         if engine.kv.idxK[mtpSlot].devPtr != nil:
           let idxElems = tokCount * hp.indexerHeadSize
           engine.prefixCheckpoints[idx].idxK[mtpSlot].setLen(idxElems)
@@ -928,14 +957,24 @@ proc savePrefixCheckpoint(engine: var HippoEngine, hp: HParams, slot = 0) =
     loraKey: loraKey,
     hasMtp: wantMtp,
     mtpValidLen: if wantMtp: min(engine.mtpValidLen, tokCount) else: 0,
+    kvQuantQ8: engine.kv.kvQuantQ8,
     lastUsedTick: engine.prefixTick,
   )
 
   let nAttn = engine.kv.k.len
   let kvElems = tokCount * engine.kv.nHeadKv * engine.kv.headDim
   let kvBytes = kvElems * sizeof(uint16)
-  ckpt.kvK = newSeq[seq[uint16]](nAttn)
-  ckpt.kvV = newSeq[seq[uint16]](nAttn)
+  let kvScElems = kvElems div 32
+  let kvScBytes = kvScElems * sizeof(uint16)
+  let scOff = uint(engine.kv.kvScaleOffBytes)
+  if engine.kv.kvQuantQ8:
+    ckpt.kvKQ8 = newSeq[seq[byte]](nAttn)
+    ckpt.kvVQ8 = newSeq[seq[byte]](nAttn)
+    ckpt.kvKScale = newSeq[seq[uint16]](nAttn)
+    ckpt.kvVScale = newSeq[seq[uint16]](nAttn)
+  else:
+    ckpt.kvK = newSeq[seq[uint16]](nAttn)
+    ckpt.kvV = newSeq[seq[uint16]](nAttn)
   ckpt.idxK = newSeq[seq[float32]](nAttn)
   for s in 0 ..< nAttn:
     if s == mtpSlot and not wantMtp:
@@ -944,10 +983,22 @@ proc savePrefixCheckpoint(engine: var HippoEngine, hp: HParams, slot = 0) =
                else: slotDevPtr(engine.kv.k[s], slot, engine.kv.kvSlotBytes)
     let vSrc = if s == mtpSlot: engine.kv.v[s].devPtr
                else: slotDevPtr(engine.kv.v[s], slot, engine.kv.kvSlotBytes)
-    ckpt.kvK[s] = newSeq[uint16](kvElems)
-    ckpt.kvV[s] = newSeq[uint16](kvElems)
-    hippoMemcpyAsync(addr ckpt.kvK[s][0], kSrc, kvBytes, HippoMemcpyDeviceToHost, stream)
-    hippoMemcpyAsync(addr ckpt.kvV[s][0], vSrc, kvBytes, HippoMemcpyDeviceToHost, stream)
+    if engine.kv.kvQuantQ8:
+      ckpt.kvKQ8[s] = newSeq[byte](kvElems)
+      ckpt.kvVQ8[s] = newSeq[byte](kvElems)
+      ckpt.kvKScale[s] = newSeq[uint16](kvScElems)
+      ckpt.kvVScale[s] = newSeq[uint16](kvScElems)
+      hippoMemcpyAsync(addr ckpt.kvKQ8[s][0], kSrc, kvElems, HippoMemcpyDeviceToHost, stream)
+      hippoMemcpyAsync(addr ckpt.kvVQ8[s][0], vSrc, kvElems, HippoMemcpyDeviceToHost, stream)
+      hippoMemcpyAsync(addr ckpt.kvKScale[s][0], cast[pointer](cast[uint](kSrc) + scOff),
+                       kvScBytes, HippoMemcpyDeviceToHost, stream)
+      hippoMemcpyAsync(addr ckpt.kvVScale[s][0], cast[pointer](cast[uint](vSrc) + scOff),
+                       kvScBytes, HippoMemcpyDeviceToHost, stream)
+    else:
+      ckpt.kvK[s] = newSeq[uint16](kvElems)
+      ckpt.kvV[s] = newSeq[uint16](kvElems)
+      hippoMemcpyAsync(addr ckpt.kvK[s][0], kSrc, kvBytes, HippoMemcpyDeviceToHost, stream)
+      hippoMemcpyAsync(addr ckpt.kvV[s][0], vSrc, kvBytes, HippoMemcpyDeviceToHost, stream)
     if s < engine.kv.idxK.len and engine.kv.idxK[s].devPtr != nil:
       let idxElems = tokCount * hp.indexerHeadSize
       let idxSrc = if s == mtpSlot: engine.kv.idxK[s].devPtr
@@ -1011,9 +1062,16 @@ proc restorePrefixCheckpoint(engine: var HippoEngine, hp: HParams, ckptIdx: int,
     (slot != 0 or (not engine.prefixCheckpoints[ckptIdx].hasMtp) or engine.mtpValidLen >= tokCount)
 
   if not kvAlreadyValid:
-    let kvBytes = tokCount * engine.kv.nHeadKv * engine.kv.headDim * sizeof(uint16)
-    for s in 0 ..< engine.prefixCheckpoints[ckptIdx].kvK.len:
-      if engine.prefixCheckpoints[ckptIdx].kvK[s].len == 0:
+    let kvElems = tokCount * engine.kv.nHeadKv * engine.kv.headDim
+    let kvBytes = kvElems * sizeof(uint16)
+    let kvScBytes = (kvElems div 32) * sizeof(uint16)
+    let scOff = uint(engine.kv.kvScaleOffBytes)
+    let nAttn = if engine.kv.kvQuantQ8: engine.prefixCheckpoints[ckptIdx].kvKQ8.len
+                else: engine.prefixCheckpoints[ckptIdx].kvK.len
+    for s in 0 ..< nAttn:
+      let hasLayerKv = if engine.kv.kvQuantQ8: engine.prefixCheckpoints[ckptIdx].kvKQ8[s].len > 0
+                       else: engine.prefixCheckpoints[ckptIdx].kvK[s].len > 0
+      if not hasLayerKv:
         continue
       if s == mtpSlot and slot != 0:
         continue
@@ -1021,10 +1079,22 @@ proc restorePrefixCheckpoint(engine: var HippoEngine, hp: HParams, ckptIdx: int,
                  else: slotDevPtr(engine.kv.k[s], slot, engine.kv.kvSlotBytes)
       let vDst = if s == mtpSlot: engine.kv.v[s].devPtr
                  else: slotDevPtr(engine.kv.v[s], slot, engine.kv.kvSlotBytes)
-      hippoMemcpyAsync(kDst, unsafeAddr engine.prefixCheckpoints[ckptIdx].kvK[s][0],
-                       kvBytes, HippoMemcpyHostToDevice, stream)
-      hippoMemcpyAsync(vDst, unsafeAddr engine.prefixCheckpoints[ckptIdx].kvV[s][0],
-                       kvBytes, HippoMemcpyHostToDevice, stream)
+      if engine.kv.kvQuantQ8:
+        hippoMemcpyAsync(kDst, unsafeAddr engine.prefixCheckpoints[ckptIdx].kvKQ8[s][0],
+                         kvElems, HippoMemcpyHostToDevice, stream)
+        hippoMemcpyAsync(vDst, unsafeAddr engine.prefixCheckpoints[ckptIdx].kvVQ8[s][0],
+                         kvElems, HippoMemcpyHostToDevice, stream)
+        hippoMemcpyAsync(cast[pointer](cast[uint](kDst) + scOff),
+                         unsafeAddr engine.prefixCheckpoints[ckptIdx].kvKScale[s][0],
+                         kvScBytes, HippoMemcpyHostToDevice, stream)
+        hippoMemcpyAsync(cast[pointer](cast[uint](vDst) + scOff),
+                         unsafeAddr engine.prefixCheckpoints[ckptIdx].kvVScale[s][0],
+                         kvScBytes, HippoMemcpyHostToDevice, stream)
+      else:
+        hippoMemcpyAsync(kDst, unsafeAddr engine.prefixCheckpoints[ckptIdx].kvK[s][0],
+                         kvBytes, HippoMemcpyHostToDevice, stream)
+        hippoMemcpyAsync(vDst, unsafeAddr engine.prefixCheckpoints[ckptIdx].kvV[s][0],
+                         kvBytes, HippoMemcpyHostToDevice, stream)
       if engine.prefixCheckpoints[ckptIdx].idxK[s].len > 0:
         let idxDst = if s == mtpSlot: engine.kv.idxK[s].devPtr
                      else: slotDevPtr(engine.kv.idxK[s], slot, engine.kv.idxKSlotBytes)
@@ -1098,17 +1168,20 @@ proc restorePrefixCheckpoint(engine: var HippoEngine, hp: HParams, ckptIdx: int,
       engine.prevTokens.setLen(0)
 
 proc initEngine*(m: var Model, maxContextLen: int, loadMtp = true, nSlots = 1,
-                 hostEmbMode = hemAuto, skipVramCheck = false): HippoEngine =
+                 hostEmbMode = hemAuto, skipVramCheck = false,
+                 kvQuantQ8 = false): HippoEngine =
   ## Map (on unified-memory APUs or host-mapped token_embd) or upload model weights and initialize workspace and caches.
   let hp = m.hparams
   if hp.arch notin ["", "llama", "qwen3", "qwen35", "qwen35moe", "qwen4exp"]:
     raise newException(ValueError, "unsupported architecture in HippoEngine: " & hp.arch)
+  if kvQuantQ8 and (hp.headDim and 31) != 0:
+    raise newException(ValueError, &"q8_0 KV cache requires headDim divisible by 32, got {hp.headDim}")
 
   let (fullZeroCopy, dropMmapCache) = initZeroCopyRegions(result, m)
   let wantHostEmb = shouldHostMapTokenEmb(m, hostEmbMode, fullZeroCopy)
   if not fullZeroCopy:
     checkDiscreteVramBudget(m, maxContextLen, loadMtp, nSlots,
-                            hostEmbMapped = wantHostEmb, kvQuantQ8 = false,
+                            hostEmbMapped = wantHostEmb, kvQuantQ8 = kvQuantQ8,
                             skipVramCheck = skipVramCheck)
 
   initWorkspace(result.ws, hp, maxSeqLen = 64, maxContextLen = maxContextLen, nSlots = nSlots)
@@ -1385,7 +1458,7 @@ proc initEngine*(m: var Model, maxContextLen: int, loadMtp = true, nSlots = 1,
 
   result.weights.loaded = true
   result.prefixCacheEnabled = true
-  initCaches(result, hp, maxContextLen, nSlots = nSlots)
+  initCaches(result, hp, maxContextLen, nSlots = nSlots, kvQuantQ8 = kvQuantQ8)
   resetCaches(result)
   hippoStreamSynchronize(stream)
 
@@ -2212,6 +2285,8 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
   let ropeDim = if hp.ropeDim > 0: hp.ropeDim else: hp.headDim
   let neox = hp.arch in ["qwen3", "qwen35", "qwen35moe", "qwen4exp"]
   let kvSlot = engine.kv.attnLayerMap[layerIdx]
+  let kvSlotB = engine.kv.kvSlotBytes
+  let kvScaleOff = engine.kv.kvScaleOffBytes
   let hasLora = engine.lora.active and layerIdx >= 0 and layerIdx < engine.lora.layers.len
   let kvKPtr = if isBatch: engine.kv.k[kvSlot].devPtr
                else: slotDevPtr(engine.kv.k[kvSlot], slotIdx, engine.kv.kvSlotBytes)
@@ -2278,7 +2353,8 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                                hasIdxK, canPoolCache and maxPools > 0,
                                hp.indexerHeadSize, lw.compressRatio, engine.maxContextLen, maxPools,
                                (if canFuseIdxQ: hp.indexerNHead else: 0), seqLen,
-                               hp.rmsEps, hp.ropeFreqBase, neox, stream)
+                               hp.rmsEps, hp.ropeFreqBase, neox, stream,
+                               kvSlotBytes = kvSlotB, kvScaleOffBytes = kvScaleOff)
 
       if willSparse:
         let pooledPtr = if canPoolCache: idxKPoolPtr else: engine.ws.qsaPoolK.devPtr
@@ -2303,7 +2379,8 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                                      maxPools, maxTopPools, hp.indexerTopK, seqLen, stream,
                                      engine.ws.attnSplitAcc.devPtr, engine.ws.attnSplitMax.devPtr,
                                      engine.ws.attnSplitSum.devPtr, gate = gatePtr,
-                                     pooledBySlot = canPoolCache)
+                                     pooledBySlot = canPoolCache,
+                                     kvSlotBytes = kvSlotB, kvScaleOffBytes = kvScaleOff)
         usedSparse = true
 
       if not usedSparse:
@@ -2311,7 +2388,8 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                             engine.ws.batchPosBuf.devPtr, engine.ws.batchSlotBuf.devPtr,
                             hp.nHead, hp.nHeadKv, hp.headDim, engine.maxContextLen, seqLen, stream,
                             engine.ws.attnSplitAcc.devPtr, engine.ws.attnSplitMax.devPtr,
-                            engine.ws.attnSplitSum.devPtr, gate = gatePtr)
+                            engine.ws.attnSplitSum.devPtr, gate = gatePtr,
+                            kvSlotBytes = kvSlotB, kvScaleOffBytes = kvScaleOff)
 
       gpuLinear(s0, s1, lw.wo, seqLen, stream)
       if hasLora:
@@ -2341,7 +2419,8 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
     gpuPrepKvRmsRopeStoreBatched(kvKPtr, kvVPtr, s1, s3, lw.attnKNorm.devPtr,
                                  engine.ws.batchPosBuf.devPtr, engine.ws.batchSlotBuf.devPtr,
                                  hp.nHeadKv, hp.headDim, ropeDim, engine.maxContextLen, seqLen,
-                                 hp.rmsEps, hp.ropeFreqBase, neox, stream)
+                                 hp.rmsEps, hp.ropeFreqBase, neox, stream,
+                                 kvSlotBytes = kvSlotB, kvScaleOffBytes = kvScaleOff)
 
     let gatePtr = if hasQGate: s2 else: nil
     var usedSparse = false
@@ -2387,7 +2466,8 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                                      maxPools, maxTopPools, hp.indexerTopK, seqLen, stream,
                                      engine.ws.attnSplitAcc.devPtr, engine.ws.attnSplitMax.devPtr,
                                      engine.ws.attnSplitSum.devPtr, gate = gatePtr,
-                                     pooledBySlot = canPoolCache)
+                                     pooledBySlot = canPoolCache,
+                                     kvSlotBytes = kvSlotB, kvScaleOffBytes = kvScaleOff)
         usedSparse = true
 
     if not usedSparse:
@@ -2395,7 +2475,8 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                           engine.ws.batchPosBuf.devPtr, engine.ws.batchSlotBuf.devPtr,
                           hp.nHead, hp.nHeadKv, hp.headDim, engine.maxContextLen, seqLen, stream,
                           engine.ws.attnSplitAcc.devPtr, engine.ws.attnSplitMax.devPtr,
-                          engine.ws.attnSplitSum.devPtr, gate = gatePtr)
+                          engine.ws.attnSplitSum.devPtr, gate = gatePtr,
+                          kvSlotBytes = kvSlotB, kvScaleOffBytes = kvScaleOff)
 
     gpuLinear(s0, s1, lw.wo, seqLen, stream)
     if hasLora:
@@ -2447,7 +2528,8 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                             hasIdxK, doSinglePool,
                             hp.indexerHeadSize, lw.compressRatio,
                             (if canFuseIdxQ: hp.indexerNHead else: 0), seqLen,
-                            hp.rmsEps, hp.ropeFreqBase, neox, stream)
+                            hp.rmsEps, hp.ropeFreqBase, neox, stream,
+                            kvScaleOffBytes = kvScaleOff)
 
     if hasIdxK and canPoolCache and seqLen > 1:
       gpuQsaPoolKeysIncDevPos(idxKPoolPtr, idxKPtr, lw.indexerKNorm.devPtr, posPtr,
@@ -2478,14 +2560,16 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                                   hp.indexerNHead, hp.indexerHeadSize,
                                   seqLen, lw.compressRatio, maxPools, maxTopPools, stream,
                                   engine.ws.attnSplitAcc.devPtr, engine.ws.attnSplitMax.devPtr,
-                                  engine.ws.attnSplitSum.devPtr, gate = gatePtr)
+                                  engine.ws.attnSplitSum.devPtr, gate = gatePtr,
+                                  kvScaleOffBytes = kvScaleOff)
       usedSparse = true
 
     if not usedSparse:
       gpuAttentionDevPos(s1, s0, kvKPtr, kvVPtr,
                          posPtr, hp.nHead, hp.nHeadKv, hp.headDim, seqLen, stream,
                          engine.ws.attnSplitAcc.devPtr, engine.ws.attnSplitMax.devPtr,
-                         engine.ws.attnSplitSum.devPtr, gate = gatePtr)
+                         engine.ws.attnSplitSum.devPtr, gate = gatePtr,
+                         kvScaleOffBytes = kvScaleOff)
 
     gpuLinear(s0, s1, lw.wo, seqLen, stream)
     if hasLora:
@@ -2563,12 +2647,14 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
       gpuPrepKvRmsRopeStoreDevPos(kvKPtr, kvVPtr,
                                   s1, s3, lw.attnKNorm.devPtr, posPtr,
                                   hp.nHeadKv, hp.headDim, ropeDim, seqLen,
-                                  hp.rmsEps, hp.ropeFreqBase, neox, stream)
+                                  hp.rmsEps, hp.ropeFreqBase, neox, stream,
+                                  kvScaleOffBytes = kvScaleOff)
     else:
       gpuPrepKvRmsRopeStore(kvKPtr, kvVPtr,
                             s1, s3, lw.attnKNorm.devPtr,
                             hp.nHeadKv, hp.headDim, ropeDim, startPos, seqLen,
-                            hp.rmsEps, hp.ropeFreqBase, neox, stream)
+                            hp.rmsEps, hp.ropeFreqBase, neox, stream,
+                            kvScaleOffBytes = kvScaleOff)
   else:
     if hasQGate:
       # wq produces interleaved [Q_h, Gate_h] into s3 -> split into Q (s0) and Gate (s2).
@@ -2601,9 +2687,11 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
     if hasLora:
       maybeLoraAdd(engine, s3, xNorm, engine.lora.layers[layerIdx].wv, seqLen)
     if useDevPos:
-      gpuStoreKvDevPos(kvKPtr, kvVPtr, s1, s3, posPtr, kvDim, seqLen, stream)
+      gpuStoreKvDevPos(kvKPtr, kvVPtr, s1, s3, posPtr, kvDim, seqLen, stream,
+                       kvScaleOffBytes = kvScaleOff)
     else:
-      gpuStoreKv(kvKPtr, kvVPtr, s1, s3, kvDim, startPos, seqLen, stream)
+      gpuStoreKv(kvKPtr, kvVPtr, s1, s3, kvDim, startPos, seqLen, stream,
+                 kvScaleOffBytes = kvScaleOff)
 
   # Qwen4 QSA indexer: always store raw indexer keys; switch to sparse scoring when ctx > topK.
   let gatePtr = if hasQGate: s2 else: nil
@@ -2655,7 +2743,8 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                                     hp.indexerNHead, hp.indexerHeadSize,
                                     seqLen, lw.compressRatio, maxPools, maxTopPools, stream,
                                     engine.ws.attnSplitAcc.devPtr, engine.ws.attnSplitMax.devPtr,
-                                    engine.ws.attnSplitSum.devPtr, gate = gatePtr)
+                                    engine.ws.attnSplitSum.devPtr, gate = gatePtr,
+                                    kvScaleOffBytes = kvScaleOff)
         usedSparse = true
     else:
       let totalCtx = startPos + seqLen
@@ -2713,7 +2802,8 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                               engine.ws.attnSplitAcc.devPtr, engine.ws.attnSplitMax.devPtr,
                               engine.ws.attnSplitSum.devPtr, gate = gatePtr,
                               outIsFp16 = qsaDirectF16,
-                              qIsFp16 = qGateOutFp16, gateIsFp16 = qGateOutFp16)
+                              qIsFp16 = qGateOutFp16, gateIsFp16 = qGateOutFp16,
+                              kvScaleOffBytes = kvScaleOff)
         usedSparse = true
         if qsaDirectF16:
           gpuLinear(s0, engine.ws.xFp16.devPtr, lw.wo, seqLen, stream,
@@ -2725,7 +2815,8 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
       gpuAttentionDevPos(s1, s0, kvKPtr, kvVPtr,
                          posPtr, hp.nHead, hp.nHeadKv, hp.headDim, seqLen, stream,
                          engine.ws.attnSplitAcc.devPtr, engine.ws.attnSplitMax.devPtr,
-                         engine.ws.attnSplitSum.devPtr, gate = gatePtr)
+                         engine.ws.attnSplitSum.devPtr, gate = gatePtr,
+                         kvScaleOffBytes = kvScaleOff)
     else:
       let attnDirectF16 = (not hasLora) and canLinearWmmaFp16X(lw.wo, seqLen) and
                           engine.ws.xFp16.devPtr != nil and
@@ -2737,7 +2828,8 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                    engine.ws.attnSplitAcc.devPtr, engine.ws.attnSplitMax.devPtr,
                    engine.ws.attnSplitSum.devPtr, gate = gatePtr,
                    outIsFp16 = attnDirectF16,
-                   qIsFp16 = qGateOutFp16, gateIsFp16 = qGateOutFp16)
+                   qIsFp16 = qGateOutFp16, gateIsFp16 = qGateOutFp16,
+                   kvScaleOffBytes = kvScaleOff)
       if attnDirectF16:
         gpuLinear(s0, engine.ws.xFp16.devPtr, lw.wo, seqLen, stream,
                   xIsFp16 = true, outIsFp16 = wantOutFp16)

@@ -10725,6 +10725,417 @@ proc testHostMappedEmbedding(stream: HippoStream) =
     doAssert hGot[i] == hRef[i],
       "host-mapped gpuEmbedding mismatch idx=" & $i & " got=" & $hGot[i] & " exp=" & $hRef[i]
 
+proc testQ8KvCacheParity(stream: HippoStream) =
+  ## Verify split-layout Q8_0 KV cache parity vs FP16 across dense, DevPos, batched, and QSA sparse attention.
+  const
+    Eps = 1e-6'f32
+    FreqBase = 10000.0'f32
+
+  proc q8SlotStride(maxCtx, nHeadKv, headDim: int): int =
+    let kvDim = nHeadKv * headDim
+    let rawB = maxCtx * kvDim + maxCtx * (kvDim div 32) * sizeof(uint16)
+    ((rawB + 255) div 256) * 256
+
+  # 1) Dense headDim=64 store + prefill (FlashWMMA D128 on HIP) + decode (Split/8Warp).
+  block:
+    const
+      NHead = 4
+      NHeadKv = 2
+      HeadDim = 64
+      KvDim = NHeadKv * HeadDim
+      MaxCtx = 192
+      PrefillLen = when HippoRuntime == "HIP": 128 else: 16
+      KvScaleOff = MaxCtx * KvDim
+    var qH = newSeq[float32](PrefillLen * NHead * HeadDim)
+    var gH = newSeq[float32](PrefillLen * NHead * HeadDim)
+    var kH = newSeq[float32](PrefillLen * KvDim)
+    var vH = newSeq[float32](PrefillLen * KvDim)
+    for i in 0 ..< qH.len: qH[i] = float32(((i * 13 + 5) mod 29) - 14) * 0.06'f32
+    for i in 0 ..< gH.len: gH[i] = float32(((i * 7 + 3) mod 23) - 11) * 0.08'f32
+    for i in 0 ..< kH.len: kH[i] = float32(((i * 11 + 1) mod 31) - 15) * 0.07'f32
+    for i in 0 ..< vH.len: vH[i] = float32(((i * 17 + 7) mod 27) - 13) * 0.07'f32
+
+    var qB = uploadGpuBuf(addr qH[0], qH.len * 4, stream)
+    var gB = uploadGpuBuf(addr gH[0], gH.len * 4, stream)
+    var kIn = uploadGpuBuf(addr kH[0], kH.len * 4, stream)
+    var vIn = uploadGpuBuf(addr vH[0], vH.len * 4, stream)
+    var kF16 = allocGpuBuf(MaxCtx * KvDim * 2)
+    var vF16 = allocGpuBuf(MaxCtx * KvDim * 2)
+    var kQ8 = allocGpuBuf(q8SlotStride(MaxCtx, NHeadKv, HeadDim))
+    var vQ8 = allocGpuBuf(q8SlotStride(MaxCtx, NHeadKv, HeadDim))
+    var outF16 = allocGpuBuf(PrefillLen * NHead * HeadDim * 4)
+    var outQ8 = allocGpuBuf(PrefillLen * NHead * HeadDim * 4)
+    var pAcc = allocGpuBuf(AttnSplitMaxSeq * NHead * AttnSplitMaxK * HeadDim * 4)
+    var pMax = allocGpuBuf(AttnSplitMaxSeq * NHead * AttnSplitMaxK * 4)
+    var pSum = allocGpuBuf(AttnSplitMaxSeq * NHead * AttnSplitMaxK * 4)
+    defer:
+      freeGpuBuf(qB); freeGpuBuf(gB); freeGpuBuf(kIn); freeGpuBuf(vIn)
+      freeGpuBuf(kF16); freeGpuBuf(vF16); freeGpuBuf(kQ8); freeGpuBuf(vQ8)
+      freeGpuBuf(outF16); freeGpuBuf(outQ8); freeGpuBuf(pAcc); freeGpuBuf(pMax); freeGpuBuf(pSum)
+
+    gpuStoreKv(kF16.devPtr, vF16.devPtr, kIn.devPtr, vIn.devPtr, KvDim, 0, PrefillLen, stream)
+    gpuStoreKv(kQ8.devPtr, vQ8.devPtr, kIn.devPtr, vIn.devPtr, KvDim, 0, PrefillLen, stream,
+               kvScaleOffBytes = KvScaleOff)
+    gpuAttention(outF16.devPtr, qB.devPtr, kF16.devPtr, vF16.devPtr,
+                 NHead, NHeadKv, HeadDim, 0, PrefillLen, stream,
+                 pAcc.devPtr, pMax.devPtr, pSum.devPtr, gate = gB.devPtr)
+    gpuAttention(outQ8.devPtr, qB.devPtr, kQ8.devPtr, vQ8.devPtr,
+                 NHead, NHeadKv, HeadDim, 0, PrefillLen, stream,
+                 pAcc.devPtr, pMax.devPtr, pSum.devPtr, gate = gB.devPtr,
+                 kvScaleOffBytes = KvScaleOff)
+    hippoStreamSynchronize(stream)
+
+    var hF16 = newSeq[float32](PrefillLen * NHead * HeadDim)
+    var hQ8 = newSeq[float32](PrefillLen * NHead * HeadDim)
+    hippoMemcpy(addr hF16[0], outF16.devPtr, hF16.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr hQ8[0], outQ8.devPtr, hQ8.len * 4, HippoMemcpyDeviceToHost)
+    for i in 0 ..< hF16.len:
+      doAssert approxEq(hQ8[i], hF16[i], 0.025'f32),
+        "Q8 dense D64 prefill mismatch idx=" & $i & " got=" & $hQ8[i] & " exp=" & $hF16[i]
+
+    # Single-token decode at startPos=PrefillLen-1.
+    gpuAttention(outF16.devPtr, qB.devPtr, kF16.devPtr, vF16.devPtr,
+                 NHead, NHeadKv, HeadDim, PrefillLen - 1, 1, stream,
+                 pAcc.devPtr, pMax.devPtr, pSum.devPtr, gate = gB.devPtr)
+    gpuAttention(outQ8.devPtr, qB.devPtr, kQ8.devPtr, vQ8.devPtr,
+                 NHead, NHeadKv, HeadDim, PrefillLen - 1, 1, stream,
+                 pAcc.devPtr, pMax.devPtr, pSum.devPtr, gate = gB.devPtr,
+                 kvScaleOffBytes = KvScaleOff)
+    hippoStreamSynchronize(stream)
+    hippoMemcpy(addr hF16[0], outF16.devPtr, NHead * HeadDim * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr hQ8[0], outQ8.devPtr, NHead * HeadDim * 4, HippoMemcpyDeviceToHost)
+    for i in 0 ..< NHead * HeadDim:
+      doAssert approxEq(hQ8[i], hF16[i], 0.025'f32),
+        "Q8 dense D64 decode mismatch idx=" & $i & " got=" & $hQ8[i] & " exp=" & $hF16[i]
+
+  # 2) Qwen4 shape (headDim=256, GQA-8): FlashWMMA GQA4 Bc32 (FP16 Q/gate/out) + DevPos + QSA Masked & DevPos & Batched.
+  block:
+    const
+      NHead = 16
+      NHeadKv = 2
+      HeadDim = 256
+      RopeDim = 64
+      KvDim = NHeadKv * HeadDim
+      IdxDim = 128
+      NIdxHead = 4
+      KPool = 4
+      TopK = 48
+      MaxCtx = 160
+      MaxPools = MaxCtx div KPool
+      MaxTopPools = TopK div KPool
+      PrefillLen = when HippoRuntime == "HIP": 128 else: 28
+      QsaStart = when HippoRuntime == "HIP": 48 else: 8
+      QsaSeq = when HippoRuntime == "HIP": 64 else: 16
+      KvScaleOff = MaxCtx * KvDim
+      SlotBytesQ8 = ((MaxCtx * KvDim + MaxCtx * (KvDim div 32) * sizeof(uint16) + 255) div 256) * 256
+      NSlots = 3
+      B = 2
+
+    var qH = newSeq[float32](PrefillLen * NHead * HeadDim)
+    var gH = newSeq[float32](PrefillLen * NHead * HeadDim)
+    var kH = newSeq[float32](PrefillLen * KvDim)
+    var vH = newSeq[float32](PrefillLen * KvDim)
+    var knH = newSeq[float32](HeadDim)
+    var qnH = newSeq[float32](HeadDim)
+    var ikH = newSeq[float32](PrefillLen * IdxDim)
+    var iknH = newSeq[float32](IdxDim)
+    var iqH = newSeq[float32](PrefillLen * NIdxHead * IdxDim)
+    var iqnH = newSeq[float32](IdxDim)
+    for i in 0 ..< qH.len: qH[i] = float32(((i * 13 + 7) mod 29) - 14) * 0.05'f32
+    for i in 0 ..< gH.len: gH[i] = float32(((i * 19 + 3) mod 23) - 11) * 0.07'f32
+    for i in 0 ..< kH.len: kH[i] = float32(((i * 11 + 5) mod 31) - 15) * 0.06'f32
+    for i in 0 ..< vH.len: vH[i] = float32(((i * 17 + 1) mod 27) - 13) * 0.06'f32
+    for i in 0 ..< HeadDim:
+      knH[i] = 0.85'f32 + float32((i * 5) mod 11) * 0.03'f32
+      qnH[i] = 0.85'f32 + float32((i * 7) mod 13) * 0.03'f32
+    for i in 0 ..< ikH.len: ikH[i] = float32(((i * 23 + 3) mod 31) - 15) * 0.05'f32
+    for i in 0 ..< iqH.len: iqH[i] = float32(((i * 29 + 5) mod 29) - 14) * 0.05'f32
+    for i in 0 ..< IdxDim:
+      iknH[i] = 0.9'f32 + float32((i * 3) mod 9) * 0.02'f32
+      iqnH[i] = 0.9'f32 + float32((i * 5) mod 9) * 0.02'f32
+
+    var qB = uploadGpuBuf(addr qH[0], qH.len * 4, stream)
+    var gB = uploadGpuBuf(addr gH[0], gH.len * 4, stream)
+    var qB16 = allocGpuBuf(qH.len * 2)
+    var gB16 = allocGpuBuf(gH.len * 2)
+    gpuConvertF32ToF16(qB16.devPtr, qB.devPtr, qH.len, stream)
+    gpuConvertF32ToF16(gB16.devPtr, gB.devPtr, gH.len, stream)
+    var kIn = uploadGpuBuf(addr kH[0], kH.len * 4, stream)
+    var vIn = uploadGpuBuf(addr vH[0], vH.len * 4, stream)
+    var knB = uploadGpuBuf(addr knH[0], knH.len * 4, stream)
+    var qnB = uploadGpuBuf(addr qnH[0], qnH.len * 4, stream)
+    var ikIn = uploadGpuBuf(addr ikH[0], ikH.len * 4, stream)
+    var iknB = uploadGpuBuf(addr iknH[0], iknH.len * 4, stream)
+    var iqIn = uploadGpuBuf(addr iqH[0], iqH.len * 4, stream)
+    var iqnB = uploadGpuBuf(addr iqnH[0], iqnH.len * 4, stream)
+
+    var kF16 = allocGpuBuf(MaxCtx * KvDim * 2)
+    var vF16 = allocGpuBuf(MaxCtx * KvDim * 2)
+    var kQ8 = allocGpuBuf(SlotBytesQ8)
+    var vQ8 = allocGpuBuf(SlotBytesQ8)
+    var outF16 = allocGpuBuf(PrefillLen * NHead * HeadDim * 4)
+    var outQ8 = allocGpuBuf(PrefillLen * NHead * HeadDim * 4)
+    var outF16Half = allocGpuBuf(PrefillLen * NHead * HeadDim * 2)
+    var outQ8Half = allocGpuBuf(PrefillLen * NHead * HeadDim * 2)
+    var pAcc = allocGpuBuf(AttnSplitMaxSeq * NHead * AttnSplitMaxK * HeadDim * 4)
+    var pMax = allocGpuBuf(AttnSplitMaxSeq * NHead * AttnSplitMaxK * 4)
+    var pSum = allocGpuBuf(AttnSplitMaxSeq * NHead * AttnSplitMaxK * 4)
+    var idxKRaw = allocGpuBuf(MaxCtx * IdxDim * 4)
+    var idxKPool = allocGpuBuf(MaxPools * IdxDim * 4)
+    var scoresB = allocGpuBuf(PrefillLen * MaxPools * 4)
+    var selB = allocGpuBuf(PrefillLen * MaxTopPools * 4)
+    var posB = allocGpuBuf(sizeof(cint))
+    var qTmpF16 = allocGpuBuf(4 * NHead * HeadDim * 4)
+    var qTmpQ8 = allocGpuBuf(4 * NHead * HeadDim * 4)
+    var iqTmpF16 = allocGpuBuf(4 * NIdxHead * IdxDim * 4)
+    var iqTmpQ8 = allocGpuBuf(4 * NIdxHead * IdxDim * 4)
+    defer:
+      freeGpuBuf(qB); freeGpuBuf(gB); freeGpuBuf(qB16); freeGpuBuf(gB16)
+      freeGpuBuf(kIn); freeGpuBuf(vIn); freeGpuBuf(knB); freeGpuBuf(qnB)
+      freeGpuBuf(ikIn); freeGpuBuf(iknB); freeGpuBuf(iqIn); freeGpuBuf(iqnB)
+      freeGpuBuf(kF16); freeGpuBuf(vF16); freeGpuBuf(kQ8); freeGpuBuf(vQ8)
+      freeGpuBuf(outF16); freeGpuBuf(outQ8); freeGpuBuf(outF16Half); freeGpuBuf(outQ8Half)
+      freeGpuBuf(pAcc); freeGpuBuf(pMax); freeGpuBuf(pSum)
+      freeGpuBuf(idxKRaw); freeGpuBuf(idxKPool); freeGpuBuf(scoresB); freeGpuBuf(selB)
+      freeGpuBuf(posB); freeGpuBuf(qTmpF16); freeGpuBuf(qTmpQ8); freeGpuBuf(iqTmpF16); freeGpuBuf(iqTmpQ8)
+
+    # 2a) Dense GQA-8 prefill (exercises FlashWMMA GQA4 Bc32 with FP16 Q/gate/out on HIP).
+    gpuPrepKvRmsRopeStore(kF16.devPtr, vF16.devPtr, kIn.devPtr, vIn.devPtr, knB.devPtr,
+                          NHeadKv, HeadDim, RopeDim, 0, PrefillLen, Eps, FreqBase, true, stream)
+    gpuPrepKvRmsRopeStore(kQ8.devPtr, vQ8.devPtr, kIn.devPtr, vIn.devPtr, knB.devPtr,
+                          NHeadKv, HeadDim, RopeDim, 0, PrefillLen, Eps, FreqBase, true, stream,
+                          kvScaleOffBytes = KvScaleOff)
+    let useDirectF16 = canAttentionDirectFp16Out(NHead, NHeadKv, HeadDim, 0, PrefillLen)
+    gpuAttention((if useDirectF16: outF16Half.devPtr else: outF16.devPtr),
+                 (if useDirectF16: qB16.devPtr else: qB.devPtr),
+                 kF16.devPtr, vF16.devPtr,
+                 NHead, NHeadKv, HeadDim, 0, PrefillLen, stream,
+                 pAcc.devPtr, pMax.devPtr, pSum.devPtr,
+                 gate = (if useDirectF16: gB16.devPtr else: gB.devPtr),
+                 outIsFp16 = useDirectF16, qIsFp16 = useDirectF16, gateIsFp16 = useDirectF16)
+    gpuAttention((if useDirectF16: outQ8Half.devPtr else: outQ8.devPtr),
+                 (if useDirectF16: qB16.devPtr else: qB.devPtr),
+                 kQ8.devPtr, vQ8.devPtr,
+                 NHead, NHeadKv, HeadDim, 0, PrefillLen, stream,
+                 pAcc.devPtr, pMax.devPtr, pSum.devPtr,
+                 gate = (if useDirectF16: gB16.devPtr else: gB.devPtr),
+                 outIsFp16 = useDirectF16, qIsFp16 = useDirectF16, gateIsFp16 = useDirectF16,
+                 kvScaleOffBytes = KvScaleOff)
+    hippoStreamSynchronize(stream)
+
+    if useDirectF16:
+      var hF16 = newSeq[uint16](PrefillLen * NHead * HeadDim)
+      var hQ8 = newSeq[uint16](PrefillLen * NHead * HeadDim)
+      hippoMemcpy(addr hF16[0], outF16Half.devPtr, hF16.len * 2, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hQ8[0], outQ8Half.devPtr, hQ8.len * 2, HippoMemcpyDeviceToHost)
+      for i in 0 ..< hF16.len:
+        let vf = quant.halfToFloat(hF16[i])
+        let vq = quant.halfToFloat(hQ8[i])
+        doAssert approxEq(vq, vf, 0.025'f32),
+          "Q8 dense GQA8 FlashWMMA mismatch idx=" & $i & " got=" & $vq & " exp=" & $vf
+    else:
+      var hF16 = newSeq[float32](PrefillLen * NHead * HeadDim)
+      var hQ8 = newSeq[float32](PrefillLen * NHead * HeadDim)
+      hippoMemcpy(addr hF16[0], outF16.devPtr, hF16.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hQ8[0], outQ8.devPtr, hQ8.len * 4, HippoMemcpyDeviceToHost)
+      for i in 0 ..< hF16.len:
+        doAssert approxEq(hQ8[i], hF16[i], 0.025'f32),
+          "Q8 dense GQA8 prefill mismatch idx=" & $i & " got=" & $hQ8[i] & " exp=" & $hF16[i]
+
+    # 2b) DevPos dense decode (seqLen=1 and seqLen=4, exercises GQA8 LDS Split Q8).
+    for stepSeq in [1, 4]:
+      var pv = (PrefillLen - stepSeq).cint
+      hippoMemcpyAsync(posB.devPtr, addr pv, sizeof(cint), HippoMemcpyHostToDevice, stream)
+      gpuPrepKvRmsRopeStoreDevPos(kF16.devPtr, vF16.devPtr, kIn.devPtr, vIn.devPtr, knB.devPtr,
+                                  posB.devPtr, NHeadKv, HeadDim, RopeDim, stepSeq,
+                                  Eps, FreqBase, true, stream)
+      gpuPrepKvRmsRopeStoreDevPos(kQ8.devPtr, vQ8.devPtr, kIn.devPtr, vIn.devPtr, knB.devPtr,
+                                  posB.devPtr, NHeadKv, HeadDim, RopeDim, stepSeq,
+                                  Eps, FreqBase, true, stream, kvScaleOffBytes = KvScaleOff)
+      gpuAttentionDevPos(outF16.devPtr, qB.devPtr, kF16.devPtr, vF16.devPtr, posB.devPtr,
+                         NHead, NHeadKv, HeadDim, stepSeq, stream,
+                         pAcc.devPtr, pMax.devPtr, pSum.devPtr, gate = gB.devPtr)
+      gpuAttentionDevPos(outQ8.devPtr, qB.devPtr, kQ8.devPtr, vQ8.devPtr, posB.devPtr,
+                         NHead, NHeadKv, HeadDim, stepSeq, stream,
+                         pAcc.devPtr, pMax.devPtr, pSum.devPtr, gate = gB.devPtr,
+                         kvScaleOffBytes = KvScaleOff)
+      hippoStreamSynchronize(stream)
+      var hF16 = newSeq[float32](stepSeq * NHead * HeadDim)
+      var hQ8 = newSeq[float32](stepSeq * NHead * HeadDim)
+      hippoMemcpy(addr hF16[0], outF16.devPtr, hF16.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hQ8[0], outQ8.devPtr, hQ8.len * 4, HippoMemcpyDeviceToHost)
+      for i in 0 ..< hF16.len:
+        doAssert approxEq(hQ8[i], hF16[i], 0.025'f32),
+          "Q8 dense GQA8 DevPos mismatch sl=" & $stepSeq & " idx=" & $i & " got=" & $hQ8[i] & " exp=" & $hF16[i]
+
+    # 2c) QSA Masked FlashWMMA GQA4 Bc32 (prefill) + fused PrepAttnQkvIdxDevPos + QsaSparseAttentionDevPos.
+    let totalQsa = QsaStart + QsaSeq
+    let nPoolsQsa = totalQsa div KPool
+    let nTopPoolsQsa = min(nPoolsQsa, TopK div KPool)
+    gpuStoreIdxKRaw(idxKRaw.devPtr, ikIn.devPtr, IdxDim, 0, totalQsa, stream)
+    gpuQsaPoolKeys(idxKPool.devPtr, idxKRaw.devPtr, iknB.devPtr, IdxDim, KPool, RopeDim,
+                   nPoolsQsa, Eps, FreqBase, stream)
+    let useQsaF16 = canQsaDirectFp16Out(NHead, NHeadKv, HeadDim, QsaSeq, KPool, nPoolsQsa, nTopPoolsQsa)
+    gpuQsaSparseAttention((if useQsaF16: outF16Half.devPtr else: outF16.devPtr),
+                          (if useQsaF16: qB16.devPtr else: qB.devPtr),
+                          kF16.devPtr, vF16.devPtr, iqIn.devPtr, idxKPool.devPtr,
+                          scoresB.devPtr, selB.devPtr,
+                          NHead, NHeadKv, HeadDim, NIdxHead, IdxDim,
+                          QsaStart, QsaSeq, KPool, nPoolsQsa, nTopPoolsQsa, stream,
+                          pAcc.devPtr, pMax.devPtr, pSum.devPtr,
+                          gate = (if useQsaF16: gB16.devPtr else: gB.devPtr),
+                          outIsFp16 = useQsaF16, qIsFp16 = useQsaF16, gateIsFp16 = useQsaF16)
+    gpuQsaSparseAttention((if useQsaF16: outQ8Half.devPtr else: outQ8.devPtr),
+                          (if useQsaF16: qB16.devPtr else: qB.devPtr),
+                          kQ8.devPtr, vQ8.devPtr, iqIn.devPtr, idxKPool.devPtr,
+                          scoresB.devPtr, selB.devPtr,
+                          NHead, NHeadKv, HeadDim, NIdxHead, IdxDim,
+                          QsaStart, QsaSeq, KPool, nPoolsQsa, nTopPoolsQsa, stream,
+                          pAcc.devPtr, pMax.devPtr, pSum.devPtr,
+                          gate = (if useQsaF16: gB16.devPtr else: gB.devPtr),
+                          outIsFp16 = useQsaF16, qIsFp16 = useQsaF16, gateIsFp16 = useQsaF16,
+                          kvScaleOffBytes = KvScaleOff)
+    hippoStreamSynchronize(stream)
+    if useQsaF16:
+      var hF16 = newSeq[uint16](QsaSeq * NHead * HeadDim)
+      var hQ8 = newSeq[uint16](QsaSeq * NHead * HeadDim)
+      hippoMemcpy(addr hF16[0], outF16Half.devPtr, hF16.len * 2, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hQ8[0], outQ8Half.devPtr, hQ8.len * 2, HippoMemcpyDeviceToHost)
+      for i in 0 ..< hF16.len:
+        let vf = quant.halfToFloat(hF16[i])
+        let vq = quant.halfToFloat(hQ8[i])
+        doAssert approxEq(vq, vf, 0.025'f32),
+          "Q8 QSA Masked FlashWMMA mismatch idx=" & $i & " got=" & $vq & " exp=" & $vf
+    else:
+      var hF16 = newSeq[float32](QsaSeq * NHead * HeadDim)
+      var hQ8 = newSeq[float32](QsaSeq * NHead * HeadDim)
+      hippoMemcpy(addr hF16[0], outF16.devPtr, hF16.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hQ8[0], outQ8.devPtr, hQ8.len * 4, HippoMemcpyDeviceToHost)
+      for i in 0 ..< hF16.len:
+        doAssert approxEq(hQ8[i], hF16[i], 0.025'f32),
+          "Q8 QSA prefill mismatch idx=" & $i & " got=" & $hQ8[i] & " exp=" & $hF16[i]
+
+    # Fused gpuPrepAttnQkvIdxDevPos + gpuQsaSparseAttentionDevPos at pos = totalQsa - 1.
+    var pvQsa = (totalQsa - 1).cint
+    hippoMemcpyAsync(posB.devPtr, addr pvQsa, sizeof(cint), HippoMemcpyHostToDevice, stream)
+    gpuPrepAttnQkvIdxDevPos(qTmpF16.devPtr, nil, qB.devPtr, qnB.devPtr,
+                            kF16.devPtr, vF16.devPtr, kIn.devPtr, vIn.devPtr, knB.devPtr,
+                            idxKRaw.devPtr, idxKPool.devPtr, ikIn.devPtr, iknB.devPtr,
+                            iqTmpF16.devPtr, iqIn.devPtr, iqnB.devPtr, posB.devPtr,
+                            NHead, NHeadKv, HeadDim, RopeDim, false, true, true,
+                            IdxDim, KPool, NIdxHead, 1, Eps, FreqBase, true, stream)
+    gpuPrepAttnQkvIdxDevPos(qTmpQ8.devPtr, nil, qB.devPtr, qnB.devPtr,
+                            kQ8.devPtr, vQ8.devPtr, kIn.devPtr, vIn.devPtr, knB.devPtr,
+                            idxKRaw.devPtr, idxKPool.devPtr, ikIn.devPtr, iknB.devPtr,
+                            iqTmpQ8.devPtr, iqIn.devPtr, iqnB.devPtr, posB.devPtr,
+                            NHead, NHeadKv, HeadDim, RopeDim, false, true, true,
+                            IdxDim, KPool, NIdxHead, 1, Eps, FreqBase, true, stream,
+                            kvScaleOffBytes = KvScaleOff)
+    gpuQsaSparseAttentionDevPos(outF16.devPtr, qTmpF16.devPtr, kF16.devPtr, vF16.devPtr,
+                                iqTmpF16.devPtr, idxKPool.devPtr, scoresB.devPtr, selB.devPtr,
+                                posB.devPtr, NHead, NHeadKv, HeadDim, NIdxHead, IdxDim,
+                                1, KPool, MaxPools, MaxTopPools, stream,
+                                pAcc.devPtr, pMax.devPtr, pSum.devPtr, gate = gB.devPtr)
+    gpuQsaSparseAttentionDevPos(outQ8.devPtr, qTmpQ8.devPtr, kQ8.devPtr, vQ8.devPtr,
+                                iqTmpQ8.devPtr, idxKPool.devPtr, scoresB.devPtr, selB.devPtr,
+                                posB.devPtr, NHead, NHeadKv, HeadDim, NIdxHead, IdxDim,
+                                1, KPool, MaxPools, MaxTopPools, stream,
+                                pAcc.devPtr, pMax.devPtr, pSum.devPtr, gate = gB.devPtr,
+                                kvScaleOffBytes = KvScaleOff)
+    hippoStreamSynchronize(stream)
+    var hDevF16 = newSeq[float32](NHead * HeadDim)
+    var hDevQ8 = newSeq[float32](NHead * HeadDim)
+    hippoMemcpy(addr hDevF16[0], outF16.devPtr, hDevF16.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr hDevQ8[0], outQ8.devPtr, hDevQ8.len * 4, HippoMemcpyDeviceToHost)
+    for i in 0 ..< hDevF16.len:
+      doAssert approxEq(hDevQ8[i], hDevF16[i], 0.025'f32),
+        "Q8 QSA DevPos mismatch idx=" & $i & " got=" & $hDevQ8[i] & " exp=" & $hDevF16[i]
+
+    # 2d) Multi-slot Batched (slots [2, 0], mixed sparse pos=totalQsa-1 & dense pos=6):
+    # exercises prepAttnQkvIdxBatchedQ8Kernel + attentionBatchedGqa8LdsSplitQ8Kernel + attentionQsaSparseBatchedGqa8LdsSplitQ8Kernel.
+    var kBatchF16 = allocGpuBuf(NSlots * MaxCtx * KvDim * 2)
+    var vBatchF16 = allocGpuBuf(NSlots * MaxCtx * KvDim * 2)
+    var kBatchQ8 = allocGpuBuf(NSlots * SlotBytesQ8)
+    var vBatchQ8 = allocGpuBuf(NSlots * SlotBytesQ8)
+    var idxBatchRaw = allocGpuBuf(NSlots * MaxCtx * IdxDim * 4)
+    var idxBatchPool = allocGpuBuf(NSlots * MaxPools * IdxDim * 4)
+    var slotsArr = [2.cint, 0.cint]
+    var bPosArr = [(totalQsa - 1).cint, 6.cint]
+    var slotB = uploadGpuBuf(addr slotsArr[0], B * sizeof(cint), stream)
+    var bPosB = uploadGpuBuf(addr bPosArr[0], B * sizeof(cint), stream)
+    defer:
+      freeGpuBuf(kBatchF16); freeGpuBuf(vBatchF16); freeGpuBuf(kBatchQ8); freeGpuBuf(vBatchQ8)
+      freeGpuBuf(idxBatchRaw); freeGpuBuf(idxBatchPool); freeGpuBuf(slotB); freeGpuBuf(bPosB)
+
+    # Seed slot 2 and slot 0 caches identically from kF16/vF16 and kQ8/vQ8.
+    let slot2F16Off = uint(2 * MaxCtx * KvDim * 2)
+    let slot2Q8Off = uint(2 * SlotBytesQ8)
+    let slot2RawOff = uint(2 * MaxCtx * IdxDim * 4)
+    let slot2PoolOff = uint(2 * MaxPools * IdxDim * 4)
+    hippoMemcpyAsync(kBatchF16.devPtr, kF16.devPtr, MaxCtx * KvDim * 2, HippoMemcpyDeviceToDevice, stream)
+    hippoMemcpyAsync(vBatchF16.devPtr, vF16.devPtr, MaxCtx * KvDim * 2, HippoMemcpyDeviceToDevice, stream)
+    hippoMemcpyAsync(cast[pointer](cast[uint](kBatchF16.devPtr) + slot2F16Off), kF16.devPtr, MaxCtx * KvDim * 2, HippoMemcpyDeviceToDevice, stream)
+    hippoMemcpyAsync(cast[pointer](cast[uint](vBatchF16.devPtr) + slot2F16Off), vF16.devPtr, MaxCtx * KvDim * 2, HippoMemcpyDeviceToDevice, stream)
+    hippoMemcpyAsync(kBatchQ8.devPtr, kQ8.devPtr, SlotBytesQ8, HippoMemcpyDeviceToDevice, stream)
+    hippoMemcpyAsync(vBatchQ8.devPtr, vQ8.devPtr, SlotBytesQ8, HippoMemcpyDeviceToDevice, stream)
+    hippoMemcpyAsync(cast[pointer](cast[uint](kBatchQ8.devPtr) + slot2Q8Off), kQ8.devPtr, SlotBytesQ8, HippoMemcpyDeviceToDevice, stream)
+    hippoMemcpyAsync(cast[pointer](cast[uint](vBatchQ8.devPtr) + slot2Q8Off), vQ8.devPtr, SlotBytesQ8, HippoMemcpyDeviceToDevice, stream)
+    hippoMemcpyAsync(idxBatchRaw.devPtr, idxKRaw.devPtr, MaxCtx * IdxDim * 4, HippoMemcpyDeviceToDevice, stream)
+    hippoMemcpyAsync(cast[pointer](cast[uint](idxBatchRaw.devPtr) + slot2RawOff), idxKRaw.devPtr, MaxCtx * IdxDim * 4, HippoMemcpyDeviceToDevice, stream)
+    hippoMemcpyAsync(idxBatchPool.devPtr, idxKPool.devPtr, MaxPools * IdxDim * 4, HippoMemcpyDeviceToDevice, stream)
+    hippoMemcpyAsync(cast[pointer](cast[uint](idxBatchPool.devPtr) + slot2PoolOff), idxKPool.devPtr, MaxPools * IdxDim * 4, HippoMemcpyDeviceToDevice, stream)
+
+    gpuPrepAttnQkvIdxBatched(qTmpF16.devPtr, nil, qB.devPtr, qnB.devPtr,
+                             kBatchF16.devPtr, vBatchF16.devPtr, kIn.devPtr, vIn.devPtr, knB.devPtr,
+                             idxBatchRaw.devPtr, idxBatchPool.devPtr, ikIn.devPtr, iknB.devPtr,
+                             iqTmpF16.devPtr, iqIn.devPtr, iqnB.devPtr, bPosB.devPtr, slotB.devPtr,
+                             NHead, NHeadKv, HeadDim, RopeDim, false, true, true,
+                             IdxDim, KPool, MaxCtx, MaxPools, NIdxHead, B, Eps, FreqBase, true, stream)
+    gpuPrepAttnQkvIdxBatched(qTmpQ8.devPtr, nil, qB.devPtr, qnB.devPtr,
+                             kBatchQ8.devPtr, vBatchQ8.devPtr, kIn.devPtr, vIn.devPtr, knB.devPtr,
+                             idxBatchRaw.devPtr, idxBatchPool.devPtr, ikIn.devPtr, iknB.devPtr,
+                             iqTmpQ8.devPtr, iqIn.devPtr, iqnB.devPtr, bPosB.devPtr, slotB.devPtr,
+                             NHead, NHeadKv, HeadDim, RopeDim, false, true, true,
+                             IdxDim, KPool, MaxCtx, MaxPools, NIdxHead, B, Eps, FreqBase, true, stream,
+                             kvSlotBytes = SlotBytesQ8, kvScaleOffBytes = KvScaleOff)
+    # Dense batched attention
+    gpuAttentionBatched(outF16.devPtr, qTmpF16.devPtr, kBatchF16.devPtr, vBatchF16.devPtr,
+                        bPosB.devPtr, slotB.devPtr, NHead, NHeadKv, HeadDim, MaxCtx, B, stream,
+                        pAcc.devPtr, pMax.devPtr, pSum.devPtr, gate = gB.devPtr)
+    gpuAttentionBatched(outQ8.devPtr, qTmpQ8.devPtr, kBatchQ8.devPtr, vBatchQ8.devPtr,
+                        bPosB.devPtr, slotB.devPtr, NHead, NHeadKv, HeadDim, MaxCtx, B, stream,
+                        pAcc.devPtr, pMax.devPtr, pSum.devPtr, gate = gB.devPtr,
+                        kvSlotBytes = SlotBytesQ8, kvScaleOffBytes = KvScaleOff)
+    hippoStreamSynchronize(stream)
+    var hBatF16 = newSeq[float32](B * NHead * HeadDim)
+    var hBatQ8 = newSeq[float32](B * NHead * HeadDim)
+    hippoMemcpy(addr hBatF16[0], outF16.devPtr, hBatF16.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr hBatQ8[0], outQ8.devPtr, hBatQ8.len * 4, HippoMemcpyDeviceToHost)
+    for i in 0 ..< hBatF16.len:
+      doAssert approxEq(hBatQ8[i], hBatF16[i], 0.025'f32),
+        "Q8 dense Batched GQA8 mismatch idx=" & $i & " got=" & $hBatQ8[i] & " exp=" & $hBatF16[i]
+
+    # QSA sparse batched attention (slot 2 sparse, slot 0 dense!)
+    gpuQsaSparseAttentionBatched(outF16.devPtr, qTmpF16.devPtr, kBatchF16.devPtr, vBatchF16.devPtr,
+                                 iqTmpF16.devPtr, idxBatchPool.devPtr, scoresB.devPtr, selB.devPtr,
+                                 bPosB.devPtr, slotB.devPtr, NHead, NHeadKv, HeadDim, NIdxHead, IdxDim,
+                                 MaxCtx, KPool, MaxPools, MaxTopPools, TopK, B, stream,
+                                 pAcc.devPtr, pMax.devPtr, pSum.devPtr, gate = gB.devPtr,
+                                 pooledBySlot = true)
+    gpuQsaSparseAttentionBatched(outQ8.devPtr, qTmpQ8.devPtr, kBatchQ8.devPtr, vBatchQ8.devPtr,
+                                 iqTmpQ8.devPtr, idxBatchPool.devPtr, scoresB.devPtr, selB.devPtr,
+                                 bPosB.devPtr, slotB.devPtr, NHead, NHeadKv, HeadDim, NIdxHead, IdxDim,
+                                 MaxCtx, KPool, MaxPools, MaxTopPools, TopK, B, stream,
+                                 pAcc.devPtr, pMax.devPtr, pSum.devPtr, gate = gB.devPtr,
+                                 pooledBySlot = true,
+                                 kvSlotBytes = SlotBytesQ8, kvScaleOffBytes = KvScaleOff)
+    hippoStreamSynchronize(stream)
+    hippoMemcpy(addr hBatF16[0], outF16.devPtr, hBatF16.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr hBatQ8[0], outQ8.devPtr, hBatQ8.len * 4, HippoMemcpyDeviceToHost)
+    for i in 0 ..< hBatF16.len:
+      doAssert approxEq(hBatQ8[i], hBatF16[i], 0.025'f32),
+        "Q8 QSA Batched GQA8 mismatch idx=" & $i & " got=" & $hBatQ8[i] & " exp=" & $hBatF16[i]
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -10810,6 +11221,7 @@ proc main() =
   testOpt103DenseCoalNtMoeRedNtAndQ6kLmHeadB4(stream)
   testOpt104PleFp16ShiftRegAndDeltaNetNt(stream)
   testHostMappedEmbedding(stream)
+  testQ8KvCacheParity(stream)
 
 when isMainModule:
   main()

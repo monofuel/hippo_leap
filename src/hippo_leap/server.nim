@@ -33,7 +33,8 @@ proc runServer*(cfg: ServerConfig) =
                                loadMtp = (cfg.mtpDrafts > 0),
                                nSlots = effectiveSlots,
                                hostEmbMode = cfg.hostEmbMode,
-                               skipVramCheck = cfg.skipVramCheck)
+                               skipVramCheck = cfg.skipVramCheck,
+                               kvQuantQ8 = cfg.kvQuantQ8)
     inferCtx = addr ctx
     inferBaseModelId = extractFilename(cfg.modelPath)
     echo &"Model loaded in {epochTime() - t0:.1f}s: {inferBaseModelId} ({ctx.model.hparams.arch}, {ctx.model.hparams.nLayer} layers, {ctx.model.hparams.nVocab} vocab)"
@@ -41,6 +42,8 @@ proc runServer*(cfg: ServerConfig) =
       if ctx.engine.weights.tokEmbHostMapped:
         let savedMiB = int((ctx.engine.weights.tokEmbSavedBytes + 512'i64 * 1024'i64) div (1024'i64 * 1024'i64))
         echo &"Host-mapped token_embd.weight enabled (saved {savedMiB} MiB VRAM)"
+      if ctx.engine.kv.kvQuantQ8:
+        echo "Quantized KV cache enabled: q8_0"
     if cfg.mtpDrafts > 0:
       echo &"MTP speculative decoding enabled: {cfg.mtpDrafts} draft tokens/step"
     when UseHippoEngine:
