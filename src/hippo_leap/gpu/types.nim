@@ -197,6 +197,7 @@ type
     recReplay*: seq[GpuBuf]
     pleConvSnap*: seq[GpuBuf]
     snapMaxSteps*: int
+    recParity*: int
 
   GpuWorkspace* = object
     stream*: HippoStream
