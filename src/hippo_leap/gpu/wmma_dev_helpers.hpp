@@ -108,4 +108,8 @@ static __device__ __forceinline__ float wmmaFastSiluDev(float x) {
   return x / (1.0f + __expf(-x));
 }
 
+static __device__ __forceinline__ int wmmaWarpAnyDev(int pred) {
+  return __any(pred);
+}
+
 #endif

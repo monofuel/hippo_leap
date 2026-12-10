@@ -1218,11 +1218,13 @@ when HippoWarpSize >= 32:
                                      outFp16: ptr uint16,
                                      nVHeads, seqLen: cint, eps: cfloat,
                                      useSigmoidFlag, inFp16Flag, zFp16Flag: cint) {.hippoGlobal.} =
-    ## 1 warp per (head, token): zero-LDS RMSNorm + sigmoid/SiLU gate on 128-dim heads (optional FP16 in/z/out).
-    let idx = cint(blockIdx.x)
+    ## 4 warps per block (128T): zero-LDS RMSNorm + fast sigmoid/SiLU gate on 128-dim heads (optional FP16 in/z/out).
+    let tid = cint(threadIdx.x)
+    let warpId = tid shr 5'i32
+    let lane = tid and 31'i32
+    let idx = cint(blockIdx.x) * 4'i32 + warpId
     if idx >= nVHeads * seqLen:
       return
-    let lane = cint(threadIdx.x)
     let o = cast[ptr UncheckedArray[cfloat]](outData)
     let z = cast[ptr UncheckedArray[cfloat]](zData)
     let nw = cast[ptr UncheckedArray[cfloat]](normW)
@@ -1265,8 +1267,12 @@ when HippoWarpSize >= 32:
     sq = sq + shflXor(sq, 1'i32)
     let invRms = hippoRsqrtf(sq * (1.0'f32 / 128.0'f32) + eps)
     template applyG(vv, zz, ww: cfloat): cfloat =
-      let g = if useSigmoidFlag != 0'i32: 1.0'f32 / (1.0'f32 + hippoExpf(-zz))
-              else: zz / (1.0'f32 + hippoExpf(-zz))
+      when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+        let g = if useSigmoidFlag != 0'i32: wmmaFastSigmoidDev(zz)
+                else: wmmaFastSiluDev(zz)
+      else:
+        let g = if useSigmoidFlag != 0'i32: 1.0'f32 / (1.0'f32 + hippoExpf(-zz))
+                else: zz / (1.0'f32 + hippoExpf(-zz))
       vv * invRms * ww * g
     let r0 = applyG(v0, z0, w0)
     let r1 = applyG(v1, z1, w1)
@@ -1274,9 +1280,12 @@ when HippoWarpSize >= 32:
     let r3 = applyG(v3, z3, w3)
     if outFp16 != nil:
       let o16 = cast[ptr UncheckedArray[uint16]](outFp16)
-      let p0 = uint64(hippoFloatToHalf(r0)) or (uint64(hippoFloatToHalf(r1)) shl 16'u64) or
-               (uint64(hippoFloatToHalf(r2)) shl 32'u64) or (uint64(hippoFloatToHalf(r3)) shl 48'u64)
-      cast[ptr uint64](addr o16[base])[] = p0
+      when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+        cast[ptr uint64](addr o16[base])[] = wmmaPackHalf4Dev(r0, r1, r2, r3)
+      else:
+        let p0 = uint64(hippoFloatToHalf(r0)) or (uint64(hippoFloatToHalf(r1)) shl 16'u64) or
+                 (uint64(hippoFloatToHalf(r2)) shl 32'u64) or (uint64(hippoFloatToHalf(r3)) shl 48'u64)
+        cast[ptr uint64](addr o16[base])[] = p0
     else:
       o[base + 0'i32] = r0
       o[base + 1'i32] = r1
@@ -2077,8 +2086,8 @@ proc gpuDeltaNetStepGated*(state, q, k, v, gate, beta, z, normW, output: pointer
                                 args = hippoArgs(sPtr, oPtr, wWyP, u0P, kDecP, qDecP, lqkP, gDecP,
                                                  nvh, sl, nc, qs, outRaw16Flag))
             hippoLaunchKernel(deltaNetGatedRmsNorm128Kernel,
-                              gridDim = newDim3(uint32(nVHeads * seqLen)),
-                              blockDim = newDim3(32'u32), stream = stream,
+                              gridDim = newDim3(uint32((nVHeads * seqLen + 3) div 4)),
+                              blockDim = newDim3(128'u32), stream = stream,
                               args = hippoArgs(oPtr, zPtr, nwPtr, o16Ptr, nvh, sl, e, sf,
                                                outRaw16Flag, z16Flag))
             return outFp16 != nil
@@ -2090,8 +2099,8 @@ proc gpuDeltaNetStepGated*(state, q, k, v, gate, beta, z, normW, output: pointer
                           args = hippoArgs(sPtr, qPtr, kPtr, vPtr, gPtr, bPtr, oPtr,
                                            nkh, nvh, sl, qs))
         hippoLaunchKernel(deltaNetGatedRmsNorm128Kernel,
-                          gridDim = newDim3(uint32(nVHeads * seqLen)),
-                          blockDim = newDim3(32'u32), stream = stream,
+                          gridDim = newDim3(uint32((nVHeads * seqLen + 3) div 4)),
+                          blockDim = newDim3(128'u32), stream = stream,
                           args = hippoArgs(oPtr, zPtr, nwPtr, o16Ptr, nvh, sl, e, sf,
                                            in16Zero, z16Flag))
         return outFp16 != nil

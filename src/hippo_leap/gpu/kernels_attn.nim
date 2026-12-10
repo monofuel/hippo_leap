@@ -1272,7 +1272,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
     FaWmmaBc = 16
     FaWmmaKvStride256 = 264 # 256 + 8 uint16 padding -> zero LDS bank conflicts (16-byte aligned).
     FaWmmaKvStride128 = 136 # 128 + 8 uint16 padding -> zero LDS bank conflicts.
-    FaWmmaVtStride32 = 40   # 32 + 8 uint16 padding -> 16-byte aligned transposed V rows.
+    FaWmmaVtStride32 = 34   # 32 + 2 uint16 padding -> 17-bank odd stride (zero LDS bank conflicts on reads/writes).
     FaWmmaLog2E = 1.4426950408889634'f32
 
   proc faFastExp2f(x: cfloat): cfloat {.importc: "__builtin_amdgcn_exp2f", nodecl.}
@@ -1611,13 +1611,14 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
                                         nHead, nHeadKv, startPos, seqLen: cint,
                                         scaleLog2: cfloat, qIsFp16, gateIsFp16, outIsFp16: cint)
       {.exportc, codegenDecl: "__global__ __launch_bounds__(256, 1) $# $#$#".} =
-    ## Opt #96: GQA-4 Bc=32 with 128-bit Q16 loads, branchless safeMax exp2f, PackHalf2, and 3 barriers/tile.
+    ## Opt #100: GQA-4 Bc=32 with kvHead-major descending grid, PipeV overlap, VtStride=34, bank-free sS, 128-bit Q16 loads, and fast sigmoid.
     var sK {.hippoShared.}: array[32 * FaWmmaKvStride256, uint16]
     var sVT {.hippoShared.}: array[256 * FaWmmaVtStride32, uint16]
     var sS {.hippoShared.}: array[4 * 2 * 2 * 256, cfloat]
 
-    let gqaBlk = cint(blockIdx.x)
-    let qBlock = cint(blockIdx.y) * 16'i32
+    let nQBlocks = (seqLen + 15'i32) shr 4'i32
+    let qBlock = (nQBlocks - 1'i32 - cint(blockIdx.x)) * 16'i32
+    let gqaBlk = cint(blockIdx.y)
     let tid = int(threadIdx.x)
     let warpId = tid shr 5
     let lane = tid and 31
@@ -1692,45 +1693,76 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
     let kRow1Off = int(16'i32 + lane16) * FaWmmaKvStride256
     let dOffI = int(dOff)
     let dColBase = dOffI + int(lane16)
-    let myS0Base = (warpH * 2 + warpD) * 512 + lane * 8
-    let otherS0Base = (warpH * 2 + (1 - warpD)) * 512 + lane * 8
+    let myS0Base = (warpH * 2 + warpD) * 512 + lane
+    let otherS0Base = (warpH * 2 + (1 - warpD)) * 512 + lane
     let myS1Base = myS0Base + 256
     let otherS1Base = otherS0Base + 256
 
     var kBase = 0'i32
     while kBase <= maxKeyInBlock:
-      template loadHalf(rOff: static cint) =
-        block:
-          let lr = loadRow + rOff
-          let kp = kBase + lr
-          let skRow = int(lr) * FaWmmaKvStride256
-          if kp <= maxKeyInBlock:
-            let srcBase = kp * kvDim + kvHeadOff
+      let lr0 = loadRow
+      let lr1 = loadRow + 16'i32
+      let kp0 = kBase + lr0
+      let kp1 = kBase + lr1
+      let ok0 = kp0 <= maxKeyInBlock
+      let ok1 = kp1 <= maxKeyInBlock
+      let src0 = kp0 * kvDim + kvHeadOff
+      let src1 = kp1 * kvDim + kvHeadOff
+      let skRow0 = int(lr0) * FaWmmaKvStride256
+      let skRow1 = int(lr1) * FaWmmaKvStride256
+
+      when declared(hippoLoadU64):
+        if ok0:
+          for pass in 0 ..< 4:
+            let c = loadCol0 + cint(pass * 64)
+            cast[ptr uint64](addr sK[skRow0 + int(c)])[] = hippoLoadU64(cast[ptr uint8](addr kArr[src0 + c]))
+        else:
+          for pass in 0 ..< 4:
+            let c = loadCol0 + cint(pass * 64)
+            cast[ptr uint64](addr sK[skRow0 + int(c)])[] = 0'u64
+        if ok1:
+          for pass in 0 ..< 4:
+            let c = loadCol0 + cint(pass * 64)
+            cast[ptr uint64](addr sK[skRow1 + int(c)])[] = hippoLoadU64(cast[ptr uint8](addr kArr[src1 + c]))
+        else:
+          for pass in 0 ..< 4:
+            let c = loadCol0 + cint(pass * 64)
+            cast[ptr uint64](addr sK[skRow1 + int(c)])[] = 0'u64
+        hippoSyncthreads()
+
+        var v00, v01, v02, v03: uint64
+        var v10, v11, v12, v13: uint64
+        if ok0:
+          v00 = hippoLoadU64(cast[ptr uint8](addr vArr[src0 + loadCol0 + 0'i32]))
+          v01 = hippoLoadU64(cast[ptr uint8](addr vArr[src0 + loadCol0 + 64'i32]))
+          v02 = hippoLoadU64(cast[ptr uint8](addr vArr[src0 + loadCol0 + 128'i32]))
+          v03 = hippoLoadU64(cast[ptr uint8](addr vArr[src0 + loadCol0 + 192'i32]))
+        else:
+          v00 = 0'u64; v01 = 0'u64; v02 = 0'u64; v03 = 0'u64
+        if ok1:
+          v10 = hippoLoadU64(cast[ptr uint8](addr vArr[src1 + loadCol0 + 0'i32]))
+          v11 = hippoLoadU64(cast[ptr uint8](addr vArr[src1 + loadCol0 + 64'i32]))
+          v12 = hippoLoadU64(cast[ptr uint8](addr vArr[src1 + loadCol0 + 128'i32]))
+          v13 = hippoLoadU64(cast[ptr uint8](addr vArr[src1 + loadCol0 + 192'i32]))
+        else:
+          v10 = 0'u64; v11 = 0'u64; v12 = 0'u64; v13 = 0'u64
+      else:
+        template loadHalfFallback(okF: bool, srcB: cint, skR: int, lrV: cint) =
+          if okF:
             for pass in 0 ..< 4:
               let c = loadCol0 + cint(pass * 64)
-              when declared(hippoLoadU64):
-                let pk = hippoLoadU64(cast[ptr uint8](addr kArr[srcBase + c]))
-                let pv = hippoLoadU64(cast[ptr uint8](addr vArr[srcBase + c]))
-                cast[ptr uint64](addr sK[skRow + int(c)])[] = pk
-                sVT[(int(c) + 0) * FaWmmaVtStride32 + int(lr)] = uint16(pv and 0xFFFF'u64)
-                sVT[(int(c) + 1) * FaWmmaVtStride32 + int(lr)] = uint16((pv shr 16'u64) and 0xFFFF'u64)
-                sVT[(int(c) + 2) * FaWmmaVtStride32 + int(lr)] = uint16((pv shr 32'u64) and 0xFFFF'u64)
-                sVT[(int(c) + 3) * FaWmmaVtStride32 + int(lr)] = uint16(pv shr 48'u64)
-              else:
-                for j in 0 ..< 4:
-                  sK[skRow + int(c) + j] = kArr[srcBase + c + cint(j)]
-                  sVT[(int(c) + j) * FaWmmaVtStride32 + int(lr)] = vArr[srcBase + c + cint(j)]
+              for j in 0 ..< 4:
+                sK[skR + int(c) + j] = kArr[srcB + c + cint(j)]
+                sVT[(int(c) + j) * FaWmmaVtStride32 + int(lrV)] = vArr[srcB + c + cint(j)]
           else:
             for pass in 0 ..< 4:
               let c = loadCol0 + cint(pass * 64)
-              cast[ptr uint64](addr sK[skRow + int(c)])[] = 0'u64
-              sVT[(int(c) + 0) * FaWmmaVtStride32 + int(lr)] = 0'u16
-              sVT[(int(c) + 1) * FaWmmaVtStride32 + int(lr)] = 0'u16
-              sVT[(int(c) + 2) * FaWmmaVtStride32 + int(lr)] = 0'u16
-              sVT[(int(c) + 3) * FaWmmaVtStride32 + int(lr)] = 0'u16
-      loadHalf(0'i32)
-      loadHalf(16'i32)
-      hippoSyncthreads()
+              for j in 0 ..< 4:
+                sK[skR + int(c) + j] = 0'u16
+                sVT[(int(c) + j) * FaWmmaVtStride32 + int(lrV)] = 0'u16
+        loadHalfFallback(ok0, src0, skRow0, lr0)
+        loadHalfFallback(ok1, src1, skRow1, lr1)
+        hippoSyncthreads()
 
       var sPart0 = hippoWmmaZeroF32()
       var sPart1 = hippoWmmaZeroF32()
@@ -1745,8 +1777,18 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       qkStep2(0, q0); qkStep2(16, q1); qkStep2(32, q2); qkStep2(48, q3)
       qkStep2(64, q4); qkStep2(80, q5); qkStep2(96, q6); qkStep2(112, q7)
       faUnroll8(ii):
-        sS[myS0Base + ii] = hippoWmmaGetF32(sPart0, ii)
-        sS[myS1Base + ii] = hippoWmmaGetF32(sPart1, ii)
+        sS[myS0Base + ii * 32] = hippoWmmaGetF32(sPart0, ii)
+        sS[myS1Base + ii * 32] = hippoWmmaGetF32(sPart1, ii)
+
+      when declared(hippoLoadU64):
+        template stVT(pv: uint64, cOff: static int, lrV: cint) =
+          let ci = int(loadCol0) + cOff
+          sVT[(ci + 0) * FaWmmaVtStride32 + int(lrV)] = uint16(pv and 0xFFFF'u64)
+          sVT[(ci + 1) * FaWmmaVtStride32 + int(lrV)] = uint16((pv shr 16'u64) and 0xFFFF'u64)
+          sVT[(ci + 2) * FaWmmaVtStride32 + int(lrV)] = uint16((pv shr 32'u64) and 0xFFFF'u64)
+          sVT[(ci + 3) * FaWmmaVtStride32 + int(lrV)] = uint16(pv shr 48'u64)
+        stVT(v00, 0, lr0); stVT(v01, 64, lr0); stVT(v02, 128, lr0); stVT(v03, 192, lr0)
+        stVT(v10, 0, lr1); stVT(v11, 64, lr1); stVT(v12, 128, lr1); stVT(v13, 192, lr1)
       hippoSyncthreads()
 
       let needMask = (kBase + 31'i32) > warpMinQPos
@@ -1757,7 +1799,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         block:
           template one(dstSc: var cfloat, ii: static int) =
             let kIdx = kBase + kOff + laneHi + cint(ii * 2)
-            var sc = (hippoWmmaGetF32(sPart, ii) + sS[oBase + ii]) * scaleLog2
+            var sc = (hippoWmmaGetF32(sPart, ii) + sS[oBase + ii * 32]) * scaleLog2
             if (needMask and kIdx > qPos) or (not qValid):
               sc = -1e30'f32
             dstSc = sc
@@ -1834,7 +1876,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
             if hasGate:
               let gv = if gateIsFp16 != 0'i32: hippoHalfToFloat(gateArr16[outBase + d])
                        else: gateArr[outBase + d]
-              val = val / (1.0'f32 + hippoExpf(-gv))
+              val = val * wmmaFastSigmoidDev(gv)
             outArr16[outBase + d] = hippoFloatToHalf(val)
         store16(dOff + 0'i32 + laneHi, o0)
         store16(dOff + 16'i32 + laneHi, o1)
@@ -1852,7 +1894,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
             if hasGate:
               let gv = if gateIsFp16 != 0'i32: hippoHalfToFloat(gateArr16[outBase + d])
                        else: gateArr[outBase + d]
-              val = val / (1.0'f32 + hippoExpf(-gv))
+              val = val * wmmaFastSigmoidDev(gv)
             outArr[outBase + d] = val
         store32(dOff + 0'i32 + laneHi, o0)
         store32(dOff + 16'i32 + laneHi, o1)
@@ -2102,7 +2144,7 @@ proc gpuAttention*(dst, q, kCache, vCache: pointer,
           var f16G = if gateIsFp16: 1'i32 else: 0'i32
           var f16Out = if outIsFp16: 1'i32 else: 0'i32
           hippoLaunchKernel(attentionFlashWmmaGqa4Bc32Kernel,
-                            gridDim = newDim3((nHead div 4).uint32, ((seqLen + 15) div 16).uint32),
+                            gridDim = newDim3(((seqLen + 15) div 16).uint32, (nHead div 4).uint32),
                             blockDim = newDim3(256'u32), stream = stream,
                             args = hippoArgs(dPtr, qPtr, gp, kcPtr, vcPtr, nh, nhk, sp, sl, scLog2, f16Q, f16G, f16Out))
         elif seqLen >= 256:

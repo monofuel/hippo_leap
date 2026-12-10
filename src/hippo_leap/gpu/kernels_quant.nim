@@ -4357,6 +4357,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
   proc wmmaCopy32BToLdsDev*(dst, src: ptr uint16, valid: cint) {.importc: "wmmaCopy32BToLdsDev", header: WmmaDevHelpersHeader.}
   proc wmmaFastSigmoidDev*(x: cfloat): cfloat {.importc: "wmmaFastSigmoidDev", header: WmmaDevHelpersHeader.}
   proc wmmaFastSiluDev*(x: cfloat): cfloat {.importc: "wmmaFastSiluDev", header: WmmaDevHelpersHeader.}
+  proc wmmaWarpAnyDev*(pred: cint): cint {.importc: "wmmaWarpAnyDev", header: WmmaDevHelpersHeader.}
 
   template wmmaLoadFrag16Vec*(frag: var HippoWmmaHalf16, basePtr: pointer) =
     ## Vectorized 32-byte LDS fragment load (compiles to 2x ds_load_b128 instead of 16x ds_load_u16).
