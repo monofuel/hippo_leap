@@ -1745,12 +1745,14 @@ proc runHcMix(engine: var HippoEngine, hcStatePtr: pointer,
     gpuHcGatedMean(engine.ws.act1.devPtr, xn, s1, hc, hp.nEmb, seqLen, stream)
 
 proc linearMaybeFp16X(dst, xF32, xF16: pointer, w: GpuQuantMatrix, seqLen: int,
-                      stream: HippoStream) {.inline.} =
-  ## Run gpuLinear using pre-converted FP16 activations when supported by WMMA, else FP32.
+                      stream: HippoStream, outIsFp16 = false): bool {.inline, discardable.} =
+  ## Run gpuLinear using pre-converted FP16 activations when supported by WMMA, else FP32; returns true if output was written in FP16.
   if xF16 != nil and canLinearWmmaFp16X(w, seqLen):
-    gpuLinear(dst, xF16, w, seqLen, stream, xIsFp16 = true)
+    gpuLinear(dst, xF16, w, seqLen, stream, xIsFp16 = true, outIsFp16 = outIsFp16)
+    return outIsFp16
   else:
     gpuLinear(dst, xF32, w, seqLen, stream)
+    return false
 
 proc linearWithTempFp16X(engine: HippoEngine, dst, xF32: pointer, w: GpuQuantMatrix,
                          seqLen: int, stream: HippoStream) {.inline.} =
@@ -2099,9 +2101,27 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
     if not xFp16Precomputed:
       gpuConvertF32ToF16(xF16, xNorm, seqLen * hp.nEmb, stream)
 
+  var qGateOutFp16 = false
+  if (not useDevPos) and hasQGate and hp.headDim <= GpuBlockSize:
+    let totalCtxPre = startPos + seqLen
+    let nPoolsPre = if lw.compressRatio > 0: totalCtxPre div lw.compressRatio else: 0
+    let nTopPoolsPre = if lw.compressRatio > 0 and hp.indexerTopK > 0:
+                         min(nPoolsPre, hp.indexerTopK div lw.compressRatio)
+                       else: 0
+    let willSparsePre = isQwen4 and lw.indexerKProj.buf.devPtr != nil and idxKPtr != nil and
+                        lw.compressRatio > 0 and hp.indexerTopK > 0 and totalCtxPre > hp.indexerTopK and
+                        nPoolsPre > nTopPoolsPre and nTopPoolsPre > 0 and
+                        lw.indexerQProj.buf.devPtr != nil
+    if willSparsePre:
+      qGateOutFp16 = canQsaDirectFp16Out(hp.nHead, hp.nHeadKv, hp.headDim, seqLen,
+                                         lw.compressRatio, nPoolsPre, nTopPoolsPre)
+    else:
+      qGateOutFp16 = canAttentionDirectFp16Out(hp.nHead, hp.nHeadKv, hp.headDim, startPos, seqLen)
+
   if hp.headDim <= GpuBlockSize:
     if hasQGate:
-      linearMaybeFp16X(s3, xNorm, xF16, lw.wq, seqLen, stream)
+      let wqOutF16 = linearMaybeFp16X(s3, xNorm, xF16, lw.wq, seqLen, stream,
+                                      outIsFp16 = (not useDevPos) and (not hasLora))
       if hasLora:
         maybeLoraAdd(engine, s3, xNorm, engine.lora.layers[layerIdx].wq, seqLen)
       if useDevPos:
@@ -2111,7 +2131,8 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
       else:
         gpuPrepQGateRmsRope(s0, s2, s3, lw.attnQNorm.devPtr,
                             hp.nHead, hp.headDim, ropeDim, startPos, seqLen,
-                            hasQGate = true, hp.rmsEps, hp.ropeFreqBase, neox, stream)
+                            hasQGate = true, hp.rmsEps, hp.ropeFreqBase, neox, stream,
+                            inIsFp16 = wqOutF16, outIsFp16 = qGateOutFp16)
     else:
       linearMaybeFp16X(s0, xNorm, xF16, lw.wq, seqLen, stream)
       if hasLora:
@@ -2287,7 +2308,8 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                               startPos, seqLen, lw.compressRatio, nPools, nTopPools, stream,
                               engine.ws.attnSplitAcc.devPtr, engine.ws.attnSplitMax.devPtr,
                               engine.ws.attnSplitSum.devPtr, gate = gatePtr,
-                              outIsFp16 = qsaDirectF16)
+                              outIsFp16 = qsaDirectF16,
+                              qIsFp16 = qGateOutFp16, gateIsFp16 = qGateOutFp16)
         usedSparse = true
         if qsaDirectF16:
           gpuLinear(s0, engine.ws.xFp16.devPtr, lw.wo, seqLen, stream, xIsFp16 = true)
@@ -2309,7 +2331,8 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                    hp.nHead, hp.nHeadKv, hp.headDim, startPos, seqLen, stream,
                    engine.ws.attnSplitAcc.devPtr, engine.ws.attnSplitMax.devPtr,
                    engine.ws.attnSplitSum.devPtr, gate = gatePtr,
-                   outIsFp16 = attnDirectF16)
+                   outIsFp16 = attnDirectF16,
+                   qIsFp16 = qGateOutFp16, gateIsFp16 = qGateOutFp16)
       if attnDirectF16:
         gpuLinear(s0, engine.ws.xFp16.devPtr, lw.wo, seqLen, stream, xIsFp16 = true)
         return
@@ -2352,10 +2375,6 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
   let convDim = 2 * qDim + vDim
 
   # QKV (+ optional fused Z gate) projection -> conv1d + SiLU -> Q, K, V (+ L2 norm).
-  let qBytes = seqLen * qDim * sizeof(float32)
-  let qPtr = s0
-  let kPtr = cast[pointer](cast[uint](s0) + uint(qBytes))
-  let vPtr = cast[pointer](cast[uint](s0) + uint(2 * qBytes))
   let hasFusedZ = lw.wqkvGate.buf.devPtr != nil
   let canFuseConv = headDim <= GpuBlockSize and (headDim and 31) == 0 and (vDim mod headDim) == 0
   let canDualQkvZ = (not hasFusedZ) and (not hasLora) and seqLen >= 1 and seqLen <= 8 and
@@ -2363,8 +2382,22 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
   let headVecBytes = seqLen * nVHeads * sizeof(float32)
   let gatePtr = s3
   let betaPtr = cast[pointer](cast[uint](s3) + uint(headVecBytes))
+  let wyWorkOff = ((2 * headVecBytes + 255) div 256) * 256
+  let wyWorkPtr = if engine.ws.scratch3.sizeBytes > wyWorkOff:
+    cast[pointer](cast[uint](s3) + uint(wyWorkOff))
+  else: nil
+  let wyWorkBytes = max(0, engine.ws.scratch3.sizeBytes - wyWorkOff)
+  let useWyFp16 = (not isBatch) and (not hasLora) and canFuseConv and
+                  hp.ssmConvKernel == 4 and recSnapPtr == nil and convSnapPtr == nil and
+                  wyWorkPtr != nil and
+                  canDeltaNetWyPrefill(headDim, headDim, nVHeads, seqLen, wyWorkBytes)
+  let qBytes = seqLen * qDim * (if useWyFp16: sizeof(uint16) else: sizeof(float32))
+  let qPtr = s0
+  let kPtr = cast[pointer](cast[uint](s0) + uint(qBytes))
+  let vPtr = cast[pointer](cast[uint](s0) + uint(2 * qBytes))
   let hasSsmBaLora = hasLora and engine.lora.layers[layerIdx].hasSsmBaLora
   var fusedBaDone = false
+  var zIsFp16 = false
   let hasBaPacked = lw.ssmBetaAlpha.buf.devPtr != nil
   let hasBaSplit = (not hasBaPacked) and lw.ssmAlpha.qType == lw.ssmBeta.qType and
                    lw.ssmBeta.buf.devPtr != nil and lw.ssmAlpha.buf.devPtr != nil
@@ -2464,11 +2497,14 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                                    convDim + vDim, nKHeads, headDim, vDim, hp.ssmConvKernel,
                                    seqLen, hp.rmsEps, stream, snapOut = convSnapPtr)
         else:
-          linearMaybeFp16X(s3, xNorm, xF16, lw.wqkvGate, seqLen, stream)
+          let wqkvF16 = linearMaybeFp16X(s3, xNorm, xF16, lw.wqkvGate, seqLen, stream,
+                                         outIsFp16 = useWyFp16)
           gpuConv1dSiluSplitL2Norm(convStPtr,
                                    qPtr, kPtr, vPtr, zPtr, s3, lw.ssmConv1dW.devPtr,
                                    convDim + vDim, nKHeads, headDim, vDim, hp.ssmConvKernel,
-                                   seqLen, hp.rmsEps, stream, snapOut = convSnapPtr)
+                                   seqLen, hp.rmsEps, stream, snapOut = convSnapPtr,
+                                   inIsFp16 = wqkvF16, outIsFp16 = useWyFp16)
+          zIsFp16 = useWyFp16
       else:
         linearMaybeFp16X(s3, xNorm, xF16, lw.wqkvGate, seqLen, stream)
         zPtr = engine.ws.hcScratch.devPtr
@@ -2480,6 +2516,7 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                                  convDim, nKHeads, headDim, vDim, hp.ssmConvKernel,
                                  seqLen, hp.rmsEps, stream, snapOut = convSnapPtr)
     else:
+      var wqkvF16 = false
       if canDualQkvZ:
         zPtr = engine.ws.hcScratch.devPtr
         if canFuseDualBa:
@@ -2490,13 +2527,15 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
         else:
           gpuLinearDual(s1, zPtr, xNorm, lw.wqkv, lw.ssmGate, seqLen, stream)
       else:
-        linearMaybeFp16X(s1, xNorm, xF16, lw.wqkv, seqLen, stream)
+        wqkvF16 = linearMaybeFp16X(s1, xNorm, xF16, lw.wqkv, seqLen, stream,
+                                   outIsFp16 = useWyFp16)
         if hasLora:
           maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].wqkv, seqLen)
       gpuConv1dSiluSplitL2Norm(convStPtr,
                                qPtr, kPtr, vPtr, nil, s1, lw.ssmConv1dW.devPtr,
                                convDim, nKHeads, headDim, vDim, hp.ssmConvKernel,
-                               seqLen, hp.rmsEps, stream, snapOut = convSnapPtr)
+                               seqLen, hp.rmsEps, stream, snapOut = convSnapPtr,
+                               inIsFp16 = wqkvF16, outIsFp16 = useWyFp16)
   else:
     if hasFusedZ:
       if seqLen == 1:
@@ -2577,7 +2616,8 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
   # Compute Z gate before recurrence when unfused so DeltaNet + Gated RMSNorm fuse in one kernel.
   if not hasFusedZ and zPtr == nil:
     zPtr = s1
-    linearMaybeFp16X(s1, xNorm, xF16, lw.ssmGate, seqLen, stream)
+    zIsFp16 = linearMaybeFp16X(s1, xNorm, xF16, lw.ssmGate, seqLen, stream,
+                               outIsFp16 = useWyFp16)
     if hasLora:
       maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].ssmGate, seqLen)
 
@@ -2591,11 +2631,6 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
     if hasLora:
       maybeLoraAdd(engine, s0, s2, engine.lora.layers[layerIdx].ssmOut, seqLen)
   elif headDim <= GpuBlockSize and headDim <= 256:
-    let wyWorkOff = ((2 * headVecBytes + 255) div 256) * 256
-    let wyWorkPtr = if engine.ws.scratch3.sizeBytes > wyWorkOff:
-      cast[pointer](cast[uint](s3) + uint(wyWorkOff))
-    else: nil
-    let wyWorkBytes = max(0, engine.ws.scratch3.sizeBytes - wyWorkOff)
     let dnDirectF16Ptr = if (not hasLora) and canLinearWmmaFp16X(lw.ssmOut, seqLen) and
                             engine.ws.xFp16.devPtr != nil and
                             engine.ws.xFp16.sizeBytes >= seqLen * nVHeads * headDim * sizeof(uint16):
@@ -2606,7 +2641,9 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                                         nKHeads, nVHeads, headDim, headDim, seqLen,
                                         hp.rmsEps, isQwen4, stream, snapOut = recSnapPtr,
                                         workBuf = wyWorkPtr, workBufBytes = wyWorkBytes,
-                                        outFp16 = dnDirectF16Ptr)
+                                        outFp16 = dnDirectF16Ptr,
+                                        qkvIsFp16 = useWyFp16, zIsFp16 = zIsFp16,
+                                        outRawIsFp16 = useWyFp16 and dnDirectF16Ptr != nil)
     if wroteF16:
       gpuLinear(s0, dnDirectF16Ptr, lw.ssmOut, seqLen, stream, xIsFp16 = true)
     else:

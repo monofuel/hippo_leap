@@ -239,8 +239,9 @@ template headRmsNormAndRopeBody*(qValExpr: cfloat, normWPtr: ptr cfloat,
 
 proc prepQGateRmsRopeKernel(qOut, gateOut, srcIn, normW: ptr cfloat,
                             nHeads, headDim, ropeDim, startPos, hasQGate: cint,
-                            eps, freqBase: cfloat, neoxFlag: cint) {.hippoGlobal.} =
-  ## Fused DeinterleaveQGate (optional) + Q RMSNorm (optional) + RoPE for headDim <= 256.
+                            eps, freqBase: cfloat, neoxFlag,
+                            inFp16Flag, outFp16Flag: cint) {.hippoGlobal.} =
+  ## Fused DeinterleaveQGate (optional) + Q RMSNorm (optional) + RoPE for headDim <= 256 (optional FP16 in/out).
   when HippoWarpSize >= 32:
     var sSq {.hippoShared.}: array[GpuWarpsPerBlock, cfloat]
   else:
@@ -252,19 +253,34 @@ proc prepQGateRmsRopeKernel(qOut, gateOut, srcIn, normW: ptr cfloat,
   let d = cint(tid)
   let outBase = (t * nHeads + h) * headDim
   let src = cast[ptr UncheckedArray[cfloat]](srcIn)
+  let src16 = cast[ptr UncheckedArray[uint16]](srcIn)
   var qVal = 0.0'f32
   if d < headDim:
     if hasQGate != 0'i32:
       let inBase = (t * nHeads + h) * (2'i32 * headDim)
-      qVal = src[inBase + d]
-      cast[ptr UncheckedArray[cfloat]](gateOut)[outBase + d] = src[inBase + headDim + d]
+      if inFp16Flag != 0'i32:
+        qVal = hippoHalfToFloat(src16[inBase + d])
+        if outFp16Flag != 0'i32:
+          cast[ptr UncheckedArray[uint16]](gateOut)[outBase + d] = src16[inBase + headDim + d]
+        else:
+          cast[ptr UncheckedArray[cfloat]](gateOut)[outBase + d] = hippoHalfToFloat(src16[inBase + headDim + d])
+      else:
+        qVal = src[inBase + d]
+        let gv = src[inBase + headDim + d]
+        if outFp16Flag != 0'i32:
+          cast[ptr UncheckedArray[uint16]](gateOut)[outBase + d] = hippoFloatToHalf(gv)
+        else:
+          cast[ptr UncheckedArray[cfloat]](gateOut)[outBase + d] = gv
     else:
-      qVal = src[outBase + d]
+      qVal = if inFp16Flag != 0'i32: hippoHalfToFloat(src16[outBase + d]) else: src[outBase + d]
   let rotated = headRmsNormAndRopeBody(qVal, normW, tid, d, headDim, ropeDim,
                                        cfloat(startPos + t), eps, freqBase, neoxFlag,
                                        sSq, sHead)
   if d < headDim:
-    cast[ptr UncheckedArray[cfloat]](qOut)[outBase + d] = rotated
+    if outFp16Flag != 0'i32:
+      cast[ptr UncheckedArray[uint16]](qOut)[outBase + d] = hippoFloatToHalf(rotated)
+    else:
+      cast[ptr UncheckedArray[cfloat]](qOut)[outBase + d] = rotated
 
 proc prepQGateRmsRopePosKernel(qOut, gateOut, srcIn, normW: ptr cfloat, posPtr: ptr cint,
                                nHeads, headDim, ropeDim, hasQGate: cint,
@@ -351,16 +367,20 @@ proc prepKvRmsRopeStorePosKernel(kCache, vCache: ptr uint16, kSrc, vSrc, kNormW:
 proc gpuPrepQGateRmsRope*(qOut, gateOut, srcIn, normW: pointer,
                           nHeads, headDim, ropeDim, startPos, seqLen: int,
                           hasQGate: bool, eps, freqBase: float32, neox: bool,
-                          stream: HippoStream) =
-  ## Fused optional DeinterleaveQGate + optional Q RMSNorm + RoPE (requires headDim <= 256).
+                          stream: HippoStream,
+                          inIsFp16 = false, outIsFp16 = false) =
+  ## Fused optional DeinterleaveQGate + optional Q RMSNorm + RoPE (requires headDim <= 256; optional FP16 in/out).
   let grid = newDim3(nHeads.uint32, seqLen.uint32)
   let blk = newDim3(GpuBlockSize.uint32)
   var qp = qOut; var gp = gateOut; var sp = srcIn; var nw = normW
   var nh = nHeads.cint; var hd = headDim.cint; var rd = ropeDim.cint
   var stp = startPos.cint; var hqg = (if hasQGate: 1'i32 else: 0'i32)
   var e = eps.cfloat; var fb = freqBase.cfloat; var nf = (if neox: 1'i32 else: 0'i32)
+  var in16 = (if inIsFp16: 1'i32 else: 0'i32)
+  var out16 = (if outIsFp16: 1'i32 else: 0'i32)
   hippoLaunchKernel(prepQGateRmsRopeKernel, gridDim = grid, blockDim = blk,
-                    stream = stream, args = hippoArgs(qp, gp, sp, nw, nh, hd, rd, stp, hqg, e, fb, nf))
+                    stream = stream,
+                    args = hippoArgs(qp, gp, sp, nw, nh, hd, rd, stp, hqg, e, fb, nf, in16, out16))
 
 proc gpuPrepQGateRmsRopeDevPos*(qOut, gateOut, srcIn, normW, posBuf: pointer,
                                 nHeads, headDim, ropeDim, seqLen: int,
@@ -1589,7 +1609,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
   {.push stackTrace: off, checks: off.}
   proc attentionFlashWmmaGqa4Bc32Kernel(dst, qData, gateData: ptr cfloat, kCache, vCache: ptr uint16,
                                         nHead, nHeadKv, startPos, seqLen: cint,
-                                        scaleLog2: cfloat, outIsFp16: cint)
+                                        scaleLog2: cfloat, qIsFp16, gateIsFp16, outIsFp16: cint)
       {.exportc, codegenDecl: "__global__ __launch_bounds__(256, 1) $# $#$#".} =
     ## Opt #84: GQA-4 (4 Q-heads share 1 KV tile), Br=16, Bc=32, transposed sVT (ds_load_b128), zero scratch spills.
     var sK {.hippoShared.}: array[32 * FaWmmaKvStride256, uint16]
@@ -1631,14 +1651,28 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
     var q2 {.noinit.}: HippoWmmaHalf16; var q3 {.noinit.}: HippoWmmaHalf16
     var q4 {.noinit.}: HippoWmmaHalf16; var q5 {.noinit.}: HippoWmmaHalf16
     var q6 {.noinit.}: HippoWmmaHalf16; var q7 {.noinit.}: HippoWmmaHalf16
-    faLoadFragQ(q0, qArr, qBase, dOff + 0'i32, 256'i32, qValid)
-    faLoadFragQ(q1, qArr, qBase, dOff + 16'i32, 256'i32, qValid)
-    faLoadFragQ(q2, qArr, qBase, dOff + 32'i32, 256'i32, qValid)
-    faLoadFragQ(q3, qArr, qBase, dOff + 48'i32, 256'i32, qValid)
-    faLoadFragQ(q4, qArr, qBase, dOff + 64'i32, 256'i32, qValid)
-    faLoadFragQ(q5, qArr, qBase, dOff + 80'i32, 256'i32, qValid)
-    faLoadFragQ(q6, qArr, qBase, dOff + 96'i32, 256'i32, qValid)
-    faLoadFragQ(q7, qArr, qBase, dOff + 112'i32, 256'i32, qValid)
+    if qIsFp16 != 0'i32:
+      let qArr16 = cast[ptr UncheckedArray[uint16]](qData)
+      template ldQ16(dstFrag: var HippoWmmaHalf16, dBase: cint) =
+        if qValid:
+          faUnroll16(ii):
+            hippoWmmaSetF16(dstFrag, ii, qArr16[qBase + dBase + cint(ii)])
+        else:
+          faUnroll16(ii):
+            hippoWmmaSetF16(dstFrag, ii, 0'u16)
+      ldQ16(q0, dOff + 0'i32);  ldQ16(q1, dOff + 16'i32)
+      ldQ16(q2, dOff + 32'i32); ldQ16(q3, dOff + 48'i32)
+      ldQ16(q4, dOff + 64'i32); ldQ16(q5, dOff + 80'i32)
+      ldQ16(q6, dOff + 96'i32); ldQ16(q7, dOff + 112'i32)
+    else:
+      faLoadFragQ(q0, qArr, qBase, dOff + 0'i32, 256'i32, qValid)
+      faLoadFragQ(q1, qArr, qBase, dOff + 16'i32, 256'i32, qValid)
+      faLoadFragQ(q2, qArr, qBase, dOff + 32'i32, 256'i32, qValid)
+      faLoadFragQ(q3, qArr, qBase, dOff + 48'i32, 256'i32, qValid)
+      faLoadFragQ(q4, qArr, qBase, dOff + 64'i32, 256'i32, qValid)
+      faLoadFragQ(q5, qArr, qBase, dOff + 80'i32, 256'i32, qValid)
+      faLoadFragQ(q6, qArr, qBase, dOff + 96'i32, 256'i32, qValid)
+      faLoadFragQ(q7, qArr, qBase, dOff + 112'i32, 256'i32, qValid)
 
     var o0 = hippoWmmaZeroF32(); var o1 = hippoWmmaZeroF32()
     var o2 = hippoWmmaZeroF32(); var o3 = hippoWmmaZeroF32()
@@ -1785,6 +1819,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       let invSum = if rowSum > 0.0'f32: 1.0'f32 / rowSum else: 0.0'f32
       let outBase = qTok * qDim + h * 256'i32
       let gateArr = cast[ptr UncheckedArray[cfloat]](gateData)
+      let gateArr16 = cast[ptr UncheckedArray[uint16]](gateData)
       let hasGate = gateData != nil
       if outIsFp16 != 0'i32:
         let outArr16 = cast[ptr UncheckedArray[uint16]](dst)
@@ -1793,7 +1828,9 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
             let d = dOffBase + cint(ii * 2)
             var val = hippoWmmaGetF32(accVar, ii) * invSum
             if hasGate:
-              val = val / (1.0'f32 + hippoExpf(-gateArr[outBase + d]))
+              let gv = if gateIsFp16 != 0'i32: hippoHalfToFloat(gateArr16[outBase + d])
+                       else: gateArr[outBase + d]
+              val = val / (1.0'f32 + hippoExpf(-gv))
             outArr16[outBase + d] = hippoFloatToHalf(val)
         store16(dOff + 0'i32 + laneHi, o0)
         store16(dOff + 16'i32 + laneHi, o1)
@@ -1804,14 +1841,23 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         store16(dOff + 96'i32 + laneHi, o6)
         store16(dOff + 112'i32 + laneHi, o7)
       else:
-        faStoreAcc(outArr, gateArr, hasGate, outBase, dOff + 0'i32 + laneHi, 256'i32, o0, invSum)
-        faStoreAcc(outArr, gateArr, hasGate, outBase, dOff + 16'i32 + laneHi, 256'i32, o1, invSum)
-        faStoreAcc(outArr, gateArr, hasGate, outBase, dOff + 32'i32 + laneHi, 256'i32, o2, invSum)
-        faStoreAcc(outArr, gateArr, hasGate, outBase, dOff + 48'i32 + laneHi, 256'i32, o3, invSum)
-        faStoreAcc(outArr, gateArr, hasGate, outBase, dOff + 64'i32 + laneHi, 256'i32, o4, invSum)
-        faStoreAcc(outArr, gateArr, hasGate, outBase, dOff + 80'i32 + laneHi, 256'i32, o5, invSum)
-        faStoreAcc(outArr, gateArr, hasGate, outBase, dOff + 96'i32 + laneHi, 256'i32, o6, invSum)
-        faStoreAcc(outArr, gateArr, hasGate, outBase, dOff + 112'i32 + laneHi, 256'i32, o7, invSum)
+        template store32(dOffBase: cint, accVar: HippoWmmaFloat8) =
+          faUnroll8(ii):
+            let d = dOffBase + cint(ii * 2)
+            var val = hippoWmmaGetF32(accVar, ii) * invSum
+            if hasGate:
+              let gv = if gateIsFp16 != 0'i32: hippoHalfToFloat(gateArr16[outBase + d])
+                       else: gateArr[outBase + d]
+              val = val / (1.0'f32 + hippoExpf(-gv))
+            outArr[outBase + d] = val
+        store32(dOff + 0'i32 + laneHi, o0)
+        store32(dOff + 16'i32 + laneHi, o1)
+        store32(dOff + 32'i32 + laneHi, o2)
+        store32(dOff + 48'i32 + laneHi, o3)
+        store32(dOff + 64'i32 + laneHi, o4)
+        store32(dOff + 80'i32 + laneHi, o5)
+        store32(dOff + 96'i32 + laneHi, o6)
+        store32(dOff + 112'i32 + laneHi, o7)
   {.pop.}
 
   proc attentionFlashWmma64D128Kernel(dst, qData, gateData: ptr cfloat, kCache, vCache: ptr uint16,
@@ -2024,10 +2070,11 @@ proc gpuAttention*(dst, q, kCache, vCache: pointer,
                    nHead, nHeadKv, headDim, startPos, seqLen: int,
                    stream: HippoStream,
                    partAcc: pointer = nil, partMax: pointer = nil, partSum: pointer = nil,
-                   gate: pointer = nil, outIsFp16 = false) =
-  ## Run causal online-softmax GQA attention over FP16 KV cache for seqLen query tokens (optional fused gate and FP16 output).
+                   gate: pointer = nil, outIsFp16 = false,
+                   qIsFp16 = false, gateIsFp16 = false) =
+  ## Run causal online-softmax GQA attention over FP16 KV cache for seqLen query tokens (optional fused gate and FP16 Q/gate/output).
   when not (HippoWarpSize >= 32 and HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16)):
-    discard outIsFp16
+    discard outIsFp16; discard qIsFp16; discard gateIsFp16
   let blk = newDim3(GpuBlockSize.uint32)
   var dPtr = dst; var qPtr = q; var kcPtr = kCache; var vcPtr = vCache
   var nh = nHead.cint; var nhk = nHeadKv.cint; var hd = headDim.cint
@@ -2047,11 +2094,13 @@ proc gpuAttention*(dst, q, kCache, vCache: pointer,
         elif headDim == 256 and nHeadKv > 0 and (nHead and 3) == 0 and
              (nHead div nHeadKv) >= 4 and ((nHead div nHeadKv) and 3) == 0:
           var scLog2 = cfloat(float(sc) * float(FaWmmaLog2E))
+          var f16Q = if qIsFp16: 1'i32 else: 0'i32
+          var f16G = if gateIsFp16: 1'i32 else: 0'i32
           var f16Out = if outIsFp16: 1'i32 else: 0'i32
           hippoLaunchKernel(attentionFlashWmmaGqa4Bc32Kernel,
                             gridDim = newDim3((nHead div 4).uint32, ((seqLen + 15) div 16).uint32),
                             blockDim = newDim3(256'u32), stream = stream,
-                            args = hippoArgs(dPtr, qPtr, gp, kcPtr, vcPtr, nh, nhk, sp, sl, scLog2, f16Out))
+                            args = hippoArgs(dPtr, qPtr, gp, kcPtr, vcPtr, nh, nhk, sp, sl, scLog2, f16Q, f16G, f16Out))
         elif seqLen >= 256:
           hippoLaunchKernel(attentionFlashWmma64Kernel,
                             gridDim = newDim3(nHead.uint32, ((seqLen + 63) div 64).uint32),

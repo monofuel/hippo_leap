@@ -1873,3 +1873,30 @@ For each completed experiment record:
   - **`PROFILE pp2000` (`seqLen=977`, `sum=1310.36 ms`)**: `MoE+Sh (40x)` **`438.04 -> 423.87 ms` (`-14.17 ms/chunk`!)**; `DeltaNet (30x)` **`448.13 -> 439.82 ms` (`-8.31 ms/chunk`)**; `FullAttn (10x)` **`125.67 -> 119.90 ms` (`-5.77 ms/chunk`)** (`-28.25 ms/chunk` combined GPU win!).
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`gfx1103`, including `testOpt87DirectFp16OutputsAndSeqMoeInter`), `make build-hippo` — all PASS.
 - **Verdict:** **PROMOTE**
+
+---
+
+### Opt #88 — End-to-End FP16 Intermediate Activations in `DeltaNet (30x)` & `FullAttn (10x)` (`cieldalaes` `pp2000` **`819.6 tok/s` avg / `822.6 tok/s` peak (`2.91×` vs `master`!)**, `pp3200 QSA` -> **`786.9 tok/s`**, `pp512` -> **`651.4 tok/s`**!)
+
+- **Hypothesis:** Sub-op DDR5 bandwidth analysis on `cieldalaes` (`79.5 GB/s`, 2 MB L2) showed `3.76 GB/chunk` of redundant FP32 intermediate activation traffic inside `DeltaNet (30x)` and `FullAttn (10x)` whose immediate consumers already truncate to FP16 or apply sigmoid/RMSNorm:
+  1. **`gpuLinear` WMMA direct FP16 output (`kernels_quant.nim`):** Adding `outFp16Flag` to `wmmaStoreTile2x2Epilogue` (`defineWmmaPrefill64{,Bk64,x128}Kernel`) lets `wqkv` (30×, `32 -> 16 MB`), `ssmGate` (30×, `16 -> 8 MB`), and `wq` (10×, `32 -> 16 MB`) write 100% coalesced FP16 outputs with zero new kernel instantiations and zero inner-loop or VGPR overhead.
+  2. **`DeltaNet (30x)` end-to-end FP16 pipeline (`kernels_deltanet.nim`, `engine.nim`):** Adding `inIsFp16`/`outIsFp16` to `conv1dSiluSplitL2NormPrefill4Kernel` + `conv1dUpdateState4Kernel` (halving `conv1d` traffic `64 -> 32 MB`), `qkvFp16Flag` to `deltaNet128WyStage1Kernel` (direct coalesced `uint64` global-to-LDS loads with zero float-to-half ALU, bit-exact with FP32), `outRawFp16Flag` to `deltaNet128WyStage2{V16,V32}Kernel`, and `inFp16Flag`/`zFp16Flag` to `deltaNetGatedRmsNorm128Kernel` eliminates `3.12 GB/chunk` inside `DeltaNet (30x)`.
+  3. **`FullAttn (10x)` FP16 `wq` / `Q` / `Gate` (`kernels_attn.nim`, `kernels_qwen4.nim`, `engine.nim`):** Adding `inIsFp16`/`outIsFp16` to `prepQGateRmsRopeKernel` and `qIsFp16`/`gateIsFp16` to `attentionFlashWmmaGqa4Bc32Kernel` & `attentionQsaMaskedFlashWmmaGqa4Bc32Kernel` eliminates `0.64 GB/chunk` inside `FullAttn (10x)` with bit-exact FP16 parity.
+  - **Negative findings (microbenchmarked on `gfx1103` & rejected):**
+    - `128×128` 2-pass `sW` WMMA GEMM (`Q4_K`/`Q6_K`, no header hoist) still spilled `456–504 B/lane` (`VGPRs: 128`, 16 accumulators = 128 VGPRs alone) and ran `0.07×–0.19×` vs current `64×128`. Rejected.
+    - 1-block-per-token `hcCombineGroupedRmsNorm2048` (`0.93×`), serialized `Coal4_256` on `Shared GU Q4_K` (`0.88×`), and 256-col hoisted `64×128 Q4_K` (`0.99×`) offered no gain. Rejected.
+- **Changes (`src/hippo_leap/gpu/{kernels_quant,kernels_deltanet,kernels_attn,kernels_qwen4,engine}.nim`, `tests/simple_gpu_kernels.nim`):**
+  - Added `wmmaStoreTile2x2Epilogue` with `outFp16Flag` to `defineWmmaPrefill64{,Bk64,x128}Kernel` and `outIsFp16 = false` to `gpuLinear*` (`kernels_quant.nim`).
+  - Added `inIsFp16`/`outIsFp16` to `gpuConv1dSiluSplitL2Norm*`, `canDeltaNetWyPrefill*`, and `qkvIsFp16`/`zIsFp16`/`outRawIsFp16` to `gpuDeltaNetStepGated*` (`kernels_deltanet.nim`).
+  - Added `inIsFp16`/`outIsFp16` to `gpuPrepQGateRmsRope*` and `qIsFp16`/`gateIsFp16` to `gpuAttention*` (`kernels_attn.nim`) and `gpuQsaSparseAttention*` (`kernels_qwen4.nim`).
+  - Wired `DeltaNet` and `FullAttn` FP16 intermediate pipelines in `engine.nim` (keeping non-`hasQGate` in-place `s0` FP32-safe and `outRawIsFp16` gated on `outFp16 != nil`).
+  - Added `testOpt88Fp16Intermediates` in `tests/simple_gpu_kernels.nim`.
+- **Measurements (`cieldalaes` native `gfx1103`, `HSA_OVERRIDE_GFX_VERSION` unset, `racha-qwen4-35b-a3b-v10-Q4_K_XL.gguf`, 4.9–5.6 s load, 0 spills across all 10 touched kernels, needle `CIELDALAES-V10-1103` verified exact):**
+  - **`pp512` (`521` toks)**: `637.02` -> **`648.40 ± 2.95 tok/s` (`799.9 ms`, peak `651.4 tok/s`, `+1.8%`, `2.80×` vs clean `master`!)**
+  - **`pp2000` (`2,001` toks)**: `795.40` -> **`819.59 ± 3.00 tok/s` (`2,432.5 ms`, peak `822.6 tok/s`, `+3.0%` / `-80 ms`, `2.91×` vs clean `master` `281.33`!)**
+  - **`pp3200 QSA` (`3,201` toks)**: `766.34` -> **`783.34 ± 3.55 tok/s` (`4,067.9 ms`, peak `786.9 tok/s`, `+2.2%` / `-103 ms`, `2.86×` vs clean `master` `274.17`!)**
+  - **`pp3200 MTP=3` (`100%` accept)**: `pp 734.86` -> **`756.37 ± 0.63 tok/s` (`+2.9%` / `-120 ms`!)**, `tg 45.96 ± 0.00 tok/s` GPU.
+  - **`BST B=1` / `MTP=3` / `B=4`**: **`29.12` / `34.2` peak (`60.6%` accept) / `72.9` peak tok/s GPU** (`B=1` wall `27.2 tok/s`, zero decode regression).
+  - **`PROFILE pp2000` (`seqLen=977`, `sum=1271.69 ms` vs `1310.36 ms` = `-38.67 ms/chunk`)**: `DeltaNet (30x)` **`439.82 -> 410.11 ms` (`-29.71 ms/chunk`, `-6.8%`!)**; `FullAttn (10x)` **`119.90 -> 115.02 ms` (`-4.88 ms/chunk`, `-4.1%`)**.
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`gfx1103`, including `testOpt88Fp16Intermediates`), native `gfx1103` `hippo_leap` — all PASS, zero spills.
+- **Verdict:** **PROMOTE**
