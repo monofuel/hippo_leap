@@ -2273,15 +2273,25 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                           seqLen, hp.rmsEps, stream)
           gpuRope(s3, hp.indexerNHead, hp.indexerHeadSize, ropeDim, startPos, seqLen,
                   hp.ropeFreqBase, neox, stream)
-        gpuQsaSparseAttention(s1, s0, kvKPtr, kvVPtr,
+        let qsaDirectF16 = (not hasLora) and canLinearWmmaFp16X(lw.wo, seqLen) and
+                           engine.ws.xFp16.devPtr != nil and
+                           engine.ws.xFp16.sizeBytes >= seqLen * hp.nHead * hp.headDim * sizeof(uint16) and
+                           canQsaDirectFp16Out(hp.nHead, hp.nHeadKv, hp.headDim, seqLen,
+                                               lw.compressRatio, nPools, nTopPools)
+        let qsaDst = if qsaDirectF16: engine.ws.xFp16.devPtr else: s1
+        gpuQsaSparseAttention(qsaDst, s0, kvKPtr, kvVPtr,
                               s3, pooledPtr, engine.ws.qsaScores.devPtr,
                               engine.ws.qsaSelPools.devPtr,
                               hp.nHead, hp.nHeadKv, hp.headDim,
                               hp.indexerNHead, hp.indexerHeadSize,
                               startPos, seqLen, lw.compressRatio, nPools, nTopPools, stream,
                               engine.ws.attnSplitAcc.devPtr, engine.ws.attnSplitMax.devPtr,
-                              engine.ws.attnSplitSum.devPtr, gate = gatePtr)
+                              engine.ws.attnSplitSum.devPtr, gate = gatePtr,
+                              outIsFp16 = qsaDirectF16)
         usedSparse = true
+        if qsaDirectF16:
+          gpuLinear(s0, engine.ws.xFp16.devPtr, lw.wo, seqLen, stream, xIsFp16 = true)
+          return
 
   if not usedSparse:
     if useDevPos:
@@ -2290,10 +2300,19 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                          engine.ws.attnSplitAcc.devPtr, engine.ws.attnSplitMax.devPtr,
                          engine.ws.attnSplitSum.devPtr, gate = gatePtr)
     else:
-      gpuAttention(s1, s0, kvKPtr, kvVPtr,
+      let attnDirectF16 = (not hasLora) and canLinearWmmaFp16X(lw.wo, seqLen) and
+                          engine.ws.xFp16.devPtr != nil and
+                          engine.ws.xFp16.sizeBytes >= seqLen * hp.nHead * hp.headDim * sizeof(uint16) and
+                          canAttentionDirectFp16Out(hp.nHead, hp.nHeadKv, hp.headDim, startPos, seqLen)
+      let attnDst = if attnDirectF16: engine.ws.xFp16.devPtr else: s1
+      gpuAttention(attnDst, s0, kvKPtr, kvVPtr,
                    hp.nHead, hp.nHeadKv, hp.headDim, startPos, seqLen, stream,
                    engine.ws.attnSplitAcc.devPtr, engine.ws.attnSplitMax.devPtr,
-                   engine.ws.attnSplitSum.devPtr, gate = gatePtr)
+                   engine.ws.attnSplitSum.devPtr, gate = gatePtr,
+                   outIsFp16 = attnDirectF16)
+      if attnDirectF16:
+        gpuLinear(s0, engine.ws.xFp16.devPtr, lw.wo, seqLen, stream, xIsFp16 = true)
+        return
 
   # Output projection into s0.
   linearWithTempFp16X(engine, s0, s1, lw.wo, seqLen, stream)
@@ -2577,14 +2596,23 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
       cast[pointer](cast[uint](s3) + uint(wyWorkOff))
     else: nil
     let wyWorkBytes = max(0, engine.ws.scratch3.sizeBytes - wyWorkOff)
-    gpuDeltaNetStepGated(recStPtr, qPtr, kPtr, vPtr,
-                         gatePtr, betaPtr, zPtr, lw.ssmNorm.devPtr, s2,
-                         nKHeads, nVHeads, headDim, headDim, seqLen,
-                         hp.rmsEps, isQwen4, stream, snapOut = recSnapPtr,
-                         workBuf = wyWorkPtr, workBufBytes = wyWorkBytes)
-    linearWithTempFp16X(engine, s0, s2, lw.ssmOut, seqLen, stream)
-    if hasLora:
-      maybeLoraAdd(engine, s0, s2, engine.lora.layers[layerIdx].ssmOut, seqLen)
+    let dnDirectF16Ptr = if (not hasLora) and canLinearWmmaFp16X(lw.ssmOut, seqLen) and
+                            engine.ws.xFp16.devPtr != nil and
+                            engine.ws.xFp16.sizeBytes >= seqLen * nVHeads * headDim * sizeof(uint16):
+                           engine.ws.xFp16.devPtr
+                         else: nil
+    let wroteF16 = gpuDeltaNetStepGated(recStPtr, qPtr, kPtr, vPtr,
+                                        gatePtr, betaPtr, zPtr, lw.ssmNorm.devPtr, s2,
+                                        nKHeads, nVHeads, headDim, headDim, seqLen,
+                                        hp.rmsEps, isQwen4, stream, snapOut = recSnapPtr,
+                                        workBuf = wyWorkPtr, workBufBytes = wyWorkBytes,
+                                        outFp16 = dnDirectF16Ptr)
+    if wroteF16:
+      gpuLinear(s0, dnDirectF16Ptr, lw.ssmOut, seqLen, stream, xIsFp16 = true)
+    else:
+      linearWithTempFp16X(engine, s0, s2, lw.ssmOut, seqLen, stream)
+      if hasLora:
+        maybeLoraAdd(engine, s0, s2, engine.lora.layers[layerIdx].ssmOut, seqLen)
   else:
     gpuDeltaNetStep(recStPtr, qPtr, kPtr, vPtr,
                     gatePtr, betaPtr, s2, nKHeads, nVHeads, headDim, headDim, seqLen, stream,
@@ -2715,12 +2743,19 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                        engine.lora.layers[layerIdx].moeShDown, seqLen)
         else:
           if xF16 != nil and canFusedGateUpWmmaFp16X(lw.moeShGate, lw.moeShUp, seqLen):
+            let shOutF16 = canLinearWmmaFp16X(lw.moeShDown, seqLen)
             gpuFusedGateUpSilu(engine.ws.scratch1.devPtr, xF16, engine.ws.scratch2.devPtr,
-                               lw.moeShGate, lw.moeShUp, seqLen, stream, xIsFp16 = true)
+                               lw.moeShGate, lw.moeShUp, seqLen, stream,
+                               xIsFp16 = true, outIsFp16 = shOutF16)
+            if shOutF16:
+              gpuLinear(engine.ws.moeDownBuf.devPtr, engine.ws.scratch1.devPtr,
+                        lw.moeShDown, seqLen, stream, xIsFp16 = true)
+            else:
+              linearWithTempFp16X(engine, engine.ws.moeDownBuf.devPtr, engine.ws.scratch1.devPtr, lw.moeShDown, seqLen, stream)
           else:
             gpuFusedGateUpSilu(engine.ws.scratch1.devPtr, xNorm, engine.ws.scratch2.devPtr,
                                lw.moeShGate, lw.moeShUp, seqLen, stream)
-          linearWithTempFp16X(engine, engine.ws.moeDownBuf.devPtr, engine.ws.scratch1.devPtr, lw.moeShDown, seqLen, stream)
+            linearWithTempFp16X(engine, engine.ws.moeDownBuf.devPtr, engine.ws.scratch1.devPtr, lw.moeShDown, seqLen, stream)
         gpuSharedExpertGateAdd(engine.ws.scratch0.devPtr, engine.ws.moeDownBuf.devPtr,
                                xNorm, lw.moeShGateScalar.devPtr, hp.nEmb, seqLen, stream)
       return

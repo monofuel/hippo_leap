@@ -5761,12 +5761,12 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
   defineWmmaFusedGateUp32Kernel(fusedGateUpBF16Wmma32Kernel, wmmaLoadTileBF16)
   defineWmmaFusedGateUp64Kernel(fusedGateUpBF16Wmma64Kernel, wmmaLoadTileBF16)
 
-  # Opt #72B / #85: 256T 64x64 Bk=64 Parallel-sWg/sWu Fused Gate+Up+SiLU (ds_load_b128 + optional FP16 x).
+  # Opt #72B / #85 / #87: 256T 64x64 Bk=64 Parallel-sWg/sWu Fused Gate+Up+SiLU (ds_load_b128 + optional FP16 x/out).
   template defineWmmaFusedGateUp64Bk64Kernel(procName: untyped, loadWTile64: untyped,
                                              xIsFp16: static bool = false) =
     proc procName(dstData, xData: ptr cfloat, gateW, upW: ptr uint8,
-                  nCols, nRows, seqLen: cint) {.hippoGlobal.} =
-      ## 256T 64x64 Bk=64 Parallel-sWg/sWu Coal2 Fused Gate+Up+SiLU (ds_load_b128, optional FP16 x).
+                  nCols, nRows, seqLen, outIsFp16: cint) {.hippoGlobal.} =
+      ## 256T 64x64 Bk=64 Parallel-sWg/sWu Coal2 Fused Gate+Up+SiLU (ds_load_b128, optional FP16 x and FP16 out).
       var sWg {.hippoShared.}: array[WmmaBm * WmmaStride64, uint16]
       var sWu {.hippoShared.}: array[WmmaBm * WmmaStride64, uint16]
       var sX {.hippoShared.}: array[WmmaBn64 * WmmaStride64, uint16]
@@ -5796,6 +5796,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       else:
         let x = cast[ptr UncheckedArray[cfloat]](xData)
       let dst = cast[ptr UncheckedArray[cfloat]](dstData)
+      let dst16 = cast[ptr UncheckedArray[uint16]](dstData)
 
       let b0RowBase = int(warpN * 32'i32 + lane16) * WmmaStride64
       let b1RowBase = int(warpN * 32'i32 + 16'i32 + lane16) * WmmaStride64
@@ -5852,15 +5853,26 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       if r < nRows:
         let tBase0 = tokBase + warpN * 32'i32 + laneHi
         let tBase1 = tBase0 + 16'i32
-        for i in 0 ..< 8:
-          let outTok0 = tBase0 + cint(i * 2)
-          if outTok0 < seqLen:
-            let gv = hippoWmmaGetF32(cg0, i)
-            dst[outTok0 * nRows + r] = (gv / (1.0'f32 + hippoExpf(-gv))) * hippoWmmaGetF32(cu0, i)
-          let outTok1 = tBase1 + cint(i * 2)
-          if outTok1 < seqLen:
-            let gv = hippoWmmaGetF32(cg1, i)
-            dst[outTok1 * nRows + r] = (gv / (1.0'f32 + hippoExpf(-gv))) * hippoWmmaGetF32(cu1, i)
+        if outIsFp16 != 0'i32:
+          for i in 0 ..< 8:
+            let outTok0 = tBase0 + cint(i * 2)
+            if outTok0 < seqLen:
+              let gv = hippoWmmaGetF32(cg0, i)
+              dst16[outTok0 * nRows + r] = hippoFloatToHalf((gv / (1.0'f32 + hippoExpf(-gv))) * hippoWmmaGetF32(cu0, i))
+            let outTok1 = tBase1 + cint(i * 2)
+            if outTok1 < seqLen:
+              let gv = hippoWmmaGetF32(cg1, i)
+              dst16[outTok1 * nRows + r] = hippoFloatToHalf((gv / (1.0'f32 + hippoExpf(-gv))) * hippoWmmaGetF32(cu1, i))
+        else:
+          for i in 0 ..< 8:
+            let outTok0 = tBase0 + cint(i * 2)
+            if outTok0 < seqLen:
+              let gv = hippoWmmaGetF32(cg0, i)
+              dst[outTok0 * nRows + r] = (gv / (1.0'f32 + hippoExpf(-gv))) * hippoWmmaGetF32(cu0, i)
+            let outTok1 = tBase1 + cint(i * 2)
+            if outTok1 < seqLen:
+              let gv = hippoWmmaGetF32(cg1, i)
+              dst[outTok1 * nRows + r] = (gv / (1.0'f32 + hippoExpf(-gv))) * hippoWmmaGetF32(cu1, i)
 
   defineWmmaFusedGateUp64Bk64Kernel(fusedGateUpQ4KWmma64Bk64Kernel, wmmaLoadTile64Q4K)
   defineWmmaFusedGateUp64Bk64Kernel(fusedGateUpQ5KWmma64Bk64Kernel, wmmaLoadTile64Q5K)
@@ -5879,9 +5891,15 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
     let mBlocks = (nRows + WmmaBm - 1) div WmmaBm
     let nBlocks64 = (seqLen + WmmaBn64 - 1) div WmmaBn64
     if seqLen >= 64 and mBlocks * nBlocks64 >= 32:
-      hippoLaunchKernel(k64, gridDim = newDim3(mBlocks.uint32, nBlocks64.uint32),
-                        blockDim = newDim3(blk64), stream = stream,
-                        args = hippoArgs(dP, xP, gP, uP, nc, nr, sl))
+      when blk64 == 256'u32:
+        var f16Out = 0'i32
+        hippoLaunchKernel(k64, gridDim = newDim3(mBlocks.uint32, nBlocks64.uint32),
+                          blockDim = newDim3(blk64), stream = stream,
+                          args = hippoArgs(dP, xP, gP, uP, nc, nr, sl, f16Out))
+      else:
+        hippoLaunchKernel(k64, gridDim = newDim3(mBlocks.uint32, nBlocks64.uint32),
+                          blockDim = newDim3(blk64), stream = stream,
+                          args = hippoArgs(dP, xP, gP, uP, nc, nr, sl))
     else:
       let nBlocks32 = (seqLen + WmmaBn32 - 1) div WmmaBn32
       hippoLaunchKernel(k32, gridDim = newDim3(mBlocks.uint32, nBlocks32.uint32),
@@ -6280,33 +6298,35 @@ proc gpuLinear*(dst, x: pointer, w: GpuQuantMatrix, seqLen: int,
     raise newException(ValueError, "unsupported quant type for GPU linear: " & $w.qType)
 
 proc gpuFusedGateUpSilu*(dst, x, tmpUp: pointer, wGate, wUp: GpuQuantMatrix,
-                         seqLen: int, stream: HippoStream, xIsFp16 = false) =
-  ## Compute dst = silu(wGate * x) * (wUp * x), using fused WMMA for seqLen>=16 and fused GEMV for decode.
+                         seqLen: int, stream: HippoStream, xIsFp16 = false,
+                         outIsFp16 = false) =
+  ## Compute dst = silu(wGate * x) * (wUp * x), using fused WMMA for seqLen>=16 and fused GEMV for decode (optional FP16 x/out).
   when not (HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16)):
-    discard xIsFp16
+    discard xIsFp16; discard outIsFp16
   when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
     if xIsFp16 and canFusedGateUpWmmaFp16X(wGate, wUp, seqLen):
       var dP = dst; var xP = x; var gP = wGate.buf.devPtr; var uP = wUp.buf.devPtr
       var nc = wGate.nCols.cint; var nr = wGate.nRows.cint; var sl = seqLen.cint
+      var f16Out = if outIsFp16: 1'i32 else: 0'i32
       let grid = newDim3(((wGate.nRows + WmmaBm - 1) div WmmaBm).uint32,
                          ((seqLen + WmmaBn64 - 1) div WmmaBn64).uint32)
       let blk = newDim3(256'u32)
       case wGate.qType
       of GgmlTypeQ4K:
         hippoLaunchKernel(fusedGateUpQ4KWmma64Bk64F16XKernel, gridDim = grid, blockDim = blk,
-                          stream = stream, args = hippoArgs(dP, xP, gP, uP, nc, nr, sl))
+                          stream = stream, args = hippoArgs(dP, xP, gP, uP, nc, nr, sl, f16Out))
         return
       of GgmlTypeQ5K:
         hippoLaunchKernel(fusedGateUpQ5KWmma64Bk64F16XKernel, gridDim = grid, blockDim = blk,
-                          stream = stream, args = hippoArgs(dP, xP, gP, uP, nc, nr, sl))
+                          stream = stream, args = hippoArgs(dP, xP, gP, uP, nc, nr, sl, f16Out))
         return
       of GgmlTypeQ6K:
         hippoLaunchKernel(fusedGateUpQ6KWmma64Bk64F16XKernel, gridDim = grid, blockDim = blk,
-                          stream = stream, args = hippoArgs(dP, xP, gP, uP, nc, nr, sl))
+                          stream = stream, args = hippoArgs(dP, xP, gP, uP, nc, nr, sl, f16Out))
         return
       of GgmlTypeQ8_0:
         hippoLaunchKernel(fusedGateUpQ8_0Wmma64Bk64F16XKernel, gridDim = grid, blockDim = blk,
-                          stream = stream, args = hippoArgs(dP, xP, gP, uP, nc, nr, sl))
+                          stream = stream, args = hippoArgs(dP, xP, gP, uP, nc, nr, sl, f16Out))
         return
       else:
         discard

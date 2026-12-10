@@ -1589,7 +1589,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
   {.push stackTrace: off, checks: off.}
   proc attentionFlashWmmaGqa4Bc32Kernel(dst, qData, gateData: ptr cfloat, kCache, vCache: ptr uint16,
                                         nHead, nHeadKv, startPos, seqLen: cint,
-                                        scaleLog2: cfloat)
+                                        scaleLog2: cfloat, outIsFp16: cint)
       {.exportc, codegenDecl: "__global__ __launch_bounds__(256, 1) $# $#$#".} =
     ## Opt #84: GQA-4 (4 Q-heads share 1 KV tile), Br=16, Bc=32, transposed sVT (ds_load_b128), zero scratch spills.
     var sK {.hippoShared.}: array[32 * FaWmmaKvStride256, uint16]
@@ -1786,14 +1786,32 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       let outBase = qTok * qDim + h * 256'i32
       let gateArr = cast[ptr UncheckedArray[cfloat]](gateData)
       let hasGate = gateData != nil
-      faStoreAcc(outArr, gateArr, hasGate, outBase, dOff + 0'i32 + laneHi, 256'i32, o0, invSum)
-      faStoreAcc(outArr, gateArr, hasGate, outBase, dOff + 16'i32 + laneHi, 256'i32, o1, invSum)
-      faStoreAcc(outArr, gateArr, hasGate, outBase, dOff + 32'i32 + laneHi, 256'i32, o2, invSum)
-      faStoreAcc(outArr, gateArr, hasGate, outBase, dOff + 48'i32 + laneHi, 256'i32, o3, invSum)
-      faStoreAcc(outArr, gateArr, hasGate, outBase, dOff + 64'i32 + laneHi, 256'i32, o4, invSum)
-      faStoreAcc(outArr, gateArr, hasGate, outBase, dOff + 80'i32 + laneHi, 256'i32, o5, invSum)
-      faStoreAcc(outArr, gateArr, hasGate, outBase, dOff + 96'i32 + laneHi, 256'i32, o6, invSum)
-      faStoreAcc(outArr, gateArr, hasGate, outBase, dOff + 112'i32 + laneHi, 256'i32, o7, invSum)
+      if outIsFp16 != 0'i32:
+        let outArr16 = cast[ptr UncheckedArray[uint16]](dst)
+        template store16(dOffBase: cint, accVar: HippoWmmaFloat8) =
+          faUnroll8(ii):
+            let d = dOffBase + cint(ii * 2)
+            var val = hippoWmmaGetF32(accVar, ii) * invSum
+            if hasGate:
+              val = val / (1.0'f32 + hippoExpf(-gateArr[outBase + d]))
+            outArr16[outBase + d] = hippoFloatToHalf(val)
+        store16(dOff + 0'i32 + laneHi, o0)
+        store16(dOff + 16'i32 + laneHi, o1)
+        store16(dOff + 32'i32 + laneHi, o2)
+        store16(dOff + 48'i32 + laneHi, o3)
+        store16(dOff + 64'i32 + laneHi, o4)
+        store16(dOff + 80'i32 + laneHi, o5)
+        store16(dOff + 96'i32 + laneHi, o6)
+        store16(dOff + 112'i32 + laneHi, o7)
+      else:
+        faStoreAcc(outArr, gateArr, hasGate, outBase, dOff + 0'i32 + laneHi, 256'i32, o0, invSum)
+        faStoreAcc(outArr, gateArr, hasGate, outBase, dOff + 16'i32 + laneHi, 256'i32, o1, invSum)
+        faStoreAcc(outArr, gateArr, hasGate, outBase, dOff + 32'i32 + laneHi, 256'i32, o2, invSum)
+        faStoreAcc(outArr, gateArr, hasGate, outBase, dOff + 48'i32 + laneHi, 256'i32, o3, invSum)
+        faStoreAcc(outArr, gateArr, hasGate, outBase, dOff + 64'i32 + laneHi, 256'i32, o4, invSum)
+        faStoreAcc(outArr, gateArr, hasGate, outBase, dOff + 80'i32 + laneHi, 256'i32, o5, invSum)
+        faStoreAcc(outArr, gateArr, hasGate, outBase, dOff + 96'i32 + laneHi, 256'i32, o6, invSum)
+        faStoreAcc(outArr, gateArr, hasGate, outBase, dOff + 112'i32 + laneHi, 256'i32, o7, invSum)
   {.pop.}
 
   proc attentionFlashWmma64D128Kernel(dst, qData, gateData: ptr cfloat, kCache, vCache: ptr uint16,
@@ -1992,12 +2010,24 @@ proc gpuAttentionDevPos*(dst, q, kCache, vCache, posBuf: pointer,
   if gate != nil:
     gpuAttnGate(dst, gate, nHead * headDim * seqLen, stream)
 
+proc canAttentionDirectFp16Out*(nHead, nHeadKv, headDim, startPos, seqLen: int): bool =
+  ## Return true when gpuAttention dispatches the GQA-4 Bc32 FlashWmma kernel supporting direct FP16 output.
+  when HippoWarpSize >= 32 and HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+    headDim == 256 and nHeadKv > 0 and (nHead and 3) == 0 and
+      (nHead div nHeadKv) >= 4 and ((nHead div nHeadKv) and 3) == 0 and
+      ((seqLen >= 64 and (startPos + seqLen) >= 128) or (seqLen >= 32 and (startPos + seqLen) >= 256))
+  else:
+    discard nHead; discard nHeadKv; discard headDim; discard startPos; discard seqLen
+    false
+
 proc gpuAttention*(dst, q, kCache, vCache: pointer,
                    nHead, nHeadKv, headDim, startPos, seqLen: int,
                    stream: HippoStream,
                    partAcc: pointer = nil, partMax: pointer = nil, partSum: pointer = nil,
-                   gate: pointer = nil) =
-  ## Run causal online-softmax GQA attention over FP16 KV cache for seqLen query tokens (optional fused gate).
+                   gate: pointer = nil, outIsFp16 = false) =
+  ## Run causal online-softmax GQA attention over FP16 KV cache for seqLen query tokens (optional fused gate and FP16 output).
+  when not (HippoWarpSize >= 32 and HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16)):
+    discard outIsFp16
   let blk = newDim3(GpuBlockSize.uint32)
   var dPtr = dst; var qPtr = q; var kcPtr = kCache; var vcPtr = vCache
   var nh = nHead.cint; var nhk = nHeadKv.cint; var hd = headDim.cint
@@ -2017,10 +2047,11 @@ proc gpuAttention*(dst, q, kCache, vCache: pointer,
         elif headDim == 256 and nHeadKv > 0 and (nHead and 3) == 0 and
              (nHead div nHeadKv) >= 4 and ((nHead div nHeadKv) and 3) == 0:
           var scLog2 = cfloat(float(sc) * float(FaWmmaLog2E))
+          var f16Out = if outIsFp16: 1'i32 else: 0'i32
           hippoLaunchKernel(attentionFlashWmmaGqa4Bc32Kernel,
                             gridDim = newDim3((nHead div 4).uint32, ((seqLen + 15) div 16).uint32),
                             blockDim = newDim3(256'u32), stream = stream,
-                            args = hippoArgs(dPtr, qPtr, gp, kcPtr, vcPtr, nh, nhk, sp, sl, scLog2))
+                            args = hippoArgs(dPtr, qPtr, gp, kcPtr, vcPtr, nh, nhk, sp, sl, scLog2, f16Out))
         elif seqLen >= 256:
           hippoLaunchKernel(attentionFlashWmma64Kernel,
                             gridDim = newDim3(nHead.uint32, ((seqLen + 63) div 64).uint32),

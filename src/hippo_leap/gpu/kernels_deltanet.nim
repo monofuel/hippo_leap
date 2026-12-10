@@ -1073,9 +1073,10 @@ when HippoWarpSize >= 32:
       S[colBase + int64(j) * 128'i64] = sv
 
   proc deltaNetGatedRmsNorm128Kernel(outData, zData, normW: ptr cfloat,
+                                     outFp16: ptr uint16,
                                      nVHeads, seqLen: cint, eps: cfloat,
                                      useSigmoidFlag: cint) {.hippoGlobal.} =
-    ## 1 warp per (head, token): zero-LDS RMSNorm + sigmoid/SiLU gate in-place on 128-dim heads.
+    ## 1 warp per (head, token): zero-LDS RMSNorm + sigmoid/SiLU gate on 128-dim heads (optional direct FP16 output).
     let idx = cint(blockIdx.x)
     if idx >= nVHeads * seqLen:
       return
@@ -1105,10 +1106,20 @@ when HippoWarpSize >= 32:
       let g = if useSigmoidFlag != 0'i32: 1.0'f32 / (1.0'f32 + hippoExpf(-zz))
               else: zz / (1.0'f32 + hippoExpf(-zz))
       vv * invRms * ww * g
-    o[base + 0'i32] = applyG(v0, z0, w0)
-    o[base + 1'i32] = applyG(v1, z1, w1)
-    o[base + 2'i32] = applyG(v2, z2, w2)
-    o[base + 3'i32] = applyG(v3, z3, w3)
+    let r0 = applyG(v0, z0, w0)
+    let r1 = applyG(v1, z1, w1)
+    let r2 = applyG(v2, z2, w2)
+    let r3 = applyG(v3, z3, w3)
+    if outFp16 != nil:
+      let o16 = cast[ptr UncheckedArray[uint16]](outFp16)
+      let p0 = uint64(hippoFloatToHalf(r0)) or (uint64(hippoFloatToHalf(r1)) shl 16'u64) or
+               (uint64(hippoFloatToHalf(r2)) shl 32'u64) or (uint64(hippoFloatToHalf(r3)) shl 48'u64)
+      cast[ptr uint64](addr o16[base])[] = p0
+    else:
+      o[base + 0'i32] = r0
+      o[base + 1'i32] = r1
+      o[base + 2'i32] = r2
+      o[base + 3'i32] = r3
 
   # Opt #72A: 2-Stage Chunkwise WY-Representation (C=16) 16x16x16 WMMA Gated DeltaNet prefill.
   # Stage 1 runs 100% parallel across (nVHeads, nChunks); Stage 2 keeps S[128x16/blk] strictly in
@@ -1764,12 +1775,14 @@ proc gpuDeltaNetStepGated*(state, q, k, v, gate, beta, z, normW, output: pointer
                            nKHeads, nVHeads, headKDim, headVDim, seqLen: int,
                            eps: float32, useSigmoid: bool, stream: HippoStream,
                            snapOut: pointer = nil,
-                           workBuf: pointer = nil, workBufBytes: int = 0) =
-  ## Run fused DeltaNet recurrence + per-head gated RMSNorm (using 2-stage WY WMMA on long prefills).
+                           workBuf: pointer = nil, workBufBytes: int = 0,
+                           outFp16: pointer = nil): bool {.discardable.} =
+  ## Run fused DeltaNet recurrence + per-head gated RMSNorm (optional direct FP16 output; returns true when outFp16 was written).
   let qScale = cfloat(1.0 / math.sqrt(float(headKDim)))
   let grid = newDim3(nVHeads.uint32)
   var sPtr = state; var qPtr = q; var kPtr = k; var vPtr = v
   var gPtr = gate; var bPtr = beta; var zPtr = z; var nwPtr = normW; var oPtr = output
+  var o16Ptr = outFp16
   var snPtr = snapOut
   var nkh = nKHeads.cint; var nvh = nVHeads.cint
   var sl = seqLen.cint; var qs = qScale; var e = eps.cfloat
@@ -1812,8 +1825,8 @@ proc gpuDeltaNetStepGated*(state, q, k, v, gate, beta, z, normW, output: pointer
             hippoLaunchKernel(deltaNetGatedRmsNorm128Kernel,
                               gridDim = newDim3(uint32(nVHeads * seqLen)),
                               blockDim = newDim3(32'u32), stream = stream,
-                              args = hippoArgs(oPtr, zPtr, nwPtr, nvh, sl, e, sf))
-            return
+                              args = hippoArgs(oPtr, zPtr, nwPtr, o16Ptr, nvh, sl, e, sf))
+            return outFp16 != nil
       if seqLen >= 16 and snapOut == nil:
         let gridP = newDim3(nVHeads.uint32, 8'u32)
         hippoLaunchKernel(deltaNet128ZeroBarrierKernel, gridDim = gridP,
@@ -1823,7 +1836,8 @@ proc gpuDeltaNetStepGated*(state, q, k, v, gate, beta, z, normW, output: pointer
         hippoLaunchKernel(deltaNetGatedRmsNorm128Kernel,
                           gridDim = newDim3(uint32(nVHeads * seqLen)),
                           blockDim = newDim3(32'u32), stream = stream,
-                          args = hippoArgs(oPtr, zPtr, nwPtr, nvh, sl, e, sf))
+                          args = hippoArgs(oPtr, zPtr, nwPtr, o16Ptr, nvh, sl, e, sf))
+        return outFp16 != nil
       elif seqLen == 1 and snapOut == nil:
         hippoLaunchKernel(deltaNetGated128F4SingleKernel, gridDim = grid,
                           blockDim = newDim3(512'u32), stream = stream,

@@ -1848,3 +1848,28 @@ For each completed experiment record:
   - **`PROFILE pp2000` (`seqLen=977`, `sum=1328.69 ms` vs `1356.71 ms` = `-28.0 ms/chunk`)**: `DeltaNet (30x)` **`477.77 -> 448.13 ms` (`-29.64 ms`, `-6.2%`!)**; `MoE+Sh (40x)` **`441.32 -> 438.04 ms` (`-3.28 ms`)**; `FullAttn (10x)` **`126.75 -> 125.67 ms` (`-1.08 ms`)**; `HC (81x)` `270.09 -> 271.61 ms` (`+1.52 ms`, absorbing 80× `xFp16Out` writes).
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`gfx1103`, including `testOpt86HcUpFusedFp16OutAndQ5kMoe`), `make build-hippo` — all PASS.
 - **Verdict:** **PROMOTE**
+
+---
+
+### Opt #87 — Direct FP16 Outputs (`DeltaNet` / `FlashWmma` / `QSA` / `Shared FusedGateUp`) + Sequential Expert-Grouped `moeInter` (`cieldalaes` `pp2000` **`803.7 tok/s` avg / `808.7 tok/s` peak (`2.86×` vs `master`!)**, `pp3200 QSA` -> **`767.5 tok/s`**, `pp512` -> **`638.1 tok/s`**!)
+
+- **Hypothesis:** After Opt #86 eliminated the 80× `gpuConvertF32ToF16` launches before `DeltaNet`/`FullAttn`/`MoE`, another 80× `gpuConvertF32ToF16` launches (`1.40 GB` of redundant FP32 write + read round-trip traffic per chunk) still ran right before `ssmOut` (30×), `wo` (10×), and `moeShDown` (40×), while `MoE Flat32/Flat64` scattered `moeInter` (`8 MB` FP16) by `(tok * topK + slot)` in `moeGateUpFlat` only to gather it back in the exact same expert-grouped order in `moeDownFlat`:
+  1. **Direct FP16 Output (`kernels_deltanet.nim`, `kernels_attn.nim`, `kernels_qwen4.nim`, `kernels_quant.nim`, `engine.nim`):** Writing FP16 directly to `ws.xFp16` (or `scratch1`) from `deltaNetGatedRmsNorm128Kernel` (coalesced 8-byte `uint64` store), `attentionFlashWmmaGqa4Bc32Kernel`, `attentionQsaMaskedFlashWmmaGqa4Bc32Kernel`, and `defineWmmaFusedGateUp64Bk64Kernel` eliminates 80× `gpuConvertF32ToF16` launches and `1.40 GB/chunk` of DDR5 traffic with bit-exact FP16 parity.
+  2. **Sequential Expert-Grouped `moeInter` Layout (`kernels_moe.nim`):** Indexing `moeInter` sequentially by `(baseOff + pStart + lt) * expertRows` in `defineMoeGateUpFlat{Q4K,Q5K,Q6K}` and `(baseOff + pStart + xLocalTok) * expertCols` in `defineMoeDownFlat{Q4K,Q5K,Q6K}` turns `640 MB/chunk` of random scatter/gather `moeInter` traffic into 100% sequential contiguous bursts and removes the `sSlot` shared-memory array.
+- **Changes (`src/hippo_leap/gpu/{kernels_deltanet,kernels_attn,kernels_qwen4,kernels_quant,kernels_moe,engine}.nim`, `tests/simple_gpu_kernels.nim`):**
+  - Added optional `outFp16` to `deltaNetGatedRmsNorm128Kernel` and `gpuDeltaNetStepGated` (`kernels_deltanet.nim`).
+  - Added `outIsFp16` to `attentionFlashWmmaGqa4Bc32Kernel` + `canAttentionDirectFp16Out*` + `gpuAttention` (`kernels_attn.nim`).
+  - Added `outIsFp16` to `attentionQsaMaskedFlashWmmaGqa4Bc32Kernel` + `canQsaDirectFp16Out*` + `gpuQsaSparseAttention` (`kernels_qwen4.nim`).
+  - Added `outIsFp16` to `defineWmmaFusedGateUp64Bk64Kernel` + `gpuFusedGateUpSilu` (`kernels_quant.nim`).
+  - Switched `defineMoeGateUpFlat*` and `defineMoeDownFlat*` to sequential `(baseOff + pStart + lt)` `moeInter` indexing and dropped `sSlot` (`kernels_moe.nim`).
+  - Wired all 4 direct FP16 paths in `runDeltaNet`, `runGatedAttention`, and `runMoeFfn` (`engine.nim`).
+  - Added `testOpt87DirectFp16OutputsAndSeqMoeInter` in `tests/simple_gpu_kernels.nim` verifying bit-exact FP16 parity across all 4 direct FP16 output kernels.
+- **Measurements (`cieldalaes` native `gfx1103`, `HSA_OVERRIDE_GFX_VERSION` unset, `racha-qwen4-35b-a3b-v10-Q4_K_XL.gguf`, 4.7–5.2 s load, needle `CIELDALAES-V10-1103` verified exact):**
+  - **`pp512` (`521` toks)**: `629.17` -> **`637.02 ± 1.08 tok/s` (`816.5 ms`, peak `638.1 tok/s`, `+1.2%`, `2.75×` vs clean `master`!)**
+  - **`pp2000` (`2,001` toks)**: `780.81` -> **`795.40 ± 3.09 tok/s` (suite) / `803.72 ± 4.33 tok/s` (3-run warm, peak `808.7 tok/s`, `2,474.3 ms`, `2.86×` vs clean `master` `281.33`!)**
+  - **`pp3200 QSA` (`3,201` toks)**: `753.11` -> **`766.34 ± 1.17 tok/s` (`4,170.6 ms`, peak `767.5 tok/s`, `+1.8%` / `-74 ms`, `2.80×` vs clean `master` `274.17`!)**
+  - **`pp3200 MTP=3` (`100%` accept)**: `pp 716.14` -> **`734.86 ± 0.76 tok/s` (`+2.6%` / `-158 ms`!)**, `tg 45.95 ± 0.11 tok/s` GPU (peak `46.1`).
+  - **`BST B=1` / `MTP=3` / `B=4`**: **`29.14 ± 0.01` / `34.29 ± 0.29` (peak `34.6`, `60.6%` accept) / `72.82 ± 0.34 tok/s` GPU (peak `73.2`)** (`B=1` wall `27.24 tok/s`).
+  - **`PROFILE pp2000` (`seqLen=977`, `sum=1310.36 ms`)**: `MoE+Sh (40x)` **`438.04 -> 423.87 ms` (`-14.17 ms/chunk`!)**; `DeltaNet (30x)` **`448.13 -> 439.82 ms` (`-8.31 ms/chunk`)**; `FullAttn (10x)` **`125.67 -> 119.90 ms` (`-5.77 ms/chunk`)** (`-28.25 ms/chunk` combined GPU win!).
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`gfx1103`, including `testOpt87DirectFp16OutputsAndSeqMoeInter`), `make build-hippo` — all PASS.
+- **Verdict:** **PROMOTE**

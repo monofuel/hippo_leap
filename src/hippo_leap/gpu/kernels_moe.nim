@@ -3803,7 +3803,6 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       var sWu {.hippoShared.}: array[WmmaBm * WmmaStride64, uint16]
       var sX {.hippoShared.}: array[tileBn * WmmaStride64, uint16]
       var sTok {.hippoShared.}: array[tileBn, cint]
-      var sSlot {.hippoShared.}: array[tileBn, cint]
 
       let tp = cast[ptr UncheckedArray[int32]](tilesData)[blockIdx.y]
       if tp < 0'i32:
@@ -3844,10 +3843,8 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         if tid < pLen:
           let p = pairs[baseOff + pStart + tid]
           sTok[tid] = p shr 8'i32
-          sSlot[tid] = p and 0xFF'i32
         else:
           sTok[tid] = -1'i32
-          sSlot[tid] = 0'i32
       hippoSyncthreads()
 
       let myXTok = sTok[xLocalTok]
@@ -3984,7 +3981,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         for i in 0 ..< 8:
           let lt = tokBase + cint(i * 2)
           if lt < pLen:
-            let outBase = (sTok[lt] * topK + sSlot[lt]) * expertRows
+            let outBase = (baseOff + pStart + lt) * expertRows
             let gv = hippoWmmaGetF32(cg, i)
             let uv = hippoWmmaGetF32(cu, i)
             dst[outBase + r] = hippoFloatToHalf((gv / (1.0'f32 + hippoExpf(-gv))) * uv)
@@ -3994,7 +3991,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
             for i in 0 ..< 8:
               let lt = tokBase1 + cint(i * 2)
               if lt < pLen:
-                let outBase = (sTok[lt] * topK + sSlot[lt]) * expertRows
+                let outBase = (baseOff + pStart + lt) * expertRows
                 let gv = hippoWmmaGetF32(cg1, i)
                 let uv = hippoWmmaGetF32(cu1, i)
                 dst[outBase + r] = hippoFloatToHalf((gv / (1.0'f32 + hippoExpf(-gv))) * uv)
@@ -4010,7 +4007,6 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       var sWu {.hippoShared.}: array[WmmaBm * WmmaStride64, uint16]
       var sX {.hippoShared.}: array[tileBn * WmmaStride64, uint16]
       var sTok {.hippoShared.}: array[tileBn, cint]
-      var sSlot {.hippoShared.}: array[tileBn, cint]
 
       let tp = cast[ptr UncheckedArray[int32]](tilesData)[blockIdx.y]
       if tp < 0'i32:
@@ -4051,10 +4047,8 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         if tid < pLen:
           let p = pairs[baseOff + pStart + tid]
           sTok[tid] = p shr 8'i32
-          sSlot[tid] = p and 0xFF'i32
         else:
           sTok[tid] = -1'i32
-          sSlot[tid] = 0'i32
       hippoSyncthreads()
 
       let myXTok = sTok[xLocalTok]
@@ -4202,7 +4196,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         for i in 0 ..< 8:
           let lt = tokBase + cint(i * 2)
           if lt < pLen:
-            let outBase = (sTok[lt] * topK + sSlot[lt]) * expertRows
+            let outBase = (baseOff + pStart + lt) * expertRows
             let gv = hippoWmmaGetF32(cg, i)
             let uv = hippoWmmaGetF32(cu, i)
             dst[outBase + r] = hippoFloatToHalf((gv / (1.0'f32 + hippoExpf(-gv))) * uv)
@@ -4212,7 +4206,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
             for i in 0 ..< 8:
               let lt = tokBase1 + cint(i * 2)
               if lt < pLen:
-                let outBase = (sTok[lt] * topK + sSlot[lt]) * expertRows
+                let outBase = (baseOff + pStart + lt) * expertRows
                 let gv = hippoWmmaGetF32(cg1, i)
                 let uv = hippoWmmaGetF32(cu1, i)
                 dst[outBase + r] = hippoFloatToHalf((gv / (1.0'f32 + hippoExpf(-gv))) * uv)
@@ -4228,7 +4222,6 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       var sWu {.hippoShared.}: array[WmmaBm * WmmaStride64, uint16]
       var sX {.hippoShared.}: array[tileBn * WmmaStride64, uint16]
       var sTok {.hippoShared.}: array[tileBn, cint]
-      var sSlot {.hippoShared.}: array[tileBn, cint]
 
       let tp = cast[ptr UncheckedArray[int32]](tilesData)[blockIdx.y]
       if tp < 0'i32:
@@ -4271,10 +4264,8 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         if tid < pLen:
           let p = pairs[baseOff + pStart + tid]
           sTok[tid] = p shr 8'i32
-          sSlot[tid] = p and 0xFF'i32
         else:
           sTok[tid] = -1'i32
-          sSlot[tid] = 0'i32
       hippoSyncthreads()
 
       let myXTok = sTok[xLocalTok]
@@ -4447,7 +4438,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         for i in 0 ..< 8:
           let lt = tokBase + cint(i * 2)
           if lt < pLen:
-            let outBase = (sTok[lt] * topK + sSlot[lt]) * expertRows
+            let outBase = (baseOff + pStart + lt) * expertRows
             let gv = hippoWmmaGetF32(cg, i)
             let uv = hippoWmmaGetF32(cu, i)
             dst[outBase + r] = hippoFloatToHalf((gv / (1.0'f32 + hippoExpf(-gv))) * uv)
@@ -4457,7 +4448,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
             for i in 0 ..< 8:
               let lt = tokBase1 + cint(i * 2)
               if lt < pLen:
-                let outBase = (sTok[lt] * topK + sSlot[lt]) * expertRows
+                let outBase = (baseOff + pStart + lt) * expertRows
                 let gv = hippoWmmaGetF32(cg1, i)
                 let uv = hippoWmmaGetF32(cu1, i)
                 dst[outBase + r] = hippoFloatToHalf((gv / (1.0'f32 + hippoExpf(-gv))) * uv)
@@ -4530,13 +4521,13 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
           sWeight[tid] = 0.0'f32
       hippoSyncthreads()
 
-      let myPair = sPair[xLocalTok]
+      let myPair = if xLocalTok < pLen: baseOff + pStart + xLocalTok else: -1'i32
       let activeWarp = (warpN == 0'i32) or (pLen > 16'i32)
       let bRowBase = int(warpN * 16'i32 + lane16) * WmmaStride64
       let aRowBase = int(warpM * 16'i32 + lane16) * WmmaStride64
       var c0 = hippoWmmaZeroF32()
       when tileBn == WmmaBn64:
-        let myPair1 = sPair[xLocalTok + 32'i32]
+        let myPair1 = if xLocalTok + 32'i32 < pLen: baseOff + pStart + xLocalTok + 32'i32 else: -1'i32
         let hasHi = pLen > 32'i32
         let activeWarp1 = (warpN == 0'i32 and pLen > 32'i32) or (pLen > 48'i32)
         let bRowBase1 = int(warpN * 16'i32 + 32'i32 + lane16) * WmmaStride64
@@ -4708,13 +4699,13 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
           sWeight[tid] = 0.0'f32
       hippoSyncthreads()
 
-      let myPair = sPair[xLocalTok]
+      let myPair = if xLocalTok < pLen: baseOff + pStart + xLocalTok else: -1'i32
       let activeWarp = (warpN == 0'i32) or (pLen > 16'i32)
       let bRowBase = int(warpN * 16'i32 + lane16) * WmmaStride64
       let aRowBase = int(warpM * 16'i32 + lane16) * WmmaStride64
       var c0 = hippoWmmaZeroF32()
       when tileBn == WmmaBn64:
-        let myPair1 = sPair[xLocalTok + 32'i32]
+        let myPair1 = if xLocalTok + 32'i32 < pLen: baseOff + pStart + xLocalTok + 32'i32 else: -1'i32
         let hasHi = pLen > 32'i32
         let activeWarp1 = (warpN == 0'i32 and pLen > 32'i32) or (pLen > 48'i32)
         let bRowBase1 = int(warpN * 16'i32 + 32'i32 + lane16) * WmmaStride64
@@ -4891,13 +4882,13 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
           sWeight[tid] = 0.0'f32
       hippoSyncthreads()
 
-      let myPair = sPair[xLocalTok]
+      let myPair = if xLocalTok < pLen: baseOff + pStart + xLocalTok else: -1'i32
       let activeWarp = (warpN == 0'i32) or (pLen > 16'i32)
       let bRowBase = int(warpN * 16'i32 + lane16) * WmmaStride64
       let aRowBase = int(warpM * 16'i32 + lane16) * WmmaStride64
       var c0 = hippoWmmaZeroF32()
       when tileBn == WmmaBn64:
-        let myPair1 = sPair[xLocalTok + 32'i32]
+        let myPair1 = if xLocalTok + 32'i32 < pLen: baseOff + pStart + xLocalTok + 32'i32 else: -1'i32
         let hasHi = pLen > 32'i32
         let activeWarp1 = (warpN == 0'i32 and pLen > 32'i32) or (pLen > 48'i32)
         let bRowBase1 = int(warpN * 16'i32 + 32'i32 + lane16) * WmmaStride64

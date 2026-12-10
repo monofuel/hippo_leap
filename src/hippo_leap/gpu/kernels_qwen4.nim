@@ -6481,7 +6481,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16) and declared(
       kCache, vCache: ptr uint16,
       poolMask: ptr uint32,
       nHead, nHeadKv, startPos, seqLen, kpool, maskWords: cint,
-      scaleLog2: cfloat)
+      scaleLog2: cfloat, outIsFp16: cint)
       {.exportc, codegenDecl: "__global__ __launch_bounds__(256, 1) $# $#$#".} =
     ## Opt #85: GQA-4 (4 Q-heads share 1 KV tile), Br=16, Bc=32 (= 8 pools), transposed sVT (ds_load_b128), zero scratch spills.
     var sK {.hippoShared.}: array[32 * QsaWmmaKvStride256, uint16]
@@ -6694,18 +6694,33 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16) and declared(
       let invSum = if rowSum > 0.0'f32: 1.0'f32 / rowSum else: 0.0'f32
       let outBase = qTok * qDim + h * 256'i32
       let gArr = cast[ptr UncheckedArray[cfloat]](gateData)
-      template storeTile(dBaseOff: cint, accVar: untyped) =
-        qsaUnroll8(ii):
-          let d = dBaseOff + laneHi + cint(ii * 2)
-          var val = hippoWmmaGetF32(accVar, ii) * invSum
-          if gateData != nil:
-            let g = gArr[outBase + d]
-            val = val / (1.0'f32 + hippoExpf(-g))
-          outArr[outBase + d] = val
-      storeTile(dOff + 0'i32, o0); storeTile(dOff + 16'i32, o1)
-      storeTile(dOff + 32'i32, o2); storeTile(dOff + 48'i32, o3)
-      storeTile(dOff + 64'i32, o4); storeTile(dOff + 80'i32, o5)
-      storeTile(dOff + 96'i32, o6); storeTile(dOff + 112'i32, o7)
+      if outIsFp16 != 0'i32:
+        let outArr16 = cast[ptr UncheckedArray[uint16]](dst)
+        template storeTile16(dBaseOff: cint, accVar: untyped) =
+          qsaUnroll8(ii):
+            let d = dBaseOff + laneHi + cint(ii * 2)
+            var val = hippoWmmaGetF32(accVar, ii) * invSum
+            if gateData != nil:
+              let g = gArr[outBase + d]
+              val = val / (1.0'f32 + hippoExpf(-g))
+            outArr16[outBase + d] = hippoFloatToHalf(val)
+        storeTile16(dOff + 0'i32, o0); storeTile16(dOff + 16'i32, o1)
+        storeTile16(dOff + 32'i32, o2); storeTile16(dOff + 48'i32, o3)
+        storeTile16(dOff + 64'i32, o4); storeTile16(dOff + 80'i32, o5)
+        storeTile16(dOff + 96'i32, o6); storeTile16(dOff + 112'i32, o7)
+      else:
+        template storeTile(dBaseOff: cint, accVar: untyped) =
+          qsaUnroll8(ii):
+            let d = dBaseOff + laneHi + cint(ii * 2)
+            var val = hippoWmmaGetF32(accVar, ii) * invSum
+            if gateData != nil:
+              let g = gArr[outBase + d]
+              val = val / (1.0'f32 + hippoExpf(-g))
+            outArr[outBase + d] = val
+        storeTile(dOff + 0'i32, o0); storeTile(dOff + 16'i32, o1)
+        storeTile(dOff + 32'i32, o2); storeTile(dOff + 48'i32, o3)
+        storeTile(dOff + 64'i32, o4); storeTile(dOff + 80'i32, o5)
+        storeTile(dOff + 96'i32, o6); storeTile(dOff + 112'i32, o7)
   {.pop.}
 
   proc attentionQsaSparseGqa8Wmma128Kernel(dst, qData, gateData: ptr cfloat,
@@ -6883,13 +6898,28 @@ proc gpuQsaTopKPools*(selPoolsOut, scoresIn: pointer, seqLen, nPools, nTopPools:
   hippoLaunchKernel(qsaTopKPoolsKernel, gridDim = topGrid, blockDim = blk,
                     stream = stream, args = hippoArgs(selPtr, scIn, np, ntp))
 
+proc canQsaDirectFp16Out*(nHead, nHeadKv, headDim, seqLen, kpool, nPools, nTopPools: int): bool =
+  ## Return true when gpuQsaSparseAttention dispatches the GQA-4 Bc32 kernel supporting direct FP16 output.
+  when HippoWarpSize >= 32 and HippoRuntime == "HIP" and
+       declared(hippoWmmaF32_16x16x16_f16) and declared(hippoLoadU64):
+    headDim == 256 and kpool == 4 and seqLen > AttnSplitMaxSeq and
+      seqLen >= 32 and nPools > 0 and nPools <= 4 * nTopPools and
+      nHeadKv > 0 and (nHead and 3) == 0 and (nHead div nHeadKv) >= 4 and ((nHead div nHeadKv) and 3) == 0
+  else:
+    discard nHead; discard nHeadKv; discard headDim; discard seqLen
+    discard kpool; discard nPools; discard nTopPools
+    false
+
 proc gpuQsaSparseAttention*(dst, q, kCache, vCache, idxQ, pooledK, scoresBuf, selPoolsBuf: pointer,
                             nHead, nHeadKv, headDim, nIdxHead, idxDim,
                             startPos, seqLen, kpool, nPools, nTopPools: int,
                             stream: HippoStream,
                             partAcc: pointer = nil, partMax: pointer = nil, partSum: pointer = nil,
-                            gate: pointer = nil) =
-  ## Score candidate pools with QSA indexer, pick top nTopPools blocks, and run sparse attention.
+                            gate: pointer = nil, outIsFp16 = false) =
+  ## Score candidate pools with QSA indexer, pick top nTopPools blocks, and run sparse attention (optional direct FP16 output).
+  when not (HippoWarpSize >= 32 and HippoRuntime == "HIP" and
+            declared(hippoWmmaF32_16x16x16_f16) and declared(hippoLoadU64)):
+    discard outIsFp16
   let blk = newDim3(GpuBlockSize.uint32)
   var scOut = scoresBuf; var iq = idxQ; var pk = pooledK
   var nih = nIdxHead.cint; var id = idxDim.cint; var kp = kpool.cint
@@ -6955,6 +6985,7 @@ proc gpuQsaSparseAttention*(dst, q, kCache, vCache, idxQ, pooledK, scoresBuf, se
             let maskWords = (nPools + 31) div 32
             var sl = seqLen.cint; var mw = maskWords.cint
             var scLog2 = cfloat(float(attnScale) * float(QsaWmmaLog2E))
+            var f16Out = if outIsFp16: 1'i32 else: 0'i32
             hippoLaunchKernel(qsaBuildPoolMaskKernel, gridDim = newDim3(seqLen.uint32),
                               blockDim = blk, stream = stream,
                               args = hippoArgs(scOut, selPtr, sl, ntp, mw))
@@ -6962,7 +6993,7 @@ proc gpuQsaSparseAttention*(dst, q, kCache, vCache, idxQ, pooledK, scoresBuf, se
                               gridDim = newDim3((nHead div 4).uint32, ((seqLen + 15) div 16).uint32),
                               blockDim = blk, stream = stream,
                               args = hippoArgs(dPtr, qPtr, gp, kcPtr, vcPtr, scOut,
-                                               nh, nhk, sp, sl, kp, mw, scLog2))
+                                               nh, nhk, sp, sl, kp, mw, scLog2, f16Out))
             return
           if seqLen >= 32 and nPools > 0 and nPools <= 3 * nTopPools:
             # scoresBuf is dead after qsaTopKPoolsKernel and has >= maskWords uint32s/token.
