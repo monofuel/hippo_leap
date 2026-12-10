@@ -719,41 +719,56 @@ proc gpuDeinterleaveQGate*(qOut, gateOut, fused: pointer,
   hippoLaunchKernel(deinterleaveQGateKernel, gridDim = grid, blockDim = blk,
                     stream = stream, args = hippoArgs(qPtr, gPtr, fPtr, nh, hd, sl))
 
-proc argmaxKernel(resultOut: ptr cint, logits: ptr cfloat, n: cint) {.hippoGlobal.} =
+proc argmaxKernel(resultOut: ptr cint, marginOut: ptr cfloat, logits: ptr cfloat, n: cint) {.hippoGlobal.} =
   var sVal {.hippoShared.}: array[GpuBlockSize, cfloat]
+  var sVal2 {.hippoShared.}: array[GpuBlockSize, cfloat]
   var sIdx {.hippoShared.}: array[GpuBlockSize, cint]
   let tid = int(threadIdx.x)
   let arr = cast[ptr UncheckedArray[cfloat]](logits)
   var bestVal = -1e30'f32
+  var bestVal2 = -1e30'f32
   var bestIdx = 0'i32
   var i = cint(tid)
   while i < n:
     let v = arr[i]
     if v > bestVal:
+      bestVal2 = bestVal
       bestVal = v
       bestIdx = i
+    elif v > bestVal2:
+      bestVal2 = v
     i = i + GpuBlockSize.cint
   sVal[tid] = bestVal
+  sVal2[tid] = bestVal2
   sIdx[tid] = bestIdx
   hippoSyncthreads()
   var stride = GpuBlockSize shr 1
   while stride > 0:
     if tid < stride:
-      if sVal[tid + stride] > sVal[tid]:
-        sVal[tid] = sVal[tid + stride]
+      let ov1 = sVal[tid + stride]
+      let ov2 = sVal2[tid + stride]
+      if ov1 > sVal[tid]:
+        let prev = sVal[tid]
+        sVal2[tid] = if prev > ov2: prev else: ov2
+        sVal[tid] = ov1
         sIdx[tid] = sIdx[tid + stride]
+      elif ov1 > sVal2[tid]:
+        sVal2[tid] = ov1
     hippoSyncthreads()
     stride = stride shr 1
   if tid == 0:
     resultOut[] = sIdx[0]
+    if marginOut != nil:
+      marginOut[] = sVal[0] - sVal2[0]
 
-proc gpuArgmax*(resultBuf, logits: pointer, nElems: int, stream: HippoStream) =
-  ## Compute argmax over logits[0 ..< nElems] into resultBuf[0] on GPU.
+proc gpuArgmax*(resultBuf, logits: pointer, nElems: int, stream: HippoStream,
+                marginOut: pointer = nil) =
+  ## Compute argmax over logits[0 ..< nElems] into resultBuf[0] (and optional top1-top2 margin) on GPU.
   let grid = newDim3(1'u32)
   let blk = newDim3(GpuBlockSize.uint32)
-  var rPtr = resultBuf; var lPtr = logits; var n = nElems.cint
+  var rPtr = resultBuf; var mPtr = marginOut; var lPtr = logits; var n = nElems.cint
   hippoLaunchKernel(argmaxKernel, gridDim = grid, blockDim = blk,
-                    stream = stream, args = hippoArgs(rPtr, lPtr, n))
+                    stream = stream, args = hippoArgs(rPtr, mPtr, lPtr, n))
 
 proc argmaxBatchKernel(resultOut: ptr cint, logits: ptr cfloat, n: cint) {.hippoGlobal.} =
   ## Compute per-token argmax over [seqLen, n] logits into resultOut[0 ..< seqLen].

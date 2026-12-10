@@ -11651,9 +11651,29 @@ proc testOpt108DraftLmHeadQuantArgmax(stream: HippoStream) =
   var xH = newSeq[float32](NCols)
   for c in 0 ..< NCols:
     xH[c] = float32(((c * 17 + 5) mod 31) - 15) * 0.04'f32
-  let xB = uploadGpuBuf(addr xH[0], xH.len * sizeof(float32), stream)
-  let scratchB = allocGpuBuf(NRows * sizeof(float32) + 4096)
-  let resB = allocGpuBuf(sizeof(cint))
+  var xB = uploadGpuBuf(addr xH[0], xH.len * sizeof(float32), stream)
+  var scratchB = allocGpuBuf(NRows * sizeof(float32) + 4096)
+  var resB = allocGpuBuf(2 * sizeof(cint))
+  let marginPtr = cast[pointer](cast[uint](resB.devPtr) + uint(sizeof(cint)))
+  defer:
+    freeGpuBuf(xB); freeGpuBuf(scratchB); freeGpuBuf(resB)
+
+  # Verify gpuArgmax exact top1-top2 margin parity on arbitrary logits.
+  block:
+    var logitsH = newSeq[float32](NRows)
+    for i in 0 ..< NRows:
+      logitsH[i] = float32(((i * 19 + 7) mod 41) - 20) * 0.1'f32
+    logitsH[17] = 5.25'f32
+    logitsH[211] = 3.75'f32
+    var logB = uploadGpuBuf(addr logitsH[0], logitsH.len * sizeof(float32), stream)
+    defer: freeGpuBuf(logB)
+    gpuArgmax(resB.devPtr, logB.devPtr, NRows, stream, marginOut = marginPtr)
+    hippoStreamSynchronize(stream)
+    var pair: array[2, uint32]
+    hippoMemcpy(addr pair[0], resB.devPtr, sizeof(pair), HippoMemcpyDeviceToHost)
+    doAssert cast[cint](pair[0]) == 17'i32, "gpuArgmax idx mismatch"
+    let gotMargin = cast[float32](pair[1])
+    doAssert abs(gotMargin - 1.5'f32) <= 1e-5'f32, "gpuArgmax margin mismatch: " & $gotMargin
 
   for qt in [GgmlTypeQ6K, GgmlTypeQ8_0, GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeBF16]:
     let (be, bb) =
@@ -11742,20 +11762,26 @@ proc testOpt108DraftLmHeadQuantArgmax(stream: HippoStream) =
                 if xH[b * 256 + g * 64 + 32 + l] >= 0.0'f32:
                   data[o + 16 + l] = data[o + 16 + l] or (1'u8 shl uint8(g * 2 + 1))
 
-    let mat = GpuQuantMatrix(buf: uploadGpuBuf(addr data[0], data.len, stream),
+    var mat = GpuQuantMatrix(buf: uploadGpuBuf(addr data[0], data.len, stream),
                              qType: int32(qt), nCols: NCols, nRows: NRows)
+    defer: freeGpuBuf(mat.buf)
     for bits in [2, 3]:
       doAssert canBuildDraftLmHead(mat, bits)
       let dBytes = draftLmHeadBytes(NRows, NCols, bits)
-      let draftB = allocGpuBuf(int(dBytes))
+      var draftB = allocGpuBuf(int(dBytes))
+      defer: freeGpuBuf(draftB)
       gpuQuantizeDraftLmHead(draftB.devPtr, mat, bits, stream)
       gpuDraftLmHeadArgmax(resB.devPtr, scratchB.devPtr, xB.devPtr, draftB.devPtr,
-                           NCols, NRows, bits, stream)
+                           NCols, NRows, bits, stream, marginOut = marginPtr)
       hippoStreamSynchronize(stream)
-      var gotIdx: cint = -1
-      hippoMemcpy(addr gotIdx, resB.devPtr, sizeof(cint), HippoMemcpyDeviceToHost)
+      var pair: array[2, uint32]
+      hippoMemcpy(addr pair[0], resB.devPtr, sizeof(pair), HippoMemcpyDeviceToHost)
+      let gotIdx = cast[cint](pair[0])
+      let gotMargin = cast[float32](pair[1])
       doAssert int(gotIdx) == TargetRow,
         "Opt #108 draft LM head argmax mismatch qt=" & $qt & " bits=" & $bits & " got=" & $gotIdx
+      doAssert gotMargin > 1.0'f32,
+        "Opt #111 draft LM head margin expected > 1.0 qt=" & $qt & " bits=" & $bits & " got=" & $gotMargin
 
 proc testOpt109FusedTile4MoeHc(stream: HippoStream) =
   ## Verify Opt #109 fused Tile4 MoE reduce + HC combine + grouped RMSNorm (nEmb=2048) matches unfused reference.

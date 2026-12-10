@@ -7,7 +7,7 @@ when not defined(cpp):
   {.error: "gpu/engine requires Nim's C++ backend. Build with `nim cpp`.".}
 
 import
-  std/[algorithm, os, random, strformat, strutils, tables],
+  std/[algorithm, math, os, random, strformat, strutils, tables],
   hippo,
   ../[config, gguf_loader, model, quant, safetensors, sampling, tensor],
   ./[types, kernels_norm, kernels_quant, kernels_attn, kernels_deltanet, kernels_moe, kernels_qwen4, kernels_lora]
@@ -62,6 +62,7 @@ const
   DraftLmHeadDiscreteHeadroomBytes = 1024'i64 * 1024'i64 * 1024'i64
   DraftLmHeadMinVocab = 32768
   DraftLmHeadDefaultBits = 3
+  MtpEarlyStopDefaultMinProb = 0.85'f32
   MaxMtpVerifyGraphLen = 8
   MaxPrefixCheckpoints = 8
   MaxCheckpointKvTokens = 4096
@@ -852,7 +853,8 @@ proc ensureDraftLmHead(engine: var HippoEngine, hp: HParams) =
   if needBytes >= outMat.buf.sizeBytes.int64:
     return
   let nBlocks = (hp.nVocab + DraftArgmaxRowsPerBlock - 1) div DraftArgmaxRowsPerBlock
-  let scratchNeed = (((nBlocks * sizeof(float32) + 255) div 256) * 256) + nBlocks * sizeof(cint)
+  let partStride = ((nBlocks * sizeof(float32) + 255) div 256) * 256
+  let scratchNeed = 2 * partStride + nBlocks * sizeof(cint)
   if engine.ws.act0.sizeBytes < scratchNeed:
     return
   when HippoRuntime == "HIP":
@@ -4204,13 +4206,16 @@ proc runMtpForwardBody(engine: var HippoEngine, hp: HParams, hInPtr: pointer,
     runHcMix(engine, engine.ws.hcState.devPtr, mtp.hcHeadNorm, emptyMat,
              mtp.hcHeadDown, emptyMat, mtp.hcHeadUp,
              hp, 1, wantInject = false, xnPrecomputed = true)
+    let marginPtr = cast[pointer](cast[uint](engine.ws.argmaxResult.devPtr) + uint(sizeof(cint)))
     if useDraftArgmax and engine.weights.draftOutputBuf.devPtr != nil:
       gpuDraftLmHeadArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr,
                            engine.ws.act1.devPtr, engine.weights.draftOutputBuf.devPtr,
-                           hp.nEmb, hp.nVocab, engine.weights.draftOutputBits, stream)
+                           hp.nEmb, hp.nVocab, engine.weights.draftOutputBits, stream,
+                           marginOut = marginPtr)
     else:
       gpuLinear(engine.ws.act0.devPtr, engine.ws.act1.devPtr, engine.weights.outputWeight, 1, stream)
-      gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream)
+      gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream,
+                marginOut = marginPtr)
   else:
     gpuHcCombine(engine.ws.hcState.devPtr, engine.ws.scratch0.devPtr,
                  engine.ws.hcInject.devPtr, hc, hp.nEmb, seqLen, stream)
@@ -4417,6 +4422,18 @@ when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHi
         for i in 0 ..< engine.ssm.recState.len:
           swap(engine.ssm.recState[i], engine.ssm.recSnap[i])
 
+proc mtpEarlyStopMinProb(): float32 =
+  ## Return the minimum cumulative 2-class draft survival probability required to keep drafting in MTP.
+  let envVal = getEnv("HIPPO_LEAP_MTP_MIN_PROB", "").strip()
+  if envVal.len == 0:
+    return MtpEarlyStopDefaultMinProb
+  let parsed = parseFloat(envVal)
+  if parsed <= 0.0:
+    return 0.0'f32
+  if parsed >= 1.0:
+    return 0.9999'f32
+  float32(parsed)
+
 proc forwardMtpStepTimed*(engine: var HippoEngine, hp: HParams,
                           lastToken: int32, nDrafts, maxEmit: int,
                           stopTokenIds: openArray[int32],
@@ -4447,6 +4464,8 @@ proc forwardMtpStepTimed*(engine: var HippoEngine, hp: HParams,
   let stream = engine.ws.stream
   let hcDim = hp.hcMult * hp.nEmb
   let rowBytes = hcDim * sizeof(float32)
+  let minProb = mtpEarlyStopMinProb()
+  let useEarlyStop = minProb > 0.0'f32 and kDraft >= 2
 
   when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
     let gModeStart = qsaGraphMode(hp, startPos + 1)
@@ -4455,7 +4474,7 @@ proc forwardMtpStepTimed*(engine: var HippoEngine, hp: HParams,
     if mtpGraphMode >= 0:
       let useSparse = mtpGraphMode == 1
       if not useSparse:
-        if kDraft == nDrafts and kDraft <= 16:
+        if (not useEarlyStop) and kDraft == nDrafts and kDraft <= 16:
           if not engine.mtpDraftChainGraphReady or engine.mtpDraftChainGraphLen != kDraft:
             if engine.mtpDraftChainGraphReady:
               hippoGraphExecDestroy(engine.mtpDraftChainGraphExec)
@@ -4494,9 +4513,13 @@ proc forwardMtpStepTimed*(engine: var HippoEngine, hp: HParams,
           hippoGraphDestroy(dGraph)
           engine.mtpDraftGraphReady = true
           engine.mtpDraftGraphGreedy = true
-        ensureMtpVerifyGraph(engine, hp, verifyMax, useSparse = false)
+        if useEarlyStop:
+          for vLen in 2 .. verifyMax:
+            ensureMtpVerifyGraph(engine, hp, vLen, useSparse = false)
+        else:
+          ensureMtpVerifyGraph(engine, hp, verifyMax, useSparse = false)
       else:
-        if kDraft == nDrafts and kDraft <= 16:
+        if (not useEarlyStop) and kDraft == nDrafts and kDraft <= 16:
           if not engine.sparseMtpDraftChainGraphReady or engine.sparseMtpDraftChainGraphLen != kDraft:
             if engine.sparseMtpDraftChainGraphReady:
               hippoGraphExecDestroy(engine.sparseMtpDraftChainGraphExec)
@@ -4535,7 +4558,11 @@ proc forwardMtpStepTimed*(engine: var HippoEngine, hp: HParams,
           hippoGraphDestroy(dGraph)
           engine.sparseMtpDraftGraphReady = true
           engine.sparseMtpDraftGraphGreedy = true
-        ensureMtpVerifyGraph(engine, hp, verifyMax, useSparse = true)
+        if useEarlyStop:
+          for vLen in 2 .. verifyMax:
+            ensureMtpVerifyGraph(engine, hp, vLen, useSparse = true)
+        else:
+          ensureMtpVerifyGraph(engine, hp, verifyMax, useSparse = true)
 
   hippoEventRecord(engine.ws.benchStartEvt, stream)
   when defined(profileMtp):
@@ -4547,13 +4574,14 @@ proc forwardMtpStepTimed*(engine: var HippoEngine, hp: HParams,
   var drafts = newSeq[int32](kDraft)
   var actualDrafts = 0
   var curTok = lastToken
+  var cumProb = 1.0'f32
   when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
-    let useDenseChain = mtpGraphMode == 0 and engine.mtpDraftChainGraphReady and
+    let useDenseChain = (not useEarlyStop) and mtpGraphMode == 0 and engine.mtpDraftChainGraphReady and
                         engine.mtpDraftChainGraphLen == kDraft
-    let useSparseChain = mtpGraphMode == 1 and engine.sparseMtpDraftChainGraphReady and
+    let useSparseChain = (not useEarlyStop) and mtpGraphMode == 1 and engine.sparseMtpDraftChainGraphReady and
                          engine.sparseMtpDraftChainGraphLen == kDraft
-    let draftGraphReady = (mtpGraphMode == 0 and engine.mtpDraftGraphReady) or
-                          (mtpGraphMode == 1 and engine.sparseMtpDraftGraphReady)
+    let draftGraphReady = (mtpGraphMode == 0 and engine.mtpDraftGraphReady and engine.mtpDraftGraphGreedy) or
+                          (mtpGraphMode == 1 and engine.sparseMtpDraftGraphReady and engine.sparseMtpDraftGraphGreedy)
     if useDenseChain or useSparseChain:
       var dPos = cint(startPos)
       hippoMemcpyAsync(engine.ws.tokenIdBuf.devPtr, addr curTok, sizeof(int32),
@@ -4585,15 +4613,20 @@ proc forwardMtpStepTimed*(engine: var HippoEngine, hp: HParams,
           hippoGraphLaunch(engine.mtpDraftGraphExec, stream)
         else:
           hippoGraphLaunch(engine.sparseMtpDraftGraphExec, stream)
-        var dTok: cint
-        hippoMemcpyAsync(addr dTok, engine.ws.argmaxResult.devPtr,
-                         sizeof(cint), HippoMemcpyDeviceToHost, stream)
+        var dPair: array[2, uint32]
+        hippoMemcpyAsync(addr dPair[0], engine.ws.argmaxResult.devPtr,
+                         sizeof(dPair), HippoMemcpyDeviceToHost, stream)
         hippoStreamSynchronize(stream)
-        curTok = int32(dTok)
+        curTok = cast[int32](dPair[0])
         drafts[d] = curTok
         actualDrafts = d + 1
         if curTok in stopTokenIds:
           break
+        if useEarlyStop and d + 1 < kDraft:
+          let margin = cast[float32](dPair[1])
+          cumProb = cumProb / (1.0'f32 + exp(-margin))
+          if cumProb < minProb:
+            break
     else:
       for d in 0 ..< kDraft:
         let hSrc = if d == 0: engine.ws.mtpPendingH.devPtr else: engine.ws.mtpDraftH.devPtr
@@ -4601,15 +4634,20 @@ proc forwardMtpStepTimed*(engine: var HippoEngine, hp: HParams,
         if d + 1 < kDraft:
           hippoMemcpyAsync(engine.ws.mtpDraftH.devPtr, engine.ws.hcState.devPtr, rowBytes,
                            HippoMemcpyDeviceToDevice, stream)
-        var dTok: cint
-        hippoMemcpyAsync(addr dTok, engine.ws.argmaxResult.devPtr,
-                         sizeof(cint), HippoMemcpyDeviceToHost, stream)
+        var dPair: array[2, uint32]
+        hippoMemcpyAsync(addr dPair[0], engine.ws.argmaxResult.devPtr,
+                         sizeof(dPair), HippoMemcpyDeviceToHost, stream)
         hippoStreamSynchronize(stream)
-        curTok = int32(dTok)
+        curTok = cast[int32](dPair[0])
         drafts[d] = curTok
         actualDrafts = d + 1
         if curTok in stopTokenIds:
           break
+        if useEarlyStop and d + 1 < kDraft:
+          let margin = cast[float32](dPair[1])
+          cumProb = cumProb / (1.0'f32 + exp(-margin))
+          if cumProb < minProb:
+            break
   else:
     for d in 0 ..< kDraft:
       let hSrc = if d == 0: engine.ws.mtpPendingH.devPtr else: engine.ws.mtpDraftH.devPtr
@@ -4617,15 +4655,20 @@ proc forwardMtpStepTimed*(engine: var HippoEngine, hp: HParams,
       if d + 1 < kDraft:
         hippoMemcpyAsync(engine.ws.mtpDraftH.devPtr, engine.ws.hcState.devPtr, rowBytes,
                          HippoMemcpyDeviceToDevice, stream)
-      var dTok: cint
-      hippoMemcpyAsync(addr dTok, engine.ws.argmaxResult.devPtr,
-                       sizeof(cint), HippoMemcpyDeviceToHost, stream)
+      var dPair: array[2, uint32]
+      hippoMemcpyAsync(addr dPair[0], engine.ws.argmaxResult.devPtr,
+                       sizeof(dPair), HippoMemcpyDeviceToHost, stream)
       hippoStreamSynchronize(stream)
-      curTok = int32(dTok)
+      curTok = cast[int32](dPair[0])
       drafts[d] = curTok
       actualDrafts = d + 1
       if curTok in stopTokenIds:
         break
+      if useEarlyStop and d + 1 < kDraft:
+        let margin = cast[float32](dPair[1])
+        cumProb = cumProb / (1.0'f32 + exp(-margin))
+        if cumProb < minProb:
+          break
   kDraft = actualDrafts
   draftedOut = kDraft
   when defined(profileMtp):
