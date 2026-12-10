@@ -4361,6 +4361,8 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
   proc wmmaLoad16BNtDev*(dst: ptr WmmaX16Dev, src: ptr uint16) {.importc: "wmmaLoad16BNtDev", header: WmmaDevHelpersHeader.}
   proc wmmaStore16BNtDev*(dst: ptr uint16, lo, hi: uint64) {.importc: "wmmaStore16BNtDev", header: WmmaDevHelpersHeader.}
   proc wmmaFdot2Dev*(a, b: uint32, acc: cfloat): cfloat {.importc: "wmmaFdot2Dev", header: WmmaDevHelpersHeader.}
+  proc wmmaDsSwizzleXor16F32Dev*(v: cfloat): cfloat {.importc: "wmmaDsSwizzleXor16F32Dev", header: WmmaDevHelpersHeader.}
+  proc wmmaWarpAllReduceSumSwizzleDev*(v: cfloat): cfloat {.importc: "wmmaWarpAllReduceSumSwizzleDev", header: WmmaDevHelpersHeader.}
 
   template wmmaLoadFrag16Vec*(frag: var HippoWmmaHalf16, basePtr: pointer) =
     ## Vectorized 32-byte LDS fragment load (compiles to 2x ds_load_b128 instead of 16x ds_load_u16).

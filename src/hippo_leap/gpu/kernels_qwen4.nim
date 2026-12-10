@@ -12,6 +12,17 @@ import
   ../model,
   ./[types, kernels_norm, kernels_quant, kernels_attn]
 
+var cachedGpuCuCount = 0
+
+proc getCachedGpuCuCount(): int =
+  ## Query and cache the active Hippo GPU compute unit count once.
+  if cachedGpuCuCount <= 0:
+    when declared(hippoDeviceInfo):
+      cachedGpuCuCount = max(1, hippoDeviceInfo().cuCount)
+    else:
+      cachedGpuCuCount = 1
+  cachedGpuCuCount
+
 # ---------------------------------------------------------------------------
 # Hyper-Connections (HC): wide residual state [seqLen, hc, nEmb]
 # ---------------------------------------------------------------------------
@@ -527,6 +538,77 @@ when HippoWarpSize >= 32:
         wmmaStoreF32x4Dev(addr oArr[base + i1], v4 * invRms * nw4, v5 * invRms * nw5,
                           v6 * invRms * nw6, v7 * invRms * nw7)
 
+    proc hcCombineGroupedRmsNorm2048Bf16LoopNtKernel(xnOut, resHcOut, resHcIn, blockOut, inject, normW: ptr cfloat,
+                                                     hc: cint, eps: cfloat, blockOutFp16Flag: cint) {.hippoGlobal.} =
+      ## Opt #102: 1-block/token looping c=0..<hc with 128-bit coalesced NT load/store (reads blockOut once instead of hc times, 42 VGPRs, 0 spill).
+      var sWarp {.hippoShared.}: array[GpuWarpsPerBlock, cfloat]
+      let tok = cint(blockIdx.x)
+      let tid = int(threadIdx.x)
+      let warpId = tid shr 5
+      let lane = tid and 31
+      let i0 = cint(tid) * 8'i32
+      let wArr = cast[ptr UncheckedArray[cfloat]](normW)
+      let injArr = cast[ptr UncheckedArray[cfloat]](inject)
+      let rIn16 = cast[ptr UncheckedArray[uint16]](resHcIn)
+      let rOut16 = cast[ptr UncheckedArray[uint16]](resHcOut)
+      let oOut16 = cast[ptr UncheckedArray[uint16]](xnOut)
+
+      var b0, b1, b2, b3, b4, b5, b6, b7: cfloat
+      let bIdx = tok * 2048'i32 + i0
+      if blockOutFp16Flag != 0'i32:
+        let b16 = cast[ptr UncheckedArray[uint16]](blockOut)
+        var bt {.noinit.}: WmmaX16Dev
+        wmmaLoad16BNtDev(addr bt, addr b16[bIdx])
+        let bp = cast[ptr UncheckedArray[uint16]](addr bt)
+        b0 = hippoHalfToFloat(bp[0]); b1 = hippoHalfToFloat(bp[1])
+        b2 = hippoHalfToFloat(bp[2]); b3 = hippoHalfToFloat(bp[3])
+        b4 = hippoHalfToFloat(bp[4]); b5 = hippoHalfToFloat(bp[5])
+        b6 = hippoHalfToFloat(bp[6]); b7 = hippoHalfToFloat(bp[7])
+      else:
+        let bArr = cast[ptr UncheckedArray[cfloat]](blockOut)
+        hippoLoadF32x4(addr bArr[bIdx], b0, b1, b2, b3)
+        hippoLoadF32x4(addr bArr[bIdx + 4'i32], b4, b5, b6, b7)
+
+      var c = 0'i32
+      while c < hc:
+        let wInj = 2.0'f32 / (1.0'f32 + hippoExpf(-injArr[tok * hc + c]))
+        let base = (tok * hc + c) * 2048'i32 + i0
+        let wBase = c * 2048'i32 + i0
+        var rt {.noinit.}: WmmaX16Dev
+        wmmaLoad16BNtDev(addr rt, addr rIn16[base])
+        let rp = cast[ptr UncheckedArray[uint16]](addr rt)
+        let v0 = hippoFmaf(wInj, b0, wmmaBf16ToF32Dev(rp[0]))
+        let v1 = hippoFmaf(wInj, b1, wmmaBf16ToF32Dev(rp[1]))
+        let v2 = hippoFmaf(wInj, b2, wmmaBf16ToF32Dev(rp[2]))
+        let v3 = hippoFmaf(wInj, b3, wmmaBf16ToF32Dev(rp[3]))
+        let v4 = hippoFmaf(wInj, b4, wmmaBf16ToF32Dev(rp[4]))
+        let v5 = hippoFmaf(wInj, b5, wmmaBf16ToF32Dev(rp[5]))
+        let v6 = hippoFmaf(wInj, b6, wmmaBf16ToF32Dev(rp[6]))
+        let v7 = hippoFmaf(wInj, b7, wmmaBf16ToF32Dev(rp[7]))
+        wmmaStore16BNtDev(addr rOut16[base],
+                          wmmaPackBf16x4Dev(v0, v1, v2, v3),
+                          wmmaPackBf16x4Dev(v4, v5, v6, v7))
+        let sq = hippoFmaf(v0, v0, hippoFmaf(v1, v1, hippoFmaf(v2, v2, hippoFmaf(v3, v3,
+                 hippoFmaf(v4, v4, hippoFmaf(v5, v5, hippoFmaf(v6, v6, v7 * v7)))))))
+        let ws = wmmaWarpAllReduceSumSwizzleDev(sq)
+        if lane == 0:
+          sWarp[warpId] = ws
+        hippoSyncthreads()
+        let totalSq = (sWarp[0] + sWarp[1] + sWarp[2] + sWarp[3]) +
+                      (sWarp[4] + sWarp[5] + sWarp[6] + sWarp[7])
+        let invRms = hippoRsqrtf(totalSq * (1.0'f32 / 2048.0'f32) + eps)
+        var nw0, nw1, nw2, nw3, nw4, nw5, nw6, nw7: cfloat
+        hippoLoadF32x4(addr wArr[wBase], nw0, nw1, nw2, nw3)
+        hippoLoadF32x4(addr wArr[wBase + 4'i32], nw4, nw5, nw6, nw7)
+        wmmaStore16BNtDev(addr oOut16[base],
+                          wmmaPackHalf4Dev(v0 * invRms * nw0, v1 * invRms * nw1,
+                                           v2 * invRms * nw2, v3 * invRms * nw3),
+                          wmmaPackHalf4Dev(v4 * invRms * nw4, v5 * invRms * nw5,
+                                           v6 * invRms * nw6, v7 * invRms * nw7))
+        c = c + 1'i32
+        if c < hc:
+          hippoSyncthreads()
+
 proc hcCombineGroupedRmsNormBf16RefKernel(xnOut, resHcOut, resHcIn, blockOut, inject, normW: ptr cfloat,
                                           hc, nEmb: cint, eps: cfloat,
                                           blockOutFp16Flag, resInBf16Flag, resOutBf16Flag, outFp16Flag: cint) {.hippoGlobal.} =
@@ -599,6 +681,12 @@ proc gpuHcCombineGroupedRmsNorm*(xnOut, resHc, blockOut, inject, normW: pointer,
   if resInBf16 or resOutBf16 or resHcIn != nil:
     when HippoWarpSize >= 32 and HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       if nEmb == 2048:
+        if seqLen >= 16 and resInBf16 and resOutBf16 and outFp16 and getCachedGpuCuCount() < 32:
+          hippoLaunchKernel(hcCombineGroupedRmsNorm2048Bf16LoopNtKernel,
+                            gridDim = newDim3(seqLen.uint32), blockDim = blk,
+                            stream = stream,
+                            args = hippoArgs(op, rp, rInP, bp, ip, wp, c, e, b16))
+          return
         hippoLaunchKernel(hcCombineGroupedRmsNorm2048Bf16Kernel, gridDim = grid, blockDim = blk,
                           stream = stream,
                           args = hippoArgs(op, rp, rInP, bp, ip, wp, c, e, b16, rInBf, rOutBf, o16))
@@ -1119,17 +1207,6 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
   defineDeltaNetBaWmma64x16SplitKernel(deltaNetBaWmma64x16SplitQ6KKernel, wmmaLoadTile64Q6K)
   defineDeltaNetBaWmma64x16SplitKernel(deltaNetBaWmma64x16SplitQ4KKernel, wmmaLoadTile64Q4K)
   defineDeltaNetBaWmma64x16SplitKernel(deltaNetBaWmma64x16SplitQ5KKernel, wmmaLoadTile64Q5K)
-
-var cachedGpuCuCount = 0
-
-proc getCachedGpuCuCount(): int =
-  ## Query and cache the active Hippo GPU compute unit count once.
-  if cachedGpuCuCount <= 0:
-    when declared(hippoDeviceInfo):
-      cachedGpuCuCount = max(1, hippoDeviceInfo().cuCount)
-    else:
-      cachedGpuCuCount = 1
-  cachedGpuCuCount
 
 proc canDeltaNetBaWmmaFp16X*(qType: int32, nCols, nVHeads, seqLen: int): bool =
   ## Return true when gpuDeltaNetBetaAlphaGateQuant dispatches the WMMA prefill path supporting FP16 input activations.

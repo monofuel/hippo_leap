@@ -5275,34 +5275,51 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       runSp(0); runSp(1); runSp(2); runSp(3)
       kBase = kBase + 256'i32
 
-    let r0 = rowBase + warpM * 32'i32 + lane16
-    let r1 = r0 + 16'i32
-    if activeWarp:
-      let tokBase = warpN * 16'i32 + laneHi
-      for i in 0 ..< 8:
-        let lt = tokBase + cint(i * 2)
-        if lt < pLen:
-          let outPair = sPair[lt]
-          let wt = sWeight[lt]
-          if r0 < outRows:
-            let u = cast[uint32](wt * hippoWmmaGetF32(c00, i))
-            dst[outPair * outRows + r0] = uint16((u + 0x7FFF'u32 + ((u shr 16'u32) and 1'u32)) shr 16'u32)
-          if r1 < outRows:
-            let u = cast[uint32](wt * hippoWmmaGetF32(c10, i))
-            dst[outPair * outRows + r1] = uint16((u + 0x7FFF'u32 + ((u shr 16'u32) and 1'u32)) shr 16'u32)
-      if activeWarp1:
-        let tokBase1 = warpN * 16'i32 + 32'i32 + laneHi
+    # Opt #102: Coalesced 128-bit Non-Temporal pairOut epilogue reusing dead sW (16B full-cache-line writes, 0 L2 eviction of interU16).
+    # Dispatched only when (outRows and 127) == 0; recompute warp/lane indices locally to keep 0 VGPR spills.
+    block:
+      const EpStride = 136
+      let eTid = cint(threadIdx.x)
+      let eWarp = eTid shr 5'i32
+      let eLane = eTid and 31'i32
+      let eWm = eWarp shr 1'i32
+      let eWn = eWarp and 1'i32
+      let eL16 = eLane and 15'i32
+      let eLhi = eLane shr 4'i32
+      let lr0 = eWm * 32'i32 + eL16
+      let lr1 = lr0 + 16'i32
+      if activeWarp:
+        let tokBase = eWn * 16'i32 + eLhi
         for i in 0 ..< 8:
-          let lt = tokBase1 + cint(i * 2)
+          let lt = tokBase + cint(i * 2)
           if lt < pLen:
-            let outPair = sPair[lt]
             let wt = sWeight[lt]
-            if r0 < outRows:
-              let u = cast[uint32](wt * hippoWmmaGetF32(c01, i))
-              dst[outPair * outRows + r0] = uint16((u + 0x7FFF'u32 + ((u shr 16'u32) and 1'u32)) shr 16'u32)
-            if r1 < outRows:
-              let u = cast[uint32](wt * hippoWmmaGetF32(c11, i))
-              dst[outPair * outRows + r1] = uint16((u + 0x7FFF'u32 + ((u shr 16'u32) and 1'u32)) shr 16'u32)
+            let u0 = cast[uint32](wt * hippoWmmaGetF32(c00, i))
+            let u1 = cast[uint32](wt * hippoWmmaGetF32(c10, i))
+            sW[int(lt) * EpStride + int(lr0)] = uint16((u0 + 0x7FFF'u32 + ((u0 shr 16'u32) and 1'u32)) shr 16'u32)
+            sW[int(lt) * EpStride + int(lr1)] = uint16((u1 + 0x7FFF'u32 + ((u1 shr 16'u32) and 1'u32)) shr 16'u32)
+        if activeWarp1:
+          let tokBase1 = eWn * 16'i32 + 32'i32 + eLhi
+          for i in 0 ..< 8:
+            let lt = tokBase1 + cint(i * 2)
+            if lt < pLen:
+              let wt = sWeight[lt]
+              let u0 = cast[uint32](wt * hippoWmmaGetF32(c01, i))
+              let u1 = cast[uint32](wt * hippoWmmaGetF32(c11, i))
+              sW[int(lt) * EpStride + int(lr0)] = uint16((u0 + 0x7FFF'u32 + ((u0 shr 16'u32) and 1'u32)) shr 16'u32)
+              sW[int(lt) * EpStride + int(lr1)] = uint16((u1 + 0x7FFF'u32 + ((u1 shr 16'u32) and 1'u32)) shr 16'u32)
+      hippoSyncthreads()
+      let cOff = (eTid and 15'i32) * 8'i32
+      let tOff = eTid shr 4'i32
+      var pass = 0'i32
+      while pass < 4'i32:
+        let lt = pass * 16'i32 + tOff
+        if lt < pLen:
+          let op = sPair[lt]
+          let lo = cast[ptr uint64](addr sW[int(lt) * EpStride + int(cOff)])[]
+          let hi = cast[ptr uint64](addr sW[int(lt) * EpStride + int(cOff) + 4])[]
+          wmmaStore16BNtDev(addr dst[op * outRows + rowBase + cOff], lo, hi)
+        pass = pass + 1'i32
 
   proc moeDownFlat128x64PairQ6KKernel(pairOut, interData: ptr cfloat, downExps: ptr uint8,
                                       weightsData: ptr cfloat,
@@ -5488,34 +5505,51 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       runSub(1, sc2, sc3, kBase + 64'i32)
       kBase = kBase + 128'i32
 
-    let r0 = rowBase + warpM * 32'i32 + lane16
-    let r1 = r0 + 16'i32
-    if activeWarp:
-      let tokBase = warpN * 16'i32 + laneHi
-      for i in 0 ..< 8:
-        let lt = tokBase + cint(i * 2)
-        if lt < pLen:
-          let outPair = sPair[lt]
-          let wt = sWeight[lt]
-          if r0 < outRows:
-            let u = cast[uint32](wt * hippoWmmaGetF32(c00, i))
-            dst[outPair * outRows + r0] = uint16((u + 0x7FFF'u32 + ((u shr 16'u32) and 1'u32)) shr 16'u32)
-          if r1 < outRows:
-            let u = cast[uint32](wt * hippoWmmaGetF32(c10, i))
-            dst[outPair * outRows + r1] = uint16((u + 0x7FFF'u32 + ((u shr 16'u32) and 1'u32)) shr 16'u32)
-      if activeWarp1:
-        let tokBase1 = warpN * 16'i32 + 32'i32 + laneHi
+    # Opt #102: Coalesced 128-bit Non-Temporal pairOut epilogue reusing dead sW (16B full-cache-line writes, 0 L2 eviction of interU16).
+    # Dispatched only when (outRows and 127) == 0; recompute warp/lane indices locally to keep 0 VGPR spills.
+    block:
+      const EpStride = 136
+      let eTid = cint(threadIdx.x)
+      let eWarp = eTid shr 5'i32
+      let eLane = eTid and 31'i32
+      let eWm = eWarp shr 1'i32
+      let eWn = eWarp and 1'i32
+      let eL16 = eLane and 15'i32
+      let eLhi = eLane shr 4'i32
+      let lr0 = eWm * 32'i32 + eL16
+      let lr1 = lr0 + 16'i32
+      if activeWarp:
+        let tokBase = eWn * 16'i32 + eLhi
         for i in 0 ..< 8:
-          let lt = tokBase1 + cint(i * 2)
+          let lt = tokBase + cint(i * 2)
           if lt < pLen:
-            let outPair = sPair[lt]
             let wt = sWeight[lt]
-            if r0 < outRows:
-              let u = cast[uint32](wt * hippoWmmaGetF32(c01, i))
-              dst[outPair * outRows + r0] = uint16((u + 0x7FFF'u32 + ((u shr 16'u32) and 1'u32)) shr 16'u32)
-            if r1 < outRows:
-              let u = cast[uint32](wt * hippoWmmaGetF32(c11, i))
-              dst[outPair * outRows + r1] = uint16((u + 0x7FFF'u32 + ((u shr 16'u32) and 1'u32)) shr 16'u32)
+            let u0 = cast[uint32](wt * hippoWmmaGetF32(c00, i))
+            let u1 = cast[uint32](wt * hippoWmmaGetF32(c10, i))
+            sW[int(lt) * EpStride + int(lr0)] = uint16((u0 + 0x7FFF'u32 + ((u0 shr 16'u32) and 1'u32)) shr 16'u32)
+            sW[int(lt) * EpStride + int(lr1)] = uint16((u1 + 0x7FFF'u32 + ((u1 shr 16'u32) and 1'u32)) shr 16'u32)
+        if activeWarp1:
+          let tokBase1 = eWn * 16'i32 + 32'i32 + eLhi
+          for i in 0 ..< 8:
+            let lt = tokBase1 + cint(i * 2)
+            if lt < pLen:
+              let wt = sWeight[lt]
+              let u0 = cast[uint32](wt * hippoWmmaGetF32(c01, i))
+              let u1 = cast[uint32](wt * hippoWmmaGetF32(c11, i))
+              sW[int(lt) * EpStride + int(lr0)] = uint16((u0 + 0x7FFF'u32 + ((u0 shr 16'u32) and 1'u32)) shr 16'u32)
+              sW[int(lt) * EpStride + int(lr1)] = uint16((u1 + 0x7FFF'u32 + ((u1 shr 16'u32) and 1'u32)) shr 16'u32)
+      hippoSyncthreads()
+      let cOff = (eTid and 15'i32) * 8'i32
+      let tOff = eTid shr 4'i32
+      var pass = 0'i32
+      while pass < 4'i32:
+        let lt = pass * 16'i32 + tOff
+        if lt < pLen:
+          let op = sPair[lt]
+          let lo = cast[ptr uint64](addr sW[int(lt) * EpStride + int(cOff)])[]
+          let hi = cast[ptr uint64](addr sW[int(lt) * EpStride + int(cOff) + 4])[]
+          wmmaStore16BNtDev(addr dst[op * outRows + rowBase + cOff], lo, hi)
+        pass = pass + 1'i32
 
   defineMoeDownFlatQ4K(moeDownFlat32PairQ4KKernel, WmmaBn32)
   defineMoeDownFlatQ4K(moeDownFlat64PairQ4KKernel, WmmaBn64)

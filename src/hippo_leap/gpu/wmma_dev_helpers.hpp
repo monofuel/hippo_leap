@@ -137,4 +137,17 @@ static __device__ __forceinline__ float wmmaFdot2Dev(unsigned int a, unsigned in
   return __builtin_amdgcn_fdot2(va, vb, acc, false);
 }
 
+static __device__ __forceinline__ float wmmaDsSwizzleXor16F32Dev(float v) {
+  return __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x401F));
+}
+
+static __device__ __forceinline__ float wmmaWarpAllReduceSumSwizzleDev(float v) {
+  v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x401F));
+  v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x201F));
+  v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x101F));
+  v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x081F));
+  v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x041F));
+  return v;
+}
+
 #endif
