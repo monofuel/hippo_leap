@@ -19,6 +19,7 @@ const
   BlockQ6KSize* = 2 + (QK_K div 16) + 3 * (QK_K div 4)
   BlockQ8_0Size* = 2 + QK8_0                    # fp16 scale + int8 quants
   BlockIQ4NLSize* = 2 + (QK4_NL div 2)          # fp16 d + 4-bit quants
+  BlockIQ4XSSize* = 2 + 2 + (QK_K div 64) + (QK_K div 2)  # fp16 d + scales_h + scales_l + 4-bit quants
 
   kvaluesIQ4NL*: array[16, int8] = [
     -127'i8, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
@@ -71,6 +72,12 @@ proc rowSizeIQ4NL*(rowLen: int): int =
   if (rowLen mod QK4_NL) != 0:
     raise newException(ValueError, "iq4_nl row size must be multiple of 32")
   (rowLen div QK4_NL) * BlockIQ4NLSize
+
+proc rowSizeIQ4XS*(rowLen: int): int =
+  ## Compute byte size of an IQ4_XS quantized row (136 bytes per 256 elements).
+  if (rowLen mod QK_K) != 0:
+    raise newException(ValueError, "iq4_xs row size must be multiple of 256")
+  (rowLen div QK_K) * BlockIQ4XSSize
 
 proc rowSizeF16*(rowLen: int): int =
   ## Compute byte size of an F16 row.
@@ -469,3 +476,30 @@ proc dequantRowIQ4NL*(src: ptr UncheckedArray[byte], dst: ptr UncheckedArray[flo
       dst[outIdx + j + QK4_NL div 2] = d * float32(kvaluesIQ4NL[qs[j] shr 4])
     outIdx += QK4_NL
     offset += BlockIQ4NLSize
+
+proc dequantRowIQ4XS*(src: ptr UncheckedArray[byte], dst: ptr UncheckedArray[float32], k: int) =
+  ## Dequantize a row of k IQ4_XS elements (136 bytes / 256 elements) into float32.
+  if (k mod QK_K) != 0:
+    raise newException(ValueError, "iq4_xs row size must be multiple of 256")
+  let nBlocks = k div QK_K
+  var outIdx = 0
+  var offset = 0
+  for _ in 0 ..< nBlocks:
+    var dRaw = cast[ptr UncheckedArray[uint16]](addr src[offset])[0]
+    var scalesH = cast[ptr UncheckedArray[uint16]](addr src[offset + 2])[0]
+    when cpuEndian != littleEndian:
+      dRaw = swapEndian(dRaw)
+      scalesH = swapEndian(scalesH)
+    let d = halfToFloat(dRaw)
+    let scalesL = cast[ptr UncheckedArray[uint8]](addr src[offset + 4])
+    let qs = cast[ptr UncheckedArray[uint8]](addr src[offset + 8])
+    for ib in 0 ..< (QK_K div 32):
+      let ls = int((scalesL[ib shr 1] shr (4 * (ib and 1))) and 0x0F'u8) or
+               int(((scalesH shr (2 * ib)) and 3'u16) shl 4)
+      let dl = d * float32(ls - 32)
+      let qOff = ib * 16
+      for j in 0 ..< 16:
+        dst[outIdx + j] = dl * float32(kvaluesIQ4NL[qs[qOff + j] and 0x0F'u8])
+        dst[outIdx + j + 16] = dl * float32(kvaluesIQ4NL[qs[qOff + j] shr 4'u8])
+      outIdx += 32
+    offset += BlockIQ4XSSize

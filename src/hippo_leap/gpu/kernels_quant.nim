@@ -783,8 +783,8 @@ template q5_0RowDot(w: ptr UncheckedArray[uint8], xRow: ptr UncheckedArray[cfloa
 # IQ4_NL dot product (18 bytes per 32 elements)
 # ---------------------------------------------------------------------------
 
-proc iq4nlLut(idx: uint8): cfloat {.hippoDeviceInline.} =
-  ## Non-linear 4-bit lookup table for IQ4_NL.
+proc iq4nlLut*(idx: uint8): cfloat {.hippoDeviceInline.} =
+  ## Non-linear 4-bit lookup table for IQ4_NL and IQ4_XS.
   case idx
   of 0'u8: -127.0'f32
   of 1'u8: -104.0'f32
@@ -802,6 +802,219 @@ proc iq4nlLut(idx: uint8): cfloat {.hippoDeviceInline.} =
   of 13'u8: 69.0'f32
   of 14'u8: 89.0'f32
   else: 113.0'f32
+
+proc iq4xsScaleFromHdr*(hdr: uint64, ib: cint): cfloat {.hippoDeviceInline.} =
+  ## Unpack sub-block scale dl = d * (ls - 32) for sub-block ib (0..7) from 8-byte IQ4_XS header.
+  let d = hippoHalfToFloat(uint16(hdr and 0xFFFF'u64))
+  let scH = uint32((hdr shr 16'u64) and 0xFFFF'u64)
+  let scL = uint32(hdr shr 32'u64)
+  let ls = ((scL shr uint32(ib * 4'i32)) and 0x0F'u32) or
+           (((scH shr uint32(ib * 2'i32)) and 3'u32) shl 4'u32)
+  d * cfloat(cint(ls) - 32'i32)
+
+template iq4xsRowDot*(w: ptr UncheckedArray[uint8], xRow: ptr UncheckedArray[cfloat],
+                      rowBase: int64, nBlocks: cint, lane: cint, laneStride: cint): cfloat =
+  var acc = 0.0'f32
+  when HippoWarpSize >= 32:
+    let iqLut = iq4nlLut(uint8(lane and 15'i32))
+    let blkPar = lane shr 4'i32
+    let ib2 = (lane shr 1'i32) and 7'i32
+    let half8 = lane and 1'i32
+    let qOff2 = 8'i64 + int64(ib2 * 16'i32 + half8 * 8'i32)
+    let xOff2 = ib2 * 32'i32 + half8 * 8'i32
+    let nPairs = nBlocks and (not 1'i32)
+    var blkIdx = 0'i32
+    while blkIdx < nPairs:
+      let curBlk = blkIdx + blkPar
+      let bs = rowBase + int64(curBlk) * 136'i64
+      let xb = curBlk * 256'i32 + xOff2
+      when declared(hippoLoadU64):
+        let hdr = hippoLoadU64(addr w[bs])
+        let q64 = hippoLoadU64(addr w[bs + qOff2])
+        let qa = uint32(q64 and 0xFFFFFFFF'u64)
+        let qb = uint32(q64 shr 32'u64)
+      else:
+        let hdr = uint64(hippoLoadU32(addr w[bs])) or (uint64(hippoLoadU32(addr w[bs + 4'i64])) shl 32'u64)
+        let qa = hippoLoadU32(addr w[bs + qOff2])
+        let qb = hippoLoadU32(addr w[bs + qOff2 + 4'i64])
+      let dl = iq4xsScaleFromHdr(hdr, ib2)
+      var x0, x1, x2, x3, x4, x5, x6, x7: cfloat
+      loadX4(xRow, xb, x0, x1, x2, x3)
+      loadX4(xRow, xb + 4'i32, x4, x5, x6, x7)
+      let sLo = hippoFmaf(shfl(iqLut, cint(qa and 0x0F'u32)), x0,
+                hippoFmaf(shfl(iqLut, cint((qa shr 8'u32) and 0x0F'u32)), x1,
+                hippoFmaf(shfl(iqLut, cint((qa shr 16'u32) and 0x0F'u32)), x2,
+                hippoFmaf(shfl(iqLut, cint((qa shr 24'u32) and 0x0F'u32)), x3,
+                hippoFmaf(shfl(iqLut, cint(qb and 0x0F'u32)), x4,
+                hippoFmaf(shfl(iqLut, cint((qb shr 8'u32) and 0x0F'u32)), x5,
+                hippoFmaf(shfl(iqLut, cint((qb shr 16'u32) and 0x0F'u32)), x6,
+                          shfl(iqLut, cint((qb shr 24'u32) and 0x0F'u32)) * x7)))))))
+      loadX4(xRow, xb + 16'i32, x0, x1, x2, x3)
+      loadX4(xRow, xb + 20'i32, x4, x5, x6, x7)
+      let sHi = hippoFmaf(shfl(iqLut, cint((qa shr 4'u32) and 0x0F'u32)), x0,
+                hippoFmaf(shfl(iqLut, cint((qa shr 12'u32) and 0x0F'u32)), x1,
+                hippoFmaf(shfl(iqLut, cint((qa shr 20'u32) and 0x0F'u32)), x2,
+                hippoFmaf(shfl(iqLut, cint(qa shr 28'u32)), x3,
+                hippoFmaf(shfl(iqLut, cint((qb shr 4'u32) and 0x0F'u32)), x4,
+                hippoFmaf(shfl(iqLut, cint((qb shr 12'u32) and 0x0F'u32)), x5,
+                hippoFmaf(shfl(iqLut, cint((qb shr 20'u32) and 0x0F'u32)), x6,
+                          shfl(iqLut, cint(qb shr 28'u32)) * x7)))))))
+      acc = hippoFmaf(dl, sLo + sHi, acc)
+      blkIdx = blkIdx + 2'i32
+    if blkIdx < nBlocks:
+      let bs = rowBase + int64(blkIdx) * 136'i64
+      let ib = lane shr 2'i32
+      let qLane = lane and 3'i32
+      let xb = blkIdx * 256'i32 + ib * 32'i32 + qLane * 4'i32
+      when declared(hippoLoadU64):
+        let hdr = hippoLoadU64(addr w[bs])
+      else:
+        let hdr = uint64(hippoLoadU32(addr w[bs])) or (uint64(hippoLoadU32(addr w[bs + 4'i64])) shl 32'u64)
+      let dl = iq4xsScaleFromHdr(hdr, ib)
+      let q4 = hippoLoadU32(addr w[bs + 8'i64 + int64(ib * 16'i32 + qLane * 4'i32)])
+      var x0, x1, x2, x3: cfloat
+      loadX4(xRow, xb, x0, x1, x2, x3)
+      let sLo = hippoFmaf(shfl(iqLut, cint(q4 and 0x0F'u32)), x0,
+                hippoFmaf(shfl(iqLut, cint((q4 shr 8'u32) and 0x0F'u32)), x1,
+                hippoFmaf(shfl(iqLut, cint((q4 shr 16'u32) and 0x0F'u32)), x2,
+                          shfl(iqLut, cint((q4 shr 24'u32) and 0x0F'u32)) * x3)))
+      loadX4(xRow, xb + 16'i32, x0, x1, x2, x3)
+      let sHi = hippoFmaf(shfl(iqLut, cint((q4 shr 4'u32) and 0x0F'u32)), x0,
+                hippoFmaf(shfl(iqLut, cint((q4 shr 12'u32) and 0x0F'u32)), x1,
+                hippoFmaf(shfl(iqLut, cint((q4 shr 20'u32) and 0x0F'u32)), x2,
+                          shfl(iqLut, cint(q4 shr 28'u32)) * x3)))
+      acc = hippoFmaf(dl, sLo + sHi, acc)
+  else:
+    var blkIdx = 0'i32
+    while blkIdx < nBlocks:
+      let bs = rowBase + int64(blkIdx) * 136'i64
+      let eb = blkIdx * 256'i32
+      let d = hippoHalfToFloat(uint16(w[bs]) or (uint16(w[bs + 1'i64]) shl 8))
+      let scH = uint32(w[bs + 2'i64]) or (uint32(w[bs + 3'i64]) shl 8)
+      for ib in 0'i32 .. 7'i32:
+        let scLByte = uint32(w[bs + 4'i64 + int64(ib shr 1'i32)])
+        let ls = ((scLByte shr uint32((ib and 1'i32) * 4'i32)) and 0x0F'u32) or
+                 (((scH shr uint32(ib * 2'i32)) and 3'u32) shl 4'u32)
+        let dl = d * cfloat(cint(ls) - 32'i32)
+        let qBase = bs + 8'i64 + int64(ib * 16'i32)
+        let xBase = eb + ib * 32'i32
+        warpDotLoop(lane, laneStride):
+          let j = l and 15'i32
+          let qByte = w[qBase + int64(j)]
+          let nib = if l < 16'i32: (qByte and 0x0F'u8) else: (qByte shr 4'u8)
+          acc = hippoFmaf(dl * iq4nlLut(nib), xRow[xBase + l], acc)
+      blkIdx = blkIdx + 1'i32
+  acc
+
+template iq4xsDualRowDot*(wA, wB: ptr UncheckedArray[uint8], xRow: ptr UncheckedArray[cfloat],
+                          rowBaseA, rowBaseB: int64, nBlocks: cint, lane, laneStride: cint,
+                          accA, accB: var cfloat) =
+  ## Compute two IQ4_XS row dot products against the same xRow, loading xRow once.
+  when HippoWarpSize >= 32:
+    let iqLut = iq4nlLut(uint8(lane and 15'i32))
+    let blkPar = lane shr 4'i32
+    let ib2 = (lane shr 1'i32) and 7'i32
+    let half8 = lane and 1'i32
+    let qOff2 = 8'i64 + int64(ib2 * 16'i32 + half8 * 8'i32)
+    let xOff2 = ib2 * 32'i32 + half8 * 8'i32
+    let nPairs = nBlocks and (not 1'i32)
+    var blkIdx = 0'i32
+    while blkIdx < nPairs:
+      let curBlk = blkIdx + blkPar
+      let bo = int64(curBlk) * 136'i64
+      let xb = curBlk * 256'i32 + xOff2
+      let bsA = rowBaseA + bo
+      let bsB = rowBaseB + bo
+      when declared(hippoLoadU64):
+        let hdrA = hippoLoadU64(addr wA[bsA]); let q64A = hippoLoadU64(addr wA[bsA + qOff2])
+        let hdrB = hippoLoadU64(addr wB[bsB]); let q64B = hippoLoadU64(addr wB[bsB + qOff2])
+        let qaA = uint32(q64A and 0xFFFFFFFF'u64); let qbA = uint32(q64A shr 32'u64)
+        let qaB = uint32(q64B and 0xFFFFFFFF'u64); let qbB = uint32(q64B shr 32'u64)
+      else:
+        let hdrA = uint64(hippoLoadU32(addr wA[bsA])) or (uint64(hippoLoadU32(addr wA[bsA + 4'i64])) shl 32'u64)
+        let hdrB = uint64(hippoLoadU32(addr wB[bsB])) or (uint64(hippoLoadU32(addr wB[bsB + 4'i64])) shl 32'u64)
+        let qaA = hippoLoadU32(addr wA[bsA + qOff2]); let qbA = hippoLoadU32(addr wA[bsA + qOff2 + 4'i64])
+        let qaB = hippoLoadU32(addr wB[bsB + qOff2]); let qbB = hippoLoadU32(addr wB[bsB + qOff2 + 4'i64])
+      let dlA = iq4xsScaleFromHdr(hdrA, ib2)
+      let dlB = iq4xsScaleFromHdr(hdrB, ib2)
+      var x0, x1, x2, x3, x4, x5, x6, x7: cfloat
+      loadX4(xRow, xb, x0, x1, x2, x3)
+      loadX4(xRow, xb + 4'i32, x4, x5, x6, x7)
+      let sLoA = hippoFmaf(shfl(iqLut, cint(qaA and 0x0F'u32)), x0,
+                 hippoFmaf(shfl(iqLut, cint((qaA shr 8'u32) and 0x0F'u32)), x1,
+                 hippoFmaf(shfl(iqLut, cint((qaA shr 16'u32) and 0x0F'u32)), x2,
+                 hippoFmaf(shfl(iqLut, cint((qaA shr 24'u32) and 0x0F'u32)), x3,
+                 hippoFmaf(shfl(iqLut, cint(qbA and 0x0F'u32)), x4,
+                 hippoFmaf(shfl(iqLut, cint((qbA shr 8'u32) and 0x0F'u32)), x5,
+                 hippoFmaf(shfl(iqLut, cint((qbA shr 16'u32) and 0x0F'u32)), x6,
+                           shfl(iqLut, cint((qbA shr 24'u32) and 0x0F'u32)) * x7)))))))
+      let sLoB = hippoFmaf(shfl(iqLut, cint(qaB and 0x0F'u32)), x0,
+                 hippoFmaf(shfl(iqLut, cint((qaB shr 8'u32) and 0x0F'u32)), x1,
+                 hippoFmaf(shfl(iqLut, cint((qaB shr 16'u32) and 0x0F'u32)), x2,
+                 hippoFmaf(shfl(iqLut, cint((qaB shr 24'u32) and 0x0F'u32)), x3,
+                 hippoFmaf(shfl(iqLut, cint(qbB and 0x0F'u32)), x4,
+                 hippoFmaf(shfl(iqLut, cint((qbB shr 8'u32) and 0x0F'u32)), x5,
+                 hippoFmaf(shfl(iqLut, cint((qbB shr 16'u32) and 0x0F'u32)), x6,
+                           shfl(iqLut, cint((qbB shr 24'u32) and 0x0F'u32)) * x7)))))))
+      loadX4(xRow, xb + 16'i32, x0, x1, x2, x3)
+      loadX4(xRow, xb + 20'i32, x4, x5, x6, x7)
+      let sHiA = hippoFmaf(shfl(iqLut, cint((qaA shr 4'u32) and 0x0F'u32)), x0,
+                 hippoFmaf(shfl(iqLut, cint((qaA shr 12'u32) and 0x0F'u32)), x1,
+                 hippoFmaf(shfl(iqLut, cint((qaA shr 20'u32) and 0x0F'u32)), x2,
+                 hippoFmaf(shfl(iqLut, cint(qaA shr 28'u32)), x3,
+                 hippoFmaf(shfl(iqLut, cint((qbA shr 4'u32) and 0x0F'u32)), x4,
+                 hippoFmaf(shfl(iqLut, cint((qbA shr 12'u32) and 0x0F'u32)), x5,
+                 hippoFmaf(shfl(iqLut, cint((qbA shr 20'u32) and 0x0F'u32)), x6,
+                           shfl(iqLut, cint(qbA shr 28'u32)) * x7)))))))
+      let sHiB = hippoFmaf(shfl(iqLut, cint((qaB shr 4'u32) and 0x0F'u32)), x0,
+                 hippoFmaf(shfl(iqLut, cint((qaB shr 12'u32) and 0x0F'u32)), x1,
+                 hippoFmaf(shfl(iqLut, cint((qaB shr 20'u32) and 0x0F'u32)), x2,
+                 hippoFmaf(shfl(iqLut, cint(qaB shr 28'u32)), x3,
+                 hippoFmaf(shfl(iqLut, cint((qbB shr 4'u32) and 0x0F'u32)), x4,
+                 hippoFmaf(shfl(iqLut, cint((qbB shr 12'u32) and 0x0F'u32)), x5,
+                 hippoFmaf(shfl(iqLut, cint((qbB shr 20'u32) and 0x0F'u32)), x6,
+                           shfl(iqLut, cint(qbB shr 28'u32)) * x7)))))))
+      accA = hippoFmaf(dlA, sLoA + sHiA, accA)
+      accB = hippoFmaf(dlB, sLoB + sHiB, accB)
+      blkIdx = blkIdx + 2'i32
+    if blkIdx < nBlocks:
+      let bo = int64(blkIdx) * 136'i64
+      let ib = lane shr 2'i32
+      let qLane = lane and 3'i32
+      let qOff = 8'i64 + int64(ib * 16'i32 + qLane * 4'i32)
+      let xb = blkIdx * 256'i32 + ib * 32'i32 + qLane * 4'i32
+      let bsA = rowBaseA + bo; let bsB = rowBaseB + bo
+      when declared(hippoLoadU64):
+        let hdrA = hippoLoadU64(addr wA[bsA]); let hdrB = hippoLoadU64(addr wB[bsB])
+      else:
+        let hdrA = uint64(hippoLoadU32(addr wA[bsA])) or (uint64(hippoLoadU32(addr wA[bsA + 4'i64])) shl 32'u64)
+        let hdrB = uint64(hippoLoadU32(addr wB[bsB])) or (uint64(hippoLoadU32(addr wB[bsB + 4'i64])) shl 32'u64)
+      let dlA = iq4xsScaleFromHdr(hdrA, ib); let dlB = iq4xsScaleFromHdr(hdrB, ib)
+      let qA = hippoLoadU32(addr wA[bsA + qOff]); let qB = hippoLoadU32(addr wB[bsB + qOff])
+      var x0, x1, x2, x3: cfloat
+      loadX4(xRow, xb, x0, x1, x2, x3)
+      let sLoA = hippoFmaf(shfl(iqLut, cint(qA and 0x0F'u32)), x0,
+                 hippoFmaf(shfl(iqLut, cint((qA shr 8'u32) and 0x0F'u32)), x1,
+                 hippoFmaf(shfl(iqLut, cint((qA shr 16'u32) and 0x0F'u32)), x2,
+                           shfl(iqLut, cint((qA shr 24'u32) and 0x0F'u32)) * x3)))
+      let sLoB = hippoFmaf(shfl(iqLut, cint(qB and 0x0F'u32)), x0,
+                 hippoFmaf(shfl(iqLut, cint((qB shr 8'u32) and 0x0F'u32)), x1,
+                 hippoFmaf(shfl(iqLut, cint((qB shr 16'u32) and 0x0F'u32)), x2,
+                           shfl(iqLut, cint((qB shr 24'u32) and 0x0F'u32)) * x3)))
+      loadX4(xRow, xb + 16'i32, x0, x1, x2, x3)
+      let sHiA = hippoFmaf(shfl(iqLut, cint((qA shr 4'u32) and 0x0F'u32)), x0,
+                 hippoFmaf(shfl(iqLut, cint((qA shr 12'u32) and 0x0F'u32)), x1,
+                 hippoFmaf(shfl(iqLut, cint((qA shr 20'u32) and 0x0F'u32)), x2,
+                           shfl(iqLut, cint(qA shr 28'u32)) * x3)))
+      let sHiB = hippoFmaf(shfl(iqLut, cint((qB shr 4'u32) and 0x0F'u32)), x0,
+                 hippoFmaf(shfl(iqLut, cint((qB shr 12'u32) and 0x0F'u32)), x1,
+                 hippoFmaf(shfl(iqLut, cint((qB shr 20'u32) and 0x0F'u32)), x2,
+                           shfl(iqLut, cint(qB shr 28'u32)) * x3)))
+      accA = hippoFmaf(dlA, sLoA + sHiA, accA)
+      accB = hippoFmaf(dlB, sLoB + sHiB, accB)
+  else:
+    accA = iq4xsRowDot(wA, xRow, rowBaseA, nBlocks, lane, laneStride)
+    accB = iq4xsRowDot(wB, xRow, rowBaseB, nBlocks, lane, laneStride)
 
 template iq4nlRowDot*(w: ptr UncheckedArray[uint8], xRow: ptr UncheckedArray[cfloat],
                      rowBase: int64, nBlocks: cint, lane: cint, laneStride: cint): cfloat =
@@ -941,6 +1154,8 @@ defineQuantLinearKernel(linearQ5_0Kernel, 32, 22, q5_0RowDot, false)
 defineQuantLinearKernel(linearQ5_0AccumKernel, 32, 22, q5_0RowDot, true)
 defineQuantLinearKernel(linearIQ4NLKernel, 32, 18, iq4nlRowDot, false)
 defineQuantLinearKernel(linearIQ4NLAccumKernel, 32, 18, iq4nlRowDot, true)
+defineQuantLinearKernel(linearIQ4XSKernel, 256, 136, iq4xsRowDot, false)
+defineQuantLinearKernel(linearIQ4XSAccumKernel, 256, 136, iq4xsRowDot, true)
 defineQuantLinearKernel(linearQ2KKernel, 256, 84, q2kRowDot, false)
 defineQuantLinearKernel(linearQ2KAccumKernel, 256, 84, q2kRowDot, true)
 defineQuantLinearKernel(linearQ3KKernel, 256, 110, q3kRowDot, false)
@@ -1309,6 +1524,33 @@ when HippoWarpSize >= 32:
       finalizeWarpRow(acc1, lane, dst, tok * nRows + row1, false)
     else:
       var acc0 = q6kRowDot(w, xRow, rowBase0, nBlocks, lane, 32'i32)
+      finalizeWarpRow(acc0, lane, dst, tok * nRows + row0, false)
+
+  proc linearIQ4XS2RowKernel(dstData, xData: ptr cfloat, wData: ptr uint8,
+                             nCols, nRows: cint) {.hippoGlobal.} =
+    ## 2-rows-per-warp IQ4_XS decode GEMV reusing activation x across adjacent rows.
+    let tid = cint(threadIdx.x)
+    let warpId = tid shr 5'i32
+    let lane = tid and 31'i32
+    let row0 = (cint(blockIdx.x) * RowsPerBlock.cint + warpId) * 2'i32
+    if row0 >= nRows:
+      return
+    let tok = cint(blockIdx.y)
+    let w = cast[ptr UncheckedArray[uint8]](wData)
+    let xRow = cast[ptr UncheckedArray[cfloat]](addr cast[ptr UncheckedArray[cfloat]](xData)[tok * nCols])
+    let dst = cast[ptr UncheckedArray[cfloat]](dstData)
+    let nBlocks = nCols div 256'i32
+    let rowStride = int64(nBlocks) * 136'i64
+    let rowBase0 = int64(row0) * rowStride
+    let row1 = row0 + 1'i32
+    if row1 < nRows:
+      var acc0 = 0.0'f32
+      var acc1 = 0.0'f32
+      iq4xsDualRowDot(w, w, xRow, rowBase0, rowBase0 + rowStride, nBlocks, lane, 32'i32, acc0, acc1)
+      finalizeWarpRow(acc0, lane, dst, tok * nRows + row0, false)
+      finalizeWarpRow(acc1, lane, dst, tok * nRows + row1, false)
+    else:
+      var acc0 = iq4xsRowDot(w, xRow, rowBase0, nBlocks, lane, 32'i32)
       finalizeWarpRow(acc0, lane, dst, tok * nRows + row0, false)
 
 proc linearBf16Kernel(dstData, xData: ptr cfloat, wData: ptr uint8,
@@ -1711,6 +1953,40 @@ proc fusedGateUpSiluQ5KKernel(dstData, xData: ptr cfloat,
   var gAcc = 0.0'f32
   var uAcc = 0.0'f32
   q5kDualRowDot(gw, uw, xRow, rowBase, rowBase, nBlocks, lane, laneStride, gAcc, uAcc)
+  when HippoWarpSize >= 32:
+    gAcc = warpReduceSum(gAcc)
+    uAcc = warpReduceSum(uAcc)
+  if lane == 0'i32:
+    dst[tok * nRows + row] = (gAcc / (1.0'f32 + hippoExpf(-gAcc))) * uAcc
+
+proc fusedGateUpSiluIQ4XSKernel(dstData, xData: ptr cfloat,
+                                gateW, upW: ptr uint8,
+                                nCols, nRows: cint) {.hippoGlobal.} =
+  ## Fused IQ4_XS Gate+Up+SiLU reading activation x once via iq4xsDualRowDot.
+  let tid = cint(threadIdx.x)
+  when HippoWarpSize >= 32:
+    let warpId = tid shr 5'i32
+    let lane = tid and 31'i32
+    let laneStride = 32'i32
+    let row = cint(blockIdx.x) * RowsPerBlock.cint + warpId
+  else:
+    let lane = 0'i32
+    let laneStride = 1'i32
+    let row = cint(blockIdx.x) * RowsPerBlock.cint + tid
+    if tid >= RowsPerBlock.cint:
+      return
+  if row >= nRows:
+    return
+  let tok = cint(blockIdx.y)
+  let gw = cast[ptr UncheckedArray[uint8]](gateW)
+  let uw = cast[ptr UncheckedArray[uint8]](upW)
+  let xRow = cast[ptr UncheckedArray[cfloat]](addr cast[ptr UncheckedArray[cfloat]](xData)[tok * nCols])
+  let dst = cast[ptr UncheckedArray[cfloat]](dstData)
+  let nBlocks = nCols div 256'i32
+  let rowBase = int64(row) * int64(nBlocks) * 136'i64
+  var gAcc = 0.0'f32
+  var uAcc = 0.0'f32
+  iq4xsDualRowDot(gw, uw, xRow, rowBase, rowBase, nBlocks, lane, laneStride, gAcc, uAcc)
   when HippoWarpSize >= 32:
     gAcc = warpReduceSum(gAcc)
     uAcc = warpReduceSum(uAcc)
@@ -2758,6 +3034,113 @@ when HippoWarpSize >= 32:
   defineLinearQ5KTiledKernel(linearQ5KPrefillKernel, PrefillTileT)
   defineLinearQ5KTiledKernel(linearQ5KTile8Kernel, PrefillTileT8)
 
+  template defineLinearIQ4XSTiledKernel(procName: untyped, tileT: static int) =
+    proc procName(dstData, xData: ptr cfloat, wData: ptr uint8,
+                  nCols, nRows, seqLen: cint) {.hippoGlobal.} =
+      ## Weight-reusing tileT-token tiled IQ4_XS GEMM (2 superblocks/iter, wave32 shfl LUT).
+      let tid = cint(threadIdx.x)
+      let warpId = tid shr 5'i32
+      let lane = tid and 31'i32
+      let row = cint(blockIdx.x) * RowsPerBlock.cint + warpId
+      if row >= nRows:
+        return
+      let tokBase = cint(blockIdx.y) * tileT.cint
+      let rem = seqLen - tokBase
+      let nTok = if rem < tileT.cint: rem else: tileT.cint
+      let w = cast[ptr UncheckedArray[uint8]](wData)
+      let x = cast[ptr UncheckedArray[cfloat]](xData)
+      let dst = cast[ptr UncheckedArray[cfloat]](dstData)
+      let nBlocks = nCols div 256'i32
+      let rowBase = int64(row) * int64(nBlocks) * 136'i64
+      let iqLut = iq4nlLut(uint8(lane and 15'i32))
+      let blkPar = lane shr 4'i32
+      let ib2 = (lane shr 1'i32) and 7'i32
+      let half8 = lane and 1'i32
+      let qOff2 = 8'i64 + int64(ib2 * 16'i32 + half8 * 8'i32)
+      let xOff2 = ib2 * 32'i32 + half8 * 8'i32
+      let nPairs = nBlocks and (not 1'i32)
+
+      var a0 = 0.0'f32; var a1 = 0.0'f32; var a2 = 0.0'f32; var a3 = 0.0'f32
+      var a4 = 0.0'f32; var a5 = 0.0'f32; var a6 = 0.0'f32; var a7 = 0.0'f32
+      var blkIdx = 0'i32
+      while blkIdx < nPairs:
+        let curBlk = blkIdx + blkPar
+        let bs = rowBase + int64(curBlk) * 136'i64
+        let xb = curBlk * 256'i32 + xOff2
+        when declared(hippoLoadU64):
+          let hdr = hippoLoadU64(addr w[bs])
+          let q64 = hippoLoadU64(addr w[bs + qOff2])
+          let qa = uint32(q64 and 0xFFFFFFFF'u64)
+          let qb = uint32(q64 shr 32'u64)
+        else:
+          let hdr = uint64(hippoLoadU32(addr w[bs])) or (uint64(hippoLoadU32(addr w[bs + 4'i64])) shl 32'u64)
+          let qa = hippoLoadU32(addr w[bs + qOff2])
+          let qb = hippoLoadU32(addr w[bs + qOff2 + 4'i64])
+        let dl = iq4xsScaleFromHdr(hdr, ib2)
+        let wL0 = shfl(iqLut, cint(qa and 0x0F'u32))
+        let wL1 = shfl(iqLut, cint((qa shr 8'u32) and 0x0F'u32))
+        let wL2 = shfl(iqLut, cint((qa shr 16'u32) and 0x0F'u32))
+        let wL3 = shfl(iqLut, cint((qa shr 24'u32) and 0x0F'u32))
+        let wL4 = shfl(iqLut, cint(qb and 0x0F'u32))
+        let wL5 = shfl(iqLut, cint((qb shr 8'u32) and 0x0F'u32))
+        let wL6 = shfl(iqLut, cint((qb shr 16'u32) and 0x0F'u32))
+        let wL7 = shfl(iqLut, cint((qb shr 24'u32) and 0x0F'u32))
+        let wH0 = shfl(iqLut, cint((qa shr 4'u32) and 0x0F'u32))
+        let wH1 = shfl(iqLut, cint((qa shr 12'u32) and 0x0F'u32))
+        let wH2 = shfl(iqLut, cint((qa shr 20'u32) and 0x0F'u32))
+        let wH3 = shfl(iqLut, cint(qa shr 28'u32))
+        let wH4 = shfl(iqLut, cint((qb shr 4'u32) and 0x0F'u32))
+        let wH5 = shfl(iqLut, cint((qb shr 12'u32) and 0x0F'u32))
+        let wH6 = shfl(iqLut, cint((qb shr 20'u32) and 0x0F'u32))
+        let wH7 = shfl(iqLut, cint(qb shr 28'u32))
+        forTileN(tileT, nTok, a0, a1, a2, a3, a4, a5, a6, a7):
+          let tb = (tokBase + t) * nCols + xb
+          var x0, x1, x2, x3, x4, x5, x6, x7: cfloat
+          loadX4(x, tb, x0, x1, x2, x3); loadX4(x, tb + 4'i32, x4, x5, x6, x7)
+          let sLo = hippoFmaf(wL0, x0, hippoFmaf(wL1, x1, hippoFmaf(wL2, x2, hippoFmaf(wL3, x3,
+                    hippoFmaf(wL4, x4, hippoFmaf(wL5, x5, hippoFmaf(wL6, x6, wL7 * x7)))))))
+          loadX4(x, tb + 16'i32, x0, x1, x2, x3); loadX4(x, tb + 20'i32, x4, x5, x6, x7)
+          let sHi = hippoFmaf(wH0, x0, hippoFmaf(wH1, x1, hippoFmaf(wH2, x2, hippoFmaf(wH3, x3,
+                    hippoFmaf(wH4, x4, hippoFmaf(wH5, x5, hippoFmaf(wH6, x6, wH7 * x7)))))))
+          accVar = hippoFmaf(dl, sLo + sHi, accVar)
+        blkIdx = blkIdx + 2'i32
+
+      if blkIdx < nBlocks:
+        let bs = rowBase + int64(blkIdx) * 136'i64
+        let ib = lane shr 2'i32
+        let qLane = lane and 3'i32
+        let xb = blkIdx * 256'i32 + ib * 32'i32 + qLane * 4'i32
+        when declared(hippoLoadU64):
+          let hdr = hippoLoadU64(addr w[bs])
+        else:
+          let hdr = uint64(hippoLoadU32(addr w[bs])) or (uint64(hippoLoadU32(addr w[bs + 4'i64])) shl 32'u64)
+        let dl = iq4xsScaleFromHdr(hdr, ib)
+        let q4 = hippoLoadU32(addr w[bs + 8'i64 + int64(ib * 16'i32 + qLane * 4'i32)])
+        let wL0 = shfl(iqLut, cint(q4 and 0x0F'u32))
+        let wL1 = shfl(iqLut, cint((q4 shr 8'u32) and 0x0F'u32))
+        let wL2 = shfl(iqLut, cint((q4 shr 16'u32) and 0x0F'u32))
+        let wL3 = shfl(iqLut, cint((q4 shr 24'u32) and 0x0F'u32))
+        let wH0 = shfl(iqLut, cint((q4 shr 4'u32) and 0x0F'u32))
+        let wH1 = shfl(iqLut, cint((q4 shr 12'u32) and 0x0F'u32))
+        let wH2 = shfl(iqLut, cint((q4 shr 20'u32) and 0x0F'u32))
+        let wH3 = shfl(iqLut, cint(q4 shr 28'u32))
+        forTileN(tileT, nTok, a0, a1, a2, a3, a4, a5, a6, a7):
+          let tb = (tokBase + t) * nCols + xb
+          var x0, x1, x2, x3: cfloat
+          loadX4(x, tb, x0, x1, x2, x3)
+          let sLo = hippoFmaf(wL0, x0, hippoFmaf(wL1, x1, hippoFmaf(wL2, x2, wL3 * x3)))
+          loadX4(x, tb + 16'i32, x0, x1, x2, x3)
+          let sHi = hippoFmaf(wH0, x0, hippoFmaf(wH1, x1, hippoFmaf(wH2, x2, wH3 * x3)))
+          accVar = hippoFmaf(dl, sLo + sHi, accVar)
+
+      forTileN(tileT, nTok, a0, a1, a2, a3, a4, a5, a6, a7):
+        let s = warpReduceSum(accVar)
+        if lane == 0'i32:
+          dst[(tokBase + t) * nRows + row] = s
+
+  defineLinearIQ4XSTiledKernel(linearIQ4XSPrefillKernel, PrefillTileT)
+  defineLinearIQ4XSTiledKernel(linearIQ4XSTile8Kernel, PrefillTileT8)
+
   template defineLinearQ8_0TiledKernel(procName: untyped, tileT: static int) =
     proc procName(dstData, xData: ptr cfloat, wData: ptr uint8,
                   nCols, nRows, seqLen: cint) {.hippoGlobal.} =
@@ -3580,6 +3963,76 @@ when HippoWarpSize >= 32:
   defineFusedGateUpSiluQ5KTiledKernel(fusedGateUpSiluQ5KTiledKernel, PrefillTileT)
   defineFusedGateUpSiluQ5KTiledKernel(fusedGateUpSiluQ5KTile8Kernel, PrefillTileT8)
 
+  template defineFusedGateUpSiluIQ4XSTiledKernel(procName: untyped, tileT: static int) =
+    proc procName(dstData, xData: ptr cfloat, gateW, upW: ptr uint8,
+                  nCols, nRows, seqLen: cint) {.hippoGlobal.} =
+      ## Weight-reusing tileT-token tiled fused IQ4_XS Gate+Up+SiLU for batched decode (seqLen 2..15).
+      let tid = cint(threadIdx.x)
+      let warpId = tid shr 5'i32
+      let lane = tid and 31'i32
+      let row = cint(blockIdx.x) * RowsPerBlock.cint + warpId
+      if row >= nRows:
+        return
+      let tokBase = cint(blockIdx.y) * tileT.cint
+      let rem = seqLen - tokBase
+      let nTok = if rem < tileT.cint: rem else: tileT.cint
+      let gw = cast[ptr UncheckedArray[uint8]](gateW)
+      let uw = cast[ptr UncheckedArray[uint8]](upW)
+      let x = cast[ptr UncheckedArray[cfloat]](xData)
+      let dst = cast[ptr UncheckedArray[cfloat]](dstData)
+      let nBlocks = nCols div 256'i32
+      let rowBase = int64(row) * int64(nBlocks) * 136'i64
+      let iqLut = iq4nlLut(uint8(lane and 15'i32))
+      let ib = lane shr 2'i32
+      let qLane = lane and 3'i32
+      let qOff = 8'i64 + int64(ib * 16'i32 + qLane * 4'i32)
+      let xOff = ib * 32'i32 + qLane * 4'i32
+
+      var g0 = 0.0'f32; var g1 = 0.0'f32; var g2 = 0.0'f32; var g3 = 0.0'f32
+      var g4 = 0.0'f32; var g5 = 0.0'f32; var g6 = 0.0'f32; var g7 = 0.0'f32
+      var u0 = 0.0'f32; var u1 = 0.0'f32; var u2 = 0.0'f32; var u3 = 0.0'f32
+      var u4 = 0.0'f32; var u5 = 0.0'f32; var u6 = 0.0'f32; var u7 = 0.0'f32
+      var blkIdx = 0'i32
+      while blkIdx < nBlocks:
+        let bs = rowBase + int64(blkIdx) * 136'i64
+        let xb = blkIdx * 256'i32 + xOff
+        template runIq4Blk(wArr: ptr UncheckedArray[uint8],
+                           c0, c1, c2, c3, c4, c5, c6, c7: var cfloat) =
+          when declared(hippoLoadU64):
+            let hdr = hippoLoadU64(addr wArr[bs])
+          else:
+            let hdr = uint64(hippoLoadU32(addr wArr[bs])) or (uint64(hippoLoadU32(addr wArr[bs + 4'i64])) shl 32'u64)
+          let dl = iq4xsScaleFromHdr(hdr, ib)
+          let q4 = hippoLoadU32(addr wArr[bs + qOff])
+          let wL0 = shfl(iqLut, cint(q4 and 0x0F'u32))
+          let wL1 = shfl(iqLut, cint((q4 shr 8'u32) and 0x0F'u32))
+          let wL2 = shfl(iqLut, cint((q4 shr 16'u32) and 0x0F'u32))
+          let wL3 = shfl(iqLut, cint((q4 shr 24'u32) and 0x0F'u32))
+          let wH0 = shfl(iqLut, cint((q4 shr 4'u32) and 0x0F'u32))
+          let wH1 = shfl(iqLut, cint((q4 shr 12'u32) and 0x0F'u32))
+          let wH2 = shfl(iqLut, cint((q4 shr 20'u32) and 0x0F'u32))
+          let wH3 = shfl(iqLut, cint(q4 shr 28'u32))
+          forTileN(tileT, nTok, c0, c1, c2, c3, c4, c5, c6, c7):
+            let tb = (tokBase + t) * nCols + xb
+            var x0, x1, x2, x3: cfloat
+            loadX4(x, tb, x0, x1, x2, x3)
+            let sLo = hippoFmaf(wL0, x0, hippoFmaf(wL1, x1, hippoFmaf(wL2, x2, wL3 * x3)))
+            loadX4(x, tb + 16'i32, x0, x1, x2, x3)
+            let sHi = hippoFmaf(wH0, x0, hippoFmaf(wH1, x1, hippoFmaf(wH2, x2, wH3 * x3)))
+            accVar = hippoFmaf(dl, sLo + sHi, accVar)
+        runIq4Blk(gw, g0, g1, g2, g3, g4, g5, g6, g7)
+        runIq4Blk(uw, u0, u1, u2, u3, u4, u5, u6, u7)
+        blkIdx = blkIdx + 1'i32
+
+      forTileNPair(tileT, nTok, g0, g1, g2, g3, g4, g5, g6, g7, u0, u1, u2, u3, u4, u5, u6, u7):
+        let gs = warpReduceSum(gAcc)
+        let us = warpReduceSum(uAcc)
+        if lane == 0'i32:
+          dst[(tokBase + t) * nRows + row] = (gs / (1.0'f32 + hippoExpf(-gs))) * us
+
+  defineFusedGateUpSiluIQ4XSTiledKernel(fusedGateUpSiluIQ4XSTiledKernel, PrefillTileT)
+  defineFusedGateUpSiluIQ4XSTiledKernel(fusedGateUpSiluIQ4XSTile8Kernel, PrefillTileT8)
+
   template defineFusedGateUpSiluQ6KTiledKernel(procName: untyped, tileT: static int) =
     proc procName(dstData, xData: ptr cfloat, gateW, upW: ptr uint8,
                   nCols, nRows, seqLen: cint) {.hippoGlobal.} =
@@ -4046,6 +4499,33 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       sW[outOff + 2] = hippoFloatToHalf(hippoFmaf(d, cfloat((b2 shr sh) and 0x0F'u32), -m))
       sW[outOff + 3] = hippoFloatToHalf(hippoFmaf(d, cfloat((b3 shr sh) and 0x0F'u32), -m))
 
+  template wmmaLoadTileIQ4XS*(w: ptr UncheckedArray[uint8], sW: untyped,
+                              gRow, wLocalRow, wHalf, nCols, kBase: cint) =
+    ## Load a 64x32 IQ4_XS tile into LDS (2 threads/row: wHalf=0 lo nibbles, wHalf=1 hi nibbles).
+    let nBlocks = nCols div 256'i32
+    let blk = kBase shr 8'i32
+    let ib = (kBase shr 5'i32) and 7'i32
+    let bs = int64(gRow) * int64(nBlocks) * 136'i64 + int64(blk) * 136'i64
+    when declared(hippoLoadU64):
+      let hdr = hippoLoadU64(addr w[bs])
+    else:
+      let hdr = uint64(hippoLoadU32(addr w[bs])) or (uint64(hippoLoadU32(addr w[bs + 4'i64])) shl 32'u64)
+    let dl = iq4xsScaleFromHdr(hdr, ib)
+    let qByteBase = bs + 8'i64 + int64(ib * 16'i32)
+    let dstBase = int(wLocalRow) * WmmaStride + int(wHalf) * 16
+    let sh = uint32(wHalf * 4'i32)
+    wmmaUnroll4(qIdx):
+      let q4 = hippoLoadU32(addr w[qByteBase + int64(qIdx * 4'i32)])
+      let b0 = uint8((q4 shr sh) and 0x0F'u32)
+      let b1 = uint8(((q4 shr 8'u32) shr sh) and 0x0F'u32)
+      let b2 = uint8(((q4 shr 16'u32) shr sh) and 0x0F'u32)
+      let b3 = uint8(((q4 shr 24'u32) shr sh) and 0x0F'u32)
+      let outOff = dstBase + int(qIdx) * 4
+      sW[outOff + 0] = hippoFloatToHalf(dl * iq4nlLut(b0))
+      sW[outOff + 1] = hippoFloatToHalf(dl * iq4nlLut(b1))
+      sW[outOff + 2] = hippoFloatToHalf(dl * iq4nlLut(b2))
+      sW[outOff + 3] = hippoFloatToHalf(dl * iq4nlLut(b3))
+
   template wmmaLoadTileQ5K*(w: ptr UncheckedArray[uint8], sW: untyped,
                             gRow, wLocalRow, wHalf, nCols, kBase: cint) =
     let nBlocks = nCols div 256'i32
@@ -4165,6 +4645,46 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
     else:
       wmmaUnroll4(qIdx):
         unpackQ4Word(hippoLoadU32(addr w[qByteBase + int64(qIdx * 4'i32)]), int(qIdx) * 4)
+
+  template wmmaLoadTile64IQ4XS*(w: ptr UncheckedArray[uint8], sW: untyped,
+                                gRow, wLocalRow, wHalf, nCols, kBase: cint) =
+    ## Load a 64x64 IQ4_XS tile into LDS (2 threads/row, 1 sub-block of 32 elems per thread).
+    let nBlocks = nCols div 256'i32
+    let blk = kBase shr 8'i32
+    let subPair = (kBase shr 6'i32) and 3'i32
+    let ib = subPair * 2'i32 + wHalf
+    let bs = int64(gRow) * int64(nBlocks) * 136'i64 + int64(blk) * 136'i64
+    when declared(hippoLoadU64):
+      let hdr = hippoLoadU64(addr w[bs])
+    else:
+      let hdr = uint64(hippoLoadU32(addr w[bs])) or (uint64(hippoLoadU32(addr w[bs + 4'i64])) shl 32'u64)
+    let dl = iq4xsScaleFromHdr(hdr, ib)
+    let qByteBase = bs + 8'i64 + int64(ib * 16'i32)
+    let dstLo = int(wLocalRow) * WmmaStride64 + int(wHalf) * 32
+    let dstHi = dstLo + 16
+    template unpackIq4Word(q4: uint32, qOff: int) =
+      let b0 = q4 and 0xFF'u32
+      let b1 = (q4 shr 8'u32) and 0xFF'u32
+      let b2 = (q4 shr 16'u32) and 0xFF'u32
+      let b3 = q4 shr 24'u32
+      sW[dstLo + qOff + 0] = hippoFloatToHalf(dl * iq4nlLut(uint8(b0 and 0x0F'u32)))
+      sW[dstLo + qOff + 1] = hippoFloatToHalf(dl * iq4nlLut(uint8(b1 and 0x0F'u32)))
+      sW[dstLo + qOff + 2] = hippoFloatToHalf(dl * iq4nlLut(uint8(b2 and 0x0F'u32)))
+      sW[dstLo + qOff + 3] = hippoFloatToHalf(dl * iq4nlLut(uint8(b3 and 0x0F'u32)))
+      sW[dstHi + qOff + 0] = hippoFloatToHalf(dl * iq4nlLut(uint8(b0 shr 4'u32)))
+      sW[dstHi + qOff + 1] = hippoFloatToHalf(dl * iq4nlLut(uint8(b1 shr 4'u32)))
+      sW[dstHi + qOff + 2] = hippoFloatToHalf(dl * iq4nlLut(uint8(b2 shr 4'u32)))
+      sW[dstHi + qOff + 3] = hippoFloatToHalf(dl * iq4nlLut(uint8(b3 shr 4'u32)))
+    when declared(hippoLoadU64):
+      let q64a = hippoLoadU64(addr w[qByteBase])
+      let q64b = hippoLoadU64(addr w[qByteBase + 8'i64])
+      unpackIq4Word(uint32(q64a and 0xFFFFFFFF'u64), 0)
+      unpackIq4Word(uint32(q64a shr 32'u64), 4)
+      unpackIq4Word(uint32(q64b and 0xFFFFFFFF'u64), 8)
+      unpackIq4Word(uint32(q64b shr 32'u64), 12)
+    else:
+      wmmaUnroll4(qIdx):
+        unpackIq4Word(hippoLoadU32(addr w[qByteBase + int64(qIdx * 4'i32)]), int(qIdx) * 4)
 
   template wmmaLoadTile64Q5K*(w: ptr UncheckedArray[uint8], sW: untyped,
                               gRow, wLocalRow, wHalf, nCols, kBase: cint) =
@@ -4493,6 +5013,54 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       else:
         for q in 0 ..< 4:
           cast[ptr uint64](addr sW[dstOff + q * 4])[] = 0'u64
+
+  template wmmaLoadTile64IQ4XSCoal4_256*(w: ptr UncheckedArray[uint8], sW: untyped,
+                                         rowBase, nCols, nRows, kBase, tid: cint) =
+    ## Load a 64x64 IQ4_XS tile with 256 threads (4 threads/row, U64 header + branchless shfl LUT + ds_store_b64).
+    block:
+      let rLocal = tid shr 2'i32
+      let qLane = tid and 3'i32
+      let gRow = rowBase + rLocal
+      let dstOff = int(rLocal) * WmmaStride64 + int(qLane * 16'i32)
+      let inBounds = gRow < nRows
+      let gRowSafe = if inBounds: gRow else: 0'i32
+      let sb = kBase shr 8'i32
+      let grp = (kBase and 255'i32) shr 6'i32
+      let ib = grp * 2'i32 + (qLane shr 1'i32)
+      let isHi = qLane and 1'i32
+      let sh = uint32(isHi * 4'i32)
+      let nBlocks = nCols shr 8'i32
+      let blk = int64(gRowSafe) * int64(nBlocks) * 136'i64 + int64(sb) * 136'i64
+      when declared(hippoLoadU64):
+        let iqLut = iq4nlLut(uint8(tid and 15'i32))
+        let hdr = hippoLoadU64(addr w[blk])
+        let dl = if inBounds: iq4xsScaleFromHdr(hdr, ib) else: 0.0'f32
+        let qsOff = blk + 8'i64 + int64(ib * 16'i32)
+        template unpack4Iq(qw: uint32, off: int) =
+          let v0 = dl * shfl(iqLut, cint((qw shr sh) and 0x0F'u32))
+          let v1 = dl * shfl(iqLut, cint(((qw shr 8'u32) shr sh) and 0x0F'u32))
+          let v2 = dl * shfl(iqLut, cint(((qw shr 16'u32) shr sh) and 0x0F'u32))
+          let v3 = dl * shfl(iqLut, cint(((qw shr 24'u32) shr sh) and 0x0F'u32))
+          wmmaStoreHalf4U64(sW, dstOff + off, v0, v1, v2, v3)
+        block:
+          let q0 = hippoLoadU64(addr w[qsOff])
+          unpack4Iq(uint32(q0 and 0xFFFFFFFF'u64), 0)
+          unpack4Iq(uint32(q0 shr 32'u64), 4)
+        block:
+          let q1 = hippoLoadU64(addr w[qsOff + 8'i64])
+          unpack4Iq(uint32(q1 and 0xFFFFFFFF'u64), 8)
+          unpack4Iq(uint32(q1 shr 32'u64), 12)
+      else:
+        if inBounds:
+          let hdr = uint64(hippoLoadU32(addr w[blk])) or (uint64(hippoLoadU32(addr w[blk + 4'i64])) shl 32'u64)
+          let dl = iq4xsScaleFromHdr(hdr, ib)
+          let qsOff = blk + 8'i64 + int64(ib * 16'i32)
+          for j in 0 ..< 16:
+            let qb = uint32(w[qsOff + int64(j)])
+            sW[dstOff + j] = hippoFloatToHalf(dl * iq4nlLut(uint8((qb shr sh) and 0x0F'u32)))
+        else:
+          for q in 0 ..< 4:
+            cast[ptr uint64](addr sW[dstOff + q * 4])[] = 0'u64
 
   template wmmaLoadTile64Q5KCoal4_256*(w: ptr UncheckedArray[uint8], sW: untyped,
                                        rowBase, nCols, nRows, kBase, tid: cint) =
@@ -5632,6 +6200,11 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
   defineWmmaPrefill64x128Kernel(linearQ5KWmma64x128Kernel, wmmaLoadTile64Q5KCoal4_256)
   defineWmmaPrefill64Bk64Kernel(linearQ5KWmma64F16XKernel, wmmaLoadTile64Q5K, true)
   defineWmmaPrefill64x128Kernel(linearQ5KWmma64x128F16XKernel, wmmaLoadTile64Q5KCoal4_256, true)
+  defineWmmaPrefill32Bk64Kernel(linearIQ4XSWmma32Kernel, wmmaLoadTile64IQ4XS)
+  defineWmmaPrefill64Bk64Kernel(linearIQ4XSWmma64Kernel, wmmaLoadTile64IQ4XS)
+  defineWmmaPrefill64x128Kernel(linearIQ4XSWmma64x128Kernel, wmmaLoadTile64IQ4XSCoal4_256)
+  defineWmmaPrefill64Bk64Kernel(linearIQ4XSWmma64F16XKernel, wmmaLoadTile64IQ4XS, true)
+  defineWmmaPrefill64x128Kernel(linearIQ4XSWmma64x128F16XKernel, wmmaLoadTile64IQ4XSCoal4_256, true)
   defineWmmaPrefill32Bk64Kernel(linearQ6KWmma32Kernel, wmmaLoadTile64Q6K)
   defineWmmaPrefill64Bk64Kernel(linearQ6KWmma64Kernel, wmmaLoadTile64Q6K)
   defineWmmaPrefill64x128Kernel(linearQ6KWmma64x128Kernel, wmmaLoadTile64Q6KCoal4_256)
@@ -6529,6 +7102,8 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
   defineWmmaFusedGateUp64Kernel(fusedGateUpQ4KWmma64Kernel, wmmaLoadTileQ4K)
   defineWmmaFusedGateUp32Kernel(fusedGateUpQ5KWmma32Kernel, wmmaLoadTileQ5K)
   defineWmmaFusedGateUp64Kernel(fusedGateUpQ5KWmma64Kernel, wmmaLoadTileQ5K)
+  defineWmmaFusedGateUp32Kernel(fusedGateUpIQ4XSWmma32Kernel, wmmaLoadTileIQ4XS)
+  defineWmmaFusedGateUp64Kernel(fusedGateUpIQ4XSWmma64Kernel, wmmaLoadTileIQ4XS)
   defineWmmaFusedGateUp32Kernel(fusedGateUpQ6KWmma32Kernel, wmmaLoadTileQ6K)
   defineWmmaFusedGateUp64Kernel(fusedGateUpQ6KWmma64Kernel, wmmaLoadTileQ6K)
   defineWmmaFusedGateUp32Kernel(fusedGateUpQ8_0Wmma32Kernel, wmmaLoadTileQ8_0)
@@ -6816,6 +7391,8 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
   defineWmmaFusedGateUp64Bk64Kernel(fusedGateUpQ5KWmma64Bk64F16XKernel, wmmaLoadTile64Q5K, true)
   defineWmmaFusedGateUp64Bk64Kernel(fusedGateUpQ6KWmma64Bk64F16XKernel, wmmaLoadTile64Q6K, true)
   defineWmmaFusedGateUp64Bk64Kernel(fusedGateUpQ8_0Wmma64Bk64F16XKernel, wmmaLoadTile64Q8_0, true)
+  defineWmmaFusedGateUp64Bk64Kernel(fusedGateUpIQ4XSWmma64Bk64Kernel, wmmaLoadTile64IQ4XS)
+  defineWmmaFusedGateUp64Bk64Kernel(fusedGateUpIQ4XSWmma64Bk64F16XKernel, wmmaLoadTile64IQ4XS, true)
 
   template launchWmmaFusedGateUp(k32, k64: untyped, dPtr, xPtr, gPtr, uPtr: pointer,
                                  nCols, nRows, seqLen: int, stream: HippoStream,
@@ -6857,7 +7434,7 @@ proc canLinearWmmaFp16X*(w: GpuQuantMatrix, seqLen: int): bool =
     if seqLen < 64:
       return false
     case w.qType
-    of GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K:
+    of GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeIQ4XS:
       (w.nCols and 255) == 0
     of GgmlTypeQ8_0, GgmlTypeF32, GgmlTypeBF16:
       (w.nCols and 63) == 0
@@ -6877,7 +7454,7 @@ proc canFusedGateUpWmmaFp16X*(wGate, wUp: GpuQuantMatrix, seqLen: int): bool =
     if mBlocks * nBlocks64 < 32:
       return false
     case wGate.qType
-    of GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K:
+    of GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeIQ4XS:
       (wGate.nCols and 255) == 0
     of GgmlTypeQ8_0:
       (wGate.nCols and 63) == 0
@@ -7244,6 +7821,41 @@ proc gpuLinear*(dst, x: pointer, w: GpuQuantMatrix, seqLen: int,
     else:
       hippoLaunchKernel(linearIQ4NLKernel, gridDim = grid, blockDim = blk,
                         stream = stream, args = hippoArgs(dPtr, xPtr, wPtr, nc, nr))
+  of GgmlTypeIQ4XS:
+    if accum:
+      hippoLaunchKernel(linearIQ4XSAccumKernel, gridDim = grid, blockDim = blk,
+                        stream = stream, args = hippoArgs(dPtr, xPtr, wPtr, nc, nr))
+    else:
+      when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+        if xIsFp16 and seqLen >= 64 and (w.nCols and 255) == 0:
+          launchWmmaPrefill128F16X(linearIQ4XSWmma64F16XKernel, linearIQ4XSWmma64x128F16XKernel,
+                                   dPtr, xPtr, wPtr, w.nCols, w.nRows, seqLen, stream, outIsFp16 = outIsFp16)
+          return
+        if seqLen >= 16 and (w.nCols and 255) == 0:
+          launchWmmaPrefill128(linearIQ4XSWmma32Kernel, linearIQ4XSWmma64Kernel, linearIQ4XSWmma64x128Kernel,
+                               dPtr, xPtr, wPtr, w.nCols, w.nRows, seqLen, stream)
+          return
+      when HippoWarpSize >= 32:
+        if seqLen >= 5:
+          let gridP = newDim3(((w.nRows + RowsPerBlock - 1) div RowsPerBlock).uint32,
+                              ((seqLen + PrefillTileT8 - 1) div PrefillTileT8).uint32)
+          var sl = seqLen.cint
+          hippoLaunchKernel(linearIQ4XSTile8Kernel, gridDim = gridP, blockDim = blk,
+                            stream = stream, args = hippoArgs(dPtr, xPtr, wPtr, nc, nr, sl))
+          return
+        if seqLen >= 2:
+          let gridP = newDim3(((w.nRows + RowsPerBlock - 1) div RowsPerBlock).uint32,
+                              ((seqLen + PrefillTileT - 1) div PrefillTileT).uint32)
+          var sl = seqLen.cint
+          hippoLaunchKernel(linearIQ4XSPrefillKernel, gridDim = gridP, blockDim = blk,
+                            stream = stream, args = hippoArgs(dPtr, xPtr, wPtr, nc, nr, sl))
+          return
+        let grid2 = newDim3(((w.nRows + RowsPerBlock * 2 - 1) div (RowsPerBlock * 2)).uint32, seqLen.uint32)
+        hippoLaunchKernel(linearIQ4XS2RowKernel, gridDim = grid2, blockDim = blk,
+                          stream = stream, args = hippoArgs(dPtr, xPtr, wPtr, nc, nr))
+        return
+      hippoLaunchKernel(linearIQ4XSKernel, gridDim = grid, blockDim = blk,
+                        stream = stream, args = hippoArgs(dPtr, xPtr, wPtr, nc, nr))
   of GgmlTypeQ2K:
     if accum:
       hippoLaunchKernel(linearQ2KAccumKernel, gridDim = grid, blockDim = blk,
@@ -7292,6 +7904,10 @@ proc gpuFusedGateUpSilu*(dst, x, tmpUp: pointer, wGate, wUp: GpuQuantMatrix,
         hippoLaunchKernel(fusedGateUpQ8_0Wmma64Bk64F16XKernel, gridDim = grid, blockDim = blk,
                           stream = stream, args = hippoArgs(dP, xP, gP, uP, nc, nr, sl, f16Out))
         return
+      of GgmlTypeIQ4XS:
+        hippoLaunchKernel(fusedGateUpIQ4XSWmma64Bk64F16XKernel, gridDim = grid, blockDim = blk,
+                          stream = stream, args = hippoArgs(dP, xP, gP, uP, nc, nr, sl, f16Out))
+        return
       else:
         discard
     if seqLen >= 16 and wGate.qType == wUp.qType:
@@ -7311,6 +7927,12 @@ proc gpuFusedGateUpSilu*(dst, x, tmpUp: pointer, wGate, wUp: GpuQuantMatrix,
       of GgmlTypeQ6K:
         if (wGate.nCols and 255) == 0:
           launchWmmaFusedGateUp(fusedGateUpQ6KWmma32Kernel, fusedGateUpQ6KWmma64Bk64Kernel,
+                                dst, x, wGate.buf.devPtr, wUp.buf.devPtr,
+                                wGate.nCols, wGate.nRows, seqLen, stream, blk64 = 256'u32)
+          return
+      of GgmlTypeIQ4XS:
+        if (wGate.nCols and 255) == 0:
+          launchWmmaFusedGateUp(fusedGateUpIQ4XSWmma32Kernel, fusedGateUpIQ4XSWmma64Bk64Kernel,
                                 dst, x, wGate.buf.devPtr, wUp.buf.devPtr,
                                 wGate.nCols, wGate.nRows, seqLen, stream, blk64 = 256'u32)
           return
@@ -7334,7 +7956,7 @@ proc gpuFusedGateUpSilu*(dst, x, tmpUp: pointer, wGate, wUp: GpuQuantMatrix,
       else:
         discard
   if seqLen < 16 and wGate.qType == wUp.qType and
-     wGate.qType in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeQ8_0]:
+     wGate.qType in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeQ8_0, GgmlTypeIQ4XS]:
     let blk = linearBlockDim()
     var dPtr = dst; var xPtr = x
     var gPtr = wGate.buf.devPtr; var uPtr = wUp.buf.devPtr
@@ -7357,6 +7979,9 @@ proc gpuFusedGateUpSilu*(dst, x, tmpUp: pointer, wGate, wUp: GpuQuantMatrix,
         of GgmlTypeQ8_0:
           hippoLaunchKernel(fusedGateUpSiluQ8_0Tile8Kernel, gridDim = gridP, blockDim = blk,
                             stream = stream, args = hippoArgs(dPtr, xPtr, gPtr, uPtr, nc, nr, sl))
+        of GgmlTypeIQ4XS:
+          hippoLaunchKernel(fusedGateUpSiluIQ4XSTile8Kernel, gridDim = gridP, blockDim = blk,
+                            stream = stream, args = hippoArgs(dPtr, xPtr, gPtr, uPtr, nc, nr, sl))
         else:
           discard
         return
@@ -7377,6 +8002,9 @@ proc gpuFusedGateUpSilu*(dst, x, tmpUp: pointer, wGate, wUp: GpuQuantMatrix,
         of GgmlTypeQ8_0:
           hippoLaunchKernel(fusedGateUpSiluQ8_0TiledKernel, gridDim = gridP, blockDim = blk,
                             stream = stream, args = hippoArgs(dPtr, xPtr, gPtr, uPtr, nc, nr, sl))
+        of GgmlTypeIQ4XS:
+          hippoLaunchKernel(fusedGateUpSiluIQ4XSTiledKernel, gridDim = gridP, blockDim = blk,
+                            stream = stream, args = hippoArgs(dPtr, xPtr, gPtr, uPtr, nc, nr, sl))
         else:
           discard
         return
@@ -7393,6 +8021,9 @@ proc gpuFusedGateUpSilu*(dst, x, tmpUp: pointer, wGate, wUp: GpuQuantMatrix,
                         stream = stream, args = hippoArgs(dPtr, xPtr, gPtr, uPtr, nc, nr))
     of GgmlTypeQ8_0:
       hippoLaunchKernel(fusedGateUpSiluQ8_0Kernel, gridDim = grid, blockDim = blk,
+                        stream = stream, args = hippoArgs(dPtr, xPtr, gPtr, uPtr, nc, nr))
+    of GgmlTypeIQ4XS:
+      hippoLaunchKernel(fusedGateUpSiluIQ4XSKernel, gridDim = grid, blockDim = blk,
                         stream = stream, args = hippoArgs(dPtr, xPtr, gPtr, uPtr, nc, nr))
     else:
       discard

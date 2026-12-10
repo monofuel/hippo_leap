@@ -75,6 +75,27 @@ proc testBlockSizeConstants() =
   doAssert BlockQ4KSize == 144
   doAssert BlockQ6KSize == 210
   doAssert BlockQ8_0Size == 34
+  doAssert BlockIQ4NLSize == 18
+  doAssert BlockIQ4XSSize == 136
+  doAssert rowSizeIQ4XS(256) == 136
+  doAssert rowSizeIQ4XS(512) == 272
+  var iqBlk: array[136, byte]
+  let dHalf = floatToHalf(0.25'f32)
+  iqBlk[0] = byte(dHalf and 0xFF'u16); iqBlk[1] = byte(dHalf shr 8)
+  # Sub-block 0: ls = 35 (lo=3, hi=2 -> 0x23 = 35 -> dl = 0.25 * 3 = 0.75)
+  # Sub-block 1: ls = 28 (lo=12, hi=1 -> 0x1C = 28 -> dl = 0.25 * -4 = -1.0)
+  let scH: uint16 = 2'u16 or (1'u16 shl 2)
+  iqBlk[2] = byte(scH and 0xFF'u16); iqBlk[3] = byte(scH shr 8)
+  iqBlk[4] = byte(3'u8 or (12'u8 shl 4))
+  iqBlk[8] = byte(0'u8 or (15'u8 shl 4))     # ib=0, j=0: lo=0 (-127), hi=15 (+113)
+  iqBlk[24] = byte(8'u8 or (7'u8 shl 4))     # ib=1, j=0: lo=8 (+1), hi=7 (-10)
+  var iqOut: array[256, float32]
+  dequantRowIQ4XS(cast[ptr UncheckedArray[byte]](addr iqBlk[0]),
+                  cast[ptr UncheckedArray[float32]](addr iqOut[0]), 256)
+  doAssert abs(iqOut[0] - (0.75'f32 * -127.0'f32)) < 1e-5'f32
+  doAssert abs(iqOut[16] - (0.75'f32 * 113.0'f32)) < 1e-5'f32
+  doAssert abs(iqOut[32] - (-1.0'f32 * 1.0'f32)) < 1e-5'f32
+  doAssert abs(iqOut[48] - (-1.0'f32 * -10.0'f32)) < 1e-5'f32
   echo "[OK] Block size constants"
 
 proc testBf16Conversions() =

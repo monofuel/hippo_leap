@@ -19,6 +19,7 @@ const
   GgmlTypeQ5K* = 13
   GgmlTypeQ6K* = 14
   GgmlTypeIQ4NL* = 20
+  GgmlTypeIQ4XS* = 23
   GgmlTypeBF16* = 30
 
 type
@@ -104,6 +105,7 @@ proc rowSizeForType*(elemType: int32, nCols: int): int =
   of GgmlTypeQ5K: rowSizeQ5K(nCols)
   of GgmlTypeQ6K: rowSizeQ6K(nCols)
   of GgmlTypeIQ4NL: rowSizeIQ4NL(nCols)
+  of GgmlTypeIQ4XS: rowSizeIQ4XS(nCols)
   else:
     raise newException(ValueError, "unsupported ggml type: " & $elemType)
 
@@ -176,6 +178,12 @@ proc loadTensorF32(g: GgufFile, info: GgufTensorInfo): Tensor =
       let src = cast[ptr UncheckedArray[byte]](addr dataPtr[r * rowSize])
       let dst = cast[ptr UncheckedArray[float32]](addr result.data[r * rowLen])
       dequantRowIQ4NL(src, dst, rowLen)
+  of GgmlTypeIQ4XS:
+    let rowSize = rowSizeIQ4XS(rowLen)
+    for r in 0 ..< rows:
+      let src = cast[ptr UncheckedArray[byte]](addr dataPtr[r * rowSize])
+      let dst = cast[ptr UncheckedArray[float32]](addr result.data[r * rowLen])
+      dequantRowIQ4XS(src, dst, rowLen)
   of GgmlTypeBF16:
     let rowSize = rowSizeBF16(rowLen)
     for r in 0 ..< rows:

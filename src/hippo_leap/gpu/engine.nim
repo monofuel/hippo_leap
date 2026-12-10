@@ -394,6 +394,8 @@ proc dequantRowHost(src: ptr UncheckedArray[byte], dst: ptr UncheckedArray[float
     dequantRowQ6K(src, dst, nCols)
   of GgmlTypeIQ4NL:
     dequantRowIQ4NL(src, dst, nCols)
+  of GgmlTypeIQ4XS:
+    dequantRowIQ4XS(src, dst, nCols)
   else:
     raise newException(ValueError, "unsupported host PLE dequant type: " & $elemType)
 
@@ -1953,7 +1955,8 @@ proc pleLookupAndUpload(engine: var HippoEngine, hp: HParams,
   if nGram > 16:
     raise newException(ValueError, "PLE nGram exceeds stack buffer limit")
   if engine.weights.pleTableType notin [GgmlTypeF32, GgmlTypeF16, GgmlTypeBF16,
-      GgmlTypeQ5_0, GgmlTypeQ5_1, GgmlTypeQ8_0, GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeIQ4NL]:
+      GgmlTypeQ5_0, GgmlTypeQ5_1, GgmlTypeQ8_0, GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K,
+      GgmlTypeIQ4NL, GgmlTypeIQ4XS]:
     raise newException(ValueError, "unsupported host PLE dequant type: " & $engine.weights.pleTableType)
 
   let hostSrcPtr = addr engine.hostPleBuf[0]
