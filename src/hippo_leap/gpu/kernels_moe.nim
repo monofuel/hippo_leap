@@ -6871,48 +6871,70 @@ when HippoWarpSize >= 32:
       getScaleMinK4PairWords(sub2, swU0, swU1, swU2, scU0, mnU0, scU1, mnU1)
       let dsU0 = dU * cfloat(scU0); let mdU0 = -(dmU * cfloat(mnU0))
       let dsU1 = dU * cfloat(scU1); let mdU1 = -(dmU * cfloat(mnU1))
-      template doT(xBase: cint, accG, accU: var cfloat) =
-        block:
-          var x0, x1, x2, x3, x4, x5, x6, x7: cfloat
-          loadX4(xArr, xBase + xb, x0, x1, x2, x3); loadX4(xArr, xBase + xb + 4'i32, x4, x5, x6, x7)
-          let xLo = ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7))
-          let sLoG = hippoFmaf(cfloat(qGa and 0x0F'u32), x0, hippoFmaf(cfloat((qGa shr 8'u32) and 0x0F'u32), x1,
-                     hippoFmaf(cfloat((qGa shr 16'u32) and 0x0F'u32), x2, hippoFmaf(cfloat((qGa shr 24'u32) and 0x0F'u32), x3,
-                     hippoFmaf(cfloat(qGb and 0x0F'u32), x4, hippoFmaf(cfloat((qGb shr 8'u32) and 0x0F'u32), x5,
-                     hippoFmaf(cfloat((qGb shr 16'u32) and 0x0F'u32), x6, cfloat((qGb shr 24'u32) and 0x0F'u32) * x7)))))))
-          let sLoU = hippoFmaf(cfloat(qUa and 0x0F'u32), x0, hippoFmaf(cfloat((qUa shr 8'u32) and 0x0F'u32), x1,
-                     hippoFmaf(cfloat((qUa shr 16'u32) and 0x0F'u32), x2, hippoFmaf(cfloat((qUa shr 24'u32) and 0x0F'u32), x3,
-                     hippoFmaf(cfloat(qUb and 0x0F'u32), x4, hippoFmaf(cfloat((qUb shr 8'u32) and 0x0F'u32), x5,
-                     hippoFmaf(cfloat((qUb shr 16'u32) and 0x0F'u32), x6, cfloat((qUb shr 24'u32) and 0x0F'u32) * x7)))))))
-          accG = hippoFmaf(dsG0, sLoG, hippoFmaf(mdG0, xLo, accG))
-          accU = hippoFmaf(dsU0, sLoU, hippoFmaf(mdU0, xLo, accU))
-          loadX4(xArr, xBase + xb + 32'i32, x0, x1, x2, x3); loadX4(xArr, xBase + xb + 36'i32, x4, x5, x6, x7)
-          let xHi = ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7))
-          let sHiG = hippoFmaf(cfloat((qGa shr 4'u32) and 0x0F'u32), x0, hippoFmaf(cfloat((qGa shr 12'u32) and 0x0F'u32), x1,
-                     hippoFmaf(cfloat((qGa shr 20'u32) and 0x0F'u32), x2, hippoFmaf(cfloat(qGa shr 28'u32), x3,
-                     hippoFmaf(cfloat((qGb shr 4'u32) and 0x0F'u32), x4, hippoFmaf(cfloat((qGb shr 12'u32) and 0x0F'u32), x5,
-                     hippoFmaf(cfloat((qGb shr 20'u32) and 0x0F'u32), x6, cfloat(qGb shr 28'u32) * x7)))))))
-          let sHiU = hippoFmaf(cfloat((qUa shr 4'u32) and 0x0F'u32), x0, hippoFmaf(cfloat((qUa shr 12'u32) and 0x0F'u32), x1,
-                     hippoFmaf(cfloat((qUa shr 20'u32) and 0x0F'u32), x2, hippoFmaf(cfloat(qUa shr 28'u32), x3,
-                     hippoFmaf(cfloat((qUb shr 4'u32) and 0x0F'u32), x4, hippoFmaf(cfloat((qUb shr 12'u32) and 0x0F'u32), x5,
-                     hippoFmaf(cfloat((qUb shr 20'u32) and 0x0F'u32), x6, cfloat(qUb shr 28'u32) * x7)))))))
-          accG = hippoFmaf(dsG1, sHiG, hippoFmaf(mdG1, xHi, accG))
-          accU = hippoFmaf(dsU1, sHiU, hippoFmaf(mdU1, xHi, accU))
-      if cnt == 4'i32:
-        doT(xB0, g0, u0)
-        when defined(HippoRuntime) and HippoRuntime == "HIP":
-          {.emit: "__builtin_amdgcn_sched_barrier(0);".}
-        doT(xB1, g1, u1)
-        when defined(HippoRuntime) and HippoRuntime == "HIP":
-          {.emit: "__builtin_amdgcn_sched_barrier(0);".}
-        doT(xB2, g2, u2)
-        when defined(HippoRuntime) and HippoRuntime == "HIP":
-          {.emit: "__builtin_amdgcn_sched_barrier(0);".}
-        doT(xB3, g3, u3)
-      else:
-        doT(xB0, g0, u0)
-        if cnt > 1'i32: doT(xB1, g1, u1)
-        if cnt > 2'i32: doT(xB2, g2, u2)
+      block:
+        let wg0 = hippoFmaf(dsG0, cfloat(qGa and 0x0F'u32), mdG0)
+        let wg1 = hippoFmaf(dsG0, cfloat((qGa shr 8'u32) and 0x0F'u32), mdG0)
+        let wg2 = hippoFmaf(dsG0, cfloat((qGa shr 16'u32) and 0x0F'u32), mdG0)
+        let wg3 = hippoFmaf(dsG0, cfloat((qGa shr 24'u32) and 0x0F'u32), mdG0)
+        let wg4 = hippoFmaf(dsG0, cfloat(qGb and 0x0F'u32), mdG0)
+        let wg5 = hippoFmaf(dsG0, cfloat((qGb shr 8'u32) and 0x0F'u32), mdG0)
+        let wg6 = hippoFmaf(dsG0, cfloat((qGb shr 16'u32) and 0x0F'u32), mdG0)
+        let wg7 = hippoFmaf(dsG0, cfloat((qGb shr 24'u32) and 0x0F'u32), mdG0)
+        let wu0 = hippoFmaf(dsU0, cfloat(qUa and 0x0F'u32), mdU0)
+        let wu1 = hippoFmaf(dsU0, cfloat((qUa shr 8'u32) and 0x0F'u32), mdU0)
+        let wu2 = hippoFmaf(dsU0, cfloat((qUa shr 16'u32) and 0x0F'u32), mdU0)
+        let wu3 = hippoFmaf(dsU0, cfloat((qUa shr 24'u32) and 0x0F'u32), mdU0)
+        let wu4 = hippoFmaf(dsU0, cfloat(qUb and 0x0F'u32), mdU0)
+        let wu5 = hippoFmaf(dsU0, cfloat((qUb shr 8'u32) and 0x0F'u32), mdU0)
+        let wu6 = hippoFmaf(dsU0, cfloat((qUb shr 16'u32) and 0x0F'u32), mdU0)
+        let wu7 = hippoFmaf(dsU0, cfloat((qUb shr 24'u32) and 0x0F'u32), mdU0)
+        template doLo(xBase: cint, accG, accU: var cfloat) =
+          block:
+            var x0, x1, x2, x3: cfloat
+            loadX4(xArr, xBase + xb, x0, x1, x2, x3)
+            accG = hippoFmaf(wg0, x0, hippoFmaf(wg1, x1, hippoFmaf(wg2, x2, hippoFmaf(wg3, x3, accG))))
+            accU = hippoFmaf(wu0, x0, hippoFmaf(wu1, x1, hippoFmaf(wu2, x2, hippoFmaf(wu3, x3, accU))))
+            loadX4(xArr, xBase + xb + 4'i32, x0, x1, x2, x3)
+            accG = hippoFmaf(wg4, x0, hippoFmaf(wg5, x1, hippoFmaf(wg6, x2, hippoFmaf(wg7, x3, accG))))
+            accU = hippoFmaf(wu4, x0, hippoFmaf(wu5, x1, hippoFmaf(wu6, x2, hippoFmaf(wu7, x3, accU))))
+        if cnt == 4'i32:
+          doLo(xB0, g0, u0); doLo(xB1, g1, u1); doLo(xB2, g2, u2); doLo(xB3, g3, u3)
+        else:
+          doLo(xB0, g0, u0)
+          if cnt > 1'i32: doLo(xB1, g1, u1)
+          if cnt > 2'i32: doLo(xB2, g2, u2)
+      block:
+        let wg0 = hippoFmaf(dsG1, cfloat((qGa shr 4'u32) and 0x0F'u32), mdG1)
+        let wg1 = hippoFmaf(dsG1, cfloat((qGa shr 12'u32) and 0x0F'u32), mdG1)
+        let wg2 = hippoFmaf(dsG1, cfloat((qGa shr 20'u32) and 0x0F'u32), mdG1)
+        let wg3 = hippoFmaf(dsG1, cfloat(qGa shr 28'u32), mdG1)
+        let wg4 = hippoFmaf(dsG1, cfloat((qGb shr 4'u32) and 0x0F'u32), mdG1)
+        let wg5 = hippoFmaf(dsG1, cfloat((qGb shr 12'u32) and 0x0F'u32), mdG1)
+        let wg6 = hippoFmaf(dsG1, cfloat((qGb shr 20'u32) and 0x0F'u32), mdG1)
+        let wg7 = hippoFmaf(dsG1, cfloat(qGb shr 28'u32), mdG1)
+        let wu0 = hippoFmaf(dsU1, cfloat((qUa shr 4'u32) and 0x0F'u32), mdU1)
+        let wu1 = hippoFmaf(dsU1, cfloat((qUa shr 12'u32) and 0x0F'u32), mdU1)
+        let wu2 = hippoFmaf(dsU1, cfloat((qUa shr 20'u32) and 0x0F'u32), mdU1)
+        let wu3 = hippoFmaf(dsU1, cfloat(qUa shr 28'u32), mdU1)
+        let wu4 = hippoFmaf(dsU1, cfloat((qUb shr 4'u32) and 0x0F'u32), mdU1)
+        let wu5 = hippoFmaf(dsU1, cfloat((qUb shr 12'u32) and 0x0F'u32), mdU1)
+        let wu6 = hippoFmaf(dsU1, cfloat((qUb shr 20'u32) and 0x0F'u32), mdU1)
+        let wu7 = hippoFmaf(dsU1, cfloat(qUb shr 28'u32), mdU1)
+        template doHi(xBase: cint, accG, accU: var cfloat) =
+          block:
+            var x0, x1, x2, x3: cfloat
+            loadX4(xArr, xBase + xb + 32'i32, x0, x1, x2, x3)
+            accG = hippoFmaf(wg0, x0, hippoFmaf(wg1, x1, hippoFmaf(wg2, x2, hippoFmaf(wg3, x3, accG))))
+            accU = hippoFmaf(wu0, x0, hippoFmaf(wu1, x1, hippoFmaf(wu2, x2, hippoFmaf(wu3, x3, accU))))
+            loadX4(xArr, xBase + xb + 36'i32, x0, x1, x2, x3)
+            accG = hippoFmaf(wg4, x0, hippoFmaf(wg5, x1, hippoFmaf(wg6, x2, hippoFmaf(wg7, x3, accG))))
+            accU = hippoFmaf(wu4, x0, hippoFmaf(wu5, x1, hippoFmaf(wu6, x2, hippoFmaf(wu7, x3, accU))))
+        if cnt == 4'i32:
+          doHi(xB0, g0, u0); doHi(xB1, g1, u1); doHi(xB2, g2, u2); doHi(xB3, g3, u3)
+        else:
+          doHi(xB0, g0, u0)
+          if cnt > 1'i32: doHi(xB1, g1, u1)
+          if cnt > 2'i32: doHi(xB2, g2, u2)
       blkIdx = blkIdx + 2'i32
     emitGroupedGateUp(outArr, ts0, totalSlots, nRows, row, lane, g0, u0)
     if cnt > 1'i32: emitGroupedGateUp(outArr, ts1, totalSlots, nRows, row, lane, g1, u1)
@@ -7530,39 +7552,70 @@ when HippoWarpSize >= 32:
       getScaleMinK4PairWords(sub2, sw10, sw11, sw12, sc10, mn10, sc11, mn11)
       let ds10 = d1 * cfloat(sc10); let md10 = -(dm1 * cfloat(mn10))
       let ds11 = d1 * cfloat(sc11); let md11 = -(dm1 * cfloat(mn11))
-      template doT(xBase: cint, acc0, acc1: var cfloat) =
-        block:
-          var v0, v1, v2, v3, v4, v5, v6, v7: cfloat
-          loadX4(xArr, xBase + xb, v0, v1, v2, v3); loadX4(xArr, xBase + xb + 4'i32, v4, v5, v6, v7)
-          let xLo = ((v0 + v1) + (v2 + v3)) + ((v4 + v5) + (v6 + v7))
-          template dotLo(qa, qb: uint32): cfloat =
-            hippoFmaf(cfloat(qa and 0x0F'u32), v0,
-            hippoFmaf(cfloat((qa shr 8'u32) and 0x0F'u32), v1,
-            hippoFmaf(cfloat((qa shr 16'u32) and 0x0F'u32), v2,
-            hippoFmaf(cfloat((qa shr 24'u32) and 0x0F'u32), v3,
-            hippoFmaf(cfloat(qb and 0x0F'u32), v4,
-            hippoFmaf(cfloat((qb shr 8'u32) and 0x0F'u32), v5,
-            hippoFmaf(cfloat((qb shr 16'u32) and 0x0F'u32), v6, cfloat((qb shr 24'u32) and 0x0F'u32) * v7)))))))
-          acc0 = hippoFmaf(ds00, dotLo(qa0, qb0), hippoFmaf(md00, xLo, acc0))
-          acc1 = hippoFmaf(ds10, dotLo(qa1, qb1), hippoFmaf(md10, xLo, acc1))
-          loadX4(xArr, xBase + xb + 32'i32, v0, v1, v2, v3); loadX4(xArr, xBase + xb + 36'i32, v4, v5, v6, v7)
-          let xHi = ((v0 + v1) + (v2 + v3)) + ((v4 + v5) + (v6 + v7))
-          template dotHi(qa, qb: uint32): cfloat =
-            hippoFmaf(cfloat((qa shr 4'u32) and 0x0F'u32), v0,
-            hippoFmaf(cfloat((qa shr 12'u32) and 0x0F'u32), v1,
-            hippoFmaf(cfloat((qa shr 20'u32) and 0x0F'u32), v2,
-            hippoFmaf(cfloat(qa shr 28'u32), v3,
-            hippoFmaf(cfloat((qb shr 4'u32) and 0x0F'u32), v4,
-            hippoFmaf(cfloat((qb shr 12'u32) and 0x0F'u32), v5,
-            hippoFmaf(cfloat((qb shr 20'u32) and 0x0F'u32), v6, cfloat(qb shr 28'u32) * v7)))))))
-          acc0 = hippoFmaf(ds01, dotHi(qa0, qb0), hippoFmaf(md01, xHi, acc0))
-          acc1 = hippoFmaf(ds11, dotHi(qa1, qb1), hippoFmaf(md11, xHi, acc1))
-      if cnt == 4'i32:
-        doT(xB0, a0, b0); doT(xB1, a1, b1); doT(xB2, a2, b2); doT(xB3, a3, b3)
-      else:
-        doT(xB0, a0, b0)
-        if cnt > 1'i32: doT(xB1, a1, b1)
-        if cnt > 2'i32: doT(xB2, a2, b2)
+      block:
+        let wa0 = hippoFmaf(ds00, cfloat(qa0 and 0x0F'u32), md00)
+        let wa1 = hippoFmaf(ds00, cfloat((qa0 shr 8'u32) and 0x0F'u32), md00)
+        let wa2 = hippoFmaf(ds00, cfloat((qa0 shr 16'u32) and 0x0F'u32), md00)
+        let wa3 = hippoFmaf(ds00, cfloat((qa0 shr 24'u32) and 0x0F'u32), md00)
+        let wa4 = hippoFmaf(ds00, cfloat(qb0 and 0x0F'u32), md00)
+        let wa5 = hippoFmaf(ds00, cfloat((qb0 shr 8'u32) and 0x0F'u32), md00)
+        let wa6 = hippoFmaf(ds00, cfloat((qb0 shr 16'u32) and 0x0F'u32), md00)
+        let wa7 = hippoFmaf(ds00, cfloat((qb0 shr 24'u32) and 0x0F'u32), md00)
+        let wb0 = hippoFmaf(ds10, cfloat(qa1 and 0x0F'u32), md10)
+        let wb1 = hippoFmaf(ds10, cfloat((qa1 shr 8'u32) and 0x0F'u32), md10)
+        let wb2 = hippoFmaf(ds10, cfloat((qa1 shr 16'u32) and 0x0F'u32), md10)
+        let wb3 = hippoFmaf(ds10, cfloat((qa1 shr 24'u32) and 0x0F'u32), md10)
+        let wb4 = hippoFmaf(ds10, cfloat(qb1 and 0x0F'u32), md10)
+        let wb5 = hippoFmaf(ds10, cfloat((qb1 shr 8'u32) and 0x0F'u32), md10)
+        let wb6 = hippoFmaf(ds10, cfloat((qb1 shr 16'u32) and 0x0F'u32), md10)
+        let wb7 = hippoFmaf(ds10, cfloat((qb1 shr 24'u32) and 0x0F'u32), md10)
+        template doLo(xBase: cint, acc0, acc1: var cfloat) =
+          block:
+            var v0, v1, v2, v3: cfloat
+            loadX4(xArr, xBase + xb, v0, v1, v2, v3)
+            acc0 = hippoFmaf(wa0, v0, hippoFmaf(wa1, v1, hippoFmaf(wa2, v2, hippoFmaf(wa3, v3, acc0))))
+            acc1 = hippoFmaf(wb0, v0, hippoFmaf(wb1, v1, hippoFmaf(wb2, v2, hippoFmaf(wb3, v3, acc1))))
+            loadX4(xArr, xBase + xb + 4'i32, v0, v1, v2, v3)
+            acc0 = hippoFmaf(wa4, v0, hippoFmaf(wa5, v1, hippoFmaf(wa6, v2, hippoFmaf(wa7, v3, acc0))))
+            acc1 = hippoFmaf(wb4, v0, hippoFmaf(wb5, v1, hippoFmaf(wb6, v2, hippoFmaf(wb7, v3, acc1))))
+        if cnt == 4'i32:
+          doLo(xB0, a0, b0); doLo(xB1, a1, b1); doLo(xB2, a2, b2); doLo(xB3, a3, b3)
+        else:
+          doLo(xB0, a0, b0)
+          if cnt > 1'i32: doLo(xB1, a1, b1)
+          if cnt > 2'i32: doLo(xB2, a2, b2)
+      block:
+        let wa0 = hippoFmaf(ds01, cfloat((qa0 shr 4'u32) and 0x0F'u32), md01)
+        let wa1 = hippoFmaf(ds01, cfloat((qa0 shr 12'u32) and 0x0F'u32), md01)
+        let wa2 = hippoFmaf(ds01, cfloat((qa0 shr 20'u32) and 0x0F'u32), md01)
+        let wa3 = hippoFmaf(ds01, cfloat(qa0 shr 28'u32), md01)
+        let wa4 = hippoFmaf(ds01, cfloat((qb0 shr 4'u32) and 0x0F'u32), md01)
+        let wa5 = hippoFmaf(ds01, cfloat((qb0 shr 12'u32) and 0x0F'u32), md01)
+        let wa6 = hippoFmaf(ds01, cfloat((qb0 shr 20'u32) and 0x0F'u32), md01)
+        let wa7 = hippoFmaf(ds01, cfloat(qb0 shr 28'u32), md01)
+        let wb0 = hippoFmaf(ds11, cfloat((qa1 shr 4'u32) and 0x0F'u32), md11)
+        let wb1 = hippoFmaf(ds11, cfloat((qa1 shr 12'u32) and 0x0F'u32), md11)
+        let wb2 = hippoFmaf(ds11, cfloat((qa1 shr 20'u32) and 0x0F'u32), md11)
+        let wb3 = hippoFmaf(ds11, cfloat(qa1 shr 28'u32), md11)
+        let wb4 = hippoFmaf(ds11, cfloat((qb1 shr 4'u32) and 0x0F'u32), md11)
+        let wb5 = hippoFmaf(ds11, cfloat((qb1 shr 12'u32) and 0x0F'u32), md11)
+        let wb6 = hippoFmaf(ds11, cfloat((qb1 shr 20'u32) and 0x0F'u32), md11)
+        let wb7 = hippoFmaf(ds11, cfloat(qb1 shr 28'u32), md11)
+        template doHi(xBase: cint, acc0, acc1: var cfloat) =
+          block:
+            var v0, v1, v2, v3: cfloat
+            loadX4(xArr, xBase + xb + 32'i32, v0, v1, v2, v3)
+            acc0 = hippoFmaf(wa0, v0, hippoFmaf(wa1, v1, hippoFmaf(wa2, v2, hippoFmaf(wa3, v3, acc0))))
+            acc1 = hippoFmaf(wb0, v0, hippoFmaf(wb1, v1, hippoFmaf(wb2, v2, hippoFmaf(wb3, v3, acc1))))
+            loadX4(xArr, xBase + xb + 36'i32, v0, v1, v2, v3)
+            acc0 = hippoFmaf(wa4, v0, hippoFmaf(wa5, v1, hippoFmaf(wa6, v2, hippoFmaf(wa7, v3, acc0))))
+            acc1 = hippoFmaf(wb4, v0, hippoFmaf(wb5, v1, hippoFmaf(wb6, v2, hippoFmaf(wb7, v3, acc1))))
+        if cnt == 4'i32:
+          doHi(xB0, a0, b0); doHi(xB1, a1, b1); doHi(xB2, a2, b2); doHi(xB3, a3, b3)
+        else:
+          doHi(xB0, a0, b0)
+          if cnt > 1'i32: doHi(xB1, a1, b1)
+          if cnt > 2'i32: doHi(xB2, a2, b2)
       blkIdx = blkIdx + 2'i32
     emitGroupedDownPair(dstArr, wtsArr, sIdx0, nRows, row0, row1, hasR1, lane, a0, b0)
     if cnt > 1'i32: emitGroupedDownPair(dstArr, wtsArr, sIdx1, nRows, row0, row1, hasR1, lane, a1, b1)
