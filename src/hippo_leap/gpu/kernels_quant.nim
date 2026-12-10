@@ -6347,38 +6347,45 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
     var cu0 = hippoWmmaZeroF32(); var cu1 = hippoWmmaZeroF32()
 
     let nBlocks = nCols div 256'i32
-    let rowStride = int64(nBlocks) * 144'i64
+    let rowBaseBytes = int64(gRow) * int64(nBlocks) * 144'i64
+    let rowOk = gRow < nRows
     let oLo = int(wLr) * WmmaStride64 + int(wHalf) * 16
 
     var xv {.noinit.}: WmmaX32Dev
     wmmaLoad32BOutDev(addr xv, addr x16[gTok * nCols + xColOff], okT)
 
+    var ha = 0'u64; var hb = 0'u64; var q64a = 0'u64; var q64b = 0'u64
+    when declared(hippoLoadU64):
+      if rowOk:
+        ha = hippoLoadU64(addr wMat[rowBaseBytes])
+        hb = hippoLoadU64(addr wMat[rowBaseBytes + 8'i64])
+        let qb0 = rowBaseBytes + 16'i64 + int64(wHalf * 16'i32)
+        q64a = hippoLoadU64(addr wMat[qb0])
+        q64b = hippoLoadU64(addr wMat[qb0 + 8'i64])
+
     var kBase = 0'i32
     while kBase < nCols:
       let blk = kBase shr 8'i32
-      let bs = int64(gRow) * rowStride + int64(blk) * 144'i64
+      let bs = rowBaseBytes + int64(blk) * 144'i64
       var h0 = 0'u32; var h1 = 0'u32; var h2 = 0'u32; var h3 = 0'u32
-      if gRow < nRows:
-        when declared(hippoLoadU64):
-          let ha = hippoLoadU64(addr wMat[bs])
-          let hb = hippoLoadU64(addr wMat[bs + 8'i64])
-          h0 = uint32(ha and 0xFFFFFFFF'u64); h1 = uint32(ha shr 32'u64)
-          h2 = uint32(hb and 0xFFFFFFFF'u64); h3 = uint32(hb shr 32'u64)
-        else:
+      when declared(hippoLoadU64):
+        h0 = uint32(ha and 0xFFFFFFFF'u64); h1 = uint32(ha shr 32'u64)
+        h2 = uint32(hb and 0xFFFFFFFF'u64); h3 = uint32(hb shr 32'u64)
+      else:
+        if rowOk:
           h0 = hippoLoadU32(addr wMat[bs]); h1 = hippoLoadU32(addr wMat[bs + 4'i64])
           h2 = hippoLoadU32(addr wMat[bs + 8'i64]); h3 = hippoLoadU32(addr wMat[bs + 12'i64])
+      let dAll = hippoHalfToFloat(uint16(h0 and 0xFFFF'u32))
+      let dMin = hippoHalfToFloat(uint16(h0 shr 16'u32))
 
       var sp = 0'i32
       while sp < 4'i32:
         let kCol = kBase + sp * 64'i32
-        if gRow < nRows:
-          let dAll = hippoHalfToFloat(uint16(h0 and 0xFFFF'u32))
-          let dMin = hippoHalfToFloat(uint16(h0 shr 16'u32))
+        if rowOk:
           var sc0, mn0, sc1, mn1: uint32
           getScaleMinK4PairWords(sp, h1, h2, h3, sc0, mn0, sc1, mn1)
           let d0 = dAll * cfloat(sc0); let m0 = -(dMin * cfloat(mn0))
           let d1 = dAll * cfloat(sc1); let m1 = -(dMin * cfloat(mn1))
-          let qb = bs + 16'i64 + int64(sp * 32'i32 + wHalf * 16'i32)
           template u4(q4w: uint32, qOff: static int) =
             let b0 = q4w and 0xFF'u32; let b1 = (q4w shr 8'u32) and 0xFF'u32
             let b2 = (q4w shr 16'u32) and 0xFF'u32; let b3 = q4w shr 24'u32
@@ -6395,11 +6402,10 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
               cast[ptr uint64](addr sWu[oLo + qOff])[] = pLo
               cast[ptr uint64](addr sWu[oLo + 32 + qOff])[] = pHi
           when declared(hippoLoadU64):
-            let q64a = hippoLoadU64(addr wMat[qb])
-            let q64b = hippoLoadU64(addr wMat[qb + 8'i64])
             u4(uint32(q64a and 0xFFFFFFFF'u64), 0); u4(uint32(q64a shr 32'u64), 4)
             u4(uint32(q64b and 0xFFFFFFFF'u64), 8); u4(uint32(q64b shr 32'u64), 12)
           else:
+            let qb = bs + 16'i64 + int64(sp * 32'i32 + wHalf * 16'i32)
             u4(hippoLoadU32(addr wMat[qb]), 0); u4(hippoLoadU32(addr wMat[qb + 4'i64]), 4)
             u4(hippoLoadU32(addr wMat[qb + 8'i64]), 8); u4(hippoLoadU32(addr wMat[qb + 12'i64]), 12)
         else:
@@ -6418,6 +6424,19 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         let nxtCol = kCol + 64'i32
         if nxtCol < nCols:
           wmmaLoad32BOutDev(addr xv, addr x16[gTok * nCols + nxtCol + xColOff], okT)
+          when declared(hippoLoadU64):
+            if rowOk:
+              if sp < 3'i32:
+                let nQb = bs + 16'i64 + int64((sp + 1'i32) * 32'i32 + wHalf * 16'i32)
+                q64a = hippoLoadU64(addr wMat[nQb])
+                q64b = hippoLoadU64(addr wMat[nQb + 8'i64])
+              else:
+                let nBs = bs + 144'i64
+                ha = hippoLoadU64(addr wMat[nBs])
+                hb = hippoLoadU64(addr wMat[nBs + 8'i64])
+                let nQb = nBs + 16'i64 + int64(wHalf * 16'i32)
+                q64a = hippoLoadU64(addr wMat[nQb])
+                q64b = hippoLoadU64(addr wMat[nQb + 8'i64])
 
         template stepK(kOff: static int) =
           var fB {.noinit.}: HippoWmmaHalf16

@@ -2810,8 +2810,11 @@ proc runDenseFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, seqLen: i
                  engine.lora.layers[layerIdx].wDown, seqLen)
 
 proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams, seqLen: int,
-               xFp16Precomputed = false, wantOutFp16 = false): bool {.discardable.} =
-  ## Execute fused GPU MoE + optional shared expert FFN from act1 into scratch0; returns true if scratch0 is FP16.
+               xFp16Precomputed = false, wantOutFp16 = false,
+               hcXnOut: pointer = nil, hcResOut: pointer = nil, hcResIn: pointer = nil,
+               hcInject: pointer = nil, hcNormW: pointer = nil,
+               hcCombinedOut: ptr bool = nil): bool {.discardable.} =
+  ## Execute fused GPU MoE + optional shared expert FFN (and optional fused BF16 HC combine+norm) from act1 into scratch0; returns true if scratch0 is FP16.
   let stream = engine.ws.stream
   let xNorm = engine.ws.act1.devPtr
   let hasShLora = engine.lora.active and layerIdx >= 0 and
@@ -2898,7 +2901,15 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                                     shOutFp16 = engine.ws.moeDownBuf.devPtr,
                                     shInpFp16 = xF16,
                                     shGateW = lw.moeShGateScalar.devPtr,
-                                    outIsFp16 = wantOutFp16)
+                                    outIsFp16 = wantOutFp16,
+                                    hcXnOut = hcXnOut,
+                                    hcResOut = hcResOut,
+                                    hcResIn = hcResIn,
+                                    hcInject = hcInject,
+                                    hcNormW = hcNormW,
+                                    hcMult = (if hcXnOut != nil: hp.hcMult else: 0),
+                                    hcEps = hp.rmsEps,
+                                    hcCombinedOut = hcCombinedOut)
       return wantOutFp16
     if gpuMoePrefillGrouped(engine.ws.scratch0.devPtr, engine.ws.moeInter.devPtr, xNorm,
                             engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
@@ -3086,56 +3097,81 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
                                wantInject = true, xnPrecomputed = true, xnIsFp16 = ffnXnIsFp16,
                                xFp16Out = hcX16Ptr, skipF32Out = skipFfnF32Out)
       var ffnOutF16 = false
+      var fusedMoeHcDone = false
       if lw.moeRouterW.buf.devPtr != nil:
+        let nextCanFuseHc = useBf16Hc and hcInBf16 and hp.nEmb == 2048 and
+                            l < hp.nLayer - 1 and not engine.weights.layers[l + 1].hasPle
+        var fuseNextXnF16 = false
+        if nextCanFuseHc:
+          let nextLw = engine.weights.layers[l + 1]
+          fuseNextXnF16 = canUseFp16HcXn(hp, nextLw.hcAttnDownInject, nextLw.hcAttnDown,
+                                         nextLw.hcAttnInject, nextLw.hcAttnUp, seqLen,
+                                         wantInject = true, engine.ws.scratch1.sizeBytes)
         timeOp(moeRoutedMs, stream):
-          ffnOutF16 = runMoeFfn(engine, lw, l, hp, seqLen, xFp16Precomputed = ffnX16Ready,
-                                wantOutFp16 = wantBlockOutF16)
+          if fuseNextXnF16:
+            let nextLw = engine.weights.layers[l + 1]
+            ffnOutF16 = runMoeFfn(engine, lw, l, hp, seqLen, xFp16Precomputed = ffnX16Ready,
+                                  wantOutFp16 = wantBlockOutF16,
+                                  hcXnOut = engine.ws.hcScratch.devPtr,
+                                  hcResOut = engine.ws.hcStateBf16.devPtr,
+                                  hcResIn = engine.ws.hcStateBf16.devPtr,
+                                  hcInject = engine.ws.hcInject.devPtr,
+                                  hcNormW = nextLw.hcAttnNorm.devPtr,
+                                  hcCombinedOut = addr fusedMoeHcDone)
+          else:
+            ffnOutF16 = runMoeFfn(engine, lw, l, hp, seqLen, xFp16Precomputed = ffnX16Ready,
+                                  wantOutFp16 = wantBlockOutF16)
       else:
         timeOp(moeRoutedMs, stream):
           runDenseFfn(engine, lw, l, seqLen, xFp16Precomputed = ffnX16Ready)
-      timeOp(hcMs, stream):
-        if l < hp.nLayer - 1 and not engine.weights.layers[l + 1].hasPle:
-          let nextLw = engine.weights.layers[l + 1]
-          attnXnIsFp16 = canUseFp16HcXn(hp, nextLw.hcAttnDownInject, nextLw.hcAttnDown,
-                                        nextLw.hcAttnInject, nextLw.hcAttnUp, seqLen,
-                                        wantInject = true, engine.ws.scratch1.sizeBytes)
-          if useBf16Hc:
-            gpuHcCombineGroupedRmsNorm(engine.ws.hcScratch.devPtr, engine.ws.hcStateBf16.devPtr,
-                                       engine.ws.scratch0.devPtr, engine.ws.hcInject.devPtr,
-                                       nextLw.hcAttnNorm.devPtr,
-                                       hp.hcMult, hp.nEmb, seqLen, hp.rmsEps, stream,
-                                       outFp16 = attnXnIsFp16, blockOutFp16 = ffnOutF16,
-                                       resHcIn = (if hcInBf16: engine.ws.hcStateBf16.devPtr else: engine.ws.hcState.devPtr),
-                                       resInBf16 = hcInBf16, resOutBf16 = true)
-            hcInBf16 = true
-          else:
+      if fusedMoeHcDone:
+        attnXnIsFp16 = true
+        attnXnPrecomputed = true
+        hcInBf16 = true
+      else:
+        timeOp(hcMs, stream):
+          if l < hp.nLayer - 1 and not engine.weights.layers[l + 1].hasPle:
+            let nextLw = engine.weights.layers[l + 1]
+            attnXnIsFp16 = canUseFp16HcXn(hp, nextLw.hcAttnDownInject, nextLw.hcAttnDown,
+                                          nextLw.hcAttnInject, nextLw.hcAttnUp, seqLen,
+                                          wantInject = true, engine.ws.scratch1.sizeBytes)
+            if useBf16Hc:
+              gpuHcCombineGroupedRmsNorm(engine.ws.hcScratch.devPtr, engine.ws.hcStateBf16.devPtr,
+                                         engine.ws.scratch0.devPtr, engine.ws.hcInject.devPtr,
+                                         nextLw.hcAttnNorm.devPtr,
+                                         hp.hcMult, hp.nEmb, seqLen, hp.rmsEps, stream,
+                                         outFp16 = attnXnIsFp16, blockOutFp16 = ffnOutF16,
+                                         resHcIn = (if hcInBf16: engine.ws.hcStateBf16.devPtr else: engine.ws.hcState.devPtr),
+                                         resInBf16 = hcInBf16, resOutBf16 = true)
+              hcInBf16 = true
+            else:
+              gpuHcCombineGroupedRmsNorm(engine.ws.hcScratch.devPtr, engine.ws.hcState.devPtr,
+                                         engine.ws.scratch0.devPtr, engine.ws.hcInject.devPtr,
+                                         nextLw.hcAttnNorm.devPtr,
+                                         hp.hcMult, hp.nEmb, seqLen, hp.rmsEps, stream,
+                                         outFp16 = attnXnIsFp16, blockOutFp16 = ffnOutF16)
+            attnXnPrecomputed = true
+          elif l == hp.nLayer - 1 and not skipLmHead and (seqLen == 1 or allTokenLogits):
             gpuHcCombineGroupedRmsNorm(engine.ws.hcScratch.devPtr, engine.ws.hcState.devPtr,
                                        engine.ws.scratch0.devPtr, engine.ws.hcInject.devPtr,
-                                       nextLw.hcAttnNorm.devPtr,
+                                       engine.weights.outputHcNorm.devPtr,
                                        hp.hcMult, hp.nEmb, seqLen, hp.rmsEps, stream,
-                                       outFp16 = attnXnIsFp16, blockOutFp16 = ffnOutF16)
-          attnXnPrecomputed = true
-        elif l == hp.nLayer - 1 and not skipLmHead and (seqLen == 1 or allTokenLogits):
-          gpuHcCombineGroupedRmsNorm(engine.ws.hcScratch.devPtr, engine.ws.hcState.devPtr,
-                                     engine.ws.scratch0.devPtr, engine.ws.hcInject.devPtr,
-                                     engine.weights.outputHcNorm.devPtr,
-                                     hp.hcMult, hp.nEmb, seqLen, hp.rmsEps, stream,
-                                     blockOutFp16 = ffnOutF16)
-          finalXnPrecomputed = true
-          attnXnIsFp16 = false
-        else:
-          if hcInBf16:
-            gpuHcCombine(engine.ws.hcState.devPtr, engine.ws.scratch0.devPtr,
-                         engine.ws.hcInject.devPtr, hp.hcMult, hp.nEmb, seqLen, stream,
-                         blockOutFp16 = ffnOutF16,
-                         resHcIn = engine.ws.hcStateBf16.devPtr, resInBf16 = true)
-            hcInBf16 = false
+                                       blockOutFp16 = ffnOutF16)
+            finalXnPrecomputed = true
+            attnXnIsFp16 = false
           else:
-            gpuHcCombine(engine.ws.hcState.devPtr, engine.ws.scratch0.devPtr,
-                         engine.ws.hcInject.devPtr, hp.hcMult, hp.nEmb, seqLen, stream,
-                         blockOutFp16 = ffnOutF16)
-          attnXnPrecomputed = false
-          attnXnIsFp16 = false
+            if hcInBf16:
+              gpuHcCombine(engine.ws.hcState.devPtr, engine.ws.scratch0.devPtr,
+                           engine.ws.hcInject.devPtr, hp.hcMult, hp.nEmb, seqLen, stream,
+                           blockOutFp16 = ffnOutF16,
+                           resHcIn = engine.ws.hcStateBf16.devPtr, resInBf16 = true)
+              hcInBf16 = false
+            else:
+              gpuHcCombine(engine.ws.hcState.devPtr, engine.ws.scratch0.devPtr,
+                           engine.ws.hcInject.devPtr, hp.hcMult, hp.nEmb, seqLen, stream,
+                           blockOutFp16 = ffnOutF16)
+            attnXnPrecomputed = false
+            attnXnIsFp16 = false
 
     # Final HC collapse -> LM head logits in act0 (skipped on intermediate prefill chunks).
     if not skipLmHead:
