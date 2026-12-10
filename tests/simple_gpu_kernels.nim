@@ -6788,6 +6788,86 @@ proc testOpt83HcDownBn64DirectAndWyV32(stream: HippoStream) =
   else:
     discard stream
 
+proc testOpt84FlashWmmaGqa4Bc32(stream: HippoStream) =
+  ## Verify Opt #84 GQA-4 Bc32 transposed-V FlashWmma attention with and without fused sigmoid gate.
+  const
+    NHead = 16
+    NHeadKv = 2
+    HeadDim = 256
+    StartPos = 37
+    SeqLen = 277
+    TotalLen = StartPos + SeqLen
+    QDim = NHead * HeadDim
+    KvDim = NHeadKv * HeadDim
+    KvGroup = NHead div NHeadKv
+    Scale = 1.0'f64 / math.sqrt(float64(HeadDim))
+
+  var qH = newSeq[float32](SeqLen * QDim)
+  var gateH = newSeq[float32](SeqLen * QDim)
+  var kH = newSeq[uint16](TotalLen * KvDim)
+  var vH = newSeq[uint16](TotalLen * KvDim)
+  for i in 0 ..< qH.len:
+    qH[i] = float32(((i * 7 + 3) mod 17) - 8) * 0.0625'f32
+    gateH[i] = float32(((i * 5 + 1) mod 19) - 9) * 0.125'f32
+  for i in 0 ..< kH.len:
+    kH[i] = quant.floatToHalf(float32(((i * 11 + 5) mod 15) - 7) * 0.0625'f32)
+    vH[i] = quant.floatToHalf(float32(((i * 13 + 7) mod 13) - 6) * 0.0625'f32)
+
+  var qB = uploadGpuBuf(addr qH[0], qH.len * 4, stream)
+  var gB = uploadGpuBuf(addr gateH[0], gateH.len * 4, stream)
+  var kB = uploadGpuBuf(addr kH[0], kH.len * 2, stream)
+  var vB = uploadGpuBuf(addr vH[0], vH.len * 2, stream)
+  var outNoGate = allocGpuBuf(SeqLen * QDim * 4)
+  var outWithGate = allocGpuBuf(SeqLen * QDim * 4)
+  defer:
+    freeGpuBuf(qB); freeGpuBuf(gB); freeGpuBuf(kB); freeGpuBuf(vB)
+    freeGpuBuf(outNoGate); freeGpuBuf(outWithGate)
+
+  gpuAttention(outNoGate.devPtr, qB.devPtr, kB.devPtr, vB.devPtr,
+               NHead, NHeadKv, HeadDim, StartPos, SeqLen, stream)
+  gpuAttention(outWithGate.devPtr, qB.devPtr, kB.devPtr, vB.devPtr,
+               NHead, NHeadKv, HeadDim, StartPos, SeqLen, stream, gate = gB.devPtr)
+  hippoStreamSynchronize(stream)
+
+  var got0 = newSeq[float32](SeqLen * QDim)
+  var got1 = newSeq[float32](SeqLen * QDim)
+  hippoMemcpy(addr got0[0], outNoGate.devPtr, got0.len * 4, HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr got1[0], outWithGate.devPtr, got1.len * 4, HippoMemcpyDeviceToHost)
+
+  for t in [0, 15, 16, 63, 128, 255, SeqLen - 1]:
+    let qPos = StartPos + t
+    for h in [0, 3, 4, 7, 8, 12, 15]:
+      let kvh = h div KvGroup
+      let qOff = t * QDim + h * HeadDim
+      var scores = newSeq[float64](qPos + 1)
+      var mx = -1e30'f64
+      for kp in 0 .. qPos:
+        let kOff = kp * KvDim + kvh * HeadDim
+        var dot = 0.0'f64
+        for d in 0 ..< HeadDim:
+          dot += float64(qH[qOff + d]) * float64(quant.halfToFloat(kH[kOff + d]))
+        let s = dot * Scale
+        scores[kp] = s
+        if s > mx: mx = s
+      var sumE = 0.0'f64
+      for kp in 0 .. qPos:
+        scores[kp] = math.exp(scores[kp] - mx)
+        sumE += scores[kp]
+      for d in [0, 15, 16, 127, 128, 255]:
+        var acc = 0.0'f64
+        for kp in 0 .. qPos:
+          let vOff = kp * KvDim + kvh * HeadDim + d
+          acc += scores[kp] * float64(quant.halfToFloat(vH[vOff]))
+        let exp0 = float32(acc / sumE)
+        let gv = float64(gateH[qOff + d])
+        let exp1 = float32(float64(exp0) / (1.0'f64 + math.exp(-gv)))
+        doAssert approxEq(got0[qOff + d], exp0, 2e-3'f32),
+          "opt84 gqa4 nogate mismatch t=" & $t & " h=" & $h & " d=" & $d &
+          " got=" & $got0[qOff + d] & " exp=" & $exp0
+        doAssert approxEq(got1[qOff + d], exp1, 2e-3'f32),
+          "opt84 gqa4 gate mismatch t=" & $t & " h=" & $h & " d=" & $d &
+          " got=" & $got1[qOff + d] & " exp=" & $exp1
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -6851,6 +6931,7 @@ proc main() =
   testOpt81MoeDownGroupedTile4(stream)
   testOpt82StagedWeightUpload(stream)
   testOpt83HcDownBn64DirectAndWyV32(stream)
+  testOpt84FlashWmmaGqa4Bc32(stream)
 
 when isMainModule:
   main()

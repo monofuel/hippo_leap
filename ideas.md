@@ -1775,3 +1775,26 @@ For each completed experiment record:
   - **`PROFILE pp2000` (`seqLen=977`)**: `HC (81x)` **`385.68 -> 267.62 ms` (`-118.06 ms/chunk`, `-30.6%`!)**; `DeltaNet (30x)` **`579.31 -> 558.76 ms` (`-20.55 ms/chunk`)**.
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`gfx1103`, including `testOpt83HcDownBn64DirectAndWyV32`), `make build-hippo` — all PASS.
 - **Verdict:** **PROMOTE**
+
+---
+
+### Opt #84 — `GQA-4 Bc=32` Transposed-V Zero-Spill FlashWmma + `MADV_RANDOM`/`FADV_RANDOM` PLE (`cieldalaes` `pp2000` `670.5` -> **`704.8 tok/s` (`2.50×` vs `master`!)**, `B=1` -> **`29.1 tok/s`**, `B=4` -> **`73.1 tok/s`**!)
+
+- **Hypothesis:** Sub-stage scanning and `-Rpass-analysis=kernel-resource-usage` on `cieldalaes` (`gfx1103`) revealed two high-impact wins:
+  1. **`attentionFlashWmmaGqa4Bc32Kernel` (`kernels_attn.nim`):** `attentionFlashWmma64Kernel` processed 1 Q-head per block (4× redundant KV loads on GQA-8), used `Bc=16` (2× barriers & softmax rescales), read `sV` via strided `16 × ds_load_u16`, and spilled `208 B/lane` of live `q0..q7`/`o0..o7` accumulators to private scratch under AMDGPU's default 128-VGPR cap. Grouping 4 Q-heads per block (`GQA-4`, `Br=16` zero causal warp divergence), widening to `Bc=32`, transposing `sV` into `sVT[256 × 40]` for `2 × ds_load_b128` (`__builtin_memcpy`), using `__builtin_amdgcn_exp2f`, and adding `__launch_bounds__(256, 1)` (`VGPRs: 230, ScratchSize: 0`) achieved **`1.89×–2.49×`** in microbenchmarks (`sp=0 sl=1024`: `67.59 -> 27.18 ms`; `sp=1024 sl=1024`: `126.94 -> 53.69 ms`, `maxDiff <= 2.13e-5`).
+  2. **Cold `PLE` 32× NVMe readahead elimination (`engine.nim`):** Applying page-aligned `posix_madvise(..., POSIX_MADV_RANDOM)` and `posix_fadvise(..., POSIX_FADV_RANDOM)` to host-mmap'd `per_layer_token_embd.weight` prevents Linux's 128 KB sequential readahead on random 128-byte token row lookups (`PLE (1x)` cold spike `133.1 -> 42.0 ms`, `BST B=1` `+0.7 tok/s`!).
+  - **Negative finding (verified & reverted):** Adding `__launch_bounds__` to non-FlashAttention spilling kernels (`hcDownInj1MBlk64Dir`, `deltaNet128WyStage2V32`, `moeGateUpGroupedWmma32`) eliminated scratch spills (`177–214 VGPRs`) but halved occupancy (`8 -> 4 waves/SIMD`), regressing `pp2000` by `+29.4 ms` (`697.1` vs `702.8 tok/s`). Kept `__launch_bounds__(256, 1)` strictly on `attentionFlashWmmaGqa4Bc32Kernel`.
+- **Changes (`src/hippo_leap/gpu/kernels_attn.nim`, `src/hippo_leap/gpu/engine.nim`, `tests/simple_gpu_kernels.nim`):**
+  - Added `attentionFlashWmmaGqa4Bc32Kernel` (`FaWmmaVtStride32=40`, `faFastExp2f`, `faLoadFrag16Vec`) and dispatched in `gpuAttention` for `headDim == 256` with GQA group divisible by 4.
+  - Added `POSIX_MADV_RANDOM` + `POSIX_FADV_RANDOM` hint on `per_layer_token_embd.weight` in `initEngine` (`when defined(linux)`).
+  - Added `testOpt84FlashWmmaGqa4Bc32` verifying `gpuAttention` (`nHead=16, nHeadKv=2, headDim=256, startPos=37, seqLen=277`) with and without fused sigmoid gate against exact CPU FP64 reference.
+- **Measurements (`cieldalaes` native `gfx1103`, `HSA_OVERRIDE_GFX_VERSION` unset, `racha-qwen4-35b-a3b-v10-Q4_K_XL.gguf`, 4.6–5.1 s load, needle `CIELDALAES-V10-1103` verified exact):**
+  - **`pp2000` (`2,001` toks)**: `670.46` -> **`702.78 ± 2.02 tok/s` (`2,839.1 ms`, peak `704.8 tok/s`, `+4.8%` / `-137 ms`, `2.50×` vs clean `master` `281.33`!)**
+  - **`pp3200 QSA` (`3,201` toks)**: `635.59` -> **`662.96 ± 0.38 tok/s` (`+27.4 tok/s`, `2.42×` vs clean `master` `274.17`!)**
+  - **`pp3200 MTP=3` (`100%` accept)**: `pp 605.34 -> 627.43 ± 0.67 tok/s`, `tg 45.66 -> 45.80 ± 0.08 tok/s` GPU (peak `45.9`).
+  - **`BST B=1` (`MTP=0`)**: `28.34` -> **`29.05 ± 0.01 tok/s` GPU (peak `29.1`, wall `27.15`, `+15.0%` GPU / `+19.2%` wall vs `master`!)**
+  - **`BST MTP=3` (`60.6%` accept)**: `33.60` -> **`34.27 ± 0.12 tok/s` GPU (peak `34.4`, wall `31.23`)**
+  - **`BST B=4` (`seqLen=4`)**: `72.11` -> **`72.73 ± 0.32 tok/s` GPU (peak `73.1`, wall `72.68`, `+28.8%` vs `master`!)**
+  - **`PROFILE pp2000` (`seqLen=977`)**: `FullAttn (10x)` **`209.90 -> 146.35 ms` (`-63.55 ms/chunk`, `-30.3%`!)**; `PLE (1x)` `133.14 -> 41.95 ms`.
+- **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`gfx1103`, including `testOpt84FlashWmmaGqa4Bc32`), `make build-hippo` — all PASS.
+- **Verdict:** **PROMOTE**

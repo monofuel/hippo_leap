@@ -68,7 +68,9 @@ const
 
 when defined(linux):
   const
+    LinuxMadvRandom = 1'i32
     LinuxMadvDontNeed = 4'i32
+    LinuxFadvRandom = 1'i32
     LinuxFadvDontNeed = 4'i32
 
   proc cPosixMadvise(p: pointer, length: csize_t, advice: cint): cint {.
@@ -890,6 +892,19 @@ proc initEngine*(m: var Model, maxContextLen: int, loadMtp = true, nSlots = 1): 
       result.weights.pleTableType = pleInfo.elemType
       result.weights.pleTableHeadDim = int(pleInfo.ne[0])
       result.weights.pleTableRowBytes = rowSizeForType(pleInfo.elemType, int(pleInfo.ne[0]))
+      when defined(linux):
+        var pleRows = 1
+        for d in 1 ..< int(pleInfo.nDims):
+          pleRows *= int(pleInfo.ne[d])
+        let pleBytes = pleRows * result.weights.pleTableRowBytes
+        let pleShard = m.gguf.shards[pleInfo.shardIdx]
+        let pleOff = int(pleShard.dataOffset + pleInfo.offset)
+        let pleStart = (pleOff div ZeroCopyPageBytes) * ZeroCopyPageBytes
+        let pleEnd = min(((pleOff + pleBytes + ZeroCopyPageBytes - 1) div ZeroCopyPageBytes) * ZeroCopyPageBytes, pleShard.size)
+        if pleEnd > pleStart:
+          discard cPosixMadvise(cast[pointer](addr pleShard.data[pleStart]), csize_t(pleEnd - pleStart), LinuxMadvRandom)
+          if pleShard.mem.handle >= 0:
+            discard cPosixFadvise(pleShard.mem.handle, int64(pleStart), int64(pleEnd - pleStart), LinuxFadvRandom)
       result.weights.pleTableScale = 1.0'f32
       if m.infos.hasKey("per_layer_token_embd.scale"):
         let scaleT = m.getTensor("per_layer_token_embd.scale")
