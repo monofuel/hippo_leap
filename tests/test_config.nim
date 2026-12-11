@@ -17,6 +17,7 @@ proc testDefaultConfig() =
   doAssert cfg.hostKv == false
   doAssert cfg.kvQuantQ8 == false
   doAssert cfg.prefixCacheRamGb < 0.0
+  doAssert cfg.streamPriority == spHigh
   doAssert cfg.skipVramCheck == false
   echo "[OK] defaultConfig returns expected defaults"
 
@@ -34,6 +35,7 @@ proc testEnvOverride() =
   putEnv("HIPPO_LEAP_HOST_KV", "1")
   putEnv("HIPPO_LEAP_KV_QUANT", "q8_0")
   putEnv("HIPPO_LEAP_PREFIX_CACHE_RAM_GB", "48")
+  putEnv("HIPPO_LEAP_STREAM_PRIORITY", "low")
   putEnv("HIPPO_LEAP_NO_VRAM_CHECK", "1")
   let cfg = loadConfig()
   doAssert cfg.port == 9090
@@ -48,6 +50,7 @@ proc testEnvOverride() =
   doAssert cfg.hostKv == true
   doAssert cfg.kvQuantQ8 == true
   doAssert cfg.prefixCacheRamGb == 48.0
+  doAssert cfg.streamPriority == spLow
   doAssert cfg.skipVramCheck == true
   delEnv("HIPPO_LEAP_PORT")
   delEnv("HIPPO_LEAP_ADDRESS")
@@ -61,12 +64,25 @@ proc testEnvOverride() =
   delEnv("HIPPO_LEAP_HOST_KV")
   delEnv("HIPPO_LEAP_KV_QUANT")
   delEnv("HIPPO_LEAP_PREFIX_CACHE_RAM_GB")
+  delEnv("HIPPO_LEAP_STREAM_PRIORITY")
   delEnv("HIPPO_LEAP_NO_VRAM_CHECK")
   doAssert parseHostEmbMode("auto") == hemAuto
   doAssert parseHostEmbMode("1") == hemOn
   doAssert parseHostEmbMode("off") == hemOff
   doAssert parseKvQuantQ8("f16") == false
   doAssert parseKvQuantQ8("q8_0") == true
+  doAssert parseStreamPriority("high") == spHigh
+  doAssert parseStreamPriority("normal") == spNormal
+  doAssert parseStreamPriority("low") == spLow
+  doAssert streamPriorityLabel(spHigh) == "high"
+  doAssert streamPriorityLabel(spNormal) == "normal"
+  doAssert streamPriorityLabel(spLow) == "low"
+  var badRaised = false
+  try:
+    discard parseStreamPriority("invalid")
+  except ValueError:
+    badRaised = true
+  doAssert badRaised
   echo "[OK] loadConfig reads environment variables"
 
 when isMainModule:

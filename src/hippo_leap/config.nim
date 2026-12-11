@@ -8,6 +8,11 @@ type
     hemOn
     hemOff
 
+  StreamPriority* = enum
+    spHigh
+    spNormal
+    spLow
+
   ServerConfig* = object
     port*: int
     address*: string
@@ -22,6 +27,7 @@ type
     hostKv*: bool
     kvQuantQ8*: bool
     prefixCacheRamGb*: float64
+    streamPriority*: StreamPriority
     skipVramCheck*: bool
 
 proc parseHostEmbMode*(s: string): HostEmbMode =
@@ -41,6 +47,22 @@ proc parseKvQuantQ8*(s: string): bool =
   else:
     raise newException(ValueError, "invalid KV cache quantization '" & s & "' (expected f16 or q8_0)")
 
+proc parseStreamPriority*(s: string): StreamPriority =
+  ## Parse GPU stream priority from CLI/env ("high"|"max", "normal"|"default", "low"|"min").
+  case s.strip().toLowerAscii()
+  of "", "high", "max": spHigh
+  of "normal", "default": spNormal
+  of "low", "min": spLow
+  else:
+    raise newException(ValueError, "invalid stream priority '" & s & "' (expected high, normal, or low)")
+
+proc streamPriorityLabel*(p: StreamPriority): string =
+  ## Return the canonical lowercase label for a StreamPriority value.
+  case p
+  of spHigh: "high"
+  of spNormal: "normal"
+  of spLow: "low"
+
 proc defaultConfig*(): ServerConfig =
   ## Return the default server configuration.
   result = ServerConfig(
@@ -57,6 +79,7 @@ proc defaultConfig*(): ServerConfig =
     hostKv: false,
     kvQuantQ8: false,
     prefixCacheRamGb: -1.0,
+    streamPriority: spHigh,
     skipVramCheck: false,
   )
 
@@ -102,6 +125,9 @@ proc loadConfig*(): ServerConfig =
   let prefixRamEnv = getEnv("HIPPO_LEAP_PREFIX_CACHE_RAM_GB", "").strip()
   if prefixRamEnv.len > 0:
     result.prefixCacheRamGb = parseFloat(prefixRamEnv)
+  let streamPrioEnv = getEnv("HIPPO_LEAP_STREAM_PRIORITY", "")
+  if streamPrioEnv.len > 0:
+    result.streamPriority = parseStreamPriority(streamPrioEnv)
   let noVramEnv = getEnv("HIPPO_LEAP_NO_VRAM_CHECK", "").strip().toLowerAscii()
   if noVramEnv in ["1", "true", "yes", "on"]:
     result.skipVramCheck = true

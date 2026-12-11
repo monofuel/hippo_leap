@@ -26,6 +26,7 @@ Options:
   --host-kv                  Keep attention K/V and raw indexer K caches in pinned zero-copy host RAM
   --kv-quant <f16|q8_0>      KV cache storage quantization (default: f16)
   --prefix-cache-ram-gb <gb> Pinned host RAM budget in GiB for LRU prefix-state cache (default: auto, 0=off)
+  --stream-priority <high|normal|low> GPU stream priority (default: high)
   --no-vram-check            Skip preflight discrete-GPU VRAM budget check
   --raw                      Send prompt verbatim without chat template"""
 
@@ -49,6 +50,7 @@ proc cmdBench*(args: seq[string]) =
   var hostKv = envCfg.hostKv
   var kvQuantQ8 = envCfg.kvQuantQ8
   var prefixCacheRamGb = envCfg.prefixCacheRamGb
+  var streamPriority = envCfg.streamPriority
   var skipVramCheck = envCfg.skipVramCheck
 
   var i = 0
@@ -146,6 +148,12 @@ proc cmdBench*(args: seq[string]) =
         echo "Error: --prefix-cache-ram-gb requires a number"
         quit(1)
       prefixCacheRamGb = parseFloat(args[i])
+    of "--stream-priority":
+      inc i
+      if i >= args.len:
+        echo "Error: --stream-priority requires high, normal, or low"
+        quit(1)
+      streamPriority = parseStreamPriority(args[i])
     of "--no-vram-check":
       skipVramCheck = true
     of "--raw":
@@ -172,7 +180,8 @@ proc cmdBench*(args: seq[string]) =
   var ctx = loadInferenceContext(modelPath, maxContext, loadMtp = (mtpDrafts > 0), nSlots = batchSize,
                                  hostEmbMode = hostEmbMode, skipVramCheck = skipVramCheck,
                                  kvQuantQ8 = kvQuantQ8, hostKv = hostKv,
-                                 prefixCacheRamGb = prefixCacheRamGb)
+                                 prefixCacheRamGb = prefixCacheRamGb,
+                                 streamPriority = streamPriority)
   defer: unloadInferenceContext(ctx)
   setPrefixCacheEnabled(ctx, prefixCache)
   let loadSec = epochTime() - tLoad0
@@ -180,6 +189,8 @@ proc cmdBench*(args: seq[string]) =
   let modelName = modelPath.extractFilename()
   echo &"Model: {modelName} (loaded in {loadSec:.1f}s)"
   when UseHippoEngine:
+    if ctx.engine.ws.streamPrioritySupported:
+      echo &"GPU stream priority: {streamPriorityLabel(ctx.engine.ws.streamPriorityMode)} (active={ctx.engine.ws.streamPriorityActual}, device range greatest={ctx.engine.ws.streamPriorityGreatest}..least={ctx.engine.ws.streamPriorityLeast})"
     if ctx.engine.weights.tokEmbHostMapped:
       let savedMiB = int((ctx.engine.weights.tokEmbSavedBytes + 512'i64 * 1024'i64) div (1024'i64 * 1024'i64))
       echo &"Host-mapped token_embd.weight: enabled (saved {savedMiB} MiB VRAM)"

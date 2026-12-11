@@ -89,7 +89,8 @@ proc loadInferenceContext*(modelPath: string, maxContextLen: int,
                            skipVramCheck = false,
                            kvQuantQ8 = false,
                            hostKv = false,
-                           prefixCacheRamGb = -1.0): InferenceContext =
+                           prefixCacheRamGb = -1.0,
+                           streamPriority = spHigh): InferenceContext =
   ## Load a GGUF model, parse vocab, init KV/SSM caches, and upload weights to GPU.
   result.model = loadModel(modelPath)
   result.vocab = loadVocab(result.model.gguf)
@@ -99,7 +100,8 @@ proc loadInferenceContext*(modelPath: string, maxContextLen: int,
     result.engine = initEngine(result.model, maxContextLen, loadMtp = loadMtp, nSlots = nSlots,
                                hostEmbMode = hostEmbMode, skipVramCheck = skipVramCheck,
                                kvQuantQ8 = kvQuantQ8, hostKv = hostKv,
-                               prefixCacheRamGb = prefixCacheRamGb)
+                               prefixCacheRamGb = prefixCacheRamGb,
+                               streamPriority = streamPriority)
   else:
     discard nSlots
     discard loadMtp
@@ -108,6 +110,7 @@ proc loadInferenceContext*(modelPath: string, maxContextLen: int,
     discard kvQuantQ8
     discard hostKv
     discard prefixCacheRamGb
+    discard streamPriority
     result.cache = initKvCache(result.model.hparams, maxContextLen)
     loadModelBackend(result.model, result.model.hparams)
   result.loaded = true

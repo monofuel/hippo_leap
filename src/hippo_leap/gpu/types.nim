@@ -4,7 +4,8 @@ when not defined(cpp):
   {.error: "gpu/types requires Nim's C++ backend. Build with `nim cpp`.".}
 
 import
-  hippo
+  hippo,
+  ../config
 
 const
   GpuBlockSize* = 256
@@ -240,6 +241,11 @@ type
 
   GpuWorkspace* = object
     stream*: HippoStream
+    streamPriorityMode*: StreamPriority
+    streamPriorityLeast*: int
+    streamPriorityGreatest*: int
+    streamPriorityActual*: int
+    streamPrioritySupported*: bool
     act0*: GpuBuf
     act1*: GpuBuf
     xFp16*: GpuBuf

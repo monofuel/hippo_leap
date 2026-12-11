@@ -28,6 +28,7 @@ Serve Options (override environment):
       --host-kv              Keep attention K/V and raw indexer K caches in pinned zero-copy host RAM
       --kv-quant <f16|q8_0>  KV cache storage quantization (default: f16)
       --prefix-cache-ram-gb <gb>  Pinned host RAM budget in GiB for LRU prefix-state cache (default: auto, 0=off)
+      --stream-priority <high|normal|low>  GPU stream scheduling priority (default: high)
       --no-vram-check        Skip preflight discrete-GPU VRAM budget check
 
 Environment:
@@ -42,6 +43,7 @@ Environment:
   HIPPO_LEAP_HOST_KV         Set to 1 to keep K/V + raw indexer K in pinned zero-copy host RAM
   HIPPO_LEAP_KV_QUANT        KV cache quantization: f16|q8_0 (default: f16)
   HIPPO_LEAP_PREFIX_CACHE_RAM_GB  Host RAM budget in GiB for LRU prefix-state cache (default: auto)
+  HIPPO_LEAP_STREAM_PRIORITY      GPU stream priority: high|normal|low (default: high)
   HIPPO_LEAP_NO_VRAM_CHECK   Set to 1 to skip preflight discrete-GPU VRAM check"""
 
 proc cmdServe(args: seq[string]) =
@@ -89,6 +91,9 @@ proc cmdServe(args: seq[string]) =
     of "--prefix-cache-ram-gb":
       inc i
       if i < args.len: cfg.prefixCacheRamGb = parseFloat(args[i])
+    of "--stream-priority":
+      inc i
+      if i < args.len: cfg.streamPriority = parseStreamPriority(args[i])
     of "--no-vram-check":
       cfg.skipVramCheck = true
     of "-h", "--help":

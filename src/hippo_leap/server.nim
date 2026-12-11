@@ -82,11 +82,16 @@ proc runServer*(cfg: ServerConfig) =
                                skipVramCheck = cfg.skipVramCheck,
                                kvQuantQ8 = cfg.kvQuantQ8,
                                hostKv = cfg.hostKv,
-                               prefixCacheRamGb = cfg.prefixCacheRamGb)
+                               prefixCacheRamGb = cfg.prefixCacheRamGb,
+                               streamPriority = cfg.streamPriority)
     inferCtx = addr ctx
     inferBaseModelId = extractFilename(cfg.modelPath)
     echo &"Model loaded in {epochTime() - t0:.1f}s: {inferBaseModelId} ({ctx.model.hparams.arch}, {ctx.model.hparams.nLayer} layers, {ctx.model.hparams.nVocab} vocab)"
     when UseHippoEngine:
+      if ctx.engine.ws.streamPrioritySupported:
+        echo &"GPU stream priority: {streamPriorityLabel(ctx.engine.ws.streamPriorityMode)} (active={ctx.engine.ws.streamPriorityActual}, device range greatest={ctx.engine.ws.streamPriorityGreatest}..least={ctx.engine.ws.streamPriorityLeast})"
+      else:
+        echo &"GPU stream priority: {streamPriorityLabel(ctx.engine.ws.streamPriorityMode)} (device priority range unavailable; using default stream)"
       if ctx.engine.weights.tokEmbHostMapped:
         let savedMiB = int((ctx.engine.weights.tokEmbSavedBytes + 512'i64 * 1024'i64) div (1024'i64 * 1024'i64))
         echo &"Host-mapped token_embd.weight enabled (saved {savedMiB} MiB VRAM)"

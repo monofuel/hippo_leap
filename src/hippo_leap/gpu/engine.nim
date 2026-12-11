@@ -77,6 +77,35 @@ const
 when HippoRuntime == "HIP":
   proc cHipMemGetInfo(freeBytes, totalBytes: ptr csize_t): cint {.
     importc: "hipMemGetInfo", header: "<hip/hip_runtime.h>".}
+  proc cHipDeviceGetStreamPriorityRange(leastPriority, greatestPriority: ptr cint): cint {.
+    importc: "hipDeviceGetStreamPriorityRange", header: "<hip/hip_runtime.h>".}
+  proc cHipStreamCreateWithPriority(stream: ptr HippoStream, flags: cuint, priority: cint): cint {.
+    importc: "hipStreamCreateWithPriority", header: "<hip/hip_runtime.h>".}
+  proc cHipStreamGetPriority(stream: HippoStream, priority: ptr cint): cint {.
+    importc: "hipStreamGetPriority", header: "<hip/hip_runtime.h>".}
+
+proc createEngineStream*(priorityMode: StreamPriority): tuple[
+    stream: HippoStream, least, greatest, actual: int, supported: bool] =
+  ## Create a GPU stream with the requested priority (high/normal/low) and read back its negotiated priority.
+  when HippoRuntime == "HIP":
+    var leastP: cint = 0
+    var greatestP: cint = 0
+    if cHipDeviceGetStreamPriorityRange(addr leastP, addr greatestP) == 0:
+      let lo = min(int(leastP), int(greatestP))
+      let hi = max(int(leastP), int(greatestP))
+      let target = case priorityMode
+        of spHigh: int(greatestP)
+        of spLow: int(leastP)
+        of spNormal:
+          if 0 >= lo and 0 <= hi: 0 else: (lo + hi) div 2
+      var s: HippoStream
+      if cHipStreamCreateWithPriority(addr s, 0'u32, cint(target)) == 0:
+        var actualP: cint = cint(target)
+        discard cHipStreamGetPriority(s, addr actualP)
+        return (s, int(leastP), int(greatestP), int(actualP), true)
+  else:
+    discard priorityMode
+  result = (hippoStreamCreate(), 0, 0, 0, false)
 
 when defined(linux):
   const
@@ -658,10 +687,16 @@ proc checkDiscreteVramBudget(m: Model, maxContextLen: int, loadMtp: bool, nSlots
     discard hostEmbMapped; discard kvQuantQ8; discard hostKv
 
 proc initWorkspace(ws: var GpuWorkspace, hp: HParams, maxSeqLen, maxContextLen: int,
-                   nSlots = 1, maxLogitsRows = 0) =
+                   nSlots = 1, maxLogitsRows = 0, streamPriority = spHigh) =
   ## Allocate or grow reusable GPU workspace scratch buffers for up to maxSeqLen tokens.
   if not ws.initialized:
-    ws.stream = hippoStreamCreate()
+    let sp = createEngineStream(streamPriority)
+    ws.stream = sp.stream
+    ws.streamPriorityMode = streamPriority
+    ws.streamPriorityLeast = sp.least
+    ws.streamPriorityGreatest = sp.greatest
+    ws.streamPriorityActual = sp.actual
+    ws.streamPrioritySupported = sp.supported
     ws.benchStartEvt = hippoEventCreate()
     ws.benchEndEvt = hippoEventCreate()
     ws.eventsReady = true
@@ -1617,7 +1652,8 @@ proc restorePrefixCheckpoint(engine: var HippoEngine, hp: HParams, ckptIdx: int,
 proc initEngine*(m: var Model, maxContextLen: int, loadMtp = true, nSlots = 1,
                  hostEmbMode = hemAuto, skipVramCheck = false,
                  kvQuantQ8 = false, hostKv = false,
-                 prefixCacheRamGb = -1.0): HippoEngine =
+                 prefixCacheRamGb = -1.0,
+                 streamPriority = spHigh): HippoEngine =
   ## Map (on unified-memory APUs or host-mapped token_embd) or upload model weights and initialize workspace and caches.
   let hp = m.hparams
   if hp.arch notin ["", "llama", "qwen3", "qwen35", "qwen35moe", "qwen4exp"]:
@@ -1633,7 +1669,8 @@ proc initEngine*(m: var Model, maxContextLen: int, loadMtp = true, nSlots = 1,
                             hostEmbMapped = wantHostEmb, kvQuantQ8 = kvQuantQ8,
                             hostKv = effectiveHostKv, skipVramCheck = skipVramCheck)
 
-  initWorkspace(result.ws, hp, maxSeqLen = 64, maxContextLen = maxContextLen, nSlots = nSlots)
+  initWorkspace(result.ws, hp, maxSeqLen = 64, maxContextLen = maxContextLen,
+                nSlots = nSlots, streamPriority = streamPriority)
   if wantHostEmb:
     let savedBytes = initHostEmbRegion(result, m)
     if savedBytes > 0'i64:
