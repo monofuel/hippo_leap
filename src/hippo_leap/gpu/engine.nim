@@ -194,6 +194,10 @@ type
       batchDecodeGraphReady*: array[GpuMaxBatchSlots + 1, bool]
       sparseBatchDecodeGraphExec*: array[GpuMaxBatchSlots + 1, hipGraphExec_t]
       sparseBatchDecodeGraphReady*: array[GpuMaxBatchSlots + 1, bool]
+      batchDecodeGreedyGraphExec*: array[GpuMaxBatchSlots + 1, hipGraphExec_t]
+      batchDecodeGreedyGraphReady*: array[GpuMaxBatchSlots + 1, bool]
+      sparseBatchDecodeGreedyGraphExec*: array[GpuMaxBatchSlots + 1, hipGraphExec_t]
+      sparseBatchDecodeGreedyGraphReady*: array[GpuMaxBatchSlots + 1, bool]
 
 proc initZeroCopyRegions(engine: var HippoEngine, m: Model): tuple[fullZeroCopy, dropMmapCache: bool] =
   ## Register GPU-used GGUF mmap ranges on unified-memory APUs for zero-copy weight access.
@@ -855,6 +859,12 @@ proc ensureMtpSnapshots(engine: var HippoEngine, hp: HParams, maxDrafts: int) =
       if engine.sparseBatchDecodeGraphReady[b]:
         hippoGraphExecDestroy(engine.sparseBatchDecodeGraphExec[b])
         engine.sparseBatchDecodeGraphReady[b] = false
+      if engine.batchDecodeGreedyGraphReady[b]:
+        hippoGraphExecDestroy(engine.batchDecodeGreedyGraphExec[b])
+        engine.batchDecodeGreedyGraphReady[b] = false
+      if engine.sparseBatchDecodeGreedyGraphReady[b]:
+        hippoGraphExecDestroy(engine.sparseBatchDecodeGreedyGraphExec[b])
+        engine.sparseBatchDecodeGreedyGraphReady[b] = false
 
 proc ensureDraftLmHead(engine: var HippoEngine, hp: HParams) =
   ## Lazily quantize outputWeight on GPU into a compact Q2_S32/Q3_S32 draft LM head for lossless MTP drafting.
@@ -1662,6 +1672,12 @@ proc invalidateDecodeGraph(engine: var HippoEngine) =
       if engine.sparseBatchDecodeGraphReady[b]:
         hippoGraphExecDestroy(engine.sparseBatchDecodeGraphExec[b])
         engine.sparseBatchDecodeGraphReady[b] = false
+      if engine.batchDecodeGreedyGraphReady[b]:
+        hippoGraphExecDestroy(engine.batchDecodeGreedyGraphExec[b])
+        engine.batchDecodeGreedyGraphReady[b] = false
+      if engine.sparseBatchDecodeGreedyGraphReady[b]:
+        hippoGraphExecDestroy(engine.sparseBatchDecodeGreedyGraphExec[b])
+        engine.sparseBatchDecodeGreedyGraphReady[b] = false
 
 proc destroyEngine*(engine: var HippoEngine) =
   ## Release Hippo stream, events, graph, zero-copy registrations, and GPU allocations owned by engine.
@@ -3884,7 +3900,8 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
                     allTokenLogits = false, saveSsmSnap = false,
                     useSparse = false, slotIdx = 0, isBatch = false,
                     skipLmHead = false, pleEmbIsFp16 = false,
-                    batchVerifyLen = 1) =
+                    batchVerifyLen = 1,
+                    greedyArgmaxOut: pointer = nil) =
   ## Run GPU transformer layers from tokenIdBuf (+ pleEmb for qwen4exp), leaving logits in act0.
   let stream = engine.ws.stream
   gpuEmbedding(engine.ws.act0.devPtr, engine.weights.tokEmb,
@@ -4116,7 +4133,20 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
                  engine.weights.outputHcDown, emptyMat, engine.weights.outputHcUp,
                  hp, logitsSeq, wantInject = false, xnPrecomputed = finalXnPrecomputed)
       timeOp(lmHeadMs, stream):
-        gpuLinear(engine.ws.act0.devPtr, engine.ws.act1.devPtr, engine.weights.outputWeight, logitsSeq, stream)
+        if greedyArgmaxOut != nil and
+           canFuseQ6KLmHeadArgmaxBatch(engine.weights.outputWeight.qType,
+                                       engine.weights.outputWeight.nCols,
+                                       engine.weights.outputWeight.nRows,
+                                       logitsSeq, engine.ws.act0.sizeBytes):
+          gpuLinearQ6KArgmaxBatch(greedyArgmaxOut, engine.ws.act0.devPtr,
+                                  engine.ws.act1.devPtr, engine.weights.outputWeight.buf.devPtr,
+                                  engine.weights.outputWeight.nCols,
+                                  engine.weights.outputWeight.nRows,
+                                  logitsSeq, stream)
+        else:
+          gpuLinear(engine.ws.act0.devPtr, engine.ws.act1.devPtr, engine.weights.outputWeight, logitsSeq, stream)
+          if greedyArgmaxOut != nil:
+            gpuArgmaxBatch(greedyArgmaxOut, engine.ws.act0.devPtr, hp.nVocab, logitsSeq, stream)
 
     when defined(profileHippo):
       let isProfTarget =
@@ -4219,7 +4249,20 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
       gpuRmsNorm(engine.ws.act1.devPtr, headHidden, engine.weights.outputNorm.devPtr,
                  hp.nEmb, logitsSeq, hp.rmsEps, stream)
     timeOp(lmHeadMs, stream):
-      gpuLinear(engine.ws.act0.devPtr, engine.ws.act1.devPtr, engine.weights.outputWeight, logitsSeq, stream)
+      if greedyArgmaxOut != nil and
+         canFuseQ6KLmHeadArgmaxBatch(engine.weights.outputWeight.qType,
+                                     engine.weights.outputWeight.nCols,
+                                     engine.weights.outputWeight.nRows,
+                                     logitsSeq, engine.ws.act0.sizeBytes):
+        gpuLinearQ6KArgmaxBatch(greedyArgmaxOut, engine.ws.act0.devPtr,
+                                engine.ws.act1.devPtr, engine.weights.outputWeight.buf.devPtr,
+                                engine.weights.outputWeight.nCols,
+                                engine.weights.outputWeight.nRows,
+                                logitsSeq, stream)
+      else:
+        gpuLinear(engine.ws.act0.devPtr, engine.ws.act1.devPtr, engine.weights.outputWeight, logitsSeq, stream)
+        if greedyArgmaxOut != nil:
+          gpuArgmaxBatch(greedyArgmaxOut, engine.ws.act0.devPtr, hp.nVocab, logitsSeq, stream)
 
   when defined(profileHippo):
     if seqLen == 1:
@@ -5661,26 +5704,43 @@ proc batchHasSparseQsa(hp: HParams, batchPos: openArray[cint]): bool {.inline.} 
   false
 
 proc ensureBatchDecodeGraph(engine: var HippoEngine, hp: HParams, batchSize: int,
-                            useSparse = false) =
+                            useSparse = false, greedyOnly = false) =
   ## Capture and instantiate a HIP graph for batched dense or mixed-sparse decode + argmax.
   when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
-    let ready = if useSparse: engine.sparseBatchDecodeGraphReady[batchSize]
-                else: engine.batchDecodeGraphReady[batchSize]
+    let ready = if greedyOnly:
+      if useSparse: engine.sparseBatchDecodeGreedyGraphReady[batchSize]
+      else: engine.batchDecodeGreedyGraphReady[batchSize]
+    else:
+      if useSparse: engine.sparseBatchDecodeGraphReady[batchSize]
+      else: engine.batchDecodeGraphReady[batchSize]
     if not ready:
       let stream = engine.ws.stream
       hippoStreamSynchronize(stream)
       hippoStreamBeginCapture(stream)
-      forwardGpuBody(engine, hp, batchSize, startPos = 0, useDevPos = false,
-                     allTokenLogits = true, useSparse = useSparse, isBatch = true)
-      gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr,
-                     hp.nVocab, batchSize, stream)
-      let graph = hippoStreamEndCapture(stream)
-      if useSparse:
-        engine.sparseBatchDecodeGraphExec[batchSize] = hippoGraphInstantiate(graph)
-        engine.sparseBatchDecodeGraphReady[batchSize] = true
+      if greedyOnly:
+        forwardGpuBody(engine, hp, batchSize, startPos = 0, useDevPos = false,
+                       allTokenLogits = true, useSparse = useSparse, isBatch = true,
+                       greedyArgmaxOut = engine.ws.argmaxResult.devPtr)
       else:
-        engine.batchDecodeGraphExec[batchSize] = hippoGraphInstantiate(graph)
-        engine.batchDecodeGraphReady[batchSize] = true
+        forwardGpuBody(engine, hp, batchSize, startPos = 0, useDevPos = false,
+                       allTokenLogits = true, useSparse = useSparse, isBatch = true)
+        gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr,
+                       hp.nVocab, batchSize, stream)
+      let graph = hippoStreamEndCapture(stream)
+      if greedyOnly:
+        if useSparse:
+          engine.sparseBatchDecodeGreedyGraphExec[batchSize] = hippoGraphInstantiate(graph)
+          engine.sparseBatchDecodeGreedyGraphReady[batchSize] = true
+        else:
+          engine.batchDecodeGreedyGraphExec[batchSize] = hippoGraphInstantiate(graph)
+          engine.batchDecodeGreedyGraphReady[batchSize] = true
+      else:
+        if useSparse:
+          engine.sparseBatchDecodeGraphExec[batchSize] = hippoGraphInstantiate(graph)
+          engine.sparseBatchDecodeGraphReady[batchSize] = true
+        else:
+          engine.batchDecodeGraphExec[batchSize] = hippoGraphInstantiate(graph)
+          engine.batchDecodeGraphReady[batchSize] = true
       hippoGraphDestroy(graph)
 
 proc forwardDecodeBatchGreedyTimed*(engine: var HippoEngine, hp: HParams,
@@ -5716,7 +5776,7 @@ proc forwardDecodeBatchGreedyTimed*(engine: var HippoEngine, hp: HParams,
   let stream = engine.ws.stream
   let anySparse = batchHasSparseQsa(hp, batchPos)
   when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
-    ensureBatchDecodeGraph(engine, hp, batchSize, useSparse = anySparse)
+    ensureBatchDecodeGraph(engine, hp, batchSize, useSparse = anySparse, greedyOnly = true)
 
   hippoEventRecord(engine.ws.benchStartEvt, stream)
   hippoMemcpyAsync(engine.ws.tokenIdBuf.devPtr, unsafeAddr tokens[0],
@@ -5733,17 +5793,16 @@ proc forwardDecodeBatchGreedyTimed*(engine: var HippoEngine, hp: HParams,
 
   var launchedGraph = false
   when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
-    if anySparse and engine.sparseBatchDecodeGraphReady[batchSize]:
-      hippoGraphLaunch(engine.sparseBatchDecodeGraphExec[batchSize], stream)
+    if anySparse and engine.sparseBatchDecodeGreedyGraphReady[batchSize]:
+      hippoGraphLaunch(engine.sparseBatchDecodeGreedyGraphExec[batchSize], stream)
       launchedGraph = true
-    elif not anySparse and engine.batchDecodeGraphReady[batchSize]:
-      hippoGraphLaunch(engine.batchDecodeGraphExec[batchSize], stream)
+    elif not anySparse and engine.batchDecodeGreedyGraphReady[batchSize]:
+      hippoGraphLaunch(engine.batchDecodeGreedyGraphExec[batchSize], stream)
       launchedGraph = true
   if not launchedGraph:
     forwardGpuBody(engine, hp, batchSize, startPos = 0, useDevPos = false,
-                   allTokenLogits = true, useSparse = anySparse, isBatch = true)
-    gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr,
-                   hp.nVocab, batchSize, stream)
+                   allTokenLogits = true, useSparse = anySparse, isBatch = true,
+                   greedyArgmaxOut = engine.ws.argmaxResult.devPtr)
   hippoEventRecord(engine.ws.benchEndEvt, stream)
 
   var resHost = newSeq[cint](batchSize)
@@ -5811,8 +5870,9 @@ proc forwardDecodeBatchCandidatesTimed*(engine: var HippoEngine, hp: HParams,
 
   let stream = engine.ws.stream
   let anySparse = batchHasSparseQsa(hp, batchPos)
+  let greedyOnly = not anyNeedCands
   when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
-    ensureBatchDecodeGraph(engine, hp, batchSize, useSparse = anySparse)
+    ensureBatchDecodeGraph(engine, hp, batchSize, useSparse = anySparse, greedyOnly = greedyOnly)
 
   hippoEventRecord(engine.ws.benchStartEvt, stream)
   hippoMemcpyAsync(engine.ws.tokenIdBuf.devPtr, unsafeAddr tokens[0],
@@ -5829,17 +5889,30 @@ proc forwardDecodeBatchCandidatesTimed*(engine: var HippoEngine, hp: HParams,
 
   var launchedGraph = false
   when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
-    if anySparse and engine.sparseBatchDecodeGraphReady[batchSize]:
-      hippoGraphLaunch(engine.sparseBatchDecodeGraphExec[batchSize], stream)
-      launchedGraph = true
-    elif not anySparse and engine.batchDecodeGraphReady[batchSize]:
-      hippoGraphLaunch(engine.batchDecodeGraphExec[batchSize], stream)
-      launchedGraph = true
+    if greedyOnly:
+      if anySparse and engine.sparseBatchDecodeGreedyGraphReady[batchSize]:
+        hippoGraphLaunch(engine.sparseBatchDecodeGreedyGraphExec[batchSize], stream)
+        launchedGraph = true
+      elif not anySparse and engine.batchDecodeGreedyGraphReady[batchSize]:
+        hippoGraphLaunch(engine.batchDecodeGreedyGraphExec[batchSize], stream)
+        launchedGraph = true
+    else:
+      if anySparse and engine.sparseBatchDecodeGraphReady[batchSize]:
+        hippoGraphLaunch(engine.sparseBatchDecodeGraphExec[batchSize], stream)
+        launchedGraph = true
+      elif not anySparse and engine.batchDecodeGraphReady[batchSize]:
+        hippoGraphLaunch(engine.batchDecodeGraphExec[batchSize], stream)
+        launchedGraph = true
   if not launchedGraph:
-    forwardGpuBody(engine, hp, batchSize, startPos = 0, useDevPos = false,
-                   allTokenLogits = true, useSparse = anySparse, isBatch = true)
-    gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr,
-                   hp.nVocab, batchSize, stream)
+    if greedyOnly:
+      forwardGpuBody(engine, hp, batchSize, startPos = 0, useDevPos = false,
+                     allTokenLogits = true, useSparse = anySparse, isBatch = true,
+                     greedyArgmaxOut = engine.ws.argmaxResult.devPtr)
+    else:
+      forwardGpuBody(engine, hp, batchSize, startPos = 0, useDevPos = false,
+                     allTokenLogits = true, useSparse = anySparse, isBatch = true)
+      gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr,
+                     hp.nVocab, batchSize, stream)
   if anyNeedCands:
     gpuExtractLogitCandidatesBatch(engine.ws.candCounts.devPtr, engine.ws.candIds.devPtr,
                                    engine.ws.candVals.devPtr, engine.ws.act0.devPtr,
@@ -6252,11 +6325,17 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
   if hp.arch == "qwen4exp":
     pleLookupAndUploadBatchMtp(engine, hp, slots, verifyToks, verifyLen)
 
-  forwardGpuBody(engine, hp, totalToks, startPos = 0, useDevPos = false,
-                 allTokenLogits = true, saveSsmSnap = true, useSparse = anySparseVerify,
-                 isBatch = true, batchVerifyLen = verifyLen)
-  gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr,
-                 hp.nVocab, totalToks, stream)
+  if allGreedy:
+    forwardGpuBody(engine, hp, totalToks, startPos = 0, useDevPos = false,
+                   allTokenLogits = true, saveSsmSnap = true, useSparse = anySparseVerify,
+                   isBatch = true, batchVerifyLen = verifyLen,
+                   greedyArgmaxOut = engine.ws.argmaxResult.devPtr)
+  else:
+    forwardGpuBody(engine, hp, totalToks, startPos = 0, useDevPos = false,
+                   allTokenLogits = true, saveSsmSnap = true, useSparse = anySparseVerify,
+                   isBatch = true, batchVerifyLen = verifyLen)
+    gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr,
+                   hp.nVocab, totalToks, stream)
 
   var targetPreds = newSeq[cint](totalToks)
   hippoMemcpyAsync(addr targetPreds[0], engine.ws.argmaxResult.devPtr,

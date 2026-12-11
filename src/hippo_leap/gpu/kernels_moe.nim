@@ -752,8 +752,11 @@ when HippoWarpSize >= 32:
     grpMeta: ptr int32,
     nExperts, topK, nEmb, seqLen: cint
   ) {.hippoGlobal.} =
-    ## Single-block (256T) fused MoE top-K + shared gate + single-pass Tile16 grouping (stride 18, seqLen in 2..32).
+    ## Single-block (256T) fused MoE top-K + shared gate + O(1) LDS atomic-histogram Tile16 grouping (stride 18, seqLen in 2..32).
     var sIdx {.hippoShared.}: array[256, int32]
+    var sCnt {.hippoShared.}: array[256, int32]
+    var sPos {.hippoShared.}: array[256, int32]
+    var sGrpBase {.hippoShared.}: array[256, int32]
     var sWarpCnt {.hippoShared.}: array[GpuWarpsPerBlock, int32]
     let tid = cint(threadIdx.x)
     let warpId = tid shr 5'i32
@@ -764,6 +767,8 @@ when HippoWarpSize >= 32:
     let indices = cast[ptr UncheckedArray[int32]](indicesOut)
     let weights = cast[ptr UncheckedArray[cfloat]](weightsOut)
     let nVec = nEmb and (not 3'i32)
+
+    sCnt[tid] = 0'i32
 
     var tok = warpId
     while tok < seqLen:
@@ -791,15 +796,12 @@ when HippoWarpSize >= 32:
 
     let totalPairs = seqLen * topK
     if tid < totalPairs:
-      indices[tid] = sIdx[tid]
+      let ex = sIdx[tid]
+      indices[tid] = ex
+      sPos[tid] = hippoAtomicAdd(addr sCnt[ex], 1'i32)
+    hippoSyncthreads()
 
-    var cnt = 0'i32
-    if tid < nExperts:
-      var p = 0'i32
-      while p < totalPairs:
-        if sIdx[p] == tid:
-          cnt = cnt + 1'i32
-        p = p + 1'i32
+    let cnt = if tid < nExperts: sCnt[tid] else: 0'i32
     let nGrps = (cnt + 15'i32) shr 4'i32
 
     var scan = nGrps
@@ -820,12 +822,12 @@ when HippoWarpSize >= 32:
       while sg < shGrps:
         let t0 = sg * 16'i32
         let remS = seqLen - t0
-        let sCnt = if remS > 16'i32: 16'i32 else: remS
+        let sCntSh = if remS > 16'i32: 16'i32 else: remS
         let smBase = 1'i32 + sg * 18'i32
         meta[smBase] = -1'i32
-        meta[smBase + 1'i32] = sCnt
+        meta[smBase + 1'i32] = sCntSh
         var tt = 0'i32
-        while tt < sCnt:
+        while tt < sCntSh:
           meta[smBase + 2'i32 + tt] = ((t0 + tt) shl 8'i32) or topK
           tt = tt + 1'i32
         sg = sg + 1'i32
@@ -840,29 +842,27 @@ when HippoWarpSize >= 32:
         wOff = wOff + sWarpCnt[wi]
         wi = wi + 1'i32
       let gBase = shGrps + wOff + (scan - nGrps)
+      sGrpBase[tid] = gBase
       var ch = 0'i32
       while ch < nGrps:
         let mBase = 1'i32 + (gBase + ch) * 18'i32
-        let cCnt = if ch == 0'i32: (if cnt > 16'i32: 16'i32 else: cnt) else: cnt - 16'i32
+        let rem = cnt - ch * 16'i32
+        let cCnt = if rem > 16'i32: 16'i32 else: rem
         meta[mBase] = tid
         meta[mBase + 1'i32] = cCnt
         ch = ch + 1'i32
-      var seen = 0'i32
-      var p = 0'i32
-      var tCur = 0'i32
-      var sCur = 0'i32
-      while p < totalPairs:
-        if sIdx[p] == tid:
-          let chunk = seen shr 4'i32
-          let slotInChunk = seen and 15'i32
-          let mBase = 1'i32 + (gBase + chunk) * 18'i32
-          meta[mBase + 2'i32 + slotInChunk] = (tCur shl 8'i32) or sCur
-          seen = seen + 1'i32
-        p = p + 1'i32
-        sCur = sCur + 1'i32
-        if sCur == topK:
-          sCur = 0'i32
-          tCur = tCur + 1'i32
+    hippoSyncthreads()
+
+    if tid < totalPairs:
+      let ex = sIdx[tid]
+      let pos = sPos[tid]
+      let gBase = sGrpBase[ex]
+      let chunk = pos shr 4'i32
+      let slotInChunk = pos and 15'i32
+      let tCur = tid div topK
+      let sCur = tid - tCur * topK
+      let mBase = 1'i32 + (gBase + chunk) * 18'i32
+      meta[mBase + 2'i32 + slotInChunk] = (tCur shl 8'i32) or sCur
 
 proc gpuMoeTopKWithShGateAndGroup16Single*(indicesOut, weightsOut, grpMeta, logits, xData, shGateW: pointer,
                                            nExperts, topK, nEmb, seqLen: int, stream: HippoStream) =

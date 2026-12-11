@@ -12985,6 +12985,64 @@ proc testOpt118DeltaNetDeferredPingPong(stream: HippoStream) =
           "Opt118 mixed-parity ping-pong mismatch b=" & $b & " i=" & $i
       freeGpuBuf(stRefB); freeGpuBuf(oRefMtpB); freeGpuBuf(oRefDecB)
 
+proc testOpt121FusedQ6KLmHeadArgmax(stream: HippoStream) =
+  ## Verify Opt #121 fused greedy Q6_K LM Head + argmax matches gpuLinear + gpuArgmaxBatch for seqLen in 5..32.
+  const
+    NCols = 2048
+    NRows = 355
+  doAssert not canFuseQ6KLmHeadArgmaxBatch(GgmlTypeQ6K, NCols, NRows, 4, 1 shl 20)
+  doAssert not canFuseQ6KLmHeadArgmaxBatch(GgmlTypeQ6K, NCols, NRows, 33, 1 shl 20)
+  doAssert not canFuseQ6KLmHeadArgmaxBatch(GgmlTypeQ4K, NCols, NRows, 8, 1 shl 20)
+  doAssert not canFuseQ6KLmHeadArgmaxBatch(GgmlTypeQ6K, NCols, NRows, 8, 16)
+  when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+    var q6Bytes = newSeq[uint8](NRows * (NCols div 256) * 210)
+    for r in 0 ..< NRows:
+      for b in 0 ..< (NCols div 256):
+        let off = (r * (NCols div 256) + b) * 210
+        for i in 0 ..< 192:
+          q6Bytes[off + i] = uint8((r * 41 + b * 23 + i * 17) and 0xFF)
+        for i in 0 ..< 16:
+          q6Bytes[off + 192 + i] = cast[uint8](int8(((r * 7 + b * 5 + i) mod 15) - 7))
+        let d16 = quant.floatToHalf(0.015'f32 + float32((r + b) mod 9) * 0.004'f32)
+        q6Bytes[off + 208] = uint8(d16 and 0xFF'u16)
+        q6Bytes[off + 209] = uint8(d16 shr 8)
+    var wMat = GpuQuantMatrix(
+      buf: uploadGpuBuf(addr q6Bytes[0], q6Bytes.len, stream),
+      qType: GgmlTypeQ6K,
+      nRows: NRows,
+      nCols: NCols,
+    )
+    defer: freeGpuBuf(wMat.buf)
+
+    for sl in [5, 8, 16, 17, 24, 32]:
+      let scratchBytes = max(lmHeadArgmaxBatchScratchBytes(NRows, sl), sl * NRows * sizeof(float32))
+      doAssert canFuseQ6KLmHeadArgmaxBatch(GgmlTypeQ6K, NCols, NRows, sl, scratchBytes)
+      var xH = newSeq[float32](sl * NCols)
+      for t in 0 ..< sl:
+        for c in 0 ..< NCols:
+          xH[t * NCols + c] = float32(((t * 19 + c * 13 + 7) mod 31) - 15) * 0.035'f32
+      var xB = uploadGpuBuf(addr xH[0], xH.len * 4, stream)
+      var logitsB = allocGpuBuf(scratchBytes)
+      var gotB = allocGpuBuf(sl * sizeof(cint))
+      var refB = allocGpuBuf(sl * sizeof(cint))
+      defer:
+        freeGpuBuf(xB); freeGpuBuf(logitsB); freeGpuBuf(gotB); freeGpuBuf(refB)
+
+      gpuLinear(logitsB.devPtr, xB.devPtr, wMat, sl, stream)
+      gpuArgmaxBatch(refB.devPtr, logitsB.devPtr, NRows, sl, stream)
+      gpuLinearQ6KArgmaxBatch(gotB.devPtr, logitsB.devPtr, xB.devPtr, wMat.buf.devPtr,
+                              NCols, NRows, sl, stream)
+      hippoStreamSynchronize(stream)
+
+      var gotIds = newSeq[cint](sl)
+      var refIds = newSeq[cint](sl)
+      hippoMemcpy(addr gotIds[0], gotB.devPtr, sl * sizeof(cint), HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr refIds[0], refB.devPtr, sl * sizeof(cint), HippoMemcpyDeviceToHost)
+      for t in 0 ..< sl:
+        doAssert gotIds[t] == refIds[t],
+          "Opt #121 fused Q6K LM head argmax mismatch sl=" & $sl & " t=" & $t &
+          " got=" & $gotIds[t] & " ref=" & $refIds[t]
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -13082,6 +13140,7 @@ proc main() =
   testOpt116GroupedTile16WmmaMoe(stream)
   testOpt117HcWmma64x16PipeW(stream)
   testOpt118DeltaNetDeferredPingPong(stream)
+  testOpt121FusedQ6KLmHeadArgmax(stream)
 
 when isMainModule:
   main()
