@@ -3250,7 +3250,8 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
   # QKV (+ optional fused Z gate) projection -> conv1d + SiLU -> Q, K, V (+ L2 norm).
   let hasFusedZ = lw.wqkvGate.buf.devPtr != nil
   let canFuseConv = headDim <= GpuBlockSize and (headDim and 31) == 0 and (vDim mod headDim) == 0
-  let canDualQkvZ = (not hasFusedZ) and (not hasLora) and seqLen >= 1 and seqLen <= 8 and
+  let dualMaxSeq = when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16): 4 else: 8
+  let canDualQkvZ = (not hasFusedZ) and (not hasLora) and seqLen >= 1 and seqLen <= dualMaxSeq and
                     engine.ws.hcScratch.devPtr != nil
   let headVecBytes = seqLen * nVHeads * sizeof(float32)
   let gatePtr = s3

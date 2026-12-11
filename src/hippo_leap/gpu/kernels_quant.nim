@@ -9316,7 +9316,14 @@ proc gpuLinearDual*(dstA, dstB, x: pointer, matA, matB: GpuQuantMatrix,
         hippoLaunchKernel(linearDualBf16LargeTile8Kernel, gridDim = gridT, blockDim = blk, stream = stream,
                           args = hippoArgs(dA, dB, xPtr, wAPtr, wBPtr, nc, nrA, nrB, bA, sl))
       return
-    if seqLen >= 1 and seqLen <= 8 and matA.nCols == matB.nCols and
+    let preferWmma64x16 =
+      when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+        seqLen >= 5 and seqLen <= 16 and matA.nCols >= 1024 and (matA.nCols and 255) == 0 and
+          matA.nRows >= 512 and matB.nRows >= 512 and
+          matA.qType in [GgmlTypeQ4K, GgmlTypeQ6K] and matB.qType in [GgmlTypeQ4K, GgmlTypeQ6K]
+      else:
+        false
+    if (not preferWmma64x16) and seqLen >= 1 and seqLen <= 8 and matA.nCols == matB.nCols and
        (matA.nCols and 255) == 0 and matA.nRows > 260 and matB.nRows > 260:
       var dA = dstA; var dB = dstB
       var mA = matA; var mB = matB
