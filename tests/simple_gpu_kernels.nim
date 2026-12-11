@@ -13570,6 +13570,92 @@ proc testOpt125GroupedTile32WmmaMoe(stream: HippoStream) =
             "Opt #125 Tile32 MoE mismatch dQt=" & $dQt & " sl=" & $sl & " i=" & $i &
             " got=" & $xnGot[i] & " ref=" & $xnRef[i]
 
+proc testOpt126DualTriplePipeW(stream: HippoStream) =
+  ## Verify Opt #126 fused Dual/Triple PipeW WMMA 64x16 and 64x32 kernels for seqLen in 5..32.
+  when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+    const
+      NCols = 1024
+      RowsA = 520
+      RowsB = 512
+      RowsC = 524
+    proc makeMat126(qType: int32, nRows, nCols, seed: int): GpuQuantMatrix =
+      let blkElems = 256
+      let blkBytes = if qType == GgmlTypeQ4K: 144 else: 210
+      let nb = (nCols div blkElems) * nRows
+      var raw = newSeq[uint8](nb * blkBytes)
+      for b in 0 ..< nb:
+        let off = b * blkBytes
+        if qType == GgmlTypeQ4K:
+          raw[off] = uint8((b + seed) and 0x7F); raw[off + 1] = 0x24'u8
+          raw[off + 2] = 0x00'u8; raw[off + 3] = 0x20'u8
+          for j in 4 ..< 16:
+            raw[off + j] = uint8((b * 13 + j * 7 + seed) and 0x3F)
+          for j in 16 ..< 144:
+            raw[off + j] = uint8((b * 29 + j * 11 + seed * 3) and 0xFF)
+        else:
+          for j in 0 ..< 192:
+            raw[off + j] = uint8((b * 17 + j * 5 + seed * 7) and 0xFF)
+          for j in 192 ..< 208:
+            raw[off + j] = cast[uint8](int8(((b + j + seed) and 0x0F) - 8))
+          raw[off + 208] = uint8((b + seed) and 0x7F); raw[off + 209] = 0x24'u8
+      GpuQuantMatrix(
+        buf: uploadGpuBuf(addr raw[0], raw.len, stream),
+        qType: qType, nRows: nRows, nCols: nCols, sliceBytes: raw.len,
+      )
+
+    var xH = newSeq[float32](32 * NCols)
+    for i in 0 ..< xH.len:
+      xH[i] = sin(float32(i) * 0.013'f32) * 0.7'f32
+    var xB = uploadGpuBuf(addr xH[0], xH.len * 4, stream)
+    var dAGot = allocGpuBuf(32 * RowsA * 4); var dARef = allocGpuBuf(32 * RowsA * 4)
+    var dBGot = allocGpuBuf(32 * RowsB * 4); var dBRef = allocGpuBuf(32 * RowsB * 4)
+    var dCGot = allocGpuBuf(32 * RowsC * 4); var dCRef = allocGpuBuf(32 * RowsC * 4)
+    defer:
+      freeGpuBuf(xB)
+      freeGpuBuf(dAGot); freeGpuBuf(dARef)
+      freeGpuBuf(dBGot); freeGpuBuf(dBRef)
+      freeGpuBuf(dCGot); freeGpuBuf(dCRef)
+
+    var mA4 = makeMat126(int32(GgmlTypeQ4K), RowsA, NCols, 1)
+    var mA6 = makeMat126(int32(GgmlTypeQ6K), RowsA, NCols, 2)
+    var mB4 = makeMat126(int32(GgmlTypeQ4K), RowsB, NCols, 3)
+    var mB6 = makeMat126(int32(GgmlTypeQ6K), RowsB, NCols, 4)
+    var mC4 = makeMat126(int32(GgmlTypeQ4K), RowsC, NCols, 5)
+    var mC6 = makeMat126(int32(GgmlTypeQ6K), RowsC, NCols, 6)
+    defer:
+      freeGpuBuf(mA4.buf); freeGpuBuf(mA6.buf)
+      freeGpuBuf(mB4.buf); freeGpuBuf(mB6.buf)
+      freeGpuBuf(mC4.buf); freeGpuBuf(mC6.buf)
+
+    proc checkBufEq(gotB, refB: GpuBuf, nElems: int, tag: string) =
+      var g = newSeq[float32](nElems)
+      var r = newSeq[float32](nElems)
+      hippoMemcpy(addr g[0], gotB.devPtr, nElems * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr r[0], refB.devPtr, nElems * 4, HippoMemcpyDeviceToHost)
+      for i in 0 ..< nElems:
+        doAssert abs(g[i] - r[i]) <= 1e-5'f32,
+          tag & " mismatch i=" & $i & " got=" & $g[i] & " ref=" & $r[i]
+
+    for sl in [5, 16, 17, 32]:
+      for pair in [(mA4, mB4, "d44"), (mA6, mB6, "d66"), (mA6, mB4, "d64"), (mA4, mB6, "d46")]:
+        gpuLinearDual(dAGot.devPtr, dBGot.devPtr, xB.devPtr, pair[0], pair[1], sl, stream)
+        gpuLinear(dARef.devPtr, xB.devPtr, pair[0], sl, stream)
+        gpuLinear(dBRef.devPtr, xB.devPtr, pair[1], sl, stream)
+        hippoStreamSynchronize(stream)
+        checkBufEq(dAGot, dARef, sl * RowsA, "Opt #126 " & pair[2] & " A sl=" & $sl)
+        checkBufEq(dBGot, dBRef, sl * RowsB, "Opt #126 " & pair[2] & " B sl=" & $sl)
+
+      for tri in [(mA4, mB4, mC4, "t444"), (mA6, mB6, mC6, "t666"), (mA4, mB6, mC6, "t466")]:
+        gpuLinearTriple(dAGot.devPtr, dBGot.devPtr, dCGot.devPtr, xB.devPtr,
+                        tri[0], tri[1], tri[2], sl, stream)
+        gpuLinear(dARef.devPtr, xB.devPtr, tri[0], sl, stream)
+        gpuLinear(dBRef.devPtr, xB.devPtr, tri[1], sl, stream)
+        gpuLinear(dCRef.devPtr, xB.devPtr, tri[2], sl, stream)
+        hippoStreamSynchronize(stream)
+        checkBufEq(dAGot, dARef, sl * RowsA, "Opt #126 " & tri[3] & " A sl=" & $sl)
+        checkBufEq(dBGot, dBRef, sl * RowsB, "Opt #126 " & tri[3] & " B sl=" & $sl)
+        checkBufEq(dCGot, dCRef, sl * RowsC, "Opt #126 " & tri[3] & " C sl=" & $sl)
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -13672,6 +13758,7 @@ proc main() =
   testOpt123HcDown32AndRouterWmma(stream)
   testOpt124LazyDeltaNetReplayAndBatchedSnap(stream)
   testOpt125GroupedTile32WmmaMoe(stream)
+  testOpt126DualTriplePipeW(stream)
 
 when isMainModule:
   main()

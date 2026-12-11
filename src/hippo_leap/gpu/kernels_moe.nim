@@ -8718,7 +8718,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
     let wG = cast[ptr UncheckedArray[uint8]](if isSh: wShGate else: wGateExps)
     let wU = cast[ptr UncheckedArray[uint8]](if isSh: wShUp else: wUpExps)
     let x = cast[ptr UncheckedArray[cfloat]](xData)
-    let dst = cast[ptr UncheckedArray[cfloat]](interOut)
+    let dst = cast[ptr UncheckedArray[uint16]](interOut)
     var accG = hippoWmmaZeroF32()
     var accU = hippoWmmaZeroF32()
     let aRowBase = int(warpM * 16'i32 + lane16) * WmmaStride64 + int(warpK * 32'i32)
@@ -8850,7 +8850,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
             let uv = hippoWmmaGetF32(accU, i) + sRed[1024 + idx]
             let ts = sTs[lt]
             let outIdx = ((ts shr 8'i32) * totalSlots + (ts and 0xFF'i32)) * nRows + r
-            dst[outIdx] = (gv / (1.0'f32 + hippoExpf(-gv))) * uv
+            dst[outIdx] = hippoFloatToHalf((gv / (1.0'f32 + hippoExpf(-gv))) * uv)
 
   proc moeDownGroupedTile16Q4KWmma64x16PipeWKernel(
     pairOut, interData, weightsData: ptr cfloat,
@@ -8900,7 +8900,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
     let xSIdx = sSIdx[xTok]
     let isSh = expId < 0'i32
     let w = cast[ptr UncheckedArray[uint8]](if isSh: wShDown else: wDownExps)
-    let x = cast[ptr UncheckedArray[cfloat]](interData)
+    let x16 = cast[ptr UncheckedArray[uint16]](interData)
     let dst = cast[ptr UncheckedArray[cfloat]](pairOut)
     var acc = hippoWmmaZeroF32()
     let aRowBase = int(warpM * 16'i32 + lane16) * WmmaStride64 + int(warpK * 32'i32)
@@ -8956,9 +8956,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         cast[ptr uint64](addr sW[oLo + 32])[] = 0'u64; cast[ptr uint64](addr sW[oLo + 36])[] = 0'u64
       let xDst = int(xTok) * WmmaStride64 + int(xCol4)
       if xSIdx >= 0'i32:
-        var v0, v1, v2, v3: cfloat
-        loadX4(x, xSIdx * nCols + kCol + xCol4, v0, v1, v2, v3)
-        wmmaStoreHalf4U64(sX, xDst, v0, v1, v2, v3)
+        cast[ptr uint64](addr sX[xDst])[] = cast[ptr uint64](addr x16[xSIdx * nCols + kCol + xCol4])[]
       else:
         cast[ptr uint64](addr sX[xDst])[] = 0'u64
       hippoSyncthreads()
@@ -9043,7 +9041,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
     let xSIdx = sSIdx[xTok]
     let isSh = expId < 0'i32
     let w = cast[ptr UncheckedArray[uint8]](if isSh: wShDown else: wDownExps)
-    let x = cast[ptr UncheckedArray[cfloat]](interData)
+    let x16 = cast[ptr UncheckedArray[uint16]](interData)
     let dst = cast[ptr UncheckedArray[cfloat]](pairOut)
     var acc = hippoWmmaZeroF32()
     let aRowBase = int(warpM * 16'i32 + lane16) * WmmaStride64 + int(warpK * 32'i32)
@@ -9103,9 +9101,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         cast[ptr uint64](addr sW[oLo + 32])[] = 0'u64; cast[ptr uint64](addr sW[oLo + 36])[] = 0'u64
       let xDst = int(xTok) * WmmaStride64 + int(xCol4)
       if xSIdx >= 0'i32:
-        var v0, v1, v2, v3: cfloat
-        loadX4(x, xSIdx * nCols + kCol + xCol4, v0, v1, v2, v3)
-        wmmaStoreHalf4U64(sX, xDst, v0, v1, v2, v3)
+        cast[ptr uint64](addr sX[xDst])[] = cast[ptr uint64](addr x16[xSIdx * nCols + kCol + xCol4])[]
       else:
         cast[ptr uint64](addr sX[xDst])[] = 0'u64
       hippoSyncthreads()
@@ -9290,7 +9286,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
     let wG = cast[ptr UncheckedArray[uint8]](if isSh: wShGate else: wGateExps)
     let wU = cast[ptr UncheckedArray[uint8]](if isSh: wShUp else: wUpExps)
     let x = cast[ptr UncheckedArray[cfloat]](xData)
-    let dst = cast[ptr UncheckedArray[cfloat]](interOut)
+    let dst = cast[ptr UncheckedArray[uint16]](interOut)
     let useKSplit = cnt <= 16'i32
     var accG = hippoWmmaZeroF32()
     var accU = hippoWmmaZeroF32()
@@ -9429,7 +9425,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
               let uv = hippoWmmaGetF32(accU, i) + sRed[1024 + idx]
               let ts = sTs[lt]
               let outIdx = ((ts shr 8'i32) * totalSlots + (ts and 0xFF'i32)) * nRows + r
-              dst[outIdx] = (gv / (1.0'f32 + hippoExpf(-gv))) * uv
+              dst[outIdx] = hippoFloatToHalf((gv / (1.0'f32 + hippoExpf(-gv))) * uv)
     else:
       let r = rowBase + lrOut
       if r < nRows:
@@ -9441,7 +9437,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
             let uv = hippoWmmaGetF32(accU, i)
             let ts = sTs[lt]
             let outIdx = ((ts shr 8'i32) * totalSlots + (ts and 0xFF'i32)) * nRows + r
-            dst[outIdx] = (gv / (1.0'f32 + hippoExpf(-gv))) * uv
+            dst[outIdx] = hippoFloatToHalf((gv / (1.0'f32 + hippoExpf(-gv))) * uv)
 
   proc moeDownGroupedTile32Q4KWmma64x32PipeWKernel(
     pairOut, interData, weightsData: ptr cfloat,
@@ -9490,7 +9486,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
     let xSIdx = sSIdx[xTok]
     let isSh = expId < 0'i32
     let w = cast[ptr UncheckedArray[uint8]](if isSh: wShDown else: wDownExps)
-    let x = cast[ptr UncheckedArray[cfloat]](interData)
+    let x16 = cast[ptr UncheckedArray[uint16]](interData)
     let dst = cast[ptr UncheckedArray[cfloat]](pairOut)
     let useKSplit = cnt <= 16'i32
     var acc = hippoWmmaZeroF32()
@@ -9548,11 +9544,9 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         cast[ptr uint64](addr sW[oLo + 32])[] = 0'u64; cast[ptr uint64](addr sW[oLo + 36])[] = 0'u64
       let xDst = int(xTok) * WmmaStride64 + int(xCol8)
       if xSIdx >= 0'i32:
-        var v0, v1, v2, v3: cfloat
-        loadX4(x, xSIdx * nCols + kCol + xCol8, v0, v1, v2, v3)
-        wmmaStoreHalf4U64(sX, xDst, v0, v1, v2, v3)
-        loadX4(x, xSIdx * nCols + kCol + xCol8 + 4'i32, v0, v1, v2, v3)
-        wmmaStoreHalf4U64(sX, xDst + 4, v0, v1, v2, v3)
+        var xv {.noinit.}: WmmaX16Dev
+        wmmaLoad16BOutDev(addr xv, addr x16[xSIdx * nCols + kCol + xCol8], 1'i32)
+        wmmaStore16BToLdsDev(addr sX[xDst], addr xv)
       elif (not useKSplit) or xTok < 16'i32:
         cast[ptr uint64](addr sX[xDst])[] = 0'u64
         cast[ptr uint64](addr sX[xDst + 4])[] = 0'u64
@@ -9648,7 +9642,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
     let xSIdx = sSIdx[xTok]
     let isSh = expId < 0'i32
     let w = cast[ptr UncheckedArray[uint8]](if isSh: wShDown else: wDownExps)
-    let x = cast[ptr UncheckedArray[cfloat]](interData)
+    let x16 = cast[ptr UncheckedArray[uint16]](interData)
     let dst = cast[ptr UncheckedArray[cfloat]](pairOut)
     let useKSplit = cnt <= 16'i32
     var acc = hippoWmmaZeroF32()
@@ -9710,11 +9704,9 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         cast[ptr uint64](addr sW[oLo + 32])[] = 0'u64; cast[ptr uint64](addr sW[oLo + 36])[] = 0'u64
       let xDst = int(xTok) * WmmaStride64 + int(xCol8)
       if xSIdx >= 0'i32:
-        var v0, v1, v2, v3: cfloat
-        loadX4(x, xSIdx * nCols + kCol + xCol8, v0, v1, v2, v3)
-        wmmaStoreHalf4U64(sX, xDst, v0, v1, v2, v3)
-        loadX4(x, xSIdx * nCols + kCol + xCol8 + 4'i32, v0, v1, v2, v3)
-        wmmaStoreHalf4U64(sX, xDst + 4, v0, v1, v2, v3)
+        var xv {.noinit.}: WmmaX16Dev
+        wmmaLoad16BOutDev(addr xv, addr x16[xSIdx * nCols + kCol + xCol8], 1'i32)
+        wmmaStore16BToLdsDev(addr sX[xDst], addr xv)
       elif (not useKSplit) or xTok < 16'i32:
         cast[ptr uint64](addr sX[xDst])[] = 0'u64
         cast[ptr uint64](addr sX[xDst + 4])[] = 0'u64

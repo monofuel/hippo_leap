@@ -3427,9 +3427,16 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
   # QKV (+ optional fused Z gate) projection -> conv1d + SiLU -> Q, K, V (+ L2 norm).
   let hasFusedZ = lw.wqkvGate.buf.devPtr != nil
   let canFuseConv = headDim <= GpuBlockSize and (headDim and 31) == 0 and (vDim mod headDim) == 0
-  let dualMaxSeq = when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16): 4 else: 8
-  let canDualQkvZ = (not hasFusedZ) and (not hasLora) and seqLen >= 1 and seqLen <= dualMaxSeq and
-                    engine.ws.hcScratch.devPtr != nil
+  let dualMaxSeq = when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+    if lw.wqkv.qType in [GgmlTypeQ4K, GgmlTypeQ6K] and
+       lw.ssmGate.qType in [GgmlTypeQ4K, GgmlTypeQ6K] and
+       lw.wqkv.nRows >= 512 and lw.ssmGate.nRows >= 512 and
+       lw.wqkv.nCols >= 1024 and (lw.wqkv.nCols and 255) == 0:
+      32
+    else:
+      4
+  else:
+    8
   let headVecBytes = seqLen * nVHeads * sizeof(float32)
   let gatePtr = s3
   let betaPtr = cast[pointer](cast[uint](s3) + uint(headVecBytes))
@@ -3442,6 +3449,10 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                   hp.ssmConvKernel == 4 and recSnapPtr == nil and convSnapPtr == nil and
                   wyWorkPtr != nil and
                   canDeltaNetWyPrefill(headDim, headDim, nVHeads, seqLen, wyWorkBytes)
+  let canDualQkvZ = (not hasFusedZ) and (not hasLora) and (not useWyFp16) and
+                    seqLen >= 1 and seqLen <= dualMaxSeq and
+                    engine.ws.hcScratch.devPtr != nil and
+                    engine.ws.hcScratch.sizeBytes >= seqLen * vDim * sizeof(float32)
   let qBytes = seqLen * qDim * (if useWyFp16: sizeof(uint16) else: sizeof(float32))
   let qPtr = s0
   let kPtr = cast[pointer](cast[uint](s0) + uint(qBytes))
