@@ -3882,15 +3882,22 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                                    lw.moeShGate, lw.moeShUp, lw.moeShDown,
                                    hp.nExperts, hp.nExpertsUsed, seqLen,
                                    engine.ws.scratch1.sizeBytes):
-    gpuLinear(engine.ws.scratch1.devPtr, xNorm, lw.moeRouterW, seqLen, stream)
+    let moeUseF16X = xFp16Precomputed and
+                     engine.ws.xFp16.devPtr != nil and
+                     engine.ws.xFp16.sizeBytes >= seqLen * hp.nEmb * sizeof(uint16) and
+                     canLinearF32SmallRowFp16X(lw.moeRouterW, seqLen)
+    let moeXPtr = if moeUseF16X: engine.ws.xFp16.devPtr else: xNorm
+    gpuLinear(engine.ws.scratch1.devPtr, moeXPtr, lw.moeRouterW, seqLen, stream, xIsFp16 = moeUseF16X)
     if seqLen >= 17:
       gpuMoeTopKWithShGateAndGroup32Single(engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
                                            engine.ws.moeGrpMeta.devPtr, engine.ws.scratch1.devPtr,
-                                           xNorm, lw.moeShGateScalar.devPtr,
-                                           hp.nExperts, hp.nExpertsUsed, hp.nEmb, seqLen, stream)
-      gpuMoeGateUpSiluGroupedTile32WmmaWithSh(engine.ws.moeInter.devPtr, xNorm, engine.ws.moeGrpMeta.devPtr,
+                                           moeXPtr, lw.moeShGateScalar.devPtr,
+                                           hp.nExperts, hp.nExpertsUsed, hp.nEmb, seqLen, stream,
+                                           xIsFp16 = moeUseF16X)
+      gpuMoeGateUpSiluGroupedTile32WmmaWithSh(engine.ws.moeInter.devPtr, moeXPtr, engine.ws.moeGrpMeta.devPtr,
                                               lw.moeGateExps, lw.moeUpExps, lw.moeShGate, lw.moeShUp,
-                                              hp.nExperts, hp.nExpertsUsed, seqLen, stream)
+                                              hp.nExperts, hp.nExpertsUsed, seqLen, stream,
+                                              xIsFp16 = moeUseF16X)
       gpuMoeDownSumGroupedTile32WmmaWithSh(engine.ws.scratch0.devPtr, engine.ws.scratch1.devPtr,
                                            engine.ws.moeInter.devPtr, engine.ws.moeWeights.devPtr,
                                            engine.ws.moeGrpMeta.devPtr, lw.moeDownExps, lw.moeShDown,
@@ -3903,11 +3910,13 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
     else:
       gpuMoeTopKWithShGateAndGroup16Single(engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
                                            engine.ws.moeGrpMeta.devPtr, engine.ws.scratch1.devPtr,
-                                           xNorm, lw.moeShGateScalar.devPtr,
-                                           hp.nExperts, hp.nExpertsUsed, hp.nEmb, seqLen, stream)
-      gpuMoeGateUpSiluGroupedTile16WmmaWithSh(engine.ws.moeInter.devPtr, xNorm, engine.ws.moeGrpMeta.devPtr,
+                                           moeXPtr, lw.moeShGateScalar.devPtr,
+                                           hp.nExperts, hp.nExpertsUsed, hp.nEmb, seqLen, stream,
+                                           xIsFp16 = moeUseF16X)
+      gpuMoeGateUpSiluGroupedTile16WmmaWithSh(engine.ws.moeInter.devPtr, moeXPtr, engine.ws.moeGrpMeta.devPtr,
                                               lw.moeGateExps, lw.moeUpExps, lw.moeShGate, lw.moeShUp,
-                                              hp.nExperts, hp.nExpertsUsed, seqLen, stream)
+                                              hp.nExperts, hp.nExpertsUsed, seqLen, stream,
+                                              xIsFp16 = moeUseF16X)
       gpuMoeDownSumGroupedTile16WmmaWithSh(engine.ws.scratch0.devPtr, engine.ws.scratch1.devPtr,
                                            engine.ws.moeInter.devPtr, engine.ws.moeWeights.devPtr,
                                            engine.ws.moeGrpMeta.devPtr, lw.moeDownExps, lw.moeShDown,
@@ -4221,7 +4230,17 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
                                      lw.hcFfnNorm.devPtr, hp.hcMult, hp.nEmb, seqLen, hp.rmsEps, stream,
                                      outFp16 = ffnXnIsFp16, blockOutFp16 = attnOutF16)
 
-      let skipFfnF32Out = hcX16Ptr != nil and lw.moeRouterW.buf.devPtr != nil and (not hasShLora) and
+      let batchSkipFfnF32 = canBatchPipeWX16 and (not hasShLora) and lw.hcFfnUp.qType == GgmlTypeQ4K and
+                            lw.moeRouterW.buf.devPtr != nil and engine.ws.moeGrpMeta.devPtr != nil and
+                            canFuseMoeWithSh(lw.moeGateExps, lw.moeUpExps, lw.moeDownExps,
+                                             lw.moeShGate, lw.moeShUp, lw.moeShDown) and
+                            canLinearF32SmallRowFp16X(lw.moeRouterW, seqLen) and
+                            canMoeGroupedTile16WmmaWithSh(lw.moeGateExps, lw.moeUpExps, lw.moeDownExps,
+                                                          lw.moeShGate, lw.moeShUp, lw.moeShDown,
+                                                          hp.nExperts, hp.nExpertsUsed, seqLen,
+                                                          engine.ws.scratch1.sizeBytes)
+      let skipFfnF32Out = batchSkipFfnF32 or
+                          (hcX16Ptr != nil and lw.moeRouterW.buf.devPtr != nil and (not hasShLora) and
                           lw.moeShUp.buf.devPtr != nil and lw.moeShGateScalar.devPtr != nil and
                           engine.ws.moeDownBuf.devPtr != nil and hp.nEmb == 2048 and
                           canLinearWmmaFp16X(lw.moeRouterW, seqLen) and
@@ -4230,13 +4249,14 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
                           canMoePrefillFlatWithShGate(lw.moeGateExps, lw.moeUpExps, lw.moeDownExps,
                                                       hp.nExperts, hp.nExpertsUsed, seqLen,
                                                       engine.ws.scratch1.sizeBytes,
-                                                      engine.ws.moeActiveExperts.sizeBytes)
+                                                      engine.ws.moeActiveExperts.sizeBytes))
+      let ffnHcX16Ptr = if batchSkipFfnF32: engine.ws.xFp16.devPtr else: hcX16Ptr
       var ffnX16Ready = false
       timeOp(hcMs, stream):
         ffnX16Ready = runHcMix(engine, engine.ws.hcState.devPtr, lw.hcFfnNorm, lw.hcFfnDownInject,
                                lw.hcFfnDown, lw.hcFfnInject, lw.hcFfnUp, hp, seqLen,
                                wantInject = true, xnPrecomputed = true, xnIsFp16 = ffnXnIsFp16,
-                               xFp16Out = hcX16Ptr, skipF32Out = skipFfnF32Out)
+                               xFp16Out = ffnHcX16Ptr, skipF32Out = skipFfnF32Out)
       var ffnOutF16 = false
       var fusedMoeHcDone = false
       var fusedMoeHcIsTile4 = false
@@ -4800,11 +4820,25 @@ proc runMtpForwardBody(engine: var HippoEngine, hp: HParams, hInPtr: pointer,
                              engine.ws.scratch0.devPtr, engine.ws.hcInject.devPtr,
                              lw.hcFfnNorm.devPtr, hc, hp.nEmb, seqLen, hp.rmsEps, stream,
                              outFp16 = mtpFfnXnFp16)
-  runHcMix(engine, engine.ws.hcState.devPtr, lw.hcFfnNorm, lw.hcFfnDownInject,
-           lw.hcFfnDown, lw.hcFfnInject, lw.hcFfnUp, hp, seqLen,
-           wantInject = true, xnPrecomputed = true, xnIsFp16 = mtpFfnXnFp16)
+  let mtpSkipFfnF32 = isBatch and (not useDevPos) and seqLen >= 5 and seqLen <= 32 and
+                      hp.hcLowRank == 256 and lw.hcFfnUp.qType == GgmlTypeQ4K and
+                      lw.moeRouterW.buf.devPtr != nil and engine.ws.moeGrpMeta.devPtr != nil and
+                      engine.ws.xFp16.devPtr != nil and
+                      engine.ws.xFp16.sizeBytes >= seqLen * hp.nEmb * sizeof(uint16) and
+                      canFuseMoeWithSh(lw.moeGateExps, lw.moeUpExps, lw.moeDownExps,
+                                       lw.moeShGate, lw.moeShUp, lw.moeShDown) and
+                      canLinearF32SmallRowFp16X(lw.moeRouterW, seqLen) and
+                      canMoeGroupedTile16WmmaWithSh(lw.moeGateExps, lw.moeUpExps, lw.moeDownExps,
+                                                    lw.moeShGate, lw.moeShUp, lw.moeShDown,
+                                                    hp.nExperts, hp.nExpertsUsed, seqLen,
+                                                    engine.ws.scratch1.sizeBytes)
+  let mtpFfnX16Ready = runHcMix(engine, engine.ws.hcState.devPtr, lw.hcFfnNorm, lw.hcFfnDownInject,
+                                lw.hcFfnDown, lw.hcFfnInject, lw.hcFfnUp, hp, seqLen,
+                                wantInject = true, xnPrecomputed = true, xnIsFp16 = mtpFfnXnFp16,
+                                xFp16Out = (if mtpSkipFfnF32: engine.ws.xFp16.devPtr else: nil),
+                                skipF32Out = mtpSkipFfnF32)
   if lw.moeRouterW.buf.devPtr != nil:
-    runMoeFfn(engine, lw, hp.nLayer, hp, seqLen)
+    runMoeFfn(engine, lw, hp.nLayer, hp, seqLen, xFp16Precomputed = mtpFfnX16Ready)
   else:
     runDenseFfn(engine, lw, hp.nLayer, seqLen)
 
