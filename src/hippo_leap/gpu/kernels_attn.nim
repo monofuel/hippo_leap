@@ -1634,6 +1634,43 @@ when HippoWarpSize >= 32:
       val = val / (1.0'f32 + hippoExpf(-g))
     outArr[outIdx] = val
 
+  proc attentionSplitCombineFp16Kernel*(dst, partAcc, partMax, partSum, gateData: ptr cfloat,
+                                        nHead, headDim, nSplits: cint) {.hippoGlobal.} =
+    ## Opt #130: Split-K Flash-Decoding phase 2 writing direct FP16 output (+ optional sigmoid gate).
+    let h = cint(blockIdx.x)
+    let t = cint(blockIdx.y)
+    let d = cint(threadIdx.x)
+    if d >= headDim:
+      return
+    let pAcc = cast[ptr UncheckedArray[cfloat]](partAcc)
+    let pMax = cast[ptr UncheckedArray[cfloat]](partMax)
+    let pSum = cast[ptr UncheckedArray[cfloat]](partSum)
+    let outArr = cast[ptr UncheckedArray[uint16]](dst)
+    let slotBase = (t * nHead + h) * nSplits
+
+    var gMax = -1e30'f32
+    var s = 0'i32
+    while s < nSplits:
+      if pSum[slotBase + s] > 0.0'f32:
+        gMax = hippoFmaxf(gMax, pMax[slotBase + s])
+      s += 1'i32
+    var totalSum = 0.0'f32
+    var totalAcc = 0.0'f32
+    s = 0'i32
+    while s < nSplits:
+      let ps = pSum[slotBase + s]
+      if ps > 0.0'f32:
+        let sw = hippoExpf(pMax[slotBase + s] - gMax)
+        totalSum = hippoFmaf(ps, sw, totalSum)
+        totalAcc = hippoFmaf(pAcc[(slotBase + s) * headDim + d], sw, totalAcc)
+      s += 1'i32
+    let outIdx = (t * nHead + h) * headDim + d
+    var val = if totalSum > 0.0'f32: totalAcc / totalSum else: 0.0'f32
+    if gateData != nil:
+      let g = cast[ptr UncheckedArray[cfloat]](gateData)[outIdx]
+      val = val / (1.0'f32 + hippoExpf(-g))
+    outArr[outIdx] = hippoFloatToHalf(val)
+
   when declared(hippoLoadU64):
     template gqa8LdsScoreTile8*(sK, sV, lane, q0, q1, q2, q3, q4, q5, q6, q7, scale,
                                 wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7: untyped) =
@@ -3694,8 +3731,11 @@ proc gpuAttentionBatched*(dst, q, kCache, vCache, posBuf, slotBuf: pointer,
                           stream: HippoStream,
                           partAcc: pointer = nil, partMax: pointer = nil, partSum: pointer = nil,
                           gate: pointer = nil,
-                          kvSlotBytes = 0, kvScaleOffBytes = 0) =
+                          kvSlotBytes = 0, kvScaleOffBytes = 0,
+                          outIsFp16 = false): bool {.discardable.} =
   ## Batched multi-slot GQA decode attention over FP16 or Q8_0 KV caches with per-item posBuf[t] and slotBuf[t].
+  ## Returns true when output was written directly in FP16 format.
+  result = false
   let blk = newDim3(GpuBlockSize.uint32)
   var dPtr = dst; var qPtr = q; var kcPtr = kCache; var vcPtr = vCache
   var pPtr = posBuf; var sPtr = slotBuf
@@ -3720,11 +3760,17 @@ proc gpuAttentionBatched*(dst, q, kCache, vCache, posBuf, slotBuf: pointer,
                                 gridDim = newDim3(nHeadKv.uint32, batchSize.uint32, nsp.uint32),
                                 blockDim = blk, stream = stream,
                                 args = hippoArgs(pa, pm, ps, qPtr, kcPtr, vcPtr, pPtr, sPtr, nh, nhk, hd, mcl, nsp, sc))
+            if outIsFp16:
+              hippoLaunchKernel(attentionSplitCombineFp16Kernel,
+                                gridDim = newDim3(nHead.uint32, batchSize.uint32),
+                                blockDim = blk, stream = stream,
+                                args = hippoArgs(dPtr, pa, pm, ps, gp, nh, hd, nsp))
+              return true
             hippoLaunchKernel(attentionSplitCombineKernel,
                               gridDim = newDim3(nHead.uint32, batchSize.uint32),
                               blockDim = blk, stream = stream,
                               args = hippoArgs(dPtr, pa, pm, ps, gp, nh, hd, nsp))
-            return
+            return false
         var nsp = (if batchSize == 1: 8'i32 else: 4'i32)
         if isQ8:
           hippoLaunchKernel(attentionBatchedSplitQ8Kernel,
@@ -3736,11 +3782,17 @@ proc gpuAttentionBatched*(dst, q, kCache, vCache, posBuf, slotBuf: pointer,
                             gridDim = newDim3(nHead.uint32, batchSize.uint32, nsp.uint32),
                             blockDim = blk, stream = stream,
                             args = hippoArgs(pa, pm, ps, qPtr, kcPtr, vcPtr, pPtr, sPtr, nh, nhk, hd, mcl, nsp, sc))
+        if outIsFp16:
+          hippoLaunchKernel(attentionSplitCombineFp16Kernel,
+                            gridDim = newDim3(nHead.uint32, batchSize.uint32),
+                            blockDim = blk, stream = stream,
+                            args = hippoArgs(dPtr, pa, pm, ps, gp, nh, hd, nsp))
+          return true
         hippoLaunchKernel(attentionSplitCombineKernel,
                           gridDim = newDim3(nHead.uint32, batchSize.uint32),
                           blockDim = blk, stream = stream,
                           args = hippoArgs(dPtr, pa, pm, ps, gp, nh, hd, nsp))
-        return
+        return false
       if isQ8:
         hippoLaunchKernel(attentionBatched8WarpQ8Kernel,
                           gridDim = newDim3(nHead.uint32, batchSize.uint32),
@@ -3753,7 +3805,9 @@ proc gpuAttentionBatched*(dst, q, kCache, vCache, posBuf, slotBuf: pointer,
                           args = hippoArgs(dPtr, qPtr, kcPtr, vcPtr, pPtr, sPtr, nh, nhk, hd, mcl, sc))
       if gate != nil:
         gpuAttnGate(dst, gate, nHead * headDim * batchSize, stream)
-      return
+      return false
+  else:
+    discard outIsFp16
   if isQ8:
     hippoLaunchKernel(attentionBatchedFallbackQ8Kernel,
                       gridDim = newDim3(nHead.uint32, batchSize.uint32),

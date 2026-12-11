@@ -2780,15 +2780,18 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                                      kvSlotBytes = kvSlotB, kvScaleOffBytes = kvScaleOff)
         usedSparse = true
 
+      var attnOutF16 = false
       if not usedSparse:
-        gpuAttentionBatched(s1, s0, kvKPtr, kvVPtr,
+        let woWantF16 = (not hasLora) and canLinearPipeWFp16X(lw.wo, seqLen)
+        attnOutF16 = gpuAttentionBatched(s1, s0, kvKPtr, kvVPtr,
                             engine.ws.batchPosBuf.devPtr, engine.ws.batchSlotBuf.devPtr,
                             hp.nHead, hp.nHeadKv, hp.headDim, engine.maxContextLen, seqLen, stream,
                             engine.ws.attnSplitAcc.devPtr, engine.ws.attnSplitMax.devPtr,
                             engine.ws.attnSplitSum.devPtr, gate = gatePtr,
-                            kvSlotBytes = kvSlotB, kvScaleOffBytes = kvScaleOff)
+                            kvSlotBytes = kvSlotB, kvScaleOffBytes = kvScaleOff,
+                            outIsFp16 = woWantF16)
 
-      gpuLinear(s0, s1, lw.wo, seqLen, stream)
+      gpuLinear(s0, s1, lw.wo, seqLen, stream, xIsFp16 = attnOutF16)
       if hasLora:
         maybeLoraAdd(engine, s0, s1, engine.lora.layers[layerIdx].wo, seqLen)
       return
@@ -3698,25 +3701,29 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
       maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].ssmGate, seqLen)
 
   if isBatch:
+    let dnWantF16 = (not hasLora) and canLinearPipeWFp16X(lw.ssmOut, seqLen)
+    var dnOutIsF16 = false
     if batchVerifyLen > 1:
       let pendPtr = if engine.ssm.batchHasPendingReplay: engine.ws.batchPendingReplayBuf.devPtr else: nil
-      gpuDeltaNetStepGatedBatchedMtp(recStPtr, qPtr, kPtr, vPtr,
+      dnOutIsF16 = gpuDeltaNetStepGatedBatchedMtp(recStPtr, qPtr, kPtr, vPtr,
                                      gatePtr, betaPtr, zPtr, lw.ssmNorm.devPtr, s2,
                                      engine.ws.batchSlotIdBuf.devPtr, recSlotElems, replaySlotElems,
                                      nKHeads, nVHeads, headDim, headDim, batchSlots, batchVerifyLen,
                                      maxSnapSteps, hp.rmsEps, isQwen4, stream,
                                      snapOut = recSnapPtr, replayBuf = recReplayPtr,
                                      parityBuf = engine.ws.batchRecParityBuf.devPtr,
-                                     pendingReplayBuf = pendPtr)
+                                     pendingReplayBuf = pendPtr,
+                                     outIsFp16 = dnWantF16)
     else:
-      gpuDeltaNetStepGatedBatched(recStPtr, qPtr, kPtr, vPtr,
+      dnOutIsF16 = gpuDeltaNetStepGatedBatched(recStPtr, qPtr, kPtr, vPtr,
                                   gatePtr, betaPtr, zPtr, lw.ssmNorm.devPtr, s2,
                                   engine.ws.batchSlotBuf.devPtr, recSlotElems,
                                   nKHeads, nVHeads, headDim, headDim, seqLen,
                                   hp.rmsEps, isQwen4, stream,
                                   altState = recAltBatchPtr,
-                                  parityBuf = engine.ws.batchRecParityBuf.devPtr)
-    gpuLinear(s0, s2, lw.ssmOut, seqLen, stream)
+                                  parityBuf = engine.ws.batchRecParityBuf.devPtr,
+                                  outIsFp16 = dnWantF16)
+    gpuLinear(s0, s2, lw.ssmOut, seqLen, stream, xIsFp16 = dnOutIsF16)
     if hasLora:
       maybeLoraAdd(engine, s0, s2, engine.lora.layers[layerIdx].ssmOut, seqLen)
   elif headDim <= GpuBlockSize and headDim <= 256:
@@ -4313,11 +4320,21 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
                                        engine.weights.outputWeight.nCols,
                                        engine.weights.outputWeight.nRows,
                                        logitsSeq, engine.ws.act0.sizeBytes):
-          gpuLinearQ6KArgmaxBatch(greedyArgmaxOut, engine.ws.act0.devPtr,
-                                  engine.ws.act1.devPtr, engine.weights.outputWeight.buf.devPtr,
-                                  engine.weights.outputWeight.nCols,
-                                  engine.weights.outputWeight.nRows,
-                                  logitsSeq, stream)
+          let lmUseF16 = engine.ws.xFp16.devPtr != nil and
+                         engine.ws.xFp16.sizeBytes >= logitsSeq * hp.nEmb * sizeof(uint16)
+          if lmUseF16:
+            gpuConvertF32ToF16(engine.ws.xFp16.devPtr, engine.ws.act1.devPtr, logitsSeq * hp.nEmb, stream)
+            gpuLinearQ6KArgmaxBatch(greedyArgmaxOut, engine.ws.act0.devPtr,
+                                    engine.ws.xFp16.devPtr, engine.weights.outputWeight.buf.devPtr,
+                                    engine.weights.outputWeight.nCols,
+                                    engine.weights.outputWeight.nRows,
+                                    logitsSeq, stream, xIsFp16 = true)
+          else:
+            gpuLinearQ6KArgmaxBatch(greedyArgmaxOut, engine.ws.act0.devPtr,
+                                    engine.ws.act1.devPtr, engine.weights.outputWeight.buf.devPtr,
+                                    engine.weights.outputWeight.nCols,
+                                    engine.weights.outputWeight.nRows,
+                                    logitsSeq, stream)
         else:
           gpuLinear(engine.ws.act0.devPtr, engine.ws.act1.devPtr, engine.weights.outputWeight, logitsSeq, stream)
           if greedyArgmaxOut != nil:
@@ -4429,11 +4446,21 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
                                      engine.weights.outputWeight.nCols,
                                      engine.weights.outputWeight.nRows,
                                      logitsSeq, engine.ws.act0.sizeBytes):
-        gpuLinearQ6KArgmaxBatch(greedyArgmaxOut, engine.ws.act0.devPtr,
-                                engine.ws.act1.devPtr, engine.weights.outputWeight.buf.devPtr,
-                                engine.weights.outputWeight.nCols,
-                                engine.weights.outputWeight.nRows,
-                                logitsSeq, stream)
+        let lmUseF16 = engine.ws.xFp16.devPtr != nil and
+                       engine.ws.xFp16.sizeBytes >= logitsSeq * hp.nEmb * sizeof(uint16)
+        if lmUseF16:
+          gpuConvertF32ToF16(engine.ws.xFp16.devPtr, engine.ws.act1.devPtr, logitsSeq * hp.nEmb, stream)
+          gpuLinearQ6KArgmaxBatch(greedyArgmaxOut, engine.ws.act0.devPtr,
+                                  engine.ws.xFp16.devPtr, engine.weights.outputWeight.buf.devPtr,
+                                  engine.weights.outputWeight.nCols,
+                                  engine.weights.outputWeight.nRows,
+                                  logitsSeq, stream, xIsFp16 = true)
+        else:
+          gpuLinearQ6KArgmaxBatch(greedyArgmaxOut, engine.ws.act0.devPtr,
+                                  engine.ws.act1.devPtr, engine.weights.outputWeight.buf.devPtr,
+                                  engine.weights.outputWeight.nCols,
+                                  engine.weights.outputWeight.nRows,
+                                  logitsSeq, stream)
       else:
         gpuLinear(engine.ws.act0.devPtr, engine.ws.act1.devPtr, engine.weights.outputWeight, logitsSeq, stream)
         if greedyArgmaxOut != nil:

@@ -13815,6 +13815,218 @@ proc testOpt127HcFp16XnAndBf16Res(stream: HippoStream) =
         doAssert abs(upGot[i] - upRef[i]) <= tol,
           "Opt #127 hcUp F16 mismatch sl=" & $sl & " i=" & $i
 
+proc testOpt130DirectFp16PipeWAndLmHead(stream: HippoStream) =
+  ## Verify Opt #130 direct-FP16 PipeW 64x16/64x32 linear, LM Head argmax F16X, batched DeltaNet FP16 out, and batched Attention FP16 out.
+  when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+    const
+      NCols = 1024
+      NRows = 576
+      MaxSl = 32
+    proc makeMat130(qType: int32, nRows, nCols, seed: int): GpuQuantMatrix =
+      let blkBytes = if qType == GgmlTypeQ4K: 144 else: 210
+      let nb = nRows * (nCols div 256)
+      var raw = newSeq[uint8](nb * blkBytes)
+      for b in 0 ..< nb:
+        let o = b * blkBytes
+        if qType == GgmlTypeQ4K:
+          raw[o] = 0x00'u8; raw[o + 1] = 0x26'u8
+          raw[o + 2] = 0x00'u8; raw[o + 3] = 0x22'u8
+          for i in 4 ..< 16: raw[o + i] = uint8((b * 3 + i + seed) and 0x1F)
+          for i in 16 ..< 144: raw[o + i] = uint8((b * 7 + i * 5 + seed) and 0xFF)
+        else:
+          for i in 0 ..< 192: raw[o + i] = uint8((b * 5 + i * 3 + seed) and 0xFF)
+          for i in 192 ..< 208: raw[o + i] = cast[uint8](int8(((b + i + seed) and 0x0F) - 8))
+          raw[o + 208] = 0x00'u8; raw[o + 209] = 0x24'u8
+      GpuQuantMatrix(buf: uploadGpuBuf(addr raw[0], raw.len, stream),
+                     qType: qType, nCols: nCols, nRows: nRows, sliceBytes: raw.len)
+
+    var xH = newSeq[float32](MaxSl * NCols)
+    for i in 0 ..< xH.len: xH[i] = float32(((i * 13 + 7) mod 29) - 14) * 0.04'f32
+    var x32B = uploadGpuBuf(addr xH[0], xH.len * 4, stream)
+    var x16B = allocGpuBuf(MaxSl * NCols * 2)
+    gpuConvertF32ToF16(x16B.devPtr, x32B.devPtr, MaxSl * NCols, stream)
+    var outRefB = allocGpuBuf(MaxSl * NRows * 4)
+    var outGotB = allocGpuBuf(MaxSl * NRows * 4)
+    var argRefB = allocGpuBuf(MaxSl * 4)
+    var argGotB = allocGpuBuf(MaxSl * 4)
+    var lmScrB = allocGpuBuf(lmHeadArgmaxBatchScratchBytes(NRows, MaxSl))
+    defer:
+      freeGpuBuf(x32B); freeGpuBuf(x16B); freeGpuBuf(outRefB); freeGpuBuf(outGotB)
+      freeGpuBuf(argRefB); freeGpuBuf(argGotB); freeGpuBuf(lmScrB)
+
+    for qt in [int32(GgmlTypeQ4K), int32(GgmlTypeQ6K)]:
+      var wM = makeMat130(qt, NRows, NCols, int(qt))
+      defer: freeGpuBuf(wM.buf)
+      for sl in [8, 16, 24, 32]:
+        doAssert canLinearPipeWFp16X(wM, sl)
+        gpuLinear(outRefB.devPtr, x32B.devPtr, wM, sl, stream, xIsFp16 = false)
+        gpuLinear(outGotB.devPtr, x16B.devPtr, wM, sl, stream, xIsFp16 = true)
+        hippoStreamSynchronize(stream)
+        var hRef = newSeq[float32](sl * NRows); var hGot = newSeq[float32](sl * NRows)
+        hippoMemcpy(addr hRef[0], outRefB.devPtr, hRef.len * 4, HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr hGot[0], outGotB.devPtr, hGot.len * 4, HippoMemcpyDeviceToHost)
+        for i in 0 ..< hRef.len:
+          let tol = max(1e-3'f32, abs(hRef[i]) * 1e-3'f32)
+          doAssert abs(hGot[i] - hRef[i]) <= tol,
+            "Opt #130 PipeW F16X mismatch qt=" & $qt & " sl=" & $sl & " i=" & $i
+        if qt == GgmlTypeQ6K:
+          gpuLinearQ6KArgmaxBatch(argRefB.devPtr, lmScrB.devPtr, x32B.devPtr, wM.buf.devPtr,
+                                  NCols, NRows, sl, stream, xIsFp16 = false)
+          gpuLinearQ6KArgmaxBatch(argGotB.devPtr, lmScrB.devPtr, x16B.devPtr, wM.buf.devPtr,
+                                  NCols, NRows, sl, stream, xIsFp16 = true)
+          hippoStreamSynchronize(stream)
+          var aRef = newSeq[int32](sl); var aGot = newSeq[int32](sl)
+          hippoMemcpy(addr aRef[0], argRefB.devPtr, sl * 4, HippoMemcpyDeviceToHost)
+          hippoMemcpy(addr aGot[0], argGotB.devPtr, sl * 4, HippoMemcpyDeviceToHost)
+          for t in 0 ..< sl:
+            doAssert aGot[t] == aRef[t], "Opt #130 LM Head F16X argmax mismatch sl=" & $sl & " t=" & $t
+
+    # Verify DeltaNet batched + batched MTP direct FP16 output vs FP32 output.
+    const
+      NK = 2
+      NV = 4
+      HD = 128
+      BSlots = 2
+      VLen = 4
+      TotT = BSlots * VLen
+      RecElems = int64(NV * HD * HD)
+      RepStride = int64((NK * HD + NV * HD + 2 * NV + 3) and (not 3))
+      RepSlotElems = int64(VLen) * RepStride
+    var stH = newSeq[float32](BSlots * int(RecElems))
+    var qH = newSeq[float32](TotT * NK * HD)
+    var kH = newSeq[float32](TotT * NK * HD)
+    var vH = newSeq[float32](TotT * NV * HD)
+    var gH = newSeq[float32](TotT * NV)
+    var bH = newSeq[float32](TotT * NV)
+    var zH = newSeq[float32](TotT * NV * HD)
+    var nwH = newSeq[float32](HD)
+    for i in 0 ..< stH.len: stH[i] = float32(((i * 7 + 3) mod 17) - 8) * 0.01'f32
+    for i in 0 ..< qH.len: qH[i] = float32(((i * 5 + 1) mod 19) - 9) * 0.03'f32
+    for i in 0 ..< kH.len: kH[i] = float32(((i * 3 + 7) mod 19) - 9) * 0.03'f32
+    for i in 0 ..< vH.len: vH[i] = float32(((i * 11 + 2) mod 21) - 10) * 0.04'f32
+    for i in 0 ..< gH.len: gH[i] = -0.2'f32 - float32(i mod 5) * 0.05'f32
+    for i in 0 ..< bH.len: bH[i] = 0.25'f32 + float32(i mod 4) * 0.1'f32
+    for i in 0 ..< zH.len: zH[i] = float32(((i * 9 + 4) mod 15) - 7) * 0.08'f32
+    for i in 0 ..< nwH.len: nwH[i] = 0.8'f32 + float32(i mod 7) * 0.05'f32
+    var slotsH = [0'i32, 1'i32]
+    var parH = [0'i32, 0'i32]
+    var pendH = [0'i32, 0'i32]
+
+    var st1B = uploadGpuBuf(addr stH[0], stH.len * 4, stream)
+    var st2B = uploadGpuBuf(addr stH[0], stH.len * 4, stream)
+    var snap1B = allocGpuBuf(BSlots * int(RecElems) * 4)
+    var snap2B = allocGpuBuf(BSlots * int(RecElems) * 4)
+    var rep1B = allocGpuBuf(BSlots * int(RepSlotElems) * 4)
+    var rep2B = allocGpuBuf(BSlots * int(RepSlotElems) * 4)
+    var qB = uploadGpuBuf(addr qH[0], qH.len * 4, stream)
+    var kB = uploadGpuBuf(addr kH[0], kH.len * 4, stream)
+    var vB = uploadGpuBuf(addr vH[0], vH.len * 4, stream)
+    var gB = uploadGpuBuf(addr gH[0], gH.len * 4, stream)
+    var bB = uploadGpuBuf(addr bH[0], bH.len * 4, stream)
+    var zB = uploadGpuBuf(addr zH[0], zH.len * 4, stream)
+    var nwB = uploadGpuBuf(addr nwH[0], nwH.len * 4, stream)
+    var slB = uploadGpuBuf(addr slotsH[0], 8, stream)
+    var parB = uploadGpuBuf(addr parH[0], 8, stream)
+    var pendB = uploadGpuBuf(addr pendH[0], 8, stream)
+    var dnRefB = allocGpuBuf(TotT * NV * HD * 4)
+    var dnGotB = allocGpuBuf(TotT * NV * HD * 2)
+    defer:
+      freeGpuBuf(st1B); freeGpuBuf(st2B); freeGpuBuf(snap1B); freeGpuBuf(snap2B)
+      freeGpuBuf(rep1B); freeGpuBuf(rep2B); freeGpuBuf(qB); freeGpuBuf(kB); freeGpuBuf(vB)
+      freeGpuBuf(gB); freeGpuBuf(bB); freeGpuBuf(zB); freeGpuBuf(nwB)
+      freeGpuBuf(slB); freeGpuBuf(parB); freeGpuBuf(pendB); freeGpuBuf(dnRefB); freeGpuBuf(dnGotB)
+
+    for useLazy in [false, true]:
+      hippoMemcpy(st1B.devPtr, addr stH[0], stH.len * 4, HippoMemcpyHostToDevice)
+      hippoMemcpy(st2B.devPtr, addr stH[0], stH.len * 4, HippoMemcpyHostToDevice)
+      let pBuf = if useLazy: pendB.devPtr else: nil
+      doAssert not gpuDeltaNetStepGatedBatchedMtp(st1B.devPtr, qB.devPtr, kB.devPtr, vB.devPtr,
+        gB.devPtr, bB.devPtr, zB.devPtr, nwB.devPtr, dnRefB.devPtr, slB.devPtr,
+        RecElems, RepSlotElems, NK, NV, HD, HD, BSlots, VLen, VLen - 1, 1e-6'f32, true, stream,
+        snapOut = snap1B.devPtr, replayBuf = rep1B.devPtr, parityBuf = parB.devPtr,
+        pendingReplayBuf = pBuf, outIsFp16 = false)
+      doAssert gpuDeltaNetStepGatedBatchedMtp(st2B.devPtr, qB.devPtr, kB.devPtr, vB.devPtr,
+        gB.devPtr, bB.devPtr, zB.devPtr, nwB.devPtr, dnGotB.devPtr, slB.devPtr,
+        RecElems, RepSlotElems, NK, NV, HD, HD, BSlots, VLen, VLen - 1, 1e-6'f32, true, stream,
+        snapOut = snap2B.devPtr, replayBuf = rep2B.devPtr, parityBuf = parB.devPtr,
+        pendingReplayBuf = pBuf, outIsFp16 = true)
+      hippoStreamSynchronize(stream)
+      var dRef = newSeq[float32](TotT * NV * HD); var dGot16 = newSeq[uint16](TotT * NV * HD)
+      hippoMemcpy(addr dRef[0], dnRefB.devPtr, dRef.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr dGot16[0], dnGotB.devPtr, dGot16.len * 2, HippoMemcpyDeviceToHost)
+      for i in 0 ..< dRef.len:
+        let g = quant.halfToFloat(dGot16[i])
+        let tol = max(2e-3'f32, abs(dRef[i]) * 2e-3'f32)
+        doAssert abs(g - dRef[i]) <= tol, "Opt #130 DeltaNet MTP FP16 mismatch lazy=" & $useLazy & " i=" & $i
+
+    # Verify non-MTP batched DeltaNet FP16 output.
+    hippoMemcpy(st1B.devPtr, addr stH[0], stH.len * 4, HippoMemcpyHostToDevice)
+    hippoMemcpy(st2B.devPtr, addr stH[0], stH.len * 4, HippoMemcpyHostToDevice)
+    doAssert not gpuDeltaNetStepGatedBatched(st1B.devPtr, qB.devPtr, kB.devPtr, vB.devPtr,
+      gB.devPtr, bB.devPtr, zB.devPtr, nwB.devPtr, dnRefB.devPtr, slB.devPtr,
+      RecElems, NK, NV, HD, HD, BSlots, 1e-6'f32, true, stream, outIsFp16 = false)
+    doAssert gpuDeltaNetStepGatedBatched(st2B.devPtr, qB.devPtr, kB.devPtr, vB.devPtr,
+      gB.devPtr, bB.devPtr, zB.devPtr, nwB.devPtr, dnGotB.devPtr, slB.devPtr,
+      RecElems, NK, NV, HD, HD, BSlots, 1e-6'f32, true, stream, outIsFp16 = true)
+    hippoStreamSynchronize(stream)
+    var dRefB = newSeq[float32](BSlots * NV * HD); var dGotB16 = newSeq[uint16](BSlots * NV * HD)
+    hippoMemcpy(addr dRefB[0], dnRefB.devPtr, dRefB.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr dGotB16[0], dnGotB.devPtr, dGotB16.len * 2, HippoMemcpyDeviceToHost)
+    for i in 0 ..< dRefB.len:
+      let g = quant.halfToFloat(dGotB16[i])
+      let tol = max(2e-3'f32, abs(dRefB[i]) * 2e-3'f32)
+      doAssert abs(g - dRefB[i]) <= tol, "Opt #130 DeltaNet Batched FP16 mismatch i=" & $i
+
+    # Verify batched Attention split-combine direct FP16 output vs FP32 output.
+    const
+      AH = 8
+      AHKv = 1
+      AHD = 256
+      AMcl = 32
+      AB = 2
+      ASplits = 16
+    var aqH = newSeq[float32](AB * AH * AHD)
+    var agH = newSeq[float32](AB * AH * AHD)
+    var akH = newSeq[uint16](AB * AMcl * AHKv * AHD)
+    var avH = newSeq[uint16](AB * AMcl * AHKv * AHD)
+    for i in 0 ..< aqH.len:
+      aqH[i] = float32(((i * 7 + 2) mod 17) - 8) * 0.05'f32
+      agH[i] = float32(((i * 5 + 3) mod 15) - 7) * 0.1'f32
+    for i in 0 ..< akH.len:
+      akH[i] = quant.floatToHalf(float32(((i * 3 + 1) mod 19) - 9) * 0.04'f32)
+      avH[i] = quant.floatToHalf(float32(((i * 11 + 5) mod 19) - 9) * 0.04'f32)
+    var aPosH = [15'i32, 23'i32]
+    var aSlotH = [0'i32, 1'i32]
+    var aqB = uploadGpuBuf(addr aqH[0], aqH.len * 4, stream)
+    var agB = uploadGpuBuf(addr agH[0], agH.len * 4, stream)
+    var akB = uploadGpuBuf(addr akH[0], akH.len * 2, stream)
+    var avB = uploadGpuBuf(addr avH[0], avH.len * 2, stream)
+    var aPosB = uploadGpuBuf(addr aPosH[0], 8, stream)
+    var aSlotB = uploadGpuBuf(addr aSlotH[0], 8, stream)
+    var paB = allocGpuBuf(AB * AH * ASplits * AHD * 4)
+    var pmB = allocGpuBuf(AB * AH * ASplits * 4)
+    var psB = allocGpuBuf(AB * AH * ASplits * 4)
+    var aRefB = allocGpuBuf(AB * AH * AHD * 4)
+    var aGotB = allocGpuBuf(AB * AH * AHD * 2)
+    defer:
+      freeGpuBuf(aqB); freeGpuBuf(agB); freeGpuBuf(akB); freeGpuBuf(avB)
+      freeGpuBuf(aPosB); freeGpuBuf(aSlotB); freeGpuBuf(paB); freeGpuBuf(pmB); freeGpuBuf(psB)
+      freeGpuBuf(aRefB); freeGpuBuf(aGotB)
+    doAssert not gpuAttentionBatched(aRefB.devPtr, aqB.devPtr, akB.devPtr, avB.devPtr,
+      aPosB.devPtr, aSlotB.devPtr, AH, AHKv, AHD, AMcl, AB, stream,
+      paB.devPtr, pmB.devPtr, psB.devPtr, gate = agB.devPtr, outIsFp16 = false)
+    doAssert gpuAttentionBatched(aGotB.devPtr, aqB.devPtr, akB.devPtr, avB.devPtr,
+      aPosB.devPtr, aSlotB.devPtr, AH, AHKv, AHD, AMcl, AB, stream,
+      paB.devPtr, pmB.devPtr, psB.devPtr, gate = agB.devPtr, outIsFp16 = true)
+    hippoStreamSynchronize(stream)
+    var aRef = newSeq[float32](AB * AH * AHD); var aGot16 = newSeq[uint16](AB * AH * AHD)
+    hippoMemcpy(addr aRef[0], aRefB.devPtr, aRef.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr aGot16[0], aGotB.devPtr, aGot16.len * 2, HippoMemcpyDeviceToHost)
+    for i in 0 ..< aRef.len:
+      let g = quant.halfToFloat(aGot16[i])
+      let tol = max(2e-3'f32, abs(aRef[i]) * 2e-3'f32)
+      doAssert abs(g - aRef[i]) <= tol, "Opt #130 Attention Batched FP16 mismatch i=" & $i
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -13919,6 +14131,7 @@ proc main() =
   testOpt125GroupedTile32WmmaMoe(stream)
   testOpt126DualTriplePipeW(stream)
   testOpt127HcFp16XnAndBf16Res(stream)
+  testOpt130DirectFp16PipeWAndLmHead(stream)
 
 when isMainModule:
   main()
