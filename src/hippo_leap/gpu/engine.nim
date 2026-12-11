@@ -621,8 +621,11 @@ proc initWorkspace(ws: var GpuWorkspace, hp: HParams, maxSeqLen, maxContextLen: 
   ensureGpuBuf(ws.act1, maxSeqLen * max(hp.nEmb, qDim) * sizeof(float32))
   let xFp16Dim = max(max(hp.nEmb, qDim), max(hp.ssmInnerSize, max(hp.nFfn, hp.sharedExpertFfnDim)))
   ensureGpuBuf(ws.xFp16, maxSeqLen * xFp16Dim * sizeof(uint16))
+  let moePairMinBytes = if hp.nExperts > 0:
+    min(maxSeqLen, 16) * (hp.nExpertsUsed + 1) * hp.nEmb * sizeof(float32)
+  else: 0
   ensureGpuBuf(ws.scratch0, tokBytes)
-  ensureGpuBuf(ws.scratch1, tokBytes)
+  ensureGpuBuf(ws.scratch1, max(tokBytes, moePairMinBytes))
   ensureGpuBuf(ws.scratch2, tokBytes)
   ensureGpuBuf(ws.scratch3, tokBytes)
   let batchMetaElems = max(maxSeqLen, GpuMaxBatchSlots)
@@ -655,7 +658,7 @@ proc initWorkspace(ws: var GpuWorkspace, hp: HParams, maxSeqLen, maxContextLen: 
     if ws.moeRouterDone.devPtr == nil:
       ensureGpuBuf(ws.moeRouterDone, 8 * sizeof(int32))
       zeroGpuBuf(ws.moeRouterDone, ws.stream)
-    ensureGpuBuf(ws.moeGrpMeta, (1 + 65 * 6) * sizeof(int32))
+    ensureGpuBuf(ws.moeGrpMeta, (1 + 260 * 6) * sizeof(int32))
 
   if hp.hcMult > 0:
     ensureGpuBuf(ws.hcState, maxSeqLen * hcDim * sizeof(float32))
@@ -3637,6 +3640,32 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                           lw.moeDownExps, lw.moeShDown, hp.nExpertsUsed, seqLen, stream)
     return
 
+  if seqLen >= 5 and seqLen <= 16 and canFuseShared and
+     hp.nExperts > 0 and hp.nExperts <= 256 and hp.nExpertsUsed <= 32 and
+     seqLen * hp.nExpertsUsed <= 256 and engine.ws.moeGrpMeta.devPtr != nil and
+     canMoeGateUpGroupedTile4WithSh(lw.moeGateExps, lw.moeUpExps, lw.moeShGate, lw.moeShUp,
+                                    hp.nExpertsUsed, seqLen) and
+     canMoeDownGroupedTile4WithSh(lw.moeDownExps, lw.moeShDown, hp.nExpertsUsed, seqLen,
+                                  engine.ws.scratch1.sizeBytes):
+    gpuLinear(engine.ws.scratch1.devPtr, xNorm, lw.moeRouterW, seqLen, stream)
+    gpuMoeTopKWithShGateAndGroup16(engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
+                                   engine.ws.moeGrpMeta.devPtr, engine.ws.scratch1.devPtr,
+                                   xNorm, lw.moeShGateScalar.devPtr,
+                                   hp.nExperts, hp.nExpertsUsed, hp.nEmb, seqLen, stream)
+    gpuMoeGateUpSiluGroupedTile4WithSh(engine.ws.moeInter.devPtr, xNorm, engine.ws.moeGrpMeta.devPtr,
+                                       lw.moeGateExps, lw.moeUpExps, lw.moeShGate, lw.moeShUp,
+                                       hp.nExpertsUsed, seqLen, stream)
+    gpuMoeDownSumGroupedTile4WithSh(engine.ws.scratch0.devPtr, engine.ws.scratch1.devPtr,
+                                    engine.ws.moeInter.devPtr, engine.ws.moeWeights.devPtr,
+                                    engine.ws.moeGrpMeta.devPtr, lw.moeDownExps, lw.moeShDown,
+                                    hp.nExpertsUsed, seqLen, stream,
+                                    hcXnOut = hcXnOut, hcResHc = hcResOut,
+                                    hcInject = hcInject, hcNormW = hcNormW,
+                                    hcMult = (if hcXnOut != nil: hp.hcMult else: 0),
+                                    hcEps = hp.rmsEps,
+                                    hcCombinedOut = hcCombinedOut)
+    return
+
   var xF16: pointer = nil
   when HippoRuntime == "HIP":
     if seqLen >= 64 and engine.ws.xFp16.devPtr != nil and
@@ -3914,10 +3943,10 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
           fuseNextXnF16 = canUseFp16HcXn(hp, nextLw.hcAttnDownInject, nextLw.hcAttnDown,
                                          nextLw.hcAttnInject, nextLw.hcAttnUp, seqLen,
                                          wantInject = true, engine.ws.scratch1.sizeBytes)
-        let tile4FuseNext = (not useBf16Hc) and (not hcInBf16) and seqLen >= 2 and seqLen <= 4 and
+        let tile4FuseNext = (not useBf16Hc) and (not hcInBf16) and seqLen >= 2 and seqLen <= 16 and
                             hp.nEmb == 2048 and l < hp.nLayer - 1 and
                             not engine.weights.layers[l + 1].hasPle
-        let tile4FuseFinal = (not useBf16Hc) and (not hcInBf16) and seqLen >= 2 and seqLen <= 4 and
+        let tile4FuseFinal = (not useBf16Hc) and (not hcInBf16) and seqLen >= 2 and seqLen <= 16 and
                              hp.nEmb == 2048 and l == hp.nLayer - 1 and
                              (not skipLmHead) and allTokenLogits
         timeOp(moeRoutedMs, stream):
