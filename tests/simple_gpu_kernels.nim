@@ -12296,7 +12296,7 @@ proc testOpt113DraftLmHeadBatch(stream: HippoStream) =
     var draftB = allocGpuBuf(int(draftLmHeadBytes(NRows, NCols, bits)))
     defer: freeGpuBuf(draftB)
     gpuQuantizeDraftLmHead(draftB.devPtr, wMat, bits, stream)
-    for sl in [2, 3, 4, 6]:
+    for sl in [2, 3, 4, 6, 8, 10, 18]:
       var xH = newSeq[float32](sl * NCols)
       for t in 0 ..< sl:
         for c in 0 ..< NCols:
