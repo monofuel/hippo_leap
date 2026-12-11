@@ -14440,6 +14440,180 @@ proc testOpt134Conv4CompactSnapAndDnMtpTree4(stream: HippoStream) =
     freeGpuBuf(stCompB); freeGpuBuf(snapCompB)
     freeGpuBuf(qCompB); freeGpuBuf(kCompB); freeGpuBuf(vCompB)
 
+proc testRoutedMoeLoraKernels(stream: HippoStream) =
+  ## Verify gpuMoeLoraGateUpDelta + gpuMoeGateUpSilu(dGateUp) + gpuMoeDownSum + gpuMoeLoraDownAdd against CPU FP32 reference.
+  const
+    NExp = 6
+    TopK = 3
+    H = 64
+    I = 32
+    RGu = 4
+    RDn = 4
+    ScaleGu = 1.5'f32
+    ScaleDn = 0.75'f32
+
+  proc quantizeQ8Row(src: openArray[float32]): seq[uint8] =
+    let nBlocks = src.len div 32
+    result = newSeq[uint8](nBlocks * 34)
+    for b in 0 ..< nBlocks:
+      var maxAbs = 0.0'f32
+      for k in 0 ..< 32:
+        let a = abs(src[b * 32 + k])
+        if a > maxAbs: maxAbs = a
+      let d = if maxAbs > 0.0'f32: maxAbs / 127.0'f32 else: 0.0'f32
+      let invD = if d > 0.0'f32: 1.0'f32 / d else: 0.0'f32
+      let dh = quant.floatToHalf(d)
+      let base = b * 34
+      result[base] = uint8(dh and 0xFF'u16)
+      result[base + 1] = uint8(dh shr 8)
+      for k in 0 ..< 32:
+        let q = clamp(int(math.round(src[b * 32 + k] * invD)), -127, 127)
+        result[base + 2 + k] = cast[uint8](int8(q))
+
+  proc dequantQ8Row(raw: openArray[uint8], rowOff, nCols: int): seq[float32] =
+    result = newSeq[float32](nCols)
+    let nBlocks = nCols div 32
+    for b in 0 ..< nBlocks:
+      let base = rowOff + b * 34
+      let d = quant.halfToFloat(uint16(raw[base]) or (uint16(raw[base + 1]) shl 8))
+      for k in 0 ..< 32:
+        result[b * 32 + k] = d * float32(cast[int8](raw[base + 2 + k]))
+
+  let guSliceBytes = I * (H div 32) * 34
+  let dnSliceBytes = H * (I div 32) * 34
+  var gateQ = newSeq[uint8](NExp * guSliceBytes)
+  var upQ = newSeq[uint8](NExp * guSliceBytes)
+  var dnQ = newSeq[uint8](NExp * dnSliceBytes)
+  var gateRef = newSeq[float32](NExp * I * H)
+  var upRef = newSeq[float32](NExp * I * H)
+  var dnRef = newSeq[float32](NExp * H * I)
+
+  for e in 0 ..< NExp:
+    for r in 0 ..< I:
+      var gr = newSeq[float32](H)
+      var ur = newSeq[float32](H)
+      for c in 0 ..< H:
+        gr[c] = float32(((e * 17 + r * 7 + c * 3) mod 23) - 11) * 0.03'f32
+        ur[c] = float32(((e * 13 + r * 5 + c * 11) mod 19) - 9) * 0.03'f32
+      let gq = quantizeQ8Row(gr)
+      let uq = quantizeQ8Row(ur)
+      let rowOff = e * guSliceBytes + r * (H div 32) * 34
+      copyMem(addr gateQ[rowOff], unsafeAddr gq[0], gq.len)
+      copyMem(addr upQ[rowOff], unsafeAddr uq[0], uq.len)
+      let gd = dequantQ8Row(gateQ, rowOff, H)
+      let ud = dequantQ8Row(upQ, rowOff, H)
+      for c in 0 ..< H:
+        gateRef[(e * I + r) * H + c] = gd[c]
+        upRef[(e * I + r) * H + c] = ud[c]
+    for r in 0 ..< H:
+      var dr = newSeq[float32](I)
+      for c in 0 ..< I:
+        dr[c] = float32(((e * 19 + r * 11 + c * 5) mod 21) - 10) * 0.03'f32
+      let dq = quantizeQ8Row(dr)
+      let rowOff = e * dnSliceBytes + r * (I div 32) * 34
+      copyMem(addr dnQ[rowOff], unsafeAddr dq[0], dq.len)
+      let dd = dequantQ8Row(dnQ, rowOff, I)
+      for c in 0 ..< I:
+        dnRef[(e * H + r) * I + c] = dd[c]
+
+  var guAF16 = newSeq[uint16](NExp * RGu * H)
+  var guBTF16 = newSeq[uint16](NExp * RGu * (2 * I))
+  var dnAF16 = newSeq[uint16](NExp * RDn * I)
+  var dnBTF16 = newSeq[uint16](NExp * RDn * H)
+  for i in 0 ..< guAF16.len: guAF16[i] = quant.floatToHalf(float32(((i * 7 + 1) mod 17) - 8) * 0.04'f32)
+  for i in 0 ..< guBTF16.len: guBTF16[i] = quant.floatToHalf(float32(((i * 11 + 3) mod 15) - 7) * 0.04'f32)
+  for i in 0 ..< dnAF16.len: dnAF16[i] = quant.floatToHalf(float32(((i * 5 + 2) mod 19) - 9) * 0.04'f32)
+  for i in 0 ..< dnBTF16.len: dnBTF16[i] = quant.floatToHalf(float32(((i * 13 + 5) mod 13) - 6) * 0.04'f32)
+
+  let gateMat = GpuQuantMatrix(buf: uploadGpuBuf(addr gateQ[0], gateQ.len, stream),
+                               nCols: H, nRows: I, qType: GgmlTypeQ8_0, sliceBytes: guSliceBytes, nSlices: NExp)
+  let upMat = GpuQuantMatrix(buf: uploadGpuBuf(addr upQ[0], upQ.len, stream),
+                             nCols: H, nRows: I, qType: GgmlTypeQ8_0, sliceBytes: guSliceBytes, nSlices: NExp)
+  let dnMat = GpuQuantMatrix(buf: uploadGpuBuf(addr dnQ[0], dnQ.len, stream),
+                             nCols: I, nRows: H, qType: GgmlTypeQ8_0, sliceBytes: dnSliceBytes, nSlices: NExp)
+  let guAB = uploadGpuBuf(addr guAF16[0], guAF16.len * 2, stream)
+  let guBTB = uploadGpuBuf(addr guBTF16[0], guBTF16.len * 2, stream)
+  let dnAB = uploadGpuBuf(addr dnAF16[0], dnAF16.len * 2, stream)
+  let dnBTB = uploadGpuBuf(addr dnBTF16[0], dnBTF16.len * 2, stream)
+
+  for sl in [1, 5]:
+    var xH = newSeq[float32](sl * H)
+    for i in 0 ..< xH.len: xH[i] = float32(((i * 9 + 4) mod 25) - 12) * 0.05'f32
+    var idxH = newSeq[int32](sl * TopK)
+    var wH = newSeq[float32](sl * TopK)
+    for t in 0 ..< sl:
+      var wSum = 0.0'f32
+      for k in 0 ..< TopK:
+        idxH[t * TopK + k] = int32((t * 2 + k * 2 + 1) mod NExp)
+        wH[t * TopK + k] = 0.2'f32 + float32(k) * 0.15'f32
+        wSum += wH[t * TopK + k]
+      for k in 0 ..< TopK:
+        wH[t * TopK + k] = wH[t * TopK + k] / wSum
+
+    var yCpu = newSeq[float32](sl * H)
+    for t in 0 ..< sl:
+      for k in 0 ..< TopK:
+        let e = int(idxH[t * TopK + k])
+        let w = wH[t * TopK + k]
+        var hGu = newSeq[float32](RGu)
+        for r in 0 ..< RGu:
+          var s = 0.0'f32
+          for c in 0 ..< H:
+            s += quant.halfToFloat(guAF16[(e * RGu + r) * H + c]) * xH[t * H + c]
+          hGu[r] = s
+        var inter = newSeq[float32](I)
+        for o in 0 ..< I:
+          var g = 0.0'f32
+          var u = 0.0'f32
+          for c in 0 ..< H:
+            g += gateRef[(e * I + o) * H + c] * xH[t * H + c]
+            u += upRef[(e * I + o) * H + c] * xH[t * H + c]
+          var dg = 0.0'f32
+          var du = 0.0'f32
+          for r in 0 ..< RGu:
+            dg += quant.halfToFloat(guBTF16[(e * RGu + r) * (2 * I) + o]) * hGu[r]
+            du += quant.halfToFloat(guBTF16[(e * RGu + r) * (2 * I) + I + o]) * hGu[r]
+          g += ScaleGu * dg
+          u += ScaleGu * du
+          inter[o] = (g / (1.0'f32 + math.exp(-g))) * u
+        var hDn = newSeq[float32](RDn)
+        for r in 0 ..< RDn:
+          var s = 0.0'f32
+          for c in 0 ..< I:
+            s += quant.halfToFloat(dnAF16[(e * RDn + r) * I + c]) * inter[c]
+          hDn[r] = s
+        for o in 0 ..< H:
+          var d = 0.0'f32
+          for c in 0 ..< I:
+            d += dnRef[(e * H + o) * I + c] * inter[c]
+          var dd = 0.0'f32
+          for r in 0 ..< RDn:
+            dd += quant.halfToFloat(dnBTF16[(e * RDn + r) * H + o]) * hDn[r]
+          yCpu[t * H + o] += w * (d + ScaleDn * dd)
+
+    let xB = uploadGpuBuf(addr xH[0], xH.len * 4, stream)
+    let idxB = uploadGpuBuf(addr idxH[0], idxH.len * 4, stream)
+    let wB = uploadGpuBuf(addr wH[0], wH.len * 4, stream)
+    let tmpB = allocGpuBuf(sl * TopK * max(RGu, RDn) * 4)
+    let dGuB = allocGpuBuf(sl * TopK * (2 * I) * 4)
+    let interB = allocGpuBuf(sl * TopK * I * 4)
+    let yB = allocGpuBuf(sl * H * 4)
+
+    gpuMoeLoraGateUpDelta(dGuB.devPtr, tmpB.devPtr, xB.devPtr, guAB.devPtr, guBTB.devPtr, idxB.devPtr,
+                          H, 2 * I, RGu, TopK, sl, ScaleGu, stream)
+    gpuMoeGateUpSilu(interB.devPtr, xB.devPtr, idxB.devPtr, gateMat, upMat, TopK, sl, stream,
+                     dGateUp = dGuB.devPtr)
+    gpuMoeDownSum(yB.devPtr, interB.devPtr, idxB.devPtr, wB.devPtr, dnMat, TopK, sl, stream)
+    gpuMoeLoraDownAdd(yB.devPtr, tmpB.devPtr, interB.devPtr, dnAB.devPtr, dnBTB.devPtr,
+                      idxB.devPtr, wB.devPtr, I, H, RDn, TopK, sl, ScaleDn, stream)
+    hippoStreamSynchronize(stream)
+
+    var yGot = newSeq[float32](sl * H)
+    hippoMemcpy(addr yGot[0], yB.devPtr, yGot.len * 4, HippoMemcpyDeviceToHost)
+    for i in 0 ..< yGot.len:
+      doAssert approxEq(yGot[i], yCpu[i], 1e-4'f32),
+        "Routed MoE LoRA mismatch sl=" & $sl & " i=" & $i & ": got=" & $yGot[i] & " ref=" & $yCpu[i]
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -14548,6 +14722,7 @@ proc main() =
   testOpt131DirectFp16HcUpDualTripleAndTile16(stream)
   testOpt132DirectFp16MoePipeline(stream)
   testOpt134Conv4CompactSnapAndDnMtpTree4(stream)
+  testRoutedMoeLoraKernels(stream)
 
 when isMainModule:
   main()

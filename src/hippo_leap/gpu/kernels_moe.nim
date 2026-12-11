@@ -1083,6 +1083,7 @@ template defineMoeGateUpKernel(procName: untyped, blockElems: static int,
   proc procName(interOut, xData: ptr cfloat,
                 gateExps, upExps: ptr uint8,
                 indicesData: ptr int32,
+                dGateUp: ptr cfloat,
                 nCols, expertRows, topK: cint,
                 gateSliceBytes, upSliceBytes: int64) {.hippoGlobal.} =
     let tid = cint(threadIdx.x)
@@ -1114,6 +1115,11 @@ template defineMoeGateUpKernel(procName: untyped, blockElems: static int,
       gAcc = warpReduceSum(gAcc)
       uAcc = warpReduceSum(uAcc)
     if lane == 0'i32:
+      if dGateUp != nil:
+        let dArr = cast[ptr UncheckedArray[cfloat]](dGateUp)
+        let dBase = int64(tok * topK + slot) * int64(expertRows * 2'i32)
+        gAcc = gAcc + dArr[dBase + int64(row)]
+        uAcc = uAcc + dArr[dBase + int64(expertRows + row)]
       let outIdx = (tok * topK + slot) * expertRows + row
       cast[ptr UncheckedArray[cfloat]](interOut)[outIdx] =
         (gAcc / (1.0'f32 + hippoExpf(-gAcc))) * uAcc
@@ -1121,6 +1127,7 @@ template defineMoeGateUpKernel(procName: untyped, blockElems: static int,
 proc moeGateUpSiluQ4KKernel(interOut, xData: ptr cfloat,
                             gateExps, upExps: ptr uint8,
                             indicesData: ptr int32,
+                            dGateUp: ptr cfloat,
                             nCols, expertRows, topK: cint,
                             gateSliceBytes, upSliceBytes: int64) {.hippoGlobal.} =
   ## Fused Q4_K multi-expert Gate+Up+SiLU reading xRow once for both gate and up weights.
@@ -1154,6 +1161,11 @@ proc moeGateUpSiluQ4KKernel(interOut, xData: ptr cfloat,
     gAcc = warpReduceSum(gAcc)
     uAcc = warpReduceSum(uAcc)
   if lane == 0'i32:
+    if dGateUp != nil:
+      let dArr = cast[ptr UncheckedArray[cfloat]](dGateUp)
+      let dBase = int64(tok * topK + slot) * int64(expertRows * 2'i32)
+      gAcc = gAcc + dArr[dBase + int64(row)]
+      uAcc = uAcc + dArr[dBase + int64(expertRows + row)]
     let outIdx = (tok * topK + slot) * expertRows + row
     cast[ptr UncheckedArray[cfloat]](interOut)[outIdx] =
       (gAcc / (1.0'f32 + hippoExpf(-gAcc))) * uAcc
@@ -2584,8 +2596,9 @@ proc gpuSharedExpertGate*(outData, inpData, gateW: pointer,
 
 proc gpuMoeGateUpSilu*(interOut, x, indices: pointer,
                        gateExps, upExps: GpuQuantMatrix,
-                       topK, seqLen: int, stream: HippoStream) =
-  ## Launch one fused kernel computing silu(gate_e * x) * (up_e * x) for all topK experts.
+                       topK, seqLen: int, stream: HippoStream,
+                       dGateUp: pointer = nil) =
+  ## Launch one fused kernel computing silu(gate_e * x + dGate) * (up_e * x + dUp) for all topK experts.
   if gateExps.qType != upExps.qType:
     raise newException(ValueError, "MoE gate/up expert quant mismatch: " &
       $gateExps.qType & " vs " & $upExps.qType)
@@ -2594,28 +2607,28 @@ proc gpuMoeGateUpSilu*(interOut, x, indices: pointer,
   let blk = when HippoWarpSize >= 32: newDim3(GpuBlockSize.uint32) else: newDim3(RowsPerBlock.uint32)
   var oPtr = interOut; var xPtr = x
   var gPtr = gateExps.buf.devPtr; var uPtr = upExps.buf.devPtr
-  var idxPtr = indices
+  var idxPtr = indices; var dPtr = dGateUp
   var nc = gateExps.nCols.cint; var nr = gateExps.nRows.cint; var tk = topK.cint
   var gsb = gateExps.sliceBytes.int64; var usb = upExps.sliceBytes.int64
   case gateExps.qType
   of GgmlTypeQ4K:
     hippoLaunchKernel(moeGateUpSiluQ4KKernel, gridDim = grid, blockDim = blk, stream = stream,
-                      args = hippoArgs(oPtr, xPtr, gPtr, uPtr, idxPtr, nc, nr, tk, gsb, usb))
+                      args = hippoArgs(oPtr, xPtr, gPtr, uPtr, idxPtr, dPtr, nc, nr, tk, gsb, usb))
   of GgmlTypeQ5K:
     hippoLaunchKernel(moeGateUpSiluQ5KKernel, gridDim = grid, blockDim = blk, stream = stream,
-                      args = hippoArgs(oPtr, xPtr, gPtr, uPtr, idxPtr, nc, nr, tk, gsb, usb))
+                      args = hippoArgs(oPtr, xPtr, gPtr, uPtr, idxPtr, dPtr, nc, nr, tk, gsb, usb))
   of GgmlTypeQ6K:
     hippoLaunchKernel(moeGateUpSiluQ6KKernel, gridDim = grid, blockDim = blk, stream = stream,
-                      args = hippoArgs(oPtr, xPtr, gPtr, uPtr, idxPtr, nc, nr, tk, gsb, usb))
+                      args = hippoArgs(oPtr, xPtr, gPtr, uPtr, idxPtr, dPtr, nc, nr, tk, gsb, usb))
   of GgmlTypeQ8_0:
     hippoLaunchKernel(moeGateUpSiluQ8_0Kernel, gridDim = grid, blockDim = blk, stream = stream,
-                      args = hippoArgs(oPtr, xPtr, gPtr, uPtr, idxPtr, nc, nr, tk, gsb, usb))
+                      args = hippoArgs(oPtr, xPtr, gPtr, uPtr, idxPtr, dPtr, nc, nr, tk, gsb, usb))
   of GgmlTypeIQ4NL:
     hippoLaunchKernel(moeGateUpSiluIQ4NLKernel, gridDim = grid, blockDim = blk, stream = stream,
-                      args = hippoArgs(oPtr, xPtr, gPtr, uPtr, idxPtr, nc, nr, tk, gsb, usb))
+                      args = hippoArgs(oPtr, xPtr, gPtr, uPtr, idxPtr, dPtr, nc, nr, tk, gsb, usb))
   of GgmlTypeIQ4XS:
     hippoLaunchKernel(moeGateUpSiluIQ4XSKernel, gridDim = grid, blockDim = blk, stream = stream,
-                      args = hippoArgs(oPtr, xPtr, gPtr, uPtr, idxPtr, nc, nr, tk, gsb, usb))
+                      args = hippoArgs(oPtr, xPtr, gPtr, uPtr, idxPtr, dPtr, nc, nr, tk, gsb, usb))
   else:
     raise newException(ValueError, "unsupported MoE gate/up quant type: " & $gateExps.qType)
 

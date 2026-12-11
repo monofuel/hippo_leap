@@ -22,6 +22,8 @@ type
   LoraAdapterConfig* = object
     r*: int
     loraAlpha*: float32
+    moeR*: int
+    moeLoraAlpha*: float32
     useRsLora*: bool
     peftType*: string
     targetModules*: seq[string]
@@ -181,29 +183,57 @@ proc readTensorF32*(sf: SafeTensorsFile, info: SafeTensorInfo): seq[float32] =
   else:
     raise newException(IOError, &"Unsupported SafeTensors dtype '{info.dtype}' for tensor '{info.name}'")
 
-proc resolveLoraPaths*(path: string): tuple[weightsPath, configPath: string] =
-  ## Resolve a LoRA directory or .safetensors path to its weights and optional adapter_config.json.
+proc resolveLoraFiles*(path: string): seq[tuple[weightsPath, configPath: string]] =
+  ## Resolve a LoRA directory or .safetensors path to all adapter weight/config files (supporting sibling adapter_model + moe_lora_adapter).
   if dirExists(path):
     let w = path / "adapter_model.safetensors"
-    if not fileExists(w):
-      raise newException(IOError, &"No adapter_model.safetensors found in directory: {path}")
+    let mw = path / "moe_lora_adapter.safetensors"
     let cfg = path / "adapter_config.json"
-    return (w, if fileExists(cfg): cfg else: "")
+    let moeCfg = path / "moe_lora_config.json"
+    if fileExists(w):
+      result.add((w, if fileExists(cfg): cfg elif fileExists(moeCfg): moeCfg else: ""))
+    if fileExists(mw):
+      result.add((mw, if fileExists(moeCfg): moeCfg elif fileExists(cfg): cfg else: ""))
+    if result.len == 0:
+      raise newException(IOError, &"No adapter_model.safetensors or moe_lora_adapter.safetensors found in directory: {path}")
+    return
   if fileExists(path):
-    let cfg = path.parentDir() / "adapter_config.json"
-    return (path, if fileExists(cfg): cfg else: "")
+    let parent = path.parentDir()
+    let cfg = parent / "adapter_config.json"
+    let moeCfg = parent / "moe_lora_config.json"
+    if extractFilename(path) == "moe_lora_adapter.safetensors" and fileExists(moeCfg):
+      return @[(path, moeCfg)]
+    return @[(path, if fileExists(cfg): cfg elif fileExists(moeCfg): moeCfg else: "")]
   raise newException(IOError, &"LoRA path not found: {path}")
 
+proc resolveLoraPaths*(path: string): tuple[weightsPath, configPath: string] =
+  ## Resolve a LoRA directory or .safetensors path to its primary weights and optional config file.
+  let files = resolveLoraFiles(path)
+  result = files[0]
+
 proc loadLoraConfig*(configPath: string): LoraAdapterConfig =
-  ## Parse a PEFT adapter_config.json file into LoraAdapterConfig.
-  result = LoraAdapterConfig(r: 0, loraAlpha: 0.0'f32, useRsLora: false, peftType: "LORA")
+  ## Parse a PEFT adapter_config.json or moe_lora_config.json file into LoraAdapterConfig.
+  result = LoraAdapterConfig(r: 0, loraAlpha: 0.0'f32, moeR: 0, moeLoraAlpha: 0.0'f32,
+                             useRsLora: false, peftType: "LORA")
   if configPath.len == 0 or not fileExists(configPath):
     return
   let j = parseJson(readFile(configPath))
   if j.hasKey("r") and j["r"].kind in {JInt, JFloat}:
     result.r = j["r"].getInt()
+  elif j.hasKey("rank") and j["rank"].kind in {JInt, JFloat}:
+    result.r = j["rank"].getInt()
   if j.hasKey("lora_alpha") and j["lora_alpha"].kind in {JInt, JFloat}:
     result.loraAlpha = float32(j["lora_alpha"].getFloat())
+  elif j.hasKey("alpha") and j["alpha"].kind in {JInt, JFloat}:
+    result.loraAlpha = float32(j["alpha"].getFloat())
+  if j.hasKey("moe_r") and j["moe_r"].kind in {JInt, JFloat}:
+    result.moeR = j["moe_r"].getInt()
+  elif j.hasKey("moe_rank") and j["moe_rank"].kind in {JInt, JFloat}:
+    result.moeR = j["moe_rank"].getInt()
+  if j.hasKey("moe_lora_alpha") and j["moe_lora_alpha"].kind in {JInt, JFloat}:
+    result.moeLoraAlpha = float32(j["moe_lora_alpha"].getFloat())
+  elif j.hasKey("moe_alpha") and j["moe_alpha"].kind in {JInt, JFloat}:
+    result.moeLoraAlpha = float32(j["moe_alpha"].getFloat())
   if j.hasKey("use_rslora") and j["use_rslora"].kind == JBool:
     result.useRsLora = j["use_rslora"].getBool()
   if j.hasKey("peft_type") and j["peft_type"].kind == JString:
@@ -217,6 +247,18 @@ proc loraEffectiveScale*(cfg: LoraAdapterConfig, rank: int, userScale: float32 =
   ## Compute the effective LoRA scaling factor (alpha/r or alpha/sqrt(r)) times userScale.
   let r = if rank > 0: rank elif cfg.r > 0: cfg.r else: 1
   let alpha = if cfg.loraAlpha > 0.0'f32: cfg.loraAlpha else: float32(r)
+  let baseScale = if cfg.useRsLora:
+    alpha / sqrt(float32(r))
+  else:
+    alpha / float32(r)
+  result = baseScale * userScale
+
+proc loraMoeEffectiveScale*(cfg: LoraAdapterConfig, rank: int, userScale: float32 = 1.0'f32): float32 =
+  ## Compute the effective routed-MoE LoRA scaling factor, honoring optional moe_lora_alpha / moe_r overrides.
+  let r = if rank > 0: rank elif cfg.moeR > 0: cfg.moeR elif cfg.r > 0: cfg.r else: 1
+  let alpha = if cfg.moeLoraAlpha > 0.0'f32: cfg.moeLoraAlpha
+              elif cfg.loraAlpha > 0.0'f32: cfg.loraAlpha
+              else: float32(r)
   let baseScale = if cfg.useRsLora:
     alpha / sqrt(float32(r))
   else:
@@ -261,7 +303,7 @@ proc discoverLoraAdapters*(rootDir: string, maxDepth = 3): seq[LoraEntry] =
   let normRoot = normalizedPath(rootDir)
 
   proc walkDirRec(dir: string, depth: int, acc: var seq[LoraEntry]) =
-    if fileExists(dir / "adapter_model.safetensors"):
+    if fileExists(dir / "adapter_model.safetensors") or fileExists(dir / "moe_lora_adapter.safetensors"):
       var rel = relativePath(dir, normRoot)
       if rel == "." or rel.len == 0:
         rel = extractFilename(normRoot)

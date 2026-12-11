@@ -1981,25 +1981,37 @@ proc destroyEngine*(engine: var HippoEngine) =
   engine.zeroCopyRegions.setLen(0)
 
 proc clearLoraAdapter*(engine: var HippoEngine) =
-  ## Unload any active runtime LoRA adapter and invalidate cached HIP graphs.
+  ## Unload any active runtime LoRA adapter, invalidate cached HIP graphs, and drop stale prefix checkpoints.
   if not engine.lora.active:
     return
   if engine.ws.initialized:
     hippoStreamSynchronize(engine.ws.stream)
   invalidateDecodeGraph(engine)
   engine.lora = GpuLoraAdapter()
+  clearPrefixCache(engine)
 
-proc parsePeftLoraKey(key: string): tuple[ok: bool, layerIdx: int, modulePath: string, isA: bool] =
-  ## Extract (layerIdx, modulePath, isA) from a PEFT LoRA SafeTensors tensor name.
+type
+  MoeLoraKind* = enum
+    mlkNone
+    mlkGuFused
+    mlkGate
+    mlkUp
+    mlkDown
+
+proc parsePeftLoraKey*(key: string): tuple[ok: bool, layerIdx: int, modulePath: string, isA: bool] =
+  ## Extract (layerIdx, modulePath, isA) from a 2D trunk PEFT LoRA SafeTensors tensor name.
   let isA = key.endsWith(".lora_A.weight")
   let isB = key.endsWith(".lora_B.weight")
   if not isA and not isB:
     return (false, -1, "", false)
-  let marker = ".layers."
-  let idxPos = key.find(marker)
-  if idxPos < 0:
-    return (false, -1, "", false)
-  let afterLayers = idxPos + marker.len
+  var afterLayers = -1
+  if key.startsWith("layers."):
+    afterLayers = len("layers.")
+  else:
+    let idxPos = key.find(".layers.")
+    if idxPos < 0:
+      return (false, -1, "", false)
+    afterLayers = idxPos + len(".layers.")
   let dotAfterNum = key.find('.', afterLayers)
   if dotAfterNum < 0:
     return (false, -1, "", false)
@@ -2015,6 +2027,75 @@ proc parsePeftLoraKey(key: string): tuple[ok: bool, layerIdx: int, modulePath: s
     return (false, -1, "", false)
   let modPath = key[dotAfterNum + 1 ..< modEnd]
   result = (true, layerIdx, modPath, isA)
+
+proc parseMoeLoraKey*(key: string): tuple[ok: bool, layerIdx: int, kind: MoeLoraKind, expertIdx: int, isA: bool] =
+  ## Parse routed-MoE expert LoRA tensor names in 3D fused (`layers.{l}.mlp.experts.lora_{gu,down}_{A,B}`),
+  ## 3D split (`...mlp.experts.{gate_proj,up_proj,down_proj,gate_up_proj}.lora_{A,B}[.weight]`), or
+  ## per-expert 2D (`...mlp.experts.{e}.{gate_proj,up_proj,down_proj}.lora_{A,B}[.weight]`) formats.
+  result = (false, -1, mlkNone, -1, false)
+  var norm = key
+  if norm.endsWith(".weight"):
+    norm = norm[0 ..< norm.len - len(".weight")]
+  var afterLayers = -1
+  if norm.startsWith("layers."):
+    afterLayers = len("layers.")
+  else:
+    let idxPos = norm.find(".layers.")
+    if idxPos < 0:
+      return
+    afterLayers = idxPos + len(".layers.")
+  let dotAfterNum = norm.find('.', afterLayers)
+  if dotAfterNum < 0:
+    return
+  var layerIdx: int
+  try:
+    layerIdx = parseInt(norm[afterLayers ..< dotAfterNum])
+  except ValueError:
+    return
+  let rest = norm[dotAfterNum + 1 .. ^1]
+  const ExpPrefix = "mlp.experts."
+  if not rest.startsWith(ExpPrefix):
+    return
+  let tail = rest[ExpPrefix.len .. ^1]
+  case tail
+  of "lora_gu_A", "gate_up_proj.lora_A":
+    return (true, layerIdx, mlkGuFused, -1, true)
+  of "lora_gu_B", "gate_up_proj.lora_B":
+    return (true, layerIdx, mlkGuFused, -1, false)
+  of "lora_down_A", "down_proj.lora_A":
+    return (true, layerIdx, mlkDown, -1, true)
+  of "lora_down_B", "down_proj.lora_B":
+    return (true, layerIdx, mlkDown, -1, false)
+  of "lora_gate_A", "gate_proj.lora_A":
+    return (true, layerIdx, mlkGate, -1, true)
+  of "lora_gate_B", "gate_proj.lora_B":
+    return (true, layerIdx, mlkGate, -1, false)
+  of "lora_up_A", "up_proj.lora_A":
+    return (true, layerIdx, mlkUp, -1, true)
+  of "lora_up_B", "up_proj.lora_B":
+    return (true, layerIdx, mlkUp, -1, false)
+  else:
+    # Check per-expert 2D format: "{e}.{gate_proj|up_proj|down_proj|gate_up_proj}.lora_{A|B}"
+    let dotExp = tail.find('.')
+    if dotExp <= 0:
+      return
+    var expIdx: int
+    try:
+      expIdx = parseInt(tail[0 ..< dotExp])
+    except ValueError:
+      return
+    let sub = tail[dotExp + 1 .. ^1]
+    case sub
+    of "gate_up_proj.lora_A": return (true, layerIdx, mlkGuFused, expIdx, true)
+    of "gate_up_proj.lora_B": return (true, layerIdx, mlkGuFused, expIdx, false)
+    of "gate_proj.lora_A": return (true, layerIdx, mlkGate, expIdx, true)
+    of "gate_proj.lora_B": return (true, layerIdx, mlkGate, expIdx, false)
+    of "up_proj.lora_A": return (true, layerIdx, mlkUp, expIdx, true)
+    of "up_proj.lora_B": return (true, layerIdx, mlkUp, expIdx, false)
+    of "down_proj.lora_A": return (true, layerIdx, mlkDown, expIdx, true)
+    of "down_proj.lora_B": return (true, layerIdx, mlkDown, expIdx, false)
+    else:
+      return
 
 proc packF16(src: seq[float32]): seq[uint16] =
   ## Pack a float32 tensor into IEEE 754 FP16 (uint16) for halved GPU bandwidth and VRAM.
@@ -2113,112 +2194,206 @@ proc loadLoraAdapter*(engine: var HippoEngine, hp: HParams, path: string,
       rank: int
       effScale: float32
 
+    MoePairKey = tuple[layerIdx: int, kind: MoeLoraKind, expertIdx: int]
+    MoeBankKey = tuple[layerIdx: int, isDown: bool]
+    MoeLoraComponent = object
+      aF32: seq[float32]
+      bF32: seq[float32]
+      nExperts: int
+      inDim: int
+      outDim: int        # full target outDim: 2*I for Gu, H for Down
+      rowOffset: int     # 0 for GuFused/Gate/Down, I for Up
+      sliceOutDim: int   # 2*I for GuFused, I for Gate/Up, H for Down
+      expertIdx: int     # -1 for 3D [E, ...], >=0 for single-expert 2D
+      rank: int
+      effScale: float32
+
   var grouped = initTable[PairKey, seq[LoraComponent]]()
+  var moeGrouped = initTable[MoeBankKey, seq[MoeLoraComponent]]()
   var firstAlpha = 0.0'f32
   var unmatched: seq[string]
 
   for specIdx, spec in specs:
-    let (weightsPath, configPath) = resolveLoraPaths(spec.path)
-    let cfg = loadLoraConfig(configPath)
-    if specIdx == 0:
-      firstAlpha = cfg.loraAlpha
-    var sf = openSafeTensors(weightsPath)
-    defer: sf.close()
+    let loraFiles = resolveLoraFiles(spec.path)
+    for fileIdx, wf in loraFiles:
+      let (weightsPath, configPath) = wf
+      let cfg = loadLoraConfig(configPath)
+      if specIdx == 0 and fileIdx == 0:
+        firstAlpha = if cfg.loraAlpha > 0.0'f32: cfg.loraAlpha else: cfg.moeLoraAlpha
+      var sf = openSafeTensors(weightsPath)
+      defer: sf.close()
 
-    var aInfos = initTable[PairKey, SafeTensorInfo]()
-    var bInfos = initTable[PairKey, SafeTensorInfo]()
-    for name, info in sf.tensors.pairs:
-      let parsed = parsePeftLoraKey(name)
-      if not parsed.ok:
-        continue
-      let pk: PairKey = (parsed.layerIdx, parsed.modulePath)
-      if parsed.isA:
-        aInfos[pk] = info
-      else:
-        bInfos[pk] = info
-
-    for pk, aInfo in aInfos.pairs:
-      if not bInfos.hasKey(pk):
-        raise newException(ValueError, &"LoRA missing lora_B for layer {pk.layerIdx} {pk.modPath}")
-      let bInfo = bInfos[pk]
-      if aInfo.shape.len != 2 or bInfo.shape.len != 2:
-        raise newException(ValueError, &"LoRA tensor must be 2D: {aInfo.name}")
-      let rank = aInfo.shape[0]
-      let inDim = aInfo.shape[1]
-      let outDim = bInfo.shape[0]
-      if bInfo.shape[1] != rank:
-        raise newException(ValueError, &"LoRA rank mismatch for {aInfo.name}: A={aInfo.shape}, B={bInfo.shape}")
-      if pk.layerIdx < 0 or pk.layerIdx >= hp.nLayer:
-        continue
-
-      let lw = engine.weights.layers[pk.layerIdx]
-      var expectedIn = 0
-      var expectedOut = 0
-      case pk.modPath
-      of "self_attn.q_proj":
-        expectedIn = lw.wq.nCols; expectedOut = lw.wq.nRows
-      of "self_attn.k_proj":
-        expectedIn = lw.wk.nCols; expectedOut = lw.wk.nRows
-      of "self_attn.v_proj":
-        expectedIn = lw.wv.nCols; expectedOut = lw.wv.nRows
-      of "self_attn.o_proj":
-        expectedIn = lw.wo.nCols; expectedOut = lw.wo.nRows
-      of "linear_attn.in_proj_qkv":
-        if lw.wqkvGate.buf.devPtr != nil:
-          expectedIn = lw.wqkvGate.nCols
-          expectedOut = 2 * hp.ssmGroupCount * hp.ssmStateSize + hp.ssmInnerSize
+      var aInfos = initTable[PairKey, SafeTensorInfo]()
+      var bInfos = initTable[PairKey, SafeTensorInfo]()
+      var moeAInfos = initTable[MoePairKey, SafeTensorInfo]()
+      var moeBInfos = initTable[MoePairKey, SafeTensorInfo]()
+      for name, info in sf.tensors.pairs:
+        let moeParsed = parseMoeLoraKey(name)
+        if moeParsed.ok:
+          let mpk: MoePairKey = (moeParsed.layerIdx, moeParsed.kind, moeParsed.expertIdx)
+          if moeParsed.isA:
+            moeAInfos[mpk] = info
+          else:
+            moeBInfos[mpk] = info
+          continue
+        let parsed = parsePeftLoraKey(name)
+        if not parsed.ok:
+          continue
+        let pk: PairKey = (parsed.layerIdx, parsed.modulePath)
+        if parsed.isA:
+          aInfos[pk] = info
         else:
-          expectedIn = lw.wqkv.nCols; expectedOut = lw.wqkv.nRows
-      of "linear_attn.in_proj_z":
-        if lw.wqkvGate.buf.devPtr != nil:
-          expectedIn = lw.wqkvGate.nCols
-          expectedOut = hp.ssmInnerSize
-        else:
-          expectedIn = lw.ssmGate.nCols; expectedOut = lw.ssmGate.nRows
-      of "linear_attn.in_proj_a":
-        if lw.ssmBetaAlpha.buf.devPtr != nil:
-          expectedIn = lw.ssmBetaAlpha.nCols; expectedOut = hp.ssmDtRank
-        else:
-          expectedIn = lw.ssmAlpha.nCols; expectedOut = lw.ssmAlpha.nRows
-      of "linear_attn.in_proj_b":
-        if lw.ssmBetaAlpha.buf.devPtr != nil:
-          expectedIn = lw.ssmBetaAlpha.nCols; expectedOut = hp.ssmDtRank
-        else:
-          expectedIn = lw.ssmBeta.nCols; expectedOut = lw.ssmBeta.nRows
-      of "linear_attn.out_proj":
-        expectedIn = lw.ssmOut.nCols; expectedOut = lw.ssmOut.nRows
-      of "mlp.shared_expert.gate_proj":
-        expectedIn = lw.moeShGate.nCols; expectedOut = lw.moeShGate.nRows
-      of "mlp.shared_expert.up_proj":
-        expectedIn = lw.moeShUp.nCols; expectedOut = lw.moeShUp.nRows
-      of "mlp.shared_expert.down_proj":
-        expectedIn = lw.moeShDown.nCols; expectedOut = lw.moeShDown.nRows
-      of "mlp.gate_proj":
-        expectedIn = lw.wGate.nCols; expectedOut = lw.wGate.nRows
-      of "mlp.up_proj":
-        expectedIn = lw.wUp.nCols; expectedOut = lw.wUp.nRows
-      of "mlp.down_proj":
-        expectedIn = lw.wDown.nCols; expectedOut = lw.wDown.nRows
-      else:
-        unmatched.add(pk.modPath)
-        continue
+          bInfos[pk] = info
 
-      if expectedIn != inDim or expectedOut != outDim:
-        raise newException(ValueError,
-          &"LoRA shape mismatch at layer {pk.layerIdx} {pk.modPath}: adapter=[{outDim}, {inDim}], model=[{expectedOut}, {expectedIn}]")
+      for pk, aInfo in aInfos.pairs:
+        if not bInfos.hasKey(pk):
+          raise newException(ValueError, &"LoRA missing lora_B for layer {pk.layerIdx} {pk.modPath}")
+        let bInfo = bInfos[pk]
+        if aInfo.shape.len != 2 or bInfo.shape.len != 2:
+          raise newException(ValueError, &"LoRA tensor must be 2D: {aInfo.name}")
+        let rank = aInfo.shape[0]
+        let inDim = aInfo.shape[1]
+        let outDim = bInfo.shape[0]
+        if bInfo.shape[1] != rank:
+          raise newException(ValueError, &"LoRA rank mismatch for {aInfo.name}: A={aInfo.shape}, B={bInfo.shape}")
+        if pk.layerIdx < 0 or pk.layerIdx >= hp.nLayer:
+          continue
 
-      var aF32 = sf.readTensorF32(aInfo)
-      var bF32 = sf.readTensorF32(bInfo)
-      applyDeltaNetLoraReorder(hp, pk.modPath, aF32, bF32, inDim, outDim, rank)
-      let effScale = loraEffectiveScale(cfg, rank, spec.scale * userScale)
-      grouped.mgetOrPut(pk, @[]).add(LoraComponent(
-        aF32: aF32,
-        bF32: bF32,
-        inDim: inDim,
-        outDim: outDim,
-        rank: rank,
-        effScale: effScale,
-      ))
+        let lw = engine.weights.layers[pk.layerIdx]
+        var expectedIn = 0
+        var expectedOut = 0
+        case pk.modPath
+        of "self_attn.q_proj":
+          expectedIn = lw.wq.nCols; expectedOut = lw.wq.nRows
+        of "self_attn.k_proj":
+          expectedIn = lw.wk.nCols; expectedOut = lw.wk.nRows
+        of "self_attn.v_proj":
+          expectedIn = lw.wv.nCols; expectedOut = lw.wv.nRows
+        of "self_attn.o_proj":
+          expectedIn = lw.wo.nCols; expectedOut = lw.wo.nRows
+        of "linear_attn.in_proj_qkv":
+          if lw.wqkvGate.buf.devPtr != nil:
+            expectedIn = lw.wqkvGate.nCols
+            expectedOut = 2 * hp.ssmGroupCount * hp.ssmStateSize + hp.ssmInnerSize
+          else:
+            expectedIn = lw.wqkv.nCols; expectedOut = lw.wqkv.nRows
+        of "linear_attn.in_proj_z":
+          if lw.wqkvGate.buf.devPtr != nil:
+            expectedIn = lw.wqkvGate.nCols
+            expectedOut = hp.ssmInnerSize
+          else:
+            expectedIn = lw.ssmGate.nCols; expectedOut = lw.ssmGate.nRows
+        of "linear_attn.in_proj_a":
+          if lw.ssmBetaAlpha.buf.devPtr != nil:
+            expectedIn = lw.ssmBetaAlpha.nCols; expectedOut = hp.ssmDtRank
+          else:
+            expectedIn = lw.ssmAlpha.nCols; expectedOut = lw.ssmAlpha.nRows
+        of "linear_attn.in_proj_b":
+          if lw.ssmBetaAlpha.buf.devPtr != nil:
+            expectedIn = lw.ssmBetaAlpha.nCols; expectedOut = hp.ssmDtRank
+          else:
+            expectedIn = lw.ssmBeta.nCols; expectedOut = lw.ssmBeta.nRows
+        of "linear_attn.out_proj":
+          expectedIn = lw.ssmOut.nCols; expectedOut = lw.ssmOut.nRows
+        of "mlp.shared_expert.gate_proj":
+          expectedIn = lw.moeShGate.nCols; expectedOut = lw.moeShGate.nRows
+        of "mlp.shared_expert.up_proj":
+          expectedIn = lw.moeShUp.nCols; expectedOut = lw.moeShUp.nRows
+        of "mlp.shared_expert.down_proj":
+          expectedIn = lw.moeShDown.nCols; expectedOut = lw.moeShDown.nRows
+        of "mlp.gate_proj":
+          expectedIn = lw.wGate.nCols; expectedOut = lw.wGate.nRows
+        of "mlp.up_proj":
+          expectedIn = lw.wUp.nCols; expectedOut = lw.wUp.nRows
+        of "mlp.down_proj":
+          expectedIn = lw.wDown.nCols; expectedOut = lw.wDown.nRows
+        else:
+          unmatched.add(pk.modPath)
+          continue
+
+        if expectedIn != inDim or expectedOut != outDim:
+          raise newException(ValueError,
+            &"LoRA shape mismatch at layer {pk.layerIdx} {pk.modPath}: adapter=[{outDim}, {inDim}], model=[{expectedOut}, {expectedIn}]")
+
+        var aF32 = sf.readTensorF32(aInfo)
+        var bF32 = sf.readTensorF32(bInfo)
+        applyDeltaNetLoraReorder(hp, pk.modPath, aF32, bF32, inDim, outDim, rank)
+        let effScale = loraEffectiveScale(cfg, rank, spec.scale * userScale)
+        grouped.mgetOrPut(pk, @[]).add(LoraComponent(
+          aF32: aF32,
+          bF32: bF32,
+          inDim: inDim,
+          outDim: outDim,
+          rank: rank,
+          effScale: effScale,
+        ))
+
+      # Process routed-MoE expert LoRA tensors (3D grouped or per-expert 2D).
+      for mpk, aInfo in moeAInfos.pairs:
+        if not moeBInfos.hasKey(mpk):
+          raise newException(ValueError, &"MoE LoRA missing B tensor for layer {mpk.layerIdx} ({mpk.kind})")
+        if mpk.layerIdx < 0 or mpk.layerIdx >= hp.nLayer:
+          continue
+        let lw = engine.weights.layers[mpk.layerIdx]
+        if lw.moeGateExps.buf.devPtr == nil or lw.moeDownExps.buf.devPtr == nil:
+          unmatched.add(aInfo.name)
+          continue
+        let bInfo = moeBInfos[mpk]
+        let nExp = lw.moeGateExps.nSlices
+        let hDim = lw.moeGateExps.nCols
+        let iDim = lw.moeGateExps.nRows
+        let isDown = mpk.kind == mlkDown
+        let expectedIn = if isDown: iDim else: hDim
+        let expectedSliceOut = case mpk.kind
+          of mlkGuFused: 2 * iDim
+          of mlkGate, mlkUp: iDim
+          of mlkDown: hDim
+          of mlkNone: 0
+        let fullOutDim = if isDown: hDim else: 2 * iDim
+        let rowOffset = if mpk.kind == mlkUp: iDim else: 0
+
+        var rank, inDim, sliceOut: int
+        if mpk.expertIdx < 0:
+          if aInfo.shape.len != 3 or bInfo.shape.len != 3:
+            raise newException(ValueError, &"Grouped MoE LoRA tensor must be 3D: {aInfo.name} ({aInfo.shape})")
+          if aInfo.shape[0] != nExp or bInfo.shape[0] != nExp:
+            raise newException(ValueError, &"MoE LoRA expert count mismatch for {aInfo.name}: adapter={aInfo.shape[0]}, model={nExp}")
+          rank = aInfo.shape[1]
+          inDim = aInfo.shape[2]
+          sliceOut = bInfo.shape[1]
+          if bInfo.shape[2] != rank:
+            raise newException(ValueError, &"MoE LoRA rank mismatch for {aInfo.name}: A={aInfo.shape}, B={bInfo.shape}")
+        else:
+          if mpk.expertIdx < 0 or mpk.expertIdx >= nExp:
+            raise newException(ValueError, &"MoE LoRA expert index {mpk.expertIdx} out of range 0..<{nExp}")
+          if aInfo.shape.len != 2 or bInfo.shape.len != 2:
+            raise newException(ValueError, &"Per-expert MoE LoRA tensor must be 2D: {aInfo.name} ({aInfo.shape})")
+          rank = aInfo.shape[0]
+          inDim = aInfo.shape[1]
+          sliceOut = bInfo.shape[0]
+          if bInfo.shape[1] != rank:
+            raise newException(ValueError, &"MoE LoRA rank mismatch for {aInfo.name}: A={aInfo.shape}, B={bInfo.shape}")
+
+        if inDim != expectedIn or sliceOut != expectedSliceOut:
+          raise newException(ValueError,
+            &"MoE LoRA shape mismatch at layer {mpk.layerIdx} ({mpk.kind}): adapter=[{sliceOut}, {inDim}], model=[{expectedSliceOut}, {expectedIn}]")
+
+        let aF32 = sf.readTensorF32(aInfo)
+        let bF32 = sf.readTensorF32(bInfo)
+        let effScale = loraMoeEffectiveScale(cfg, rank, spec.scale * userScale)
+        let bk: MoeBankKey = (mpk.layerIdx, isDown)
+        moeGrouped.mgetOrPut(bk, @[]).add(MoeLoraComponent(
+          aF32: aF32,
+          bF32: bF32,
+          nExperts: nExp,
+          inDim: inDim,
+          outDim: fullOutDim,
+          rowOffset: rowOffset,
+          sliceOutDim: sliceOut,
+          expertIdx: mpk.expertIdx,
+          rank: rank,
+          effScale: effScale,
+        ))
 
   var adapter = GpuLoraAdapter(
     active: false,
@@ -2304,13 +2479,99 @@ proc loadLoraAdapter*(engine: var HippoEngine, hp: HParams, path: string,
     of "mlp.down_proj": adapter.layers[pk.layerIdx].wDown = pair
     else: discard
 
+  # Pack and upload routed-MoE expert LoRA banks ([nExperts, totalRank, inDim] & [nExperts, totalRank, outDim] FP16).
+  for bk, comps in moeGrouped.pairs:
+    let nExp = comps[0].nExperts
+    let inDim = comps[0].inDim
+    let outDim = comps[0].outDim
+    # Per-expert 2D components targeting the same (rowOffset) share rank slots across distinct experts.
+    var perExpertRanks = newSeq[int](nExp)
+    var sharedRankBase = 0
+    for c in comps:
+      if c.expertIdx < 0:
+        sharedRankBase += c.rank
+      else:
+        perExpertRanks[c.expertIdx] += c.rank
+    var maxPerExpRank = 0
+    for r in perExpertRanks:
+      if r > maxPerExpRank: maxPerExpRank = r
+    let totalRank = sharedRankBase + maxPerExpRank
+
+    var aHost = newSeq[uint16](nExp * totalRank * inDim)
+    var bTHost = newSeq[uint16](nExp * totalRank * outDim)
+    let singleDirect = comps.len == 1 and comps[0].expertIdx < 0
+    let bankScale = if singleDirect: comps[0].effScale else: 1.0'f32
+
+    var sharedCursor = 0
+    var expCursors = newSeq[int](nExp)
+    for e in 0 ..< nExp:
+      expCursors[e] = sharedRankBase
+
+    for c in comps:
+      let scaleMul = if singleDirect: 1.0'f32 else: c.effScale
+      if c.expertIdx < 0:
+        for e in 0 ..< nExp:
+          let aSrcExp = e * c.rank * inDim
+          let aDstExp = e * totalRank * inDim
+          for r in 0 ..< c.rank:
+            let srcOff = aSrcExp + r * inDim
+            let dstOff = aDstExp + (sharedCursor + r) * inDim
+            for col in 0 ..< inDim:
+              aHost[dstOff + col] = quant.floatToHalf(c.aF32[srcOff + col])
+          let bSrcExp = e * c.sliceOutDim * c.rank
+          let bDstExp = e * totalRank * outDim
+          for o in 0 ..< c.sliceOutDim:
+            let srcOff = bSrcExp + o * c.rank
+            let dstCol = c.rowOffset + o
+            for r in 0 ..< c.rank:
+              bTHost[bDstExp + (sharedCursor + r) * outDim + dstCol] =
+                quant.floatToHalf(c.bF32[srcOff + r] * scaleMul)
+        sharedCursor += c.rank
+      else:
+        let e = c.expertIdx
+        let rStart = expCursors[e]
+        let aDstExp = e * totalRank * inDim
+        for r in 0 ..< c.rank:
+          let srcOff = r * inDim
+          let dstOff = aDstExp + (rStart + r) * inDim
+          for col in 0 ..< inDim:
+            aHost[dstOff + col] = quant.floatToHalf(c.aF32[srcOff + col])
+        let bDstExp = e * totalRank * outDim
+        for o in 0 ..< c.sliceOutDim:
+          let srcOff = o * c.rank
+          let dstCol = c.rowOffset + o
+          for r in 0 ..< c.rank:
+            bTHost[bDstExp + (rStart + r) * outDim + dstCol] =
+              quant.floatToHalf(c.bF32[srcOff + r] * scaleMul)
+        expCursors[e] += c.rank
+
+    let bank = GpuMoeLoraBank(
+      a: uploadGpuBuf(unsafeAddr aHost[0], aHost.len * sizeof(uint16)),
+      bT: uploadGpuBuf(unsafeAddr bTHost[0], bTHost.len * sizeof(uint16)),
+      nExperts: nExp,
+      inDim: inDim,
+      outDim: outDim,
+      rank: totalRank,
+      scale: bankScale,
+    )
+    if totalRank > adapter.maxRank:
+      adapter.maxRank = totalRank
+    inc adapter.pairCount
+    if bk.isDown:
+      adapter.layers[bk.layerIdx].moeDown = bank
+    else:
+      adapter.layers[bk.layerIdx].moeGu = bank
+    adapter.layers[bk.layerIdx].hasMoeLora = true
+
   if adapter.pairCount == 0:
     raise newException(ValueError, &"No compatible LoRA pairs found in {path} (unmatched: {unmatched.len})")
 
   adapter.active = true
-  let neededTmpBytes = max(engine.maxContextLen, 256) * max(adapter.maxRank, 64) * sizeof(float32)
+  let loraMaxPairs = max(PrefillChunkSize, 256) * max(hp.nExpertsUsed, 1)
+  let neededTmpBytes = loraMaxPairs * max(adapter.maxRank, 64) * sizeof(float32)
   ensureGpuBuf(engine.ws.loraTmp, neededTmpBytes)
   engine.lora = adapter
+  clearPrefixCache(engine)
 
 proc maybeLoraAdd(engine: HippoEngine, y, x: pointer, pair: GpuLoraPair, seqLen: int) {.inline.} =
   ## Apply a LoRA delta in-place if the pair is populated.
@@ -4017,8 +4278,10 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
   let xNorm = engine.ws.act1.devPtr
   let hasShLora = engine.lora.active and layerIdx >= 0 and
     layerIdx < engine.lora.layers.len and engine.lora.layers[layerIdx].hasSharedLora
+  let hasMoeLora = engine.lora.active and layerIdx >= 0 and
+    layerIdx < engine.lora.layers.len and engine.lora.layers[layerIdx].hasMoeLora
 
-  let canFuseShared = (not hasShLora) and
+  let canFuseShared = (not hasShLora) and (not hasMoeLora) and
     canFuseMoeWithSh(lw.moeGateExps, lw.moeUpExps, lw.moeDownExps,
                      lw.moeShGate, lw.moeShUp, lw.moeShDown)
 
@@ -4132,7 +4395,7 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
   linearMaybeFp16X(engine.ws.scratch1.devPtr, xNorm, xF16, lw.moeRouterW, seqLen, stream)
 
   # During multi-token prefill/batched-MTP, group tokens by expert so each active expert's weights load once.
-  if seqLen >= 5:
+  if seqLen >= 5 and not hasMoeLora:
     gpuMoeTopK(engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
                engine.ws.scratch1.devPtr, hp.nExperts, hp.nExpertsUsed, seqLen, stream)
     let canFuseSh = (not hasShLora) and lw.moeShUp.buf.devPtr != nil and
@@ -4229,11 +4492,35 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
   gpuMoeTopK(engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
              engine.ws.scratch1.devPtr, hp.nExperts, hp.nExpertsUsed, seqLen, stream)
 
+  var moeGuDeltaPtr: pointer = nil
+  if hasMoeLora and engine.lora.layers[layerIdx].moeGu.rank > 0 and
+     engine.lora.layers[layerIdx].moeGu.scale != 0.0'f32:
+    let gu = engine.lora.layers[layerIdx].moeGu
+    let neededDeltaBytes = seqLen * hp.nExpertsUsed * gu.outDim * sizeof(float32)
+    ensureGpuBuf(engine.ws.scratch2, neededDeltaBytes)
+    let neededTmpBytes = seqLen * hp.nExpertsUsed * gu.rank * sizeof(float32)
+    ensureGpuBuf(engine.ws.loraTmp, neededTmpBytes)
+    gpuMoeLoraGateUpDelta(engine.ws.scratch2.devPtr, engine.ws.loraTmp.devPtr, xNorm,
+                          gu.a.devPtr, gu.bT.devPtr, engine.ws.moeIndices.devPtr,
+                          gu.inDim, gu.outDim, gu.rank, hp.nExpertsUsed, seqLen,
+                          gu.scale, stream)
+    moeGuDeltaPtr = engine.ws.scratch2.devPtr
+
   gpuMoeGateUpSilu(engine.ws.moeInter.devPtr, xNorm, engine.ws.moeIndices.devPtr,
-                   lw.moeGateExps, lw.moeUpExps, hp.nExpertsUsed, seqLen, stream)
+                   lw.moeGateExps, lw.moeUpExps, hp.nExpertsUsed, seqLen, stream,
+                   dGateUp = moeGuDeltaPtr)
   gpuMoeDownSum(engine.ws.scratch0.devPtr, engine.ws.moeInter.devPtr,
                 engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
                 lw.moeDownExps, hp.nExpertsUsed, seqLen, stream)
+  if hasMoeLora and engine.lora.layers[layerIdx].moeDown.rank > 0 and
+     engine.lora.layers[layerIdx].moeDown.scale != 0.0'f32:
+    let dn = engine.lora.layers[layerIdx].moeDown
+    let neededTmpBytes = seqLen * hp.nExpertsUsed * dn.rank * sizeof(float32)
+    ensureGpuBuf(engine.ws.loraTmp, neededTmpBytes)
+    gpuMoeLoraDownAdd(engine.ws.scratch0.devPtr, engine.ws.loraTmp.devPtr, engine.ws.moeInter.devPtr,
+                      dn.a.devPtr, dn.bT.devPtr, engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
+                      dn.inDim, dn.outDim, dn.rank, hp.nExpertsUsed, seqLen,
+                      dn.scale, stream)
 
   if lw.moeShUp.buf.devPtr != nil:
     if hasShLora:
@@ -4318,6 +4605,7 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
       let wantBlockOutF16 = (not isBatch) and (not useDevPos) and seqLen >= 64 and hp.nEmb == 2048
       let hasLayerLora = engine.lora.active and l >= 0 and l < engine.lora.layers.len
       let hasShLora = hasLayerLora and engine.lora.layers[l].hasSharedLora
+      let hasFfnLora = hasShLora or (hasLayerLora and engine.lora.layers[l].hasMoeLora)
       let batchSkipAttnF32 = canBatchPipeWX16 and (not hasLayerLora) and lw.hcAttnUp.qType == GgmlTypeQ4K and
                              ((lw.kind == alkQwen4Ssm and lw.wqkvGate.buf.devPtr == nil and
                                engine.ws.hcScratch.devPtr != nil and
@@ -4397,7 +4685,7 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
                                      lw.hcFfnNorm.devPtr, hp.hcMult, hp.nEmb, seqLen, hp.rmsEps, stream,
                                      outFp16 = ffnXnIsFp16, blockOutFp16 = attnOutF16)
 
-      let batchSkipFfnF32 = canBatchPipeWX16 and (not hasShLora) and lw.hcFfnUp.qType == GgmlTypeQ4K and
+      let batchSkipFfnF32 = canBatchPipeWX16 and (not hasFfnLora) and lw.hcFfnUp.qType == GgmlTypeQ4K and
                             lw.moeRouterW.buf.devPtr != nil and engine.ws.moeGrpMeta.devPtr != nil and
                             canFuseMoeWithSh(lw.moeGateExps, lw.moeUpExps, lw.moeDownExps,
                                              lw.moeShGate, lw.moeShUp, lw.moeShDown) and
@@ -4407,7 +4695,7 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
                                                           hp.nExperts, hp.nExpertsUsed, seqLen,
                                                           engine.ws.scratch1.sizeBytes)
       let skipFfnF32Out = batchSkipFfnF32 or
-                          (hcX16Ptr != nil and lw.moeRouterW.buf.devPtr != nil and (not hasShLora) and
+                          (hcX16Ptr != nil and lw.moeRouterW.buf.devPtr != nil and (not hasFfnLora) and
                           lw.moeShUp.buf.devPtr != nil and lw.moeShGateScalar.devPtr != nil and
                           engine.ws.moeDownBuf.devPtr != nil and hp.nEmb == 2048 and
                           canLinearWmmaFp16X(lw.moeRouterW, seqLen) and

@@ -135,12 +135,24 @@ type
     rank*: int
     scale*: float32
 
+  GpuMoeLoraBank* = object
+    a*: GpuBuf     ## [nExperts, rank, inDim] contiguous row-major FP16
+    bT*: GpuBuf    ## [nExperts, rank, outDim] transposed B per expert in FP16
+    nExperts*: int
+    inDim*: int
+    outDim*: int
+    rank*: int
+    scale*: float32
+
   GpuLayerLora* = object
     wq*, wk*, wv*, wo*: GpuLoraPair
     wGate*, wUp*, wDown*: GpuLoraPair
     wqkv*, ssmGate*, ssmAlpha*, ssmBeta*, ssmOut*: GpuLoraPair
     moeShGate*, moeShUp*, moeShDown*: GpuLoraPair
+    moeGu*: GpuMoeLoraBank
+    moeDown*: GpuMoeLoraBank
     hasSharedLora*: bool
+    hasMoeLora*: bool
     hasSsmBaLora*: bool
 
   GpuLoraAdapter* = object
@@ -285,7 +297,7 @@ proc `=destroy`(x: var PinnedHostAllocObj) =
   if x.hostPtr != nil:
     try:
       hippoHostFree(x.hostPtr)
-    except CatchableError:
+    except Exception:
       discard
     x.hostPtr = nil
     x.devPtr = nil
