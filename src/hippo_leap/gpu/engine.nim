@@ -5465,36 +5465,51 @@ proc forwardMtpStepTimed*(engine: var HippoEngine, hp: HParams,
 proc extractBatchDistributionsFromGpu(engine: var HippoEngine, hp: HParams,
                                       seqLen: int, seenCounts: Table[int32, int],
                                       sampling: SamplingParams): seq[seq[LogitCandidate]] =
-  ## Extract normalized candidate distributions for seqLen logit rows in act0 using GPU filtering
-  ## (falls back to full D2H copy when penalties are active or candidate count exceeds GpuCandMaxOut).
+  ## Extract normalized candidate distributions for seqLen logit rows in act0 using adaptive GPU filtering.
+  ## Avoids full-vocab 1 MB/row D2H copies and CPU sorts when top_k or presence_penalty is active.
   let stream = engine.ws.stream
-  let hasPenalties = sampling.presencePenalty != 0.0'f32 or sampling.repeatPenalty != 1.0'f32
+  let hasRepeatPenalty = sampling.repeatPenalty != 1.0'f32
+  let presPen = sampling.presencePenalty
+  let canGpuFilter = (not hasRepeatPenalty) and presPen >= 0.0'f32 and
+                     sampling.temperature > 0.0'f32 and seqLen <= GpuCandMaxBatch
   result = newSeq[seq[LogitCandidate]](seqLen)
+  var done = newSeq[bool](seqLen)
 
-  if not hasPenalties and sampling.temperature > 0.0'f32 and seqLen <= GpuCandMaxBatch:
-    let deltaCutoff = computeLogitDeltaCutoff(sampling)
-    gpuExtractLogitCandidatesBatch(engine.ws.candCounts.devPtr, engine.ws.candIds.devPtr,
-                                   engine.ws.candVals.devPtr, engine.ws.act0.devPtr,
-                                   engine.ws.argmaxResult.devPtr, hp.nVocab, seqLen,
-                                   GpuCandMaxOut, deltaCutoff, stream)
-    hippoStreamSynchronize(stream)
+  if canGpuFilter:
+    let baseCutoff = computeLogitDeltaCutoff(sampling)
+    let maxDelta = baseCutoff + presPen
+    var tryDelta = if sampling.topK > 0: min(maxDelta, 6.0'f32 + presPen) else: maxDelta
+    var loDelta = 0.0'f32
+    var hiDelta = maxDelta
+    var idsHost = newSeq[int32](GpuCandMaxOut)
+    var valsHost = newSeq[float32](GpuCandMaxOut)
     var counts = newSeq[int32](seqLen)
-    hippoMemcpy(addr counts[0], engine.ws.candCounts.devPtr, seqLen * sizeof(int32), HippoMemcpyDeviceToHost)
 
-    var allFit = true
-    var maxCount = 0
-    for t in 0 ..< seqLen:
-      if counts[t] <= 0 or counts[t] > GpuCandMaxOut.int32:
-        allFit = false
-        break
-      if int(counts[t]) > maxCount:
-        maxCount = int(counts[t])
+    for attempt in 0 ..< 6:
+      gpuExtractLogitCandidatesBatch(engine.ws.candCounts.devPtr, engine.ws.candIds.devPtr,
+                                     engine.ws.candVals.devPtr, engine.ws.act0.devPtr,
+                                     engine.ws.argmaxResult.devPtr, hp.nVocab, seqLen,
+                                     GpuCandMaxOut, tryDelta, stream)
+      hippoStreamSynchronize(stream)
+      hippoMemcpy(addr counts[0], engine.ws.candCounts.devPtr, seqLen * sizeof(int32), HippoMemcpyDeviceToHost)
 
-    if allFit:
-      var idsHost = newSeq[int32](GpuCandMaxOut)
-      var valsHost = newSeq[float32](GpuCandMaxOut)
+      var anyOverflow = false
+      var anyUnderflow = false
+      var allDone = true
       for t in 0 ..< seqLen:
+        if done[t]:
+          continue
         let cnt = int(counts[t])
+        if cnt <= 0 or cnt > GpuCandMaxOut:
+          anyOverflow = true
+          allDone = false
+          continue
+        let reachedMax = tryDelta >= maxDelta - 1e-4'f32
+        if not reachedMax and (sampling.topK <= 0 or cnt < sampling.topK):
+          anyUnderflow = true
+          allDone = false
+          continue
+
         let offBytes = uint(t * GpuCandMaxOut * sizeof(int32))
         hippoMemcpy(addr idsHost[0],
                     cast[pointer](cast[uint](engine.ws.candIds.devPtr) + offBytes),
@@ -5502,15 +5517,69 @@ proc extractBatchDistributionsFromGpu(engine: var HippoEngine, hp: HParams,
         hippoMemcpy(addr valsHost[0],
                     cast[pointer](cast[uint](engine.ws.candVals.devPtr) + offBytes),
                     cnt * sizeof(float32), HippoMemcpyDeviceToHost)
-        var cands = newSeq[LogitCandidate](cnt)
-        for i in 0 ..< cnt:
-          cands[i] = LogitCandidate(id: idsHost[i], logit: valsHost[i], prob: 0.0'f32)
-        result[t] = buildSampleDistributionFromCands(cands, sampling)
-      return
 
-  # Fallback: download full logits rows when penalties are enabled or logits are unusually flat.
-  var rowBuf = newSeq[float32](hp.nVocab)
+        var rawMax = valsHost[0]
+        for i in 1 ..< cnt:
+          if valsHost[i] > rawMax:
+            rawMax = valsHost[i]
+        let rawFloor = rawMax - tryDelta
+
+        var cands = newSeq[LogitCandidate](cnt)
+        var aboveFloor = 0
+        var penMax = -1e30'f32
+        for i in 0 ..< cnt:
+          let id = idsHost[i]
+          var v = valsHost[i]
+          if presPen > 0.0'f32 and seenCounts.getOrDefault(id) > 0:
+            v -= presPen
+          if v > penMax:
+            penMax = v
+          if v >= rawFloor:
+            inc aboveFloor
+          cands[i] = LogitCandidate(id: id, logit: v, prob: 0.0'f32)
+
+        # Every omitted token has raw logit < rawFloor and penalized logit <= raw logit < rawFloor.
+        # Thus if >= topK penalized candidates remain >= rawFloor (or we reached maxDelta), exact parity holds.
+        if not reachedMax and aboveFloor < sampling.topK:
+          anyUnderflow = true
+          allDone = false
+          continue
+
+        if presPen > 0.0'f32 and sampling.minP > 0.0'f32 and sampling.minP < 1.0'f32:
+          let minPFloor = penMax + sampling.temperature * ln(sampling.minP)
+          var kept = newSeqOfCap[LogitCandidate](cands.len)
+          for c in cands:
+            if c.logit >= minPFloor:
+              kept.add(c)
+          if kept.len > 0:
+            cands = kept
+
+        result[t] = buildSampleDistributionFromCands(cands, sampling)
+        done[t] = true
+
+      if allDone:
+        return
+      if anyOverflow:
+        hiDelta = tryDelta
+        tryDelta = (loDelta + hiDelta) * 0.5'f32
+        if hiDelta - loDelta < 0.05'f32:
+          break
+      elif anyUnderflow:
+        loDelta = tryDelta
+        if hiDelta < maxDelta:
+          tryDelta = (loDelta + hiDelta) * 0.5'f32
+        else:
+          tryDelta = min(maxDelta, max(tryDelta * 2.0'f32, tryDelta + 2.0'f32))
+      else:
+        break
+
+  # Fallback: download full logits rows only for rows not completed by GPU filtering.
+  var rowBuf: seq[float32]
   for t in 0 ..< seqLen:
+    if done[t]:
+      continue
+    if rowBuf.len == 0:
+      rowBuf = newSeq[float32](hp.nVocab)
     let rowPtr = cast[pointer](cast[uint](engine.ws.act0.devPtr) + uint(t * hp.nVocab * sizeof(float32)))
     hippoMemcpy(addr rowBuf[0], rowPtr, hp.nVocab * sizeof(float32), HippoMemcpyDeviceToHost)
     result[t] = buildSampleDistribution(rowBuf, seenCounts, sampling)
