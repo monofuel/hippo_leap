@@ -12254,6 +12254,73 @@ proc testParallelMtpKernels(stream: HippoStream) =
       let refVal = poolRef[targetPool * IdxDim + d]
       doAssert abs(gotVal - refVal) <= 1e-5'f32
 
+proc testOpt113DraftLmHeadBatch(stream: HippoStream) =
+  ## Verify batched Q2_S32/Q3_S32 Draft LM Head + top-2 margin matches single-token gpuDraftLmHeadArgmax.
+  const
+    NCols = 2048
+    NRows = 355
+  var q6Bytes = newSeq[uint8](NRows * (NCols div 256) * 210)
+  for r in 0 ..< NRows:
+    for b in 0 ..< (NCols div 256):
+      let off = (r * (NCols div 256) + b) * 210
+      for i in 0 ..< 192:
+        q6Bytes[off + i] = uint8((r * 37 + b * 19 + i * 13) and 0xFF)
+      for i in 0 ..< 16:
+        q6Bytes[off + 192 + i] = cast[uint8](int8(((r * 5 + b * 3 + i) mod 15) - 7))
+      let d16 = quant.floatToHalf(0.02'f32 + float32((r + b) mod 7) * 0.004'f32)
+      q6Bytes[off + 208] = uint8(d16 and 0xFF'u16)
+      q6Bytes[off + 209] = uint8(d16 shr 8)
+  var wMat = GpuQuantMatrix(
+    buf: uploadGpuBuf(addr q6Bytes[0], q6Bytes.len, stream),
+    qType: GgmlTypeQ6K,
+    nRows: NRows,
+    nCols: NCols,
+  )
+  defer: freeGpuBuf(wMat.buf)
+
+  for bits in [2, 3]:
+    var draftB = allocGpuBuf(int(draftLmHeadBytes(NRows, NCols, bits)))
+    defer: freeGpuBuf(draftB)
+    gpuQuantizeDraftLmHead(draftB.devPtr, wMat, bits, stream)
+    for sl in [2, 3, 4, 6]:
+      var xH = newSeq[float32](sl * NCols)
+      for t in 0 ..< sl:
+        for c in 0 ..< NCols:
+          xH[t * NCols + c] = float32(((t * 17 + c * 11 + 5) mod 29) - 14) * 0.04'f32
+      var xB = uploadGpuBuf(addr xH[0], xH.len * 4, stream)
+      var scratchB = allocGpuBuf(max(draftLmHeadBatchScratchBytes(NRows, sl), 65536))
+      var resBatchB = allocGpuBuf(sl * sizeof(cint))
+      var marBatchB = allocGpuBuf(sl * sizeof(float32))
+      var resRefB = allocGpuBuf(sizeof(cint))
+      var marRefB = allocGpuBuf(sizeof(float32))
+      defer:
+        freeGpuBuf(xB); freeGpuBuf(scratchB); freeGpuBuf(resBatchB)
+        freeGpuBuf(marBatchB); freeGpuBuf(resRefB); freeGpuBuf(marRefB)
+
+      gpuDraftLmHeadArgmaxBatch(resBatchB.devPtr, scratchB.devPtr, xB.devPtr, draftB.devPtr,
+                                NCols, NRows, sl, bits, stream, marginOut = marBatchB.devPtr)
+      hippoStreamSynchronize(stream)
+      var gotIds = newSeq[cint](sl)
+      var gotMar = newSeq[float32](sl)
+      hippoMemcpy(addr gotIds[0], resBatchB.devPtr, sl * sizeof(cint), HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr gotMar[0], marBatchB.devPtr, sl * sizeof(float32), HippoMemcpyDeviceToHost)
+
+      for t in 0 ..< sl:
+        let xTokPtr = cast[pointer](cast[uint](xB.devPtr) + uint(t * NCols * 4))
+        gpuDraftLmHeadArgmax(resRefB.devPtr, scratchB.devPtr, xTokPtr, draftB.devPtr,
+                             NCols, NRows, bits, stream, marginOut = marRefB.devPtr)
+        hippoStreamSynchronize(stream)
+        var refId: cint
+        var refMar: float32
+        hippoMemcpy(addr refId, resRefB.devPtr, sizeof(cint), HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr refMar, marRefB.devPtr, sizeof(float32), HippoMemcpyDeviceToHost)
+        doAssert gotIds[t] == refId,
+          "Opt #113 draft LM head batch argmax mismatch bits=" & $bits & " sl=" & $sl & " t=" & $t
+        let marTol = when HippoRuntime == "HIP": max(2e-2'f32, abs(refMar) * 5e-3'f32) else: 1e-4'f32
+        doAssert abs(gotMar[t] - refMar) <= marTol,
+          "Opt #113 draft LM head batch margin mismatch bits=" & $bits & " sl=" & $sl & " t=" & $t &
+          " got=" & $gotMar[t] & " ref=" & $refMar
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -12345,6 +12412,7 @@ proc main() =
   testOpt108DraftLmHeadQuantArgmax(stream)
   testOpt109FusedTile4MoeHc(stream)
   testParallelMtpKernels(stream)
+  testOpt113DraftLmHeadBatch(stream)
 
 when isMainModule:
   main()

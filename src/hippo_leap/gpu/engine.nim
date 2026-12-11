@@ -631,7 +631,7 @@ proc initWorkspace(ws: var GpuWorkspace, hp: HParams, maxSeqLen, maxContextLen: 
   ensureGpuBuf(ws.batchPosBuf, batchMetaElems * sizeof(cint))
   ensureGpuBuf(ws.batchSlotBuf, batchMetaElems * sizeof(cint))
   ensureGpuBuf(ws.batchSlotIdBuf, GpuMaxBatchSlots * sizeof(cint))
-  ensureGpuBuf(ws.argmaxResult, batchMetaElems * sizeof(cint))
+  ensureGpuBuf(ws.argmaxResult, 2 * batchMetaElems * sizeof(cint))
   ensureGpuBuf(ws.candCounts, GpuCandMaxBatch * sizeof(int32))
   ensureGpuBuf(ws.candIds, GpuCandMaxBatch * GpuCandMaxOut * sizeof(int32))
   ensureGpuBuf(ws.candVals, GpuCandMaxBatch * GpuCandMaxOut * sizeof(float32))
@@ -3597,7 +3597,7 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
     canFuseMoeWithSh(lw.moeGateExps, lw.moeUpExps, lw.moeDownExps,
                      lw.moeShGate, lw.moeShUp, lw.moeShDown)
 
-  if seqLen < 8 and canFuseShared:
+  if seqLen <= 4 and canFuseShared:
     # Single-launch fused F32 router + shared gate + top-K (+ inline grouping for seqLen=2..4).
     let useGroupedTile4 = seqLen >= 2 and seqLen <= 4 and
       lw.moeRouterW.qType == int32(GgmlTypeF32) and
@@ -3647,8 +3647,8 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
 
   linearMaybeFp16X(engine.ws.scratch1.devPtr, xNorm, xF16, lw.moeRouterW, seqLen, stream)
 
-  # During multi-token prefill, group tokens by expert so each active expert's weights load once.
-  if seqLen >= 8:
+  # During multi-token prefill/batched-MTP, group tokens by expert so each active expert's weights load once.
+  if seqLen >= 5:
     gpuMoeTopK(engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
                engine.ws.scratch1.devPtr, hp.nExperts, hp.nExpertsUsed, seqLen, stream)
     let canFuseSh = (not hasShLora) and lw.moeShUp.buf.devPtr != nil and
@@ -4410,9 +4410,17 @@ proc runMtpForwardBody(engine: var HippoEngine, hp: HParams, hInPtr: pointer,
         gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream,
                   marginOut = marginPtr)
     else:
-      gpuLinear(engine.ws.act0.devPtr, engine.ws.act1.devPtr, engine.weights.outputWeight, seqLen, stream)
-      if useDraftArgmax:
-        gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, seqLen, stream)
+      if useDraftArgmax and engine.weights.draftOutputBuf.devPtr != nil and
+         engine.ws.act0.sizeBytes >= draftLmHeadBatchScratchBytes(hp.nVocab, seqLen):
+        let marginPtr = cast[pointer](cast[uint](engine.ws.argmaxResult.devPtr) + uint(seqLen * sizeof(cint)))
+        gpuDraftLmHeadArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr,
+                                  engine.ws.act1.devPtr, engine.weights.draftOutputBuf.devPtr,
+                                  hp.nEmb, hp.nVocab, seqLen, engine.weights.draftOutputBits,
+                                  stream, marginOut = marginPtr)
+      else:
+        gpuLinear(engine.ws.act0.devPtr, engine.ws.act1.devPtr, engine.weights.outputWeight, seqLen, stream)
+        if useDraftArgmax:
+          gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, seqLen, stream)
   else:
     gpuHcCombine(engine.ws.hcState.devPtr, engine.ws.scratch0.devPtr,
                  engine.ws.hcInject.devPtr, hc, hp.nEmb, seqLen, stream)
@@ -5990,6 +5998,13 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
      engine.ws.qsaPoolK.devPtr != oldQsaPoolPtr:
     invalidateDecodeGraph(engine)
   ensureMtpSnapshots(engine, hp, kDraft)
+  if allGreedy:
+    ensureDraftLmHead(engine, hp)
+
+  let minProb = mtpEarlyStopMinProb()
+  let hasBatchDraftHead = allGreedy and engine.weights.draftOutputBuf.devPtr != nil and
+                          engine.ws.act0.sizeBytes >= draftLmHeadBatchScratchBytes(hp.nVocab, batchSize)
+  let useEarlyStop = hasBatchDraftHead and minProb > 0.0'f32 and kDraft >= 2
 
   hippoEventRecord(engine.ws.benchStartEvt, stream)
 
@@ -6006,6 +6021,7 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
   var curToks = newSeq[int32](batchSize)
   var slotStopDraft = newSeq[bool](batchSize)
   var draftNeedDist = newSeq[bool](batchSize)
+  var cumProbs = newSeq[float32](batchSize)
   for j in 0 ..< batchSize:
     drafts[j] = newSeq[int32](kDraft)
     if not isGreedy(samplings[j]):
@@ -6014,12 +6030,14 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
       draftNeedDist[j] = true
     curToks[j] = lastTokens[j]
     slotStopDraft[j] = maxEmits[j] <= 1
+    cumProbs[j] = 1.0'f32
 
   var draftPos = newSeq[cint](batchSize)
   var draftSlotsC = newSeq[cint](batchSize)
   for j in 0 ..< batchSize:
     draftSlotsC[j] = cint(slots[j])
   var argmaxDraftHost = newSeq[cint](batchSize)
+  var draftPairHost = newSeq[uint32](2 * batchSize)
   var actualDrafts = 0
 
   for d in 0 ..< kDraft:
@@ -6039,15 +6057,31 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
       hippoMemcpyAsync(engine.ws.mtpDraftH.devPtr, engine.ws.hcState.devPtr,
                        batchSize * rowBytes, HippoMemcpyDeviceToDevice, stream)
     if allGreedy:
-      hippoMemcpyAsync(addr argmaxDraftHost[0], engine.ws.argmaxResult.devPtr,
-                       batchSize * sizeof(cint), HippoMemcpyDeviceToHost, stream)
-      hippoStreamSynchronize(stream)
-      for j in 0 ..< batchSize:
-        let tok = int32(argmaxDraftHost[j])
-        drafts[j][d] = tok
-        curToks[j] = tok
-        if tok in stopTokenIds or (d + 1) >= (maxEmits[j] - 1):
-          slotStopDraft[j] = true
+      if useEarlyStop:
+        hippoMemcpyAsync(addr draftPairHost[0], engine.ws.argmaxResult.devPtr,
+                         2 * batchSize * sizeof(uint32), HippoMemcpyDeviceToHost, stream)
+        hippoStreamSynchronize(stream)
+        for j in 0 ..< batchSize:
+          let tok = cast[int32](draftPairHost[j])
+          drafts[j][d] = tok
+          curToks[j] = tok
+          if tok in stopTokenIds or (d + 1) >= (maxEmits[j] - 1):
+            slotStopDraft[j] = true
+          elif d + 1 < kDraft:
+            let margin = cast[float32](draftPairHost[batchSize + j])
+            cumProbs[j] = cumProbs[j] / (1.0'f32 + exp(-margin))
+            if cumProbs[j] < minProb:
+              slotStopDraft[j] = true
+      else:
+        hippoMemcpyAsync(addr argmaxDraftHost[0], engine.ws.argmaxResult.devPtr,
+                         batchSize * sizeof(cint), HippoMemcpyDeviceToHost, stream)
+        hippoStreamSynchronize(stream)
+        for j in 0 ..< batchSize:
+          let tok = int32(argmaxDraftHost[j])
+          drafts[j][d] = tok
+          curToks[j] = tok
+          if tok in stopTokenIds or (d + 1) >= (maxEmits[j] - 1):
+            slotStopDraft[j] = true
     else:
       gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr,
                      hp.nVocab, batchSize, stream)

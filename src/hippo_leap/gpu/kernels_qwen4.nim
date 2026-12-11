@@ -5444,7 +5444,7 @@ proc gpuHcUpGatedMeanQuant*(mixedOut, xn, lo, wUpData: pointer,
   when not (HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16)):
     discard xFp16Out; discard skipF32Out; discard loIsFp16
   when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
-    if seqLen >= 16 and hcLowRank >= 256 and (hcLowRank and 255) == 0 and
+    if seqLen >= 9 and hcLowRank >= 256 and (hcLowRank and 255) == 0 and
        qType in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeQ8_0]:
       var mp = mixedOut; var xp = xn; var lp = lo; var x16p = xFp16Out; var wp = wUpData
       var mpOpt = if skipF32Out and xFp16Out != nil: nil else: mixedOut
@@ -12335,7 +12335,7 @@ proc gpuHcDownInjectSiluPrefillWmma*(loOut, injectOut, partBuf, xn, wDownData, w
       (qDownType == GgmlTypeQ5K and effInjType == GgmlTypeQ5K) or
       (qDownType == GgmlTypeQ6K and effInjType in [GgmlTypeQ4K, GgmlTypeQ6K]) or
       (qDownType == GgmlTypeQ8_0 and effInjType == GgmlTypeQ8_0)
-    if seqLen < 16 or hcLowRank <= 0 or hcLowRank > 256 or hc <= 0 or hc > 4 or
+    if seqLen < 9 or hcLowRank <= 0 or hcLowRank > 256 or hc <= 0 or hc > 4 or
        hcDim < 256 or (hcDim and 255) != 0 or not supported or partBuf == nil:
       return false
     let outCols = if wantInject: hcLowRank + hc else: hcLowRank

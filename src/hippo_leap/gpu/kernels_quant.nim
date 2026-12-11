@@ -7717,17 +7717,17 @@ proc gpuLinear*(dst, x: pointer, w: GpuQuantMatrix, seqLen: int,
           launchWmmaPrefill128F16X(linearQ6KWmma64F16XKernel, linearQ6KWmma64x128F16XKernel,
                                    dPtr, xPtr, wPtr, w.nCols, w.nRows, seqLen, stream, outIsFp16 = outIsFp16)
           return
-        if seqLen >= 16 and (w.nCols and 255) == 0:
-          launchWmmaPrefill128(linearQ6KWmma32Kernel, linearQ6KWmma64Kernel, linearQ6KWmma64x128Kernel,
-                               dPtr, xPtr, wPtr, w.nCols, w.nRows, seqLen, stream)
-          return
-        if seqLen >= 4 and seqLen < 16 and w.nRows >= 32768 and (w.nCols and 255) == 0 and
+        if seqLen >= 4 and seqLen <= 16 and w.nRows >= 32768 and (w.nCols and 255) == 0 and
            getCachedQuantCuCount() < 32:
           let gW = newDim3(((w.nRows + 63) div 64).uint32, ((seqLen + 15) div 16).uint32)
           var sl = seqLen.cint
           hippoLaunchKernel(linearQ6KWmma64x16PipeWKernel, gridDim = gW,
                             blockDim = newDim3(256'u32), stream = stream,
                             args = hippoArgs(dPtr, xPtr, wPtr, nc, nr, sl))
+          return
+        if seqLen >= 16 and (w.nCols and 255) == 0:
+          launchWmmaPrefill128(linearQ6KWmma32Kernel, linearQ6KWmma64Kernel, linearQ6KWmma64x128Kernel,
+                               dPtr, xPtr, wPtr, w.nCols, w.nRows, seqLen, stream)
           return
       when HippoWarpSize >= 32:
         if seqLen >= 2:
@@ -10651,5 +10651,466 @@ proc gpuDraftLmHeadArgmax*(resultOut, scratchBuf, x, draftW: pointer,
                       args = hippoArgs(pv, pv2, pi, xp, wp, nc, nr, b))
   var ro = resultOut; var mo = marginOut; var nb = nBlocks.cint
   hippoLaunchKernel(draftArgmaxFinalizeKernel, gridDim = newDim3(1'u32),
+                    blockDim = newDim3(GpuBlockSize.uint32), stream = stream,
+                    args = hippoArgs(ro, mo, pv, pv2, pi, nb))
+
+const
+  DraftBatchRowsPerBlock* = 16
+  DraftBatchTileT* = 4
+  DraftBatchLdsTokStride = 32 * DraftLdsGrpStride
+
+when HippoWarpSize >= 32:
+  template defineDraftLmHeadArgmaxTile4Kernel(procName: untyped, is3Bit: static bool) =
+    proc procName(partVal, partVal2: ptr cfloat, partIdx: ptr cint,
+                  xData: ptr cfloat, wData: ptr uint8,
+                  nCols, nRows, seqLen, nBlocksGrid: cint) {.hippoGlobal.} =
+      ## Batched (Tile4) fused Q2_S32/Q3_S32 Draft LM Head + per-block top-2 argmax (16 rows/block).
+      var sX {.hippoShared.}: array[DraftBatchTileT * DraftBatchLdsTokStride, cfloat]
+      var sBestVal {.hippoShared.}: array[DraftBatchTileT * 8, cfloat]
+      var sBestVal2 {.hippoShared.}: array[DraftBatchTileT * 8, cfloat]
+      var sBestIdx {.hippoShared.}: array[DraftBatchTileT * 8, cint]
+      let tid = cint(threadIdx.x)
+      let warpId = tid shr 5'i32
+      let lane = tid and 31'i32
+      let rowBase = cint(blockIdx.x) * DraftBatchRowsPerBlock.cint + warpId * 2'i32
+      let tokBase = cint(blockIdx.y) * DraftBatchTileT.cint
+      let nTok = min(DraftBatchTileT.cint, seqLen - tokBase)
+      let xArr = cast[ptr UncheckedArray[cfloat]](xData)
+      let w = cast[ptr UncheckedArray[uint8]](wData)
+      let nChunks = nCols div DraftChunkElems.cint
+      const ChunkBytes = when is3Bit: DraftQ3ChunkBytes.int64 else: DraftQ2ChunkBytes.int64
+      const NegBias = when is3Bit: -3.5'f32 else: -1.5'f32
+      let rowStride = int64(nChunks) * ChunkBytes
+      let gLoad = tid shr 3'i32
+      let oLoad = (tid and 7'i32) * 4'i32
+      let sLoadDst = gLoad * DraftLdsGrpStride.cint + oLoad
+      let lBase = lane * DraftLdsGrpStride.cint
+
+      var a00 = 0.0'f32; var a01 = 0.0'f32; var a02 = 0.0'f32; var a03 = 0.0'f32
+      var a10 = 0.0'f32; var a11 = 0.0'f32; var a12 = 0.0'f32; var a13 = 0.0'f32
+
+      var chunk = 0'i32
+      while chunk < nChunks:
+        let cXOff = chunk * DraftChunkElems.cint + tid * 4'i32
+        var ti = 0'i32
+        while ti < nTok:
+          var lx0, lx1, lx2, lx3: cfloat
+          loadX4(xArr, (tokBase + ti) * nCols + cXOff, lx0, lx1, lx2, lx3)
+          let dstBase = ti * DraftBatchLdsTokStride.cint + sLoadDst
+          sX[dstBase + 0'i32] = lx0; sX[dstBase + 1'i32] = lx1
+          sX[dstBase + 2'i32] = lx2; sX[dstBase + 3'i32] = lx3
+          ti = ti + 1'i32
+        hippoSyncthreads()
+
+        var xSum0 = 0.0'f32; var xSum1 = 0.0'f32; var xSum2 = 0.0'f32; var xSum3 = 0.0'f32
+        template compSum(tokOff: static int, outSum: var cfloat) =
+          if nTok > tokOff.cint:
+            let tb = tokOff.cint * DraftBatchLdsTokStride.cint + lBase
+            var s0, s1, s2, s3: cfloat
+            var kk = 0'i32
+            while kk < 32'i32:
+              loadX4(sX, tb + kk, s0, s1, s2, s3)
+              outSum = outSum + ((s0 + s1) + (s2 + s3))
+              kk = kk + 4'i32
+        compSum(0, xSum0); compSum(1, xSum1); compSum(2, xSum2); compSum(3, xSum3)
+
+        let cOff = int64(chunk) * ChunkBytes
+        template evalRow2(rOff: cint, ac0, ac1, ac2, ac3: var cfloat) =
+          block:
+            let r = rowBase + rOff
+            let safeR = if r < nRows: r else: nRows - 1'i32
+            let cb = int64(safeR) * rowStride + cOff
+            let d = hippoHalfToFloat(cast[ptr uint16](addr w[cb + int64(lane * 2'i32)])[])
+            var qLoCur = hippoLoadU64(addr w[cb + 64'i64 + int64(lane * 8'i32)])
+            when is3Bit:
+              var hiW = hippoLoadU32(addr w[cb + 320'i64 + int64(lane * 4'i32)])
+            var dot0 = 0.0'f32; var dot1 = 0.0'f32; var dot2 = 0.0'f32; var dot3 = 0.0'f32
+            var kOff = 0'i32
+            while kOff < 32'i32:
+              let bLo = uint32(qLoCur and 0xFF'u64)
+              qLoCur = qLoCur shr 8'u64
+              when is3Bit:
+                let f0 = cfloat((bLo and 3'u32) or ((hiW and 1'u32) shl 2'u32))
+                let f1 = cfloat(((bLo shr 2'u32) and 3'u32) or (((hiW shr 1'u32) and 1'u32) shl 2'u32))
+                let f2 = cfloat(((bLo shr 4'u32) and 3'u32) or (((hiW shr 2'u32) and 1'u32) shl 2'u32))
+                let f3 = cfloat(((bLo shr 6'u32) and 3'u32) or (((hiW shr 3'u32) and 1'u32) shl 2'u32))
+                hiW = hiW shr 4'u32
+              else:
+                let f0 = cfloat(bLo and 3'u32)
+                let f1 = cfloat((bLo shr 2'u32) and 3'u32)
+                let f2 = cfloat((bLo shr 4'u32) and 3'u32)
+                let f3 = cfloat((bLo shr 6'u32) and 3'u32)
+              var xv0, xv1, xv2, xv3: cfloat
+              loadX4(sX, lBase + kOff, xv0, xv1, xv2, xv3)
+              dot0 = hippoFmaf(f0, xv0, hippoFmaf(f1, xv1, hippoFmaf(f2, xv2, hippoFmaf(f3, xv3, dot0))))
+              if nTok > 1'i32:
+                loadX4(sX, DraftBatchLdsTokStride.cint + lBase + kOff, xv0, xv1, xv2, xv3)
+                dot1 = hippoFmaf(f0, xv0, hippoFmaf(f1, xv1, hippoFmaf(f2, xv2, hippoFmaf(f3, xv3, dot1))))
+              if nTok > 2'i32:
+                loadX4(sX, (2 * DraftBatchLdsTokStride).cint + lBase + kOff, xv0, xv1, xv2, xv3)
+                dot2 = hippoFmaf(f0, xv0, hippoFmaf(f1, xv1, hippoFmaf(f2, xv2, hippoFmaf(f3, xv3, dot2))))
+              if nTok > 3'i32:
+                loadX4(sX, (3 * DraftBatchLdsTokStride).cint + lBase + kOff, xv0, xv1, xv2, xv3)
+                dot3 = hippoFmaf(f0, xv0, hippoFmaf(f1, xv1, hippoFmaf(f2, xv2, hippoFmaf(f3, xv3, dot3))))
+              kOff = kOff + 4'i32
+            ac0 = hippoFmaf(d, hippoFmaf(NegBias, xSum0, dot0), ac0)
+            if nTok > 1'i32:
+              ac1 = hippoFmaf(d, hippoFmaf(NegBias, xSum1, dot1), ac1)
+            if nTok > 2'i32:
+              ac2 = hippoFmaf(d, hippoFmaf(NegBias, xSum2, dot2), ac2)
+            if nTok > 3'i32:
+              ac3 = hippoFmaf(d, hippoFmaf(NegBias, xSum3, dot3), ac3)
+
+        evalRow2(0'i32, a00, a01, a02, a03)
+        when defined(HippoRuntime) and HippoRuntime == "HIP":
+          {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+        evalRow2(1'i32, a10, a11, a12, a13)
+        hippoSyncthreads()
+        chunk = chunk + 1'i32
+
+      template reduceTok(tokOff: static int, v0, v1: cfloat) =
+        if nTok > tokOff.cint:
+          let r0 = warpReduceSum(v0); let r1 = warpReduceSum(v1)
+          if lane == 0'i32:
+            var bVal = -1e30'f32
+            var bVal2 = -1e30'f32
+            var bIdx = 0'i32
+            template upd(off: cint, v: cfloat) =
+              let rr = rowBase + off
+              if rr < nRows:
+                if v > bVal:
+                  bVal2 = bVal
+                  bVal = v
+                  bIdx = rr
+                elif v > bVal2:
+                  bVal2 = v
+            upd(0'i32, r0); upd(1'i32, r1)
+            let sOff = tokOff.cint * 8'i32 + warpId
+            sBestVal[sOff] = bVal
+            sBestVal2[sOff] = bVal2
+            sBestIdx[sOff] = bIdx
+      reduceTok(0, a00, a10)
+      reduceTok(1, a01, a11)
+      reduceTok(2, a02, a12)
+      reduceTok(3, a03, a13)
+      hippoSyncthreads()
+
+      if tid < nTok:
+        let sBase = tid * 8'i32
+        var bVal = sBestVal[sBase]
+        var bVal2 = sBestVal2[sBase]
+        var bIdx = sBestIdx[sBase]
+        for wIdx in 1'i32 ..< 8'i32:
+          let v1 = sBestVal[sBase + wIdx]
+          let v2 = sBestVal2[sBase + wIdx]
+          if v1 > bVal:
+            bVal2 = if bVal > v2: bVal else: v2
+            bVal = v1
+            bIdx = sBestIdx[sBase + wIdx]
+          elif v1 > bVal2:
+            bVal2 = v1
+        let outPos = (tokBase + tid) * nBlocksGrid + cint(blockIdx.x)
+        cast[ptr UncheckedArray[cfloat]](partVal)[outPos] = bVal
+        cast[ptr UncheckedArray[cfloat]](partVal2)[outPos] = bVal2
+        cast[ptr UncheckedArray[cint]](partIdx)[outPos] = bIdx
+
+  defineDraftLmHeadArgmaxTile4Kernel(draftLmHeadArgmaxQ2Tile4Kernel, false)
+  defineDraftLmHeadArgmaxTile4Kernel(draftLmHeadArgmaxQ3Tile4Kernel, true)
+
+  when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+    const
+      DraftBatchWmmaRowsPerBlock* = 64
+      DraftBatchWmmaTileT* = 16
+
+    template defineDraftLmHeadArgmaxWmma64x16Kernel(procName: untyped, is3Bit: static bool) =
+      proc procName(partVal, partVal2: ptr cfloat, partIdx: ptr cint,
+                    xData: ptr cfloat, wData: ptr uint8,
+                    nCols, nRows, seqLen, nBlocksGrid: cint) {.hippoGlobal.} =
+        ## PipeW 256T K-split2 WMMA 64x16 Q2_S32/Q3_S32 Draft LM Head + fused per-block top-2 argmax.
+        var sW {.hippoShared.}: array[WmmaBm * WmmaStride64, uint16]
+        var sX {.hippoShared.}: array[16 * WmmaStride64, uint16]
+        var sRed {.hippoShared.}: array[64 * 16, cfloat]
+        let tid = cint(threadIdx.x)
+        let warpId = tid shr 5'i32
+        let lane = tid and 31'i32
+        let warpM = warpId shr 1'i32
+        let warpK = warpId and 1'i32
+        let lane16 = lane and 15'i32
+        let laneHi = lane shr 4'i32
+        let rowBase = cint(blockIdx.x) * 64'i32
+        let tokBase = cint(blockIdx.y) * 16'i32
+        let nTok = min(16'i32, seqLen - tokBase)
+        let lr = tid shr 2'i32
+        let g2 = (tid shr 1'i32) and 1'i32
+        let h16 = tid and 1'i32
+        let gRow = rowBase + lr
+        let okRow = gRow < nRows
+        let xTok = tid shr 4'i32
+        let xCol4 = (tid and 15'i32) * 4'i32
+        let gTok = tokBase + xTok
+        let w = cast[ptr UncheckedArray[uint8]](wData)
+        let x = cast[ptr UncheckedArray[cfloat]](xData)
+        const ChunkBytes = when is3Bit: DraftQ3ChunkBytes.int64 else: DraftQ2ChunkBytes.int64
+        const Bias = when is3Bit: 3.5'f32 else: 1.5'f32
+        let nChunks = nCols div DraftChunkElems.cint
+        let rowStride = int64(nChunks) * ChunkBytes
+        let rBase = int64(gRow) * rowStride
+        let oLo = int(lr) * WmmaStride64 + int(g2 * 32'i32 + h16 * 16'i32)
+        let aRowBase = int(warpM * 16'i32 + lane16) * WmmaStride64 + int(warpK * 32'i32)
+        let bRowBase = int(lane16) * WmmaStride64 + int(warpK * 32'i32)
+        let xDst = int(xTok) * WmmaStride64 + int(xCol4)
+
+        var dVal = 0.0'f32
+        var qLo32 = 0'u32
+        when is3Bit:
+          var qHi16 = 0'u32
+        template pfDraft(kc: cint) =
+          if okRow:
+            let ch = kc shr 10'i32
+            let grp = ((kc shr 5'i32) and 31'i32) + g2
+            let cb = rBase + int64(ch) * ChunkBytes
+            dVal = hippoHalfToFloat(cast[ptr uint16](addr w[cb + int64(grp * 2'i32)])[])
+            qLo32 = hippoLoadU32(addr w[cb + 64'i64 + int64(grp * 8'i32 + h16 * 4'i32)])
+            when is3Bit:
+              qHi16 = uint32(cast[ptr uint16](addr w[cb + 320'i64 + int64(grp * 4'i32 + h16 * 2'i32)])[])
+
+        pfDraft(0'i32)
+        var acc = hippoWmmaZeroF32()
+        var kCol = 0'i32
+        while kCol < nCols:
+          if okRow:
+            template unpack4(loSh, hiSh: static uint32, off: static int) =
+              block:
+                when is3Bit:
+                  let w0 = dVal * (cfloat(((qLo32 shr loSh) and 3'u32) or (((qHi16 shr hiSh) and 1'u32) shl 2'u32)) - Bias)
+                  let w1 = dVal * (cfloat(((qLo32 shr (loSh + 2'u32)) and 3'u32) or (((qHi16 shr (hiSh + 1'u32)) and 1'u32) shl 2'u32)) - Bias)
+                  let w2 = dVal * (cfloat(((qLo32 shr (loSh + 4'u32)) and 3'u32) or (((qHi16 shr (hiSh + 2'u32)) and 1'u32) shl 2'u32)) - Bias)
+                  let w3 = dVal * (cfloat(((qLo32 shr (loSh + 6'u32)) and 3'u32) or (((qHi16 shr (hiSh + 3'u32)) and 1'u32) shl 2'u32)) - Bias)
+                else:
+                  let w0 = dVal * (cfloat((qLo32 shr loSh) and 3'u32) - Bias)
+                  let w1 = dVal * (cfloat((qLo32 shr (loSh + 2'u32)) and 3'u32) - Bias)
+                  let w2 = dVal * (cfloat((qLo32 shr (loSh + 4'u32)) and 3'u32) - Bias)
+                  let w3 = dVal * (cfloat((qLo32 shr (loSh + 6'u32)) and 3'u32) - Bias)
+                cast[ptr uint64](addr sW[oLo + off])[] = wmmaPackHalf4Dev(w0, w1, w2, w3)
+            unpack4(0'u32, 0'u32, 0)
+            unpack4(8'u32, 4'u32, 4)
+            unpack4(16'u32, 8'u32, 8)
+            unpack4(24'u32, 12'u32, 12)
+          else:
+            cast[ptr uint64](addr sW[oLo + 0])[] = 0'u64
+            cast[ptr uint64](addr sW[oLo + 4])[] = 0'u64
+            cast[ptr uint64](addr sW[oLo + 8])[] = 0'u64
+            cast[ptr uint64](addr sW[oLo + 12])[] = 0'u64
+          if gTok < seqLen:
+            var v0, v1, v2, v3: cfloat
+            loadX4(x, gTok * nCols + kCol + xCol4, v0, v1, v2, v3)
+            wmmaStoreHalf4U64(sX, xDst, v0, v1, v2, v3)
+          else:
+            cast[ptr uint64](addr sX[xDst])[] = 0'u64
+          hippoSyncthreads()
+
+          let nxtCol = kCol + 64'i32
+          if nxtCol < nCols:
+            pfDraft(nxtCol)
+          template sk(ko: static int) =
+            var fa {.noinit.}: HippoWmmaHalf16
+            var fb {.noinit.}: HippoWmmaHalf16
+            wmmaLoadFrag16Vec(fa, addr sW[aRowBase + ko])
+            wmmaLoadFrag16Vec(fb, addr sX[bRowBase + ko])
+            acc = hippoWmmaF32_16x16x16_f16(fb, fa, acc)
+          sk(0)
+          sk(16)
+          hippoSyncthreads()
+          kCol = nxtCol
+
+        let lrOut = warpM * 16'i32 + lane16
+        if warpK == 1'i32:
+          for i in 0 ..< 8:
+            let lt = laneHi + cint(i * 2)
+            sRed[int(lrOut) * 16 + int(lt)] = hippoWmmaGetF32(acc, i)
+        hippoSyncthreads()
+        if warpK == 0'i32:
+          for i in 0 ..< 8:
+            let lt = laneHi + cint(i * 2)
+            let sIdx = int(lrOut) * 16 + int(lt)
+            sRed[sIdx] = hippoWmmaGetF32(acc, i) + sRed[sIdx]
+        hippoSyncthreads()
+
+        if tid < nTok:
+          var bVal = -1e30'f32
+          var bVal2 = -1e30'f32
+          var bIdx = 0'i32
+          var r = 0'i32
+          while r < 64'i32:
+            let rr = rowBase + r
+            if rr < nRows:
+              let v = sRed[int(r) * 16 + int(tid)]
+              if v > bVal:
+                bVal2 = bVal
+                bVal = v
+                bIdx = rr
+              elif v > bVal2:
+                bVal2 = v
+            r = r + 1'i32
+          let outPos = (tokBase + tid) * nBlocksGrid + cint(blockIdx.x)
+          cast[ptr UncheckedArray[cfloat]](partVal)[outPos] = bVal
+          cast[ptr UncheckedArray[cfloat]](partVal2)[outPos] = bVal2
+          cast[ptr UncheckedArray[cint]](partIdx)[outPos] = bIdx
+
+    defineDraftLmHeadArgmaxWmma64x16Kernel(draftLmHeadArgmaxQ2Wmma64x16Kernel, false)
+    defineDraftLmHeadArgmaxWmma64x16Kernel(draftLmHeadArgmaxQ3Wmma64x16Kernel, true)
+else:
+  proc draftLmHeadArgmaxBatchSimpleKernel(partVal, partVal2: ptr cfloat, partIdx: ptr cint,
+                                          xData: ptr cfloat, wData: ptr uint8,
+                                          nCols, nRows, seqLen, nBlocksGrid, bits: cint) {.hippoGlobal.} =
+    ## CPU SIMPLE fallback for batched Q2_S32/Q3_S32 draft LM head + per-block top-2 argmax.
+    let blk = cint(blockIdx.x)
+    let tok = cint(blockIdx.y)
+    if tok >= seqLen:
+      return
+    let rowStart = blk * DraftBatchRowsPerBlock.cint
+    let rowEnd = min(rowStart + DraftBatchRowsPerBlock.cint, nRows)
+    let xArr = cast[ptr UncheckedArray[cfloat]](addr cast[ptr UncheckedArray[cfloat]](xData)[tok * nCols])
+    let w = cast[ptr UncheckedArray[uint8]](wData)
+    let nChunks = nCols div DraftChunkElems.cint
+    let chunkBytes = if bits == 3'i32: DraftQ3ChunkBytes.int64 else: DraftQ2ChunkBytes.int64
+    let negBias = if bits == 3'i32: -3.5'f32 else: -1.5'f32
+    let rowStride = int64(nChunks) * chunkBytes
+    var bVal = -1e30'f32
+    var bVal2 = -1e30'f32
+    var bIdx = rowStart
+    for row in rowStart ..< rowEnd:
+      var acc = 0.0'f32
+      for chunk in 0'i32 ..< nChunks:
+        let cb = int64(row) * rowStride + int64(chunk) * chunkBytes
+        for g in 0'i32 ..< 32'i32:
+          let d = hippoHalfToFloat(cast[ptr uint16](addr w[cb + int64(g * 2'i32)])[])
+          let qLo = cast[ptr uint64](addr w[cb + 64'i64 + int64(g * 8'i32)])[]
+          let qHi = if bits == 3'i32: cast[ptr uint32](addr w[cb + 320'i64 + int64(g * 4'i32)])[] else: 0'u32
+          let xBase = chunk * DraftChunkElems.cint + g * 32'i32
+          var xSum = 0.0'f32
+          var dotQ = 0.0'f32
+          for i in 0'i32 ..< 32'i32:
+            let xv = xArr[xBase + i]
+            xSum = xSum + xv
+            let q2 = uint32((qLo shr uint64(i * 2'i32)) and 3'u64)
+            let q = if bits == 3'i32: q2 or (((qHi shr uint32(i)) and 1'u32) shl 2'u32) else: q2
+            dotQ = dotQ + cfloat(q) * xv
+          acc = acc + d * (dotQ + negBias * xSum)
+      if acc > bVal:
+        bVal2 = bVal; bVal = acc; bIdx = row
+      elif acc > bVal2:
+        bVal2 = acc
+    let outPos = tok * nBlocksGrid + blk
+    cast[ptr UncheckedArray[cfloat]](partVal)[outPos] = bVal
+    cast[ptr UncheckedArray[cfloat]](partVal2)[outPos] = bVal2
+    cast[ptr UncheckedArray[cint]](partIdx)[outPos] = bIdx
+
+proc draftArgmaxFinalizeBatchKernel(resultOut: ptr cint, marginOut: ptr cfloat,
+                                    partVal, partVal2: ptr cfloat,
+                                    partIdx: ptr cint, nBlocks: cint) {.hippoGlobal.} =
+  ## Reduce per-block (val, val2, idx) triples into resultOut[tok] and optional marginOut[tok].
+  var sVal {.hippoShared.}: array[GpuBlockSize, cfloat]
+  var sVal2 {.hippoShared.}: array[GpuBlockSize, cfloat]
+  var sIdx {.hippoShared.}: array[GpuBlockSize, cint]
+  let tok = cint(blockIdx.x)
+  let tid = cint(threadIdx.x)
+  let base = tok * nBlocks
+  let pv = cast[ptr UncheckedArray[cfloat]](partVal)
+  let pv2 = cast[ptr UncheckedArray[cfloat]](partVal2)
+  let pi = cast[ptr UncheckedArray[cint]](partIdx)
+  var bVal = -1e30'f32
+  var bVal2 = -1e30'f32
+  var bIdx = 0'i32
+  var i = tid
+  while i < nBlocks:
+    let v1 = pv[base + i]
+    let v2 = pv2[base + i]
+    if v1 > bVal:
+      bVal2 = if bVal > v2: bVal else: v2
+      bVal = v1
+      bIdx = pi[base + i]
+    elif v1 > bVal2:
+      bVal2 = v1
+    i = i + GpuBlockSize.cint
+  sVal[tid] = bVal
+  sVal2[tid] = bVal2
+  sIdx[tid] = bIdx
+  hippoSyncthreads()
+  var stride = GpuBlockSize.cint shr 1'i32
+  while stride > 0'i32:
+    if tid < stride:
+      let ov1 = sVal[tid + stride]
+      let ov2 = sVal2[tid + stride]
+      if ov1 > sVal[tid]:
+        let prev = sVal[tid]
+        sVal2[tid] = if prev > ov2: prev else: ov2
+        sVal[tid] = ov1
+        sIdx[tid] = sIdx[tid + stride]
+      elif ov1 > sVal2[tid]:
+        sVal2[tid] = ov1
+    hippoSyncthreads()
+    stride = stride shr 1'i32
+  if tid == 0'i32:
+    cast[ptr UncheckedArray[cint]](resultOut)[tok] = sIdx[0]
+    if marginOut != nil:
+      cast[ptr UncheckedArray[cfloat]](marginOut)[tok] = sVal[0] - sVal2[0]
+
+proc draftLmHeadBatchScratchBytes*(nRows, seqLen: int): int =
+  ## Return required scratch bytes for gpuDraftLmHeadArgmaxBatch.
+  let rowsPerBlk = when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+    DraftBatchWmmaRowsPerBlock
+  else:
+    DraftBatchRowsPerBlock
+  let nBlocks = (nRows + rowsPerBlk - 1) div rowsPerBlk
+  let partStride = ((seqLen * nBlocks * sizeof(float32) + 255) div 256) * 256
+  3 * partStride
+
+proc gpuDraftLmHeadArgmaxBatch*(resultOut, scratchBuf, x, draftW: pointer,
+                                nCols, nRows, seqLen, bits: int, stream: HippoStream,
+                                marginOut: pointer = nil) =
+  ## Run batched fused Q2_S32/Q3_S32 Draft LM Head + per-token top-2 argmax.
+  let useWmma = when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16): true else: false
+  let rowsPerBlk = when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+    DraftBatchWmmaRowsPerBlock
+  else:
+    DraftBatchRowsPerBlock
+  let nBlocks = (nRows + rowsPerBlk - 1) div rowsPerBlk
+  let partStride = ((seqLen * nBlocks * sizeof(float32) + 255) div 256) * 256
+  let partValPtr = scratchBuf
+  let partVal2Ptr = cast[pointer](cast[uint](scratchBuf) + uint(partStride))
+  let partIdxPtr = cast[pointer](cast[uint](scratchBuf) + uint(2 * partStride))
+  var pv = partValPtr; var pv2 = partVal2Ptr; var pi = partIdxPtr
+  var xp = x; var wp = draftW
+  var nc = nCols.cint; var nr = nRows.cint; var sl = seqLen.cint; var nb = nBlocks.cint
+  when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+    let yTiles = (seqLen + DraftBatchWmmaTileT - 1) div DraftBatchWmmaTileT
+    let grid = newDim3(uint32(nBlocks), uint32(yTiles))
+    let blk = newDim3(256'u32)
+    if bits == 3:
+      hippoLaunchKernel(draftLmHeadArgmaxQ3Wmma64x16Kernel, gridDim = grid, blockDim = blk, stream = stream,
+                        args = hippoArgs(pv, pv2, pi, xp, wp, nc, nr, sl, nb))
+    else:
+      hippoLaunchKernel(draftLmHeadArgmaxQ2Wmma64x16Kernel, gridDim = grid, blockDim = blk, stream = stream,
+                        args = hippoArgs(pv, pv2, pi, xp, wp, nc, nr, sl, nb))
+  elif HippoWarpSize >= 32:
+    let yTiles = (seqLen + DraftBatchTileT - 1) div DraftBatchTileT
+    let grid = newDim3(uint32(nBlocks), uint32(yTiles))
+    let blk = newDim3(256'u32)
+    if bits == 3:
+      hippoLaunchKernel(draftLmHeadArgmaxQ3Tile4Kernel, gridDim = grid, blockDim = blk, stream = stream,
+                        args = hippoArgs(pv, pv2, pi, xp, wp, nc, nr, sl, nb))
+    else:
+      hippoLaunchKernel(draftLmHeadArgmaxQ2Tile4Kernel, gridDim = grid, blockDim = blk, stream = stream,
+                        args = hippoArgs(pv, pv2, pi, xp, wp, nc, nr, sl, nb))
+  else:
+    var b = bits.cint
+    hippoLaunchKernel(draftLmHeadArgmaxBatchSimpleKernel,
+                      gridDim = newDim3(uint32(nBlocks), uint32(seqLen)),
+                      blockDim = newDim3(1'u32), stream = stream,
+                      args = hippoArgs(pv, pv2, pi, xp, wp, nc, nr, sl, nb, b))
+  discard useWmma
+  var ro = resultOut; var mo = marginOut
+  hippoLaunchKernel(draftArgmaxFinalizeBatchKernel, gridDim = newDim3(uint32(seqLen)),
                     blockDim = newDim3(GpuBlockSize.uint32), stream = stream,
                     args = hippoArgs(ro, mo, pv, pv2, pi, nb))
