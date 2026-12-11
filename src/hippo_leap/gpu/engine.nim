@@ -3888,44 +3888,25 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                      canLinearF32SmallRowFp16X(lw.moeRouterW, seqLen)
     let moeXPtr = if moeUseF16X: engine.ws.xFp16.devPtr else: xNorm
     gpuLinear(engine.ws.scratch1.devPtr, moeXPtr, lw.moeRouterW, seqLen, stream, xIsFp16 = moeUseF16X)
-    if seqLen >= 17:
-      gpuMoeTopKWithShGateAndGroup32Single(engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
-                                           engine.ws.moeGrpMeta.devPtr, engine.ws.scratch1.devPtr,
-                                           moeXPtr, lw.moeShGateScalar.devPtr,
-                                           hp.nExperts, hp.nExpertsUsed, hp.nEmb, seqLen, stream,
-                                           xIsFp16 = moeUseF16X)
-      gpuMoeGateUpSiluGroupedTile32WmmaWithSh(engine.ws.moeInter.devPtr, moeXPtr, engine.ws.moeGrpMeta.devPtr,
-                                              lw.moeGateExps, lw.moeUpExps, lw.moeShGate, lw.moeShUp,
-                                              hp.nExperts, hp.nExpertsUsed, seqLen, stream,
-                                              xIsFp16 = moeUseF16X)
-      gpuMoeDownSumGroupedTile32WmmaWithSh(engine.ws.scratch0.devPtr, engine.ws.scratch1.devPtr,
-                                           engine.ws.moeInter.devPtr, engine.ws.moeWeights.devPtr,
-                                           engine.ws.moeGrpMeta.devPtr, lw.moeDownExps, lw.moeShDown,
-                                           hp.nExperts, hp.nExpertsUsed, seqLen, stream,
-                                           hcXnOut = hcXnOut, hcResHc = hcResOut,
-                                           hcInject = hcInject, hcNormW = hcNormW,
-                                           hcMult = (if hcXnOut != nil: hp.hcMult else: 0),
-                                           hcEps = hp.rmsEps,
-                                           hcCombinedOut = hcCombinedOut)
-    else:
-      gpuMoeTopKWithShGateAndGroup16Single(engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
-                                           engine.ws.moeGrpMeta.devPtr, engine.ws.scratch1.devPtr,
-                                           moeXPtr, lw.moeShGateScalar.devPtr,
-                                           hp.nExperts, hp.nExpertsUsed, hp.nEmb, seqLen, stream,
-                                           xIsFp16 = moeUseF16X)
-      gpuMoeGateUpSiluGroupedTile16WmmaWithSh(engine.ws.moeInter.devPtr, moeXPtr, engine.ws.moeGrpMeta.devPtr,
-                                              lw.moeGateExps, lw.moeUpExps, lw.moeShGate, lw.moeShUp,
-                                              hp.nExperts, hp.nExpertsUsed, seqLen, stream,
-                                              xIsFp16 = moeUseF16X)
-      gpuMoeDownSumGroupedTile16WmmaWithSh(engine.ws.scratch0.devPtr, engine.ws.scratch1.devPtr,
-                                           engine.ws.moeInter.devPtr, engine.ws.moeWeights.devPtr,
-                                           engine.ws.moeGrpMeta.devPtr, lw.moeDownExps, lw.moeShDown,
-                                           hp.nExperts, hp.nExpertsUsed, seqLen, stream,
-                                           hcXnOut = hcXnOut, hcResHc = hcResOut,
-                                           hcInject = hcInject, hcNormW = hcNormW,
-                                           hcMult = (if hcXnOut != nil: hp.hcMult else: 0),
-                                           hcEps = hp.rmsEps,
-                                           hcCombinedOut = hcCombinedOut)
+    # Opt #133: Use Tile32 PipeW WMMA (64 VGPRs, Occ=16, dynamic K-split for cnt<=16) for all seqLen in 5..32.
+    gpuMoeTopKWithShGateAndGroup32Single(engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
+                                         engine.ws.moeGrpMeta.devPtr, engine.ws.scratch1.devPtr,
+                                         moeXPtr, lw.moeShGateScalar.devPtr,
+                                         hp.nExperts, hp.nExpertsUsed, hp.nEmb, seqLen, stream,
+                                         xIsFp16 = moeUseF16X)
+    gpuMoeGateUpSiluGroupedTile32WmmaWithSh(engine.ws.moeInter.devPtr, moeXPtr, engine.ws.moeGrpMeta.devPtr,
+                                            lw.moeGateExps, lw.moeUpExps, lw.moeShGate, lw.moeShUp,
+                                            hp.nExperts, hp.nExpertsUsed, seqLen, stream,
+                                            xIsFp16 = moeUseF16X)
+    gpuMoeDownSumGroupedTile32WmmaWithSh(engine.ws.scratch0.devPtr, engine.ws.scratch1.devPtr,
+                                         engine.ws.moeInter.devPtr, engine.ws.moeWeights.devPtr,
+                                         engine.ws.moeGrpMeta.devPtr, lw.moeDownExps, lw.moeShDown,
+                                         hp.nExperts, hp.nExpertsUsed, seqLen, stream,
+                                         hcXnOut = hcXnOut, hcResHc = hcResOut,
+                                         hcInject = hcInject, hcNormW = hcNormW,
+                                         hcMult = (if hcXnOut != nil: hp.hcMult else: 0),
+                                         hcEps = hp.rmsEps,
+                                         hcCombinedOut = hcCombinedOut)
     return
 
   if seqLen >= 5 and seqLen <= 16 and canFuseShared and

@@ -14336,6 +14336,19 @@ proc testOpt132DirectFp16MoePipeline(stream: HippoStream) =
         let rf = quant.halfToFloat(iRef[i]); let gf = quant.halfToFloat(iGot[i])
         doAssert abs(gf - rf) <= max(2e-3'f32, abs(rf) * 2e-3'f32),
           "Opt #132 MoE GateUpSilu F16X mismatch sl=" & $sl & " i=" & $i
+      if sl <= 16:
+        # Opt #133: Verify Tile32 F16X matches Tile16 reference for seqLen in 5..16.
+        gpuMoeTopKWithShGateAndGroup32Single(idxGotB.devPtr, wtGotB.devPtr, metaGotB.devPtr,
+                                             logRefB.devPtr, x16B.devPtr, shWB.devPtr,
+                                             NExps, TopK, DEmb, sl, stream, xIsFp16 = true)
+        gpuMoeGateUpSiluGroupedTile32WmmaWithSh(intGotB.devPtr, x16B.devPtr, metaGotB.devPtr,
+                                                gExps, uExps, shG, shU, NExps, TopK, sl, stream, xIsFp16 = true)
+        hippoStreamSynchronize(stream)
+        hippoMemcpy(addr iGot[0], intGotB.devPtr, iGot.len * 2, HippoMemcpyDeviceToHost)
+        for i in 0 ..< iRef.len:
+          let rf = quant.halfToFloat(iRef[i]); let gf = quant.halfToFloat(iGot[i])
+          doAssert abs(gf - rf) <= max(2e-3'f32, abs(rf) * 2e-3'f32),
+            "Opt #133 Tile32 MoE GateUpSilu F16X mismatch sl=" & $sl & " i=" & $i
 
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
