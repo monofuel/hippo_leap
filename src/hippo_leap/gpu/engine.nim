@@ -639,6 +639,9 @@ proc initWorkspace(ws: var GpuWorkspace, hp: HParams, maxSeqLen, maxContextLen: 
   ensureGpuBuf(ws.batchSlotBuf, batchMetaElems * sizeof(cint))
   ensureGpuBuf(ws.batchSlotIdBuf, GpuMaxBatchSlots * sizeof(cint))
   ensureGpuBuf(ws.batchRecParityBuf, GpuMaxBatchSlots * sizeof(cint))
+  ensureGpuBuf(ws.batchPendingReplayBuf, GpuMaxBatchSlots * sizeof(cint))
+  ensureGpuBuf(ws.rollbackSlotIdsBuf, GpuMaxBatchSlots * sizeof(cint))
+  ensureGpuBuf(ws.rollbackSnapIdxBuf, GpuMaxBatchSlots * sizeof(cint))
   ensureGpuBuf(ws.argmaxResult, 2 * batchMetaElems * sizeof(cint))
   ensureGpuBuf(ws.candCounts, GpuCandMaxBatch * sizeof(int32))
   ensureGpuBuf(ws.candIds, GpuCandMaxBatch * GpuCandMaxOut * sizeof(int32))
@@ -748,6 +751,7 @@ proc initCaches(engine: var HippoEngine, hp: HParams, maxContextLen: int,
     recSlotBytes: recBytes,
     pleConvSlotBytes: pleConvBytes,
     recSlotParity: newSeq[int8](slots),
+    recSlotPendingReplay: newSeq[int32](slots),
   )
 
   for layer in 0 ..< hp.nLayer:
@@ -803,6 +807,9 @@ proc initCaches(engine: var HippoEngine, hp: HParams, maxContextLen: int,
       engine.kv.idxKPool.add(GpuBuf())
       engine.kv.idxKPoolSlotBytes.add(0)
 
+const
+  DeltaNetMaxLazyReplay = 8
+
 proc useDeltaNetSnap0Replay(hp: HParams): bool =
   ## Return true when 128x128 DeltaNet MTP rollback uses 1x snap0 + in-register replay instead of K full snapshots.
   when HippoWarpSize >= 32:
@@ -825,7 +832,7 @@ proc ensureMtpSnapshots(engine: var HippoEngine, hp: HParams, maxDrafts: int) =
   let pleHist = max((hp.pleConvKernel - 1) * hp.pleNgramSize, 1)
   let pleConvBytes = pleHist * max(hp.hcMult * hp.nEmb, 1) * sizeof(float32)
   let useReplay = useDeltaNetSnap0Replay(hp)
-  let replaySteps = max(maxDrafts, 1)
+  let replayCap = max(maxDrafts, 1) + (if useReplay: DeltaNetMaxLazyReplay else: 0)
   let replayStepBytes = deltaNetReplayStepElems(hp.ssmGroupCount, nVHeads) * sizeof(float32)
 
   engine.ssm.convSnap.setLen(engine.ssm.convState.len)
@@ -835,14 +842,41 @@ proc ensureMtpSnapshots(engine: var HippoEngine, hp: HParams, maxDrafts: int) =
     ensureGpuBuf(engine.ssm.convSnap[i], slots * maxDrafts * convBytes)
     if useReplay:
       ensureGpuBuf(engine.ssm.recSnap[i], slots * recBytes)
-      ensureGpuBuf(engine.ssm.recReplay[i], slots * replaySteps * replayStepBytes)
+      ensureGpuBuf(engine.ssm.recReplay[i], slots * replayCap * replayStepBytes)
     else:
       ensureGpuBuf(engine.ssm.recSnap[i], slots * maxDrafts * recBytes)
   engine.ssm.pleConvSnap.setLen(engine.ssm.pleConvState.len)
   for i in 0 ..< engine.ssm.pleConvState.len:
     ensureGpuBuf(engine.ssm.pleConvSnap[i], slots * maxDrafts * pleConvBytes)
+  if engine.ssm.convState.len > 0:
+    var dstPtrs = newSeq[uint64](engine.ssm.convState.len)
+    var srcPtrs = newSeq[uint64](engine.ssm.convState.len)
+    for i in 0 ..< engine.ssm.convState.len:
+      dstPtrs[i] = cast[uint64](engine.ssm.convState[i].devPtr)
+      srcPtrs[i] = cast[uint64](engine.ssm.convSnap[i].devPtr)
+    ensureGpuBuf(engine.ssm.convDstPtrTable, dstPtrs.len * sizeof(uint64))
+    ensureGpuBuf(engine.ssm.convSrcPtrTable, srcPtrs.len * sizeof(uint64))
+    hippoMemcpyAsync(engine.ssm.convDstPtrTable.devPtr, addr dstPtrs[0],
+                     dstPtrs.len * sizeof(uint64), HippoMemcpyHostToDevice, engine.ws.stream)
+    hippoMemcpyAsync(engine.ssm.convSrcPtrTable.devPtr, addr srcPtrs[0],
+                     srcPtrs.len * sizeof(uint64), HippoMemcpyHostToDevice, engine.ws.stream)
+  if engine.ssm.pleConvState.len > 0:
+    var dstPtrs = newSeq[uint64](engine.ssm.pleConvState.len)
+    var srcPtrs = newSeq[uint64](engine.ssm.pleConvState.len)
+    for i in 0 ..< engine.ssm.pleConvState.len:
+      dstPtrs[i] = cast[uint64](engine.ssm.pleConvState[i].devPtr)
+      srcPtrs[i] = cast[uint64](engine.ssm.pleConvSnap[i].devPtr)
+    ensureGpuBuf(engine.ssm.pleDstPtrTable, dstPtrs.len * sizeof(uint64))
+    ensureGpuBuf(engine.ssm.pleSrcPtrTable, srcPtrs.len * sizeof(uint64))
+    hippoMemcpyAsync(engine.ssm.pleDstPtrTable.devPtr, addr dstPtrs[0],
+                     dstPtrs.len * sizeof(uint64), HippoMemcpyHostToDevice, engine.ws.stream)
+    hippoMemcpyAsync(engine.ssm.pleSrcPtrTable.devPtr, addr srcPtrs[0],
+                     srcPtrs.len * sizeof(uint64), HippoMemcpyHostToDevice, engine.ws.stream)
+  if engine.ssm.convState.len > 0 or engine.ssm.pleConvState.len > 0:
+    hippoStreamSynchronize(engine.ws.stream)
   engine.ssm.snapMaxSteps = maxDrafts
   engine.ssm.snapMaxSlots = slots
+  engine.ssm.snapReplayCap = replayCap
   when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
     for p in 0 .. 1:
       for l in 0 .. MaxMtpVerifyGraphLen:
@@ -940,8 +974,31 @@ proc commitSsmState(engine: var HippoEngine, hp: HParams, slot = 0) =
      engine.ssm.recSnap.len == engine.ssm.recState.len and
      slot >= 0 and slot < engine.ssm.recSlotParity.len:
     engine.ssm.recSlotParity[slot] = 1'i8 - engine.ssm.recSlotParity[slot]
+    if slot < engine.ssm.recSlotPendingReplay.len:
+      engine.ssm.recSlotPendingReplay[slot] = 0'i32
     if slot == 0:
       invalidateSlot0DecodeGraphs(engine)
+
+proc flushPendingDeltaNetReplay(engine: var HippoEngine, hp: HParams, slot = 0) =
+  ## Materialize any deferred lazy DeltaNet replay steps for `slot` into its committed recurrence buffer.
+  if slot < 0 or slot >= engine.ssm.recSlotPendingReplay.len:
+    return
+  let nPending = int(engine.ssm.recSlotPendingReplay[slot])
+  if nPending <= 0:
+    return
+  if not useDeltaNetSnap0Replay(hp) or engine.ssm.recReplay.len == 0:
+    engine.ssm.recSlotPendingReplay[slot] = 0'i32
+    return
+  let stream = engine.ws.stream
+  let nVHeads = if hp.ssmDtRank > 0: hp.ssmDtRank else: hp.ssmGroupCount
+  let replayCap = max(engine.ssm.snapReplayCap, max(engine.ssm.snapMaxSteps, 1))
+  let replaySlotBytes = replayCap * deltaNetReplayStepElems(hp.ssmGroupCount, nVHeads) * sizeof(float32)
+  for i in 0 ..< engine.ssm.recState.len:
+    if i < engine.ssm.recReplay.len and engine.ssm.recReplay[i].devPtr != nil:
+      let rCur = recSlotCurPtr(engine, i, slot)
+      let rRep = cast[pointer](cast[uint](engine.ssm.recReplay[i].devPtr) + uint(slot * replaySlotBytes))
+      gpuDeltaNetReplayFromSnap0(rCur, rCur, rRep, hp.ssmGroupCount, nVHeads, nPending, stream)
+  engine.ssm.recSlotPendingReplay[slot] = 0'i32
 
 proc rollbackSsmState(engine: var HippoEngine, hp: HParams, snapIdx: int, slot = 0) =
   ## Restore DeltaNet, Conv1D, and PLE conv states for `slot` from snapshot `snapIdx` on MTP rejection.
@@ -956,8 +1013,10 @@ proc rollbackSsmState(engine: var HippoEngine, hp: HParams, snapIdx: int, slot =
   let pleConvBytes = pleHist * max(hp.hcMult * hp.nEmb, 1) * sizeof(float32)
   let useReplay = useDeltaNetSnap0Replay(hp)
   let maxSteps = max(engine.ssm.snapMaxSteps, 1)
-  let replaySteps = max(maxSteps, 1)
-  let replaySlotBytes = replaySteps * deltaNetReplayStepElems(hp.ssmGroupCount, nVHeads) * sizeof(float32)
+  let replayCap = max(engine.ssm.snapReplayCap, maxSteps)
+  let replaySlotBytes = replayCap * deltaNetReplayStepElems(hp.ssmGroupCount, nVHeads) * sizeof(float32)
+  let prevPending = if slot >= 0 and slot < engine.ssm.recSlotPendingReplay.len:
+    int(engine.ssm.recSlotPendingReplay[slot]) else: 0
 
   for i in 0 ..< engine.ssm.convState.len:
     let cDst = slotDevPtr(engine.ssm.convState[i], slot, convBytes)
@@ -968,17 +1027,74 @@ proc rollbackSsmState(engine: var HippoEngine, hp: HParams, snapIdx: int, slot =
       let rCur = recSlotCurPtr(engine, i, slot)
       let rRep = cast[pointer](cast[uint](engine.ssm.recReplay[i].devPtr) + uint(slot * replaySlotBytes))
       gpuDeltaNetReplayFromSnap0(rCur, rCur, rRep, hp.ssmGroupCount, nVHeads,
-                                 snapIdx + 1, stream)
+                                 prevPending + snapIdx + 1, stream)
     else:
       let rDst = slotDevPtr(engine.ssm.recState[i], slot, recBytes)
       let rSrc = cast[pointer](cast[uint](engine.ssm.recSnap[i].devPtr) +
                                uint((slot * maxSteps + snapIdx) * recBytes))
       hippoMemcpyAsync(rDst, rSrc, recBytes, HippoMemcpyDeviceToDevice, stream)
+  if slot >= 0 and slot < engine.ssm.recSlotPendingReplay.len:
+    engine.ssm.recSlotPendingReplay[slot] = 0'i32
   for i in 0 ..< engine.ssm.pleConvState.len:
     let pDst = slotDevPtr(engine.ssm.pleConvState[i], slot, pleConvBytes)
     let pSrc = cast[pointer](cast[uint](engine.ssm.pleConvSnap[i].devPtr) +
                              uint((slot * maxSteps + snapIdx) * pleConvBytes))
     hippoMemcpyAsync(pDst, pSrc, pleConvBytes, HippoMemcpyDeviceToDevice, stream)
+
+proc rollbackSsmStateBatchLazy(engine: var HippoEngine, hp: HParams,
+                               rejSlots, rejSnaps: openArray[cint]) =
+  ## Roll back Conv1D/PLE via 1-launch batched kernels and defer DeltaNet replay in registers (0 ms S traffic!) up to DeltaNetMaxLazyReplay.
+  let nRej = rejSlots.len
+  if nRej == 0:
+    return
+  let useReplay = useDeltaNetSnap0Replay(hp) and engine.ssm.recReplay.len == engine.ssm.recState.len
+  if not useReplay:
+    for j in 0 ..< nRej:
+      rollbackSsmState(engine, hp, int(rejSnaps[j]), slot = int(rejSlots[j]))
+    return
+  let stream = engine.ws.stream
+  let maxSteps = max(engine.ssm.snapMaxSteps, 1)
+  let convBytes = engine.ssm.convSlotBytes
+  let pleConvBytes = engine.ssm.pleConvSlotBytes
+  if engine.ssm.convState.len > 0 or engine.ssm.pleConvState.len > 0:
+    hippoMemcpyAsync(engine.ws.rollbackSlotIdsBuf.devPtr, unsafeAddr rejSlots[0],
+                     nRej * sizeof(cint), HippoMemcpyHostToDevice, stream)
+    hippoMemcpyAsync(engine.ws.rollbackSnapIdxBuf.devPtr, unsafeAddr rejSnaps[0],
+                     nRej * sizeof(cint), HippoMemcpyHostToDevice, stream)
+  if engine.ssm.convState.len > 0:
+    if (convBytes and 15) == 0 and engine.ssm.convDstPtrTable.devPtr != nil:
+      gpuRestoreSlotSnapsBatched(engine.ssm.convDstPtrTable.devPtr, engine.ssm.convSrcPtrTable.devPtr,
+                                 engine.ws.rollbackSlotIdsBuf.devPtr, engine.ws.rollbackSnapIdxBuf.devPtr,
+                                 engine.ssm.convState.len, nRej, convBytes, maxSteps, stream)
+    else:
+      for j in 0 ..< nRej:
+        let sl = int(rejSlots[j]); let sn = int(rejSnaps[j])
+        for i in 0 ..< engine.ssm.convState.len:
+          let cDst = slotDevPtr(engine.ssm.convState[i], sl, convBytes)
+          let cSrc = cast[pointer](cast[uint](engine.ssm.convSnap[i].devPtr) +
+                                   uint((sl * maxSteps + sn) * convBytes))
+          hippoMemcpyAsync(cDst, cSrc, convBytes, HippoMemcpyDeviceToDevice, stream)
+  if engine.ssm.pleConvState.len > 0:
+    if (pleConvBytes and 15) == 0 and engine.ssm.pleDstPtrTable.devPtr != nil:
+      gpuRestoreSlotSnapsBatched(engine.ssm.pleDstPtrTable.devPtr, engine.ssm.pleSrcPtrTable.devPtr,
+                                 engine.ws.rollbackSlotIdsBuf.devPtr, engine.ws.rollbackSnapIdxBuf.devPtr,
+                                 engine.ssm.pleConvState.len, nRej, pleConvBytes, maxSteps, stream)
+    else:
+      for j in 0 ..< nRej:
+        let sl = int(rejSlots[j]); let sn = int(rejSnaps[j])
+        for i in 0 ..< engine.ssm.pleConvState.len:
+          let pDst = slotDevPtr(engine.ssm.pleConvState[i], sl, pleConvBytes)
+          let pSrc = cast[pointer](cast[uint](engine.ssm.pleConvSnap[i].devPtr) +
+                                   uint((sl * maxSteps + sn) * pleConvBytes))
+          hippoMemcpyAsync(pDst, pSrc, pleConvBytes, HippoMemcpyDeviceToDevice, stream)
+  for j in 0 ..< nRej:
+    let sl = int(rejSlots[j])
+    let sn = int(rejSnaps[j])
+    if sl >= 0 and sl < engine.ssm.recSlotPendingReplay.len:
+      let newPending = int(engine.ssm.recSlotPendingReplay[sl]) + sn + 1
+      engine.ssm.recSlotPendingReplay[sl] = int32(newPending)
+      if newPending > DeltaNetMaxLazyReplay:
+        flushPendingDeltaNetReplay(engine, hp, slot = sl)
 
 proc hasMtp*(engine: HippoEngine): bool =
   ## Return true when Qwen4 MTP weights were loaded for this engine.
@@ -1004,6 +1120,8 @@ proc resetSlot*(engine: var HippoEngine, slot: int) =
     engine.ssm.recSlotParity[slot] = 0'i8
     if slot == 0:
       invalidateSlot0DecodeGraphs(engine)
+  if slot < engine.ssm.recSlotPendingReplay.len:
+    engine.ssm.recSlotPendingReplay[slot] = 0'i32
   let stream = engine.ws.stream
   for i in 0 ..< engine.ssm.convState.len:
     hippoMemsetAsync(slotDevPtr(engine.ssm.convState[i], slot, engine.ssm.convSlotBytes),
@@ -1034,6 +1152,9 @@ proc resetCaches*(engine: var HippoEngine) =
     invalidateSlot0DecodeGraphs(engine)
   for s in 0 ..< engine.ssm.recSlotParity.len:
     engine.ssm.recSlotParity[s] = 0'i8
+  for s in 0 ..< engine.ssm.recSlotPendingReplay.len:
+    engine.ssm.recSlotPendingReplay[s] = 0'i32
+  engine.ssm.batchHasPendingReplay = false
   for i in 0 ..< engine.ssm.convState.len:
     zeroGpuBuf(engine.ssm.convState[i], engine.ws.stream)
     zeroGpuBuf(engine.ssm.recState[i], engine.ws.stream)
@@ -1061,6 +1182,7 @@ proc savePrefixCheckpoint(engine: var HippoEngine, hp: HParams, slot = 0) =
   ## Snapshot live KV, SSM, Conv1D, PLE, and optional MTP tip state for `slot` into host RAM.
   if not engine.prefixCacheEnabled:
     return
+  flushPendingDeltaNetReplay(engine, hp, slot = slot)
   let slotToks = if slot == 0: engine.cachedTokens else: engine.slotCachedTokens[slot]
   let tokCount = slotToks.len
   if tokCount < MinCheckpointTokens or tokCount > MaxCheckpointKvTokens:
@@ -1290,6 +1412,8 @@ proc restorePrefixCheckpoint(engine: var HippoEngine, hp: HParams, ckptIdx: int,
     engine.ssm.recSlotParity[slot] = 0'i8
     if slot == 0:
       invalidateSlot0DecodeGraphs(engine)
+  if slot < engine.ssm.recSlotPendingReplay.len:
+    engine.ssm.recSlotPendingReplay[slot] = 0'i32
   let cBytes = engine.ssm.convSlotBytes
   let rBytes = engine.ssm.recSlotBytes
   for i in 0 ..< engine.prefixCheckpoints[ckptIdx].convState.len:
@@ -3256,8 +3380,8 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
   let hasLora = engine.lora.active and layerIdx >= 0 and layerIdx < engine.lora.layers.len
   let maxSnapSteps = max(engine.ssm.snapMaxSteps, 1)
   let useReplay = useDeltaNetSnap0Replay(hp)
-  let replaySteps = max(maxSnapSteps, 1)
-  let replaySlotElems = int64(replaySteps) * int64(deltaNetReplayStepElems(hp.ssmGroupCount,
+  let replayCap = max(engine.ssm.snapReplayCap, max(maxSnapSteps, 1))
+  let replaySlotElems = int64(replayCap) * int64(deltaNetReplayStepElems(hp.ssmGroupCount,
     if hp.ssmDtRank > 0: hp.ssmDtRank else: hp.ssmGroupCount))
   let convSnapPtr = if saveSnap and ssmSlot < engine.ssm.convSnap.len:
     if isBatch:
@@ -3554,13 +3678,15 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
 
   if isBatch:
     if batchVerifyLen > 1:
+      let pendPtr = if engine.ssm.batchHasPendingReplay: engine.ws.batchPendingReplayBuf.devPtr else: nil
       gpuDeltaNetStepGatedBatchedMtp(recStPtr, qPtr, kPtr, vPtr,
                                      gatePtr, betaPtr, zPtr, lw.ssmNorm.devPtr, s2,
                                      engine.ws.batchSlotIdBuf.devPtr, recSlotElems, replaySlotElems,
                                      nKHeads, nVHeads, headDim, headDim, batchSlots, batchVerifyLen,
                                      maxSnapSteps, hp.rmsEps, isQwen4, stream,
                                      snapOut = recSnapPtr, replayBuf = recReplayPtr,
-                                     parityBuf = engine.ws.batchRecParityBuf.devPtr)
+                                     parityBuf = engine.ws.batchRecParityBuf.devPtr,
+                                     pendingReplayBuf = pendPtr)
     else:
       gpuDeltaNetStepGatedBatched(recStPtr, qPtr, kPtr, vPtr,
                                   gatePtr, betaPtr, zPtr, lw.ssmNorm.devPtr, s2,
@@ -4282,6 +4408,7 @@ proc forwardTokensGpu*(engine: var HippoEngine, hp: HParams,
                        tokens: openArray[int32], startPos: int,
                        skipLmHead = false) =
   ## Run full transformer forward pass on GPU for `tokens`, leaving last-token logits in act0.
+  flushPendingDeltaNetReplay(engine, hp, slot = 0)
   let seqLen = tokens.len
   if startPos + seqLen > engine.maxContextLen:
     raise newException(ValueError, "KV cache full")
@@ -4331,6 +4458,7 @@ proc qsaGraphMode(hp: HParams, totalCtx: int): int =
 proc forwardDecodeTokenTimed*(engine: var HippoEngine, hp: HParams,
                               token: int32, gpuMs: var float32): int32 =
   ## Run one decode step on GPU (via captured dense or sparse QSA HIP Graph), returning next token + GPU ms.
+  flushPendingDeltaNetReplay(engine, hp, slot = 0)
   let stream = engine.ws.stream
   let startPos = engine.kv.curLen
   if startPos + 1 > engine.maxContextLen:
@@ -4402,6 +4530,7 @@ proc forwardDecodeTokenLogitsTimed*(engine: var HippoEngine, hp: HParams,
                                     token: int32, logitsOut: var seq[float32],
                                     gpuMs: var float32) =
   ## Run one decode step on GPU (via captured dense or sparse QSA HIP Graph) and copy logits [nVocab] to host.
+  flushPendingDeltaNetReplay(engine, hp, slot = 0)
   let stream = engine.ws.stream
   let startPos = engine.kv.curLen
   if startPos + 1 > engine.maxContextLen:
@@ -4795,6 +4924,7 @@ proc forwardMtpStepTimed*(engine: var HippoEngine, hp: HParams,
                           gpuMs: var float32, slot = 0) =
   ## Draft up to nDrafts tokens via Qwen4 MTP on `slot`, verify in parallel on the main trunk,
   ## roll back rejected recurrent/KV state, and emit 1..(nDrafts+1) lossless greedy tokens.
+  flushPendingDeltaNetReplay(engine, hp, slot = slot)
   emittedOut.setLen(0)
   acceptedOut = 0
   draftedOut = 0
@@ -5210,6 +5340,7 @@ proc forwardDecodeTokenSampledTimed*(engine: var HippoEngine, hp: HParams,
                                      sampling: SamplingParams, rng: var Rand,
                                      gpuMs: var float32): int32 =
   ## Run one decode step via captured HIP Graph and GPU candidate extraction (avoids 1 MB/tok D2H).
+  flushPendingDeltaNetReplay(engine, hp, slot = 0)
   let stream = engine.ws.stream
   let startPos = engine.kv.curLen
   if startPos + 1 > engine.maxContextLen:
@@ -5282,6 +5413,7 @@ proc forwardMtpStepStochasticTimed*(engine: var HippoEngine, hp: HParams,
                                     gpuMs: var float32, slot = 0) =
   ## Lossless stochastic MTP speculative decoding (Leviathan et al. 2023) for temperature > 0 on `slot`.
   ## Preserves the exact target sampling distribution while keeping MTP parallel verification speed.
+  flushPendingDeltaNetReplay(engine, hp, slot = slot)
   emittedOut.setLen(0)
   acceptedOut = 0
   draftedOut = 0
@@ -5554,6 +5686,8 @@ proc forwardPrefillSlotRangeChunked(engine: var HippoEngine, hp: HParams, slot: 
                                     tokens: openArray[int32], rangeStart, rangeEnd: int,
                                     needMtp, computeFinalLogits: bool) =
   ## Prefill tokens[rangeStart ..< rangeEnd] into `slot` in memory-bounded PrefillChunkSize chunks.
+  if rangeStart > 0:
+    flushPendingDeltaNetReplay(engine, hp, slot = slot)
   let stream = engine.ws.stream
   var pos = rangeStart
   while pos < rangeEnd:
@@ -5758,6 +5892,7 @@ proc forwardDecodeBatchGreedyTimed*(engine: var HippoEngine, hp: HParams,
     let sl = int(slots[i])
     if sl < 0 or sl >= engine.nSlots:
       raise newException(ValueError, "invalid slot index: " & $sl)
+    flushPendingDeltaNetReplay(engine, hp, slot = sl)
     let p = engine.kv.slotCurLen[sl]
     if p >= engine.maxContextLen:
       raise newException(ValueError, "KV cache full on slot " & $sl)
@@ -5846,6 +5981,7 @@ proc forwardDecodeBatchCandidatesTimed*(engine: var HippoEngine, hp: HParams,
     let sl = int(slots[i])
     if sl < 0 or sl >= engine.nSlots:
       raise newException(ValueError, "invalid slot index: " & $sl)
+    flushPendingDeltaNetReplay(engine, hp, slot = sl)
     let p = engine.kv.slotCurLen[sl]
     if p >= engine.maxContextLen:
       raise newException(ValueError, "KV cache full on slot " & $sl)
@@ -6298,10 +6434,16 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
   var vSlots = newSeq[cint](totalToks)
   var vSlotIds = newSeq[cint](batchSize)
   var vRecParity = newSeq[cint](batchSize)
+  var vPendingReplay = newSeq[cint](batchSize)
+  var anyPending = false
   for j in 0 ..< batchSize:
     let sl = cint(slots[j])
     vSlotIds[j] = sl
     vRecParity[j] = if int(sl) < engine.ssm.recSlotParity.len: cint(engine.ssm.recSlotParity[int(sl)]) else: 0'i32
+    let pVal = if int(sl) < engine.ssm.recSlotPendingReplay.len: cint(engine.ssm.recSlotPendingReplay[int(sl)]) else: 0'i32
+    vPendingReplay[j] = pVal
+    if pVal > 0'i32:
+      anyPending = true
     let base = j * verifyLen
     verifyToks[base] = lastTokens[j]
     vPos[base] = cint(startPos[j])
@@ -6322,6 +6464,10 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
                    batchSize * sizeof(cint), HippoMemcpyHostToDevice, stream)
   hippoMemcpyAsync(engine.ws.batchRecParityBuf.devPtr, addr vRecParity[0],
                    batchSize * sizeof(cint), HippoMemcpyHostToDevice, stream)
+  engine.ssm.batchHasPendingReplay = anyPending
+  if anyPending:
+    hippoMemcpyAsync(engine.ws.batchPendingReplayBuf.devPtr, addr vPendingReplay[0],
+                     batchSize * sizeof(cint), HippoMemcpyHostToDevice, stream)
   if hp.arch == "qwen4exp":
     pleLookupAndUploadBatchMtp(engine, hp, slots, verifyToks, verifyLen)
 
@@ -6369,6 +6515,8 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
 
   # Phase C: Per-slot lossless acceptance and exact state commit/rollback.
   var nAccs = newSeq[int](batchSize)
+  var rejSlots: seq[cint]
+  var rejSnaps: seq[cint]
   for j in 0 ..< batchSize:
     let sl = int(slots[j])
     let base = j * verifyLen
@@ -6446,9 +6594,13 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
         if hp.arch == "qwen4exp":
           engine.prevTokens.add(verifyToks[base + v])
     if nAcc < actualDrafts:
-      rollbackSsmState(engine, hp, nAcc, slot = sl)
+      rejSlots.add(cint(sl))
+      rejSnaps.add(cint(nAcc))
     else:
       commitSsmState(engine, hp, slot = sl)
+
+  if rejSlots.len > 0:
+    rollbackSsmStateBatchLazy(engine, hp, rejSlots, rejSnaps)
 
   # Phase D: Save true trunk hidden state per slot and refresh MTP KV for all accepted drafts in one batch.
   var catchupToks: seq[int32]

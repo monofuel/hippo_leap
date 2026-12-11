@@ -13248,6 +13248,197 @@ proc testOpt123HcDown32AndRouterWmma(stream: HippoStream) =
             "Opt #123 hcDown32 inj mismatch cfg=" & $cfg & " sl=" & $sl & " i=" & $i &
             " got=" & $injGot[i] & " ref=" & $injRef[i]
 
+proc testOpt124LazyDeltaNetReplayAndBatchedSnap(stream: HippoStream) =
+  ## Verify Opt #124 multi-round lazy in-register DeltaNet replay + batched float4 snapshot restore bit-exact parity.
+  when HippoWarpSize >= 32:
+    const
+      NSlots = 5
+      BatchSlots = 3
+      VerifyLen = 4
+      SnapMaxSteps = 3
+      ReplayCap = 11
+      NK = 2
+      NV = 4
+      HD = 128
+      QDim = NK * HD
+      VDim = NV * HD
+      RecElems = NV * HD * HD
+      Eps = 1e-6'f32
+    let repSlotElems = ReplayCap * deltaNetReplayStepElems(NK, NV)
+    let activeSlots = [0'i32, 2'i32, 4'i32]
+    var initBuf0 = newSeq[float32](NSlots * RecElems)
+    var initBuf1 = newSeq[float32](NSlots * RecElems)
+    for i in 0 ..< initBuf0.len:
+      initBuf0[i] = float32(((i * 13 + 5) mod 29) - 14) * 0.015'f32
+      initBuf1[i] = float32(((i * 17 + 3) mod 27) - 13) * 0.015'f32
+
+    var lazyB0 = uploadGpuBuf(addr initBuf0[0], initBuf0.len * 4, stream)
+    var lazyB1 = uploadGpuBuf(addr initBuf1[0], initBuf1.len * 4, stream)
+    var lazyRep = allocGpuBuf(NSlots * repSlotElems * 4)
+    var eagerB0 = uploadGpuBuf(addr initBuf0[0], initBuf0.len * 4, stream)
+    var eagerB1 = uploadGpuBuf(addr initBuf1[0], initBuf1.len * 4, stream)
+    var eagerRep = allocGpuBuf(NSlots * repSlotElems * 4)
+    var nwH = newSeq[float32](HD)
+    for i in 0 ..< HD: nwH[i] = 0.92'f32 + 0.01'f32 * float32(i mod 11)
+    var nwB = uploadGpuBuf(addr nwH[0], nwH.len * 4, stream)
+    var slotIdB = uploadGpuBuf(unsafeAddr activeSlots[0], BatchSlots * sizeof(cint), stream)
+    var parB = allocGpuBuf(BatchSlots * sizeof(cint))
+    var pendB = allocGpuBuf(BatchSlots * sizeof(cint))
+    var zeroPendH = [0'i32, 0'i32, 0'i32]
+    var zeroPendB = uploadGpuBuf(unsafeAddr zeroPendH[0], BatchSlots * sizeof(cint), stream)
+    let totalToks = BatchSlots * VerifyLen
+    var oLazyB = allocGpuBuf(totalToks * VDim * 4)
+    var oEagerB = allocGpuBuf(totalToks * VDim * 4)
+    defer:
+      freeGpuBuf(lazyB0); freeGpuBuf(lazyB1); freeGpuBuf(lazyRep)
+      freeGpuBuf(eagerB0); freeGpuBuf(eagerB1); freeGpuBuf(eagerRep)
+      freeGpuBuf(nwB); freeGpuBuf(slotIdB); freeGpuBuf(parB); freeGpuBuf(pendB); freeGpuBuf(zeroPendB)
+      freeGpuBuf(oLazyB); freeGpuBuf(oEagerB)
+
+    var parities = [0'i32, 1'i32, 0'i32]
+    var pendings = [0'i32, 0'i32, 0'i32]
+    # nAccs per round (3 = full accept/commit; < 3 = reject with snapIdx = nAcc).
+    # Slot 1 chains 3 + 3 + 3 = 9 > 8 (tests cap flush); Slot 0 chains 1 + 2 then commits; Slot 2 commits then rejects then commits.
+    let roundAccs = [
+      [0, 2, 3],
+      [1, 2, 0],
+      [3, 2, 3],
+    ]
+    for r in 0 ..< 3:
+      var qH = newSeq[float32](totalToks * QDim)
+      var kH = newSeq[float32](totalToks * QDim)
+      var vH = newSeq[float32](totalToks * VDim)
+      var zH = newSeq[float32](totalToks * VDim)
+      var gH = newSeq[float32](totalToks * NV)
+      var bH = newSeq[float32](totalToks * NV)
+      for i in 0 ..< qH.len: qH[i] = float32(((i * 7 + r * 19 + 5) mod 23) - 11) * 0.025'f32
+      for i in 0 ..< kH.len: kH[i] = float32(((i * 5 + r * 23 + 9) mod 19) - 9) * 0.025'f32
+      for i in 0 ..< vH.len: vH[i] = float32(((i * 17 + r * 13 + 1) mod 25) - 12) * 0.025'f32
+      for i in 0 ..< zH.len: zH[i] = float32(((i * 3 + r * 29 + 11) mod 21) - 10) * 0.03'f32
+      for i in 0 ..< gH.len: gH[i] = -0.10'f32 - 0.03'f32 * float32((i + r) mod 6)
+      for i in 0 ..< bH.len: bH[i] = 0.20'f32 + 0.05'f32 * float32((i + r * 3) mod 5)
+      var qB = uploadGpuBuf(addr qH[0], qH.len * 4, stream)
+      var kB = uploadGpuBuf(addr kH[0], kH.len * 4, stream)
+      var vB = uploadGpuBuf(addr vH[0], vH.len * 4, stream)
+      var zB = uploadGpuBuf(addr zH[0], zH.len * 4, stream)
+      var gB = uploadGpuBuf(addr gH[0], gH.len * 4, stream)
+      var bB = uploadGpuBuf(addr bH[0], bH.len * 4, stream)
+      defer:
+        freeGpuBuf(qB); freeGpuBuf(kB); freeGpuBuf(vB); freeGpuBuf(zB); freeGpuBuf(gB); freeGpuBuf(bB)
+
+      hippoMemcpyAsync(parB.devPtr, unsafeAddr parities[0], BatchSlots * sizeof(cint), HippoMemcpyHostToDevice, stream)
+      hippoMemcpyAsync(pendB.devPtr, unsafeAddr pendings[0], BatchSlots * sizeof(cint), HippoMemcpyHostToDevice, stream)
+      gpuDeltaNetStepGatedBatchedMtp(lazyB0.devPtr, qB.devPtr, kB.devPtr, vB.devPtr,
+                                     gB.devPtr, bB.devPtr, zB.devPtr, nwB.devPtr, oLazyB.devPtr,
+                                     slotIdB.devPtr, int64(RecElems), int64(repSlotElems),
+                                     NK, NV, HD, HD, BatchSlots, VerifyLen, SnapMaxSteps,
+                                     Eps, true, stream, snapOut = lazyB1.devPtr,
+                                     replayBuf = lazyRep.devPtr, parityBuf = parB.devPtr,
+                                     pendingReplayBuf = pendB.devPtr)
+      gpuDeltaNetStepGatedBatchedMtp(eagerB0.devPtr, qB.devPtr, kB.devPtr, vB.devPtr,
+                                     gB.devPtr, bB.devPtr, zB.devPtr, nwB.devPtr, oEagerB.devPtr,
+                                     slotIdB.devPtr, int64(RecElems), int64(repSlotElems),
+                                     NK, NV, HD, HD, BatchSlots, VerifyLen, SnapMaxSteps,
+                                     Eps, true, stream, snapOut = eagerB1.devPtr,
+                                     replayBuf = eagerRep.devPtr, parityBuf = parB.devPtr,
+                                     pendingReplayBuf = zeroPendB.devPtr)
+      hippoStreamSynchronize(stream)
+      var oLazy = newSeq[float32](totalToks * VDim)
+      var oEager = newSeq[float32](totalToks * VDim)
+      hippoMemcpy(addr oLazy[0], oLazyB.devPtr, oLazy.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr oEager[0], oEagerB.devPtr, oEager.len * 4, HippoMemcpyDeviceToHost)
+      for i in 0 ..< oLazy.len:
+        doAssert oLazy[i] == oEager[i],
+          "Opt #124 lazy DeltaNet output mismatch round=" & $r & " i=" & $i &
+          " lazy=" & $oLazy[i] & " eager=" & $oEager[i]
+
+      for j in 0 ..< BatchSlots:
+        let sl = int(activeSlots[j])
+        let nAcc = roundAccs[r][j]
+        if nAcc == SnapMaxSteps:
+          parities[j] = 1'i32 - parities[j]
+          pendings[j] = 0'i32
+        else:
+          # Eager path materializes immediately.
+          let eBase = if parities[j] != 0'i32: eagerB1.devPtr else: eagerB0.devPtr
+          let eCur = cast[pointer](cast[uint](eBase) + uint(sl * RecElems * 4))
+          let eRep = cast[pointer](cast[uint](eagerRep.devPtr) + uint(sl * repSlotElems * 4))
+          gpuDeltaNetReplayFromSnap0(eCur, eCur, eRep, NK, NV, nAcc + 1, stream)
+          # Lazy path defers until > 8, then flushes.
+          pendings[j] = pendings[j] + cint(nAcc + 1)
+          if pendings[j] > 8'i32:
+            let lBase = if parities[j] != 0'i32: lazyB1.devPtr else: lazyB0.devPtr
+            let lCur = cast[pointer](cast[uint](lBase) + uint(sl * RecElems * 4))
+            let lRep = cast[pointer](cast[uint](lazyRep.devPtr) + uint(sl * repSlotElems * 4))
+            gpuDeltaNetReplayFromSnap0(lCur, lCur, lRep, NK, NV, int(pendings[j]), stream)
+            pendings[j] = 0'i32
+      hippoStreamSynchronize(stream)
+
+    # Verify final committed S buffers match bit-for-bit on all 3 active slots.
+    var l0H = newSeq[float32](NSlots * RecElems); var l1H = newSeq[float32](NSlots * RecElems)
+    var e0H = newSeq[float32](NSlots * RecElems); var e1H = newSeq[float32](NSlots * RecElems)
+    hippoMemcpy(addr l0H[0], lazyB0.devPtr, l0H.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr l1H[0], lazyB1.devPtr, l1H.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr e0H[0], eagerB0.devPtr, e0H.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr e1H[0], eagerB1.devPtr, e1H.len * 4, HippoMemcpyDeviceToHost)
+    for j in 0 ..< BatchSlots:
+      let sl = int(activeSlots[j])
+      doAssert pendings[j] == 0'i32
+      let off = sl * RecElems
+      for k in 0 ..< RecElems:
+        let lv = if parities[j] != 0'i32: l1H[off + k] else: l0H[off + k]
+        let ev = if parities[j] != 0'i32: e1H[off + k] else: e0H[off + k]
+        doAssert lv == ev,
+          "Opt #124 final S mismatch slot=" & $sl & " k=" & $k & " lazy=" & $lv & " eager=" & $ev
+
+    # Part 2: Batched 1-launch float4 snapshot restore across multiple layers, non-contiguous slots, and snaps.
+    const
+      NLayers = 5
+      SnSlots = 6
+      MaxSnaps = 3
+      SlotElems = 516 # 2064 bytes (16B aligned, non-power-of-2 blocks)
+    var dstBufs = newSeq[GpuBuf](NLayers)
+    var srcBufs = newSeq[GpuBuf](NLayers)
+    var dstPtrsH = newSeq[uint64](NLayers)
+    var srcPtrsH = newSeq[uint64](NLayers)
+    var dstInit = newSeq[seq[float32]](NLayers)
+    var srcInit = newSeq[seq[float32]](NLayers)
+    for l in 0 ..< NLayers:
+      dstInit[l] = newSeq[float32](SnSlots * SlotElems)
+      srcInit[l] = newSeq[float32](SnSlots * MaxSnaps * SlotElems)
+      for i in 0 ..< dstInit[l].len: dstInit[l][i] = float32(l * 10000 + i)
+      for i in 0 ..< srcInit[l].len: srcInit[l][i] = -float32(l * 100000 + i + 1)
+      dstBufs[l] = uploadGpuBuf(addr dstInit[l][0], dstInit[l].len * 4, stream)
+      srcBufs[l] = uploadGpuBuf(addr srcInit[l][0], srcInit[l].len * 4, stream)
+      dstPtrsH[l] = cast[uint64](dstBufs[l].devPtr)
+      srcPtrsH[l] = cast[uint64](srcBufs[l].devPtr)
+    var dstTblB = uploadGpuBuf(addr dstPtrsH[0], NLayers * sizeof(uint64), stream)
+    var srcTblB = uploadGpuBuf(addr srcPtrsH[0], NLayers * sizeof(uint64), stream)
+    let rejSlots = [1'i32, 4'i32, 2'i32]
+    let rejSnaps = [0'i32, 2'i32, 1'i32]
+    var rSlotB = uploadGpuBuf(unsafeAddr rejSlots[0], rejSlots.len * sizeof(cint), stream)
+    var rSnapB = uploadGpuBuf(unsafeAddr rejSnaps[0], rejSnaps.len * sizeof(cint), stream)
+    defer:
+      for l in 0 ..< NLayers:
+        freeGpuBuf(dstBufs[l]); freeGpuBuf(srcBufs[l])
+      freeGpuBuf(dstTblB); freeGpuBuf(srcTblB); freeGpuBuf(rSlotB); freeGpuBuf(rSnapB)
+
+    gpuRestoreSlotSnapsBatched(dstTblB.devPtr, srcTblB.devPtr, rSlotB.devPtr, rSnapB.devPtr,
+                               NLayers, rejSlots.len, SlotElems * 4, MaxSnaps, stream)
+    hippoStreamSynchronize(stream)
+    for l in 0 ..< NLayers:
+      var got = newSeq[float32](SnSlots * SlotElems)
+      hippoMemcpy(addr got[0], dstBufs[l].devPtr, got.len * 4, HippoMemcpyDeviceToHost)
+      for sl in 0 ..< SnSlots:
+        var snapFound = -1
+        for j in 0 ..< rejSlots.len:
+          if int(rejSlots[j]) == sl: snapFound = int(rejSnaps[j])
+        for e in 0 ..< SlotElems:
+          let expV = if snapFound >= 0: srcInit[l][(sl * MaxSnaps + snapFound) * SlotElems + e]
+                     else: dstInit[l][sl * SlotElems + e]
+          doAssert got[sl * SlotElems + e] == expV,
+            "Opt #124 restoreSlotSnaps mismatch l=" & $l & " sl=" & $sl & " e=" & $e
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -13348,6 +13539,7 @@ proc main() =
   testOpt121FusedQ6KLmHeadArgmax(stream)
   testOpt122PipeW64x32AndHcUp32(stream)
   testOpt123HcDown32AndRouterWmma(stream)
+  testOpt124LazyDeltaNetReplayAndBatchedSnap(stream)
 
 when isMainModule:
   main()

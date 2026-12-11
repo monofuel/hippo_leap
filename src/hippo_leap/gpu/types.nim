@@ -198,7 +198,14 @@ type
     pleConvSnap*: seq[GpuBuf]
     snapMaxSteps*: int
     snapMaxSlots*: int
+    snapReplayCap*: int
     recSlotParity*: seq[int8]
+    recSlotPendingReplay*: seq[int32]
+    batchHasPendingReplay*: bool
+    convDstPtrTable*: GpuBuf
+    convSrcPtrTable*: GpuBuf
+    pleDstPtrTable*: GpuBuf
+    pleSrcPtrTable*: GpuBuf
 
   GpuWorkspace* = object
     stream*: HippoStream
@@ -242,6 +249,9 @@ type
     batchSlotBuf*: GpuBuf
     batchSlotIdBuf*: GpuBuf
     batchRecParityBuf*: GpuBuf
+    batchPendingReplayBuf*: GpuBuf
+    rollbackSlotIdsBuf*: GpuBuf
+    rollbackSnapIdxBuf*: GpuBuf
     argmaxResult*: GpuBuf
     candCounts*: GpuBuf
     candIds*: GpuBuf

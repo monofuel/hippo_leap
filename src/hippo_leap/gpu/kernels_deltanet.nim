@@ -3096,7 +3096,7 @@ when HippoWarpSize >= 32:
     nKHeads, nVHeads, verifyLen, snapMaxSteps: cint,
     qScale, eps: cfloat, useSigmoidFlag: cint
   ) {.hippoGlobal.} =
-    ## Batched MTP 16-warp float4 Gated DeltaNet + fused RMSNorm (1x S R + 1x S W per slot across verifyLen).
+    ## Batched MTP 16-warp float4 Gated DeltaNet + fused RMSNorm (zero-overhead fast path when pending == 0).
     ## When replayOut != nil and snapOut != nil, uses per-slot deferred-commit ping-pong between stateData and snapOut:
     ## reads S_before_t0 from buf[p], leaves buf[p] untouched, writes S_final to buf[1-p], and saves replay for steps 0..verifyLen-2.
     var sK0 {.hippoShared.}: array[512, cfloat]
@@ -3197,6 +3197,199 @@ when HippoWarpSize >= 32:
     wrFinal(r40, r41, r42, r43, 512'i64); wrFinal(r50, r51, r52, r53, 640'i64)
     wrFinal(r60, r61, r62, r63, 768'i64); wrFinal(r70, r71, r72, r73, 896'i64)
 
+  proc deltaNetGated128RegBatchedMtpLazyKernel(
+    stateData, qData, kData, vData, gateData, betaData, zData, normW, outData,
+    snapOut, replayOut: ptr cfloat,
+    slotArr, parityArr, pendingArr: ptr cint, recSlotElems, replaySlotElems: int64,
+    nKHeads, nVHeads, verifyLen, snapMaxSteps: cint,
+    qScale, eps: cfloat, useSigmoidFlag: cint
+  ) {.hippoGlobal.} =
+    ## Opt #124: Batched MTP 16-warp float4 Gated DeltaNet + bit-exact lazy in-register replay (0 extra S traffic, 0 VGPR spills).
+    var sK0 {.hippoShared.}: array[512, cfloat]
+    var sK1 {.hippoShared.}: array[512, cfloat]
+    var sK2 {.hippoShared.}: array[512, cfloat]
+    var sK3 {.hippoShared.}: array[512, cfloat]
+    var sO0 {.hippoShared.}: array[512, cfloat]
+    var sO1 {.hippoShared.}: array[512, cfloat]
+    var sO2 {.hippoShared.}: array[512, cfloat]
+    var sO3 {.hippoShared.}: array[512, cfloat]
+
+    let h = cint(blockIdx.x)
+    let b = cint(blockIdx.y)
+    if h >= nVHeads:
+      return
+    let slot = cast[ptr UncheckedArray[cint]](slotArr)[b]
+    let tid = cint(threadIdx.x)
+    let warpId = tid shr 5'i32
+    let lane = tid and 31'i32
+    let kBase = warpId * 8'i32
+    let vOff = lane * 4'i32
+    let kh = h mod nKHeads
+
+    let deferPingPong = snapOut != nil and replayOut != nil
+    let parity = if deferPingPong and parityArr != nil: cast[ptr UncheckedArray[cint]](parityArr)[b] else: 0'i32
+    let pending = if deferPingPong and pendingArr != nil: cast[ptr UncheckedArray[cint]](pendingArr)[b] else: 0'i32
+    let slotOff = int64(slot) * recSlotElems
+    let S = cast[ptr UncheckedArray[cfloat]](
+      addr cast[ptr UncheckedArray[cfloat]](if parity != 0'i32: snapOut else: stateData)[slotOff])
+    let dstS = cast[ptr UncheckedArray[cfloat]](
+      addr cast[ptr UncheckedArray[cfloat]](
+        if deferPingPong: (if parity != 0'i32: stateData else: snapOut) else: stateData)[slotOff])
+    let snap = cast[ptr UncheckedArray[cfloat]](snapOut)
+    let rep = cast[ptr UncheckedArray[cfloat]](replayOut)
+    let q = cast[ptr UncheckedArray[cfloat]](qData)
+    let k = cast[ptr UncheckedArray[cfloat]](kData)
+    let v = cast[ptr UncheckedArray[cfloat]](vData)
+    let gate = cast[ptr UncheckedArray[cfloat]](gateData)
+    let beta = cast[ptr UncheckedArray[cfloat]](betaData)
+    let z = cast[ptr UncheckedArray[cfloat]](zData)
+    let nw = cast[ptr UncheckedArray[cfloat]](normW)
+    let o = cast[ptr UncheckedArray[cfloat]](outData)
+    let qTokStride = nKHeads * 128'i32
+    let vTokStride = nVHeads * 128'i32
+    let replayStepStride = int64((qTokStride + vTokStride + 2'i32 * nVHeads + 3'i32) and (not 3'i32))
+    let colBase = int64(h) * 16384'i64 + int64(kBase) * 128'i64 + int64(vOff)
+    let tokBase = b * verifyLen
+    let repBaseSlot = int64(slot) * replaySlotElems
+
+    var
+      r00, r01, r02, r03, r10, r11, r12, r13: cfloat
+      r20, r21, r22, r23, r30, r31, r32, r33: cfloat
+      r40, r41, r42, r43, r50, r51, r52, r53: cfloat
+      r60, r61, r62, r63, r70, r71, r72, r73: cfloat
+    dnLoad4Nt(S, colBase + 0'i64, r00, r01, r02, r03)
+    dnLoad4Nt(S, colBase + 128'i64, r10, r11, r12, r13)
+    dnLoad4Nt(S, colBase + 256'i64, r20, r21, r22, r23)
+    dnLoad4Nt(S, colBase + 384'i64, r30, r31, r32, r33)
+    dnLoad4Nt(S, colBase + 512'i64, r40, r41, r42, r43)
+    dnLoad4Nt(S, colBase + 640'i64, r50, r51, r52, r53)
+    dnLoad4Nt(S, colBase + 768'i64, r60, r61, r62, r63)
+    dnLoad4Nt(S, colBase + 896'i64, r70, r71, r72, r73)
+
+    # Bit-exact r4..r7-first FMA order matches dn128F4Step and deltaNetReplay128FromSnap0Kernel to 0 ULP.
+    if pending > 0'i32:
+      var ps = 0'i32
+      while ps < pending:
+        let sBase = repBaseSlot + int64(ps) * replayStepStride
+        let kIdx = sBase + int64(kh * 128'i32 + kBase)
+        var rk0, rk1, rk2, rk3: cfloat
+        dnLoad4(rep, kIdx + 4'i64, rk0, rk1, rk2, rk3)
+        var kv0 = hippoFmaf(r40, rk0, hippoFmaf(r50, rk1, hippoFmaf(r60, rk2, r70 * rk3)))
+        var kv1 = hippoFmaf(r41, rk0, hippoFmaf(r51, rk1, hippoFmaf(r61, rk2, r71 * rk3)))
+        var kv2 = hippoFmaf(r42, rk0, hippoFmaf(r52, rk1, hippoFmaf(r62, rk2, r72 * rk3)))
+        var kv3 = hippoFmaf(r43, rk0, hippoFmaf(r53, rk1, hippoFmaf(r63, rk2, r73 * rk3)))
+        dnLoad4(rep, kIdx, rk0, rk1, rk2, rk3)
+        kv0 = hippoFmaf(r00, rk0, hippoFmaf(r10, rk1, hippoFmaf(r20, rk2, hippoFmaf(r30, rk3, kv0))))
+        kv1 = hippoFmaf(r01, rk0, hippoFmaf(r11, rk1, hippoFmaf(r21, rk2, hippoFmaf(r31, rk3, kv1))))
+        kv2 = hippoFmaf(r02, rk0, hippoFmaf(r12, rk1, hippoFmaf(r22, rk2, hippoFmaf(r32, rk3, kv2))))
+        kv3 = hippoFmaf(r03, rk0, hippoFmaf(r13, rk1, hippoFmaf(r23, rk2, hippoFmaf(r33, rk3, kv3))))
+        let wSlotP = warpId * 32'i32 + lane
+        sK0[wSlotP] = kv0; sK1[wSlotP] = kv1; sK2[wSlotP] = kv2; sK3[wSlotP] = kv3
+        hippoSyncthreads()
+        let decayP = hippoExpf(rep[sBase + int64(qTokStride + vTokStride + h)])
+        let betaP = rep[sBase + int64(qTokStride + vTokStride + nVHeads + h)]
+        var rv0, rv1, rv2, rv3: cfloat
+        dnLoad4(rep, sBase + int64(qTokStride + h * 128'i32 + vOff), rv0, rv1, rv2, rv3)
+        let d0P = betaP * (rv0 - dnSum16Planar(sK0, lane) * decayP)
+        let d1P = betaP * (rv1 - dnSum16Planar(sK1, lane) * decayP)
+        let d2P = betaP * (rv2 - dnSum16Planar(sK2, lane) * decayP)
+        let d3P = betaP * (rv3 - dnSum16Planar(sK3, lane) * decayP)
+        template updRP(a0, a1, a2, a3: var cfloat, kv: cfloat) =
+          a0 = hippoFmaf(kv, d0P, decayP * a0)
+          a1 = hippoFmaf(kv, d1P, decayP * a1)
+          a2 = hippoFmaf(kv, d2P, decayP * a2)
+          a3 = hippoFmaf(kv, d3P, decayP * a3)
+        updRP(r00, r01, r02, r03, rk0); updRP(r10, r11, r12, r13, rk1)
+        updRP(r20, r21, r22, r23, rk2); updRP(r30, r31, r32, r33, rk3)
+        dnLoad4(rep, kIdx + 4'i64, rk0, rk1, rk2, rk3)
+        updRP(r40, r41, r42, r43, rk0); updRP(r50, r51, r52, r53, rk1)
+        updRP(r60, r61, r62, r63, rk2); updRP(r70, r71, r72, r73, rk3)
+        hippoSyncthreads()
+        ps = ps + 1'i32
+
+    var step = 0'i32
+    while step < verifyLen:
+      let t = tokBase + step
+      let qkBase = t * qTokStride + kh * 128'i32 + kBase
+      let vBase = t * vTokStride + h * 128'i32 + vOff
+      let gIdx = t * nVHeads + h
+      if deferPingPong and step < verifyLen - 1'i32 and warpId == 0'i32:
+        let sBase = repBaseSlot + int64(pending + step) * replayStepStride
+        if h < nKHeads:
+          var rk0, rk1, rk2, rk3: cfloat
+          dnLoad4i(k, t * qTokStride + h * 128'i32 + vOff, rk0, rk1, rk2, rk3)
+          dnStore4(rep, sBase + int64(h * 128'i32 + vOff), rk0, rk1, rk2, rk3)
+        var rv0, rv1, rv2, rv3: cfloat
+        dnLoad4i(v, vBase, rv0, rv1, rv2, rv3)
+        dnStore4(rep, sBase + int64(qTokStride + h * 128'i32 + vOff), rv0, rv1, rv2, rv3)
+        if lane == 0'i32:
+          rep[sBase + int64(qTokStride + vTokStride + h)] = gate[gIdx]
+          rep[sBase + int64(qTokStride + vTokStride + nVHeads + h)] = beta[gIdx]
+      let doSnap = (snapOut != nil) and (not deferPingPong) and (step < verifyLen - 1'i32)
+      let snapBase = if doSnap:
+        int64(slot) * int64(snapMaxSteps) * recSlotElems + int64(step) * recSlotElems + colBase
+      else:
+        0'i64
+      dn128F4Step(sK0, sK1, sK2, sK3, sO0, sO1, sO2, sO3, S, q, k, v, gate, beta, z, nw, o,
+                  r00, r01, r02, r03, r10, r11, r12, r13,
+                  r20, r21, r22, r23, r30, r31, r32, r33,
+                  r40, r41, r42, r43, r50, r51, r52, r53,
+                  r60, r61, r62, r63, r70, r71, r72, r73,
+                  colBase, qkBase, vBase, gIdx, warpId, lane, vOff,
+                  qScale, eps, useSigmoidFlag, storeSInline = false,
+                  snap, doSnap, snapBase)
+      step = step + 1'i32
+
+    template wrFinal(a0, a1, a2, a3: cfloat, rowOff: static[int64]) =
+      dnStore4Nt(dstS, colBase + rowOff, a0, a1, a2, a3)
+    wrFinal(r00, r01, r02, r03, 0'i64);   wrFinal(r10, r11, r12, r13, 128'i64)
+    wrFinal(r20, r21, r22, r23, 256'i64); wrFinal(r30, r31, r32, r33, 384'i64)
+    wrFinal(r40, r41, r42, r43, 512'i64); wrFinal(r50, r51, r52, r53, 640'i64)
+    wrFinal(r60, r61, r62, r63, 768'i64); wrFinal(r70, r71, r72, r73, 896'i64)
+
+proc restoreSlotSnapsBatchedKernel(
+  dstPtrs, srcPtrs: ptr uint64,
+  slotIds, snapIdxs: ptr cint,
+  slotElemsF4, maxSnapSteps: cint
+) {.hippoGlobal.} =
+  ## Opt #124: Restore float4-aligned per-slot conv/PLE snapshots across all layers and rejected slots in one launch.
+  let vecIdx = cint(blockIdx.x) * GpuBlockSize.cint + cint(threadIdx.x)
+  if vecIdx >= slotElemsF4:
+    return
+  let j = cint(blockIdx.y)
+  let layer = cint(blockIdx.z)
+  let slot = cast[ptr UncheckedArray[cint]](slotIds)[j]
+  let snapIdx = cast[ptr UncheckedArray[cint]](snapIdxs)[j]
+  let dstBase = cast[ptr UncheckedArray[cfloat]](cast[ptr UncheckedArray[uint64]](dstPtrs)[layer])
+  let srcBase = cast[ptr UncheckedArray[cfloat]](cast[ptr UncheckedArray[uint64]](srcPtrs)[layer])
+  let dOff = int64(slot) * int64(slotElemsF4) * 4'i64 + int64(vecIdx) * 4'i64
+  let sOff = (int64(slot) * int64(maxSnapSteps) + int64(snapIdx)) * int64(slotElemsF4) * 4'i64 + int64(vecIdx) * 4'i64
+  when HippoWarpSize >= 32:
+    var v0, v1, v2, v3: cfloat
+    dnLoad4(srcBase, sOff, v0, v1, v2, v3)
+    dnStore4(dstBase, dOff, v0, v1, v2, v3)
+  else:
+    dstBase[dOff] = srcBase[sOff]
+    dstBase[dOff + 1'i64] = srcBase[sOff + 1'i64]
+    dstBase[dOff + 2'i64] = srcBase[sOff + 2'i64]
+    dstBase[dOff + 3'i64] = srcBase[sOff + 3'i64]
+
+proc gpuRestoreSlotSnapsBatched*(dstPtrTable, srcPtrTable, slotIdsBuf, snapIdxsBuf: pointer,
+                                 nLayers, nRej, slotBytes, maxSnapSteps: int,
+                                 stream: HippoStream) =
+  ## Launch one coalesced float4 kernel to restore snapshots for all layers and rejected slots.
+  if nLayers <= 0 or nRej <= 0 or slotBytes <= 0 or (slotBytes and 15) != 0:
+    return
+  let slotElemsF4 = slotBytes div 16
+  let grid = newDim3(((slotElemsF4 + GpuBlockSize - 1) div GpuBlockSize).uint32,
+                     nRej.uint32, nLayers.uint32)
+  let blk = newDim3(GpuBlockSize.uint32)
+  var dp = dstPtrTable; var sp = srcPtrTable
+  var slp = slotIdsBuf; var snp = snapIdxsBuf
+  var se = slotElemsF4.cint; var ms = maxSnapSteps.cint
+  hippoLaunchKernel(restoreSlotSnapsBatchedKernel, gridDim = grid, blockDim = blk, stream = stream,
+                    args = hippoArgs(dp, sp, slp, snp, se, ms))
+
 proc gpuDeltaNetStepGatedBatchedMtp*(state, q, k, v, gate, beta, z, normW, output,
                                      slotIdBuf: pointer,
                                      recSlotElems, replaySlotElems: int64,
@@ -3204,13 +3397,15 @@ proc gpuDeltaNetStepGatedBatchedMtp*(state, q, k, v, gate, beta, z, normW, outpu
                                      batchSlots, verifyLen, snapMaxSteps: int,
                                      eps: float32, useSigmoid: bool, stream: HippoStream,
                                      snapOut: pointer = nil, replayBuf: pointer = nil,
-                                     parityBuf: pointer = nil) =
-  ## Run batched MTP fused DeltaNet recurrence + gated RMSNorm with per-slot deferred-commit ping-pong.
+                                     parityBuf: pointer = nil,
+                                     pendingReplayBuf: pointer = nil) =
+  ## Run batched MTP fused DeltaNet recurrence + gated RMSNorm with deferred-commit ping-pong and lazy in-register replay.
   let qScale = cfloat(1.0 / math.sqrt(float(headKDim)))
   let grid = newDim3(nVHeads.uint32, batchSlots.uint32)
   var sPtr = state; var qPtr = q; var kPtr = k; var vPtr = v
   var gPtr = gate; var bPtr = beta; var zPtr = z; var nwPtr = normW; var oPtr = output
-  var snPtr = snapOut; var repPtr = replayBuf; var slPtr = slotIdBuf; var parPtr = parityBuf
+  var snPtr = snapOut; var repPtr = replayBuf; var slPtr = slotIdBuf
+  var parPtr = parityBuf; var pendPtr = pendingReplayBuf
   var rse = recSlotElems; var repse = replaySlotElems
   var nkh = nKHeads.cint; var nvh = nVHeads.cint
   var vl = verifyLen.cint; var sms = snapMaxSteps.cint
@@ -3218,14 +3413,21 @@ proc gpuDeltaNetStepGatedBatchedMtp*(state, q, k, v, gate, beta, z, normW, outpu
   var sf = if useSigmoid: 1'i32 else: 0'i32
   when HippoWarpSize >= 32:
     if headKDim == 128 and headVDim == 128:
-      hippoLaunchKernel(deltaNetGated128RegBatchedMtpKernel, gridDim = grid,
-                        blockDim = newDim3(512'u32), stream = stream,
-                        args = hippoArgs(sPtr, qPtr, kPtr, vPtr, gPtr, bPtr, zPtr, nwPtr, oPtr,
-                                         snPtr, repPtr, slPtr, parPtr, rse, repse, nkh, nvh, vl, sms,
-                                         qs, e, sf))
+      if pendingReplayBuf != nil:
+        hippoLaunchKernel(deltaNetGated128RegBatchedMtpLazyKernel, gridDim = grid,
+                          blockDim = newDim3(512'u32), stream = stream,
+                          args = hippoArgs(sPtr, qPtr, kPtr, vPtr, gPtr, bPtr, zPtr, nwPtr, oPtr,
+                                           snPtr, repPtr, slPtr, parPtr, pendPtr, rse, repse, nkh, nvh, vl, sms,
+                                           qs, e, sf))
+      else:
+        hippoLaunchKernel(deltaNetGated128RegBatchedMtpKernel, gridDim = grid,
+                          blockDim = newDim3(512'u32), stream = stream,
+                          args = hippoArgs(sPtr, qPtr, kPtr, vPtr, gPtr, bPtr, zPtr, nwPtr, oPtr,
+                                           snPtr, repPtr, slPtr, parPtr, rse, repse, nkh, nvh, vl, sms,
+                                           qs, e, sf))
       return
   else:
-    discard parPtr
+    discard parPtr; discard pendPtr
   var bSize = 32
   while bSize < headVDim and bSize < GpuBlockSize:
     bSize = bSize shl 1
