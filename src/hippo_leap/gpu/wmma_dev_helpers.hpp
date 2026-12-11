@@ -150,4 +150,8 @@ static __device__ __forceinline__ float wmmaWarpAllReduceSumSwizzleDev(float v) 
   return v;
 }
 
+static __device__ __forceinline__ void wmmaAtomicAddF32Dev(float* p, float v) {
+  unsafeAtomicAdd(p, v);
+}
+
 #endif

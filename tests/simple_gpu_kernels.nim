@@ -13508,6 +13508,7 @@ proc testOpt125GroupedTile32WmmaMoe(stream: HippoStream) =
     var interGotB = allocGpuBuf(32 * TotalSlots * DInter * 4)
     var interRefB = allocGpuBuf(32 * TotalSlots * DInter * 4)
     var pairB = allocGpuBuf(32 * TotalSlots * DEmb * 4)
+    var outGotB = allocGpuBuf(32 * DEmb * 4)
     var outRefB = allocGpuBuf(32 * DEmb * 4)
     var resGotB = allocGpuBuf(32 * Hc * DEmb * 4)
     var resRefB = allocGpuBuf(32 * Hc * DEmb * 4)
@@ -13516,7 +13517,7 @@ proc testOpt125GroupedTile32WmmaMoe(stream: HippoStream) =
     defer:
       freeGpuBuf(xB); freeGpuBuf(shGateWB); freeGpuBuf(logitsB); freeGpuBuf(injB); freeGpuBuf(nwB)
       freeGpuBuf(idxGotB); freeGpuBuf(idxRefB); freeGpuBuf(wtGotB); freeGpuBuf(wtRefB); freeGpuBuf(metaB)
-      freeGpuBuf(interGotB); freeGpuBuf(interRefB); freeGpuBuf(pairB); freeGpuBuf(outRefB)
+      freeGpuBuf(interGotB); freeGpuBuf(interRefB); freeGpuBuf(pairB); freeGpuBuf(outGotB); freeGpuBuf(outRefB)
       freeGpuBuf(resGotB); freeGpuBuf(resRefB); freeGpuBuf(xnGotB); freeGpuBuf(xnRefB)
 
     var gExps = makeQMat125(int32(GgmlTypeQ4K), DInter, DEmb, NExps, 1)
@@ -13542,13 +13543,15 @@ proc testOpt125GroupedTile32WmmaMoe(stream: HippoStream) =
         gpuMoeGateUpSiluGroupedTile32WmmaWithSh(interGotB.devPtr, xB.devPtr, metaB.devPtr,
                                                 gExps, uExps, shG, shU, NExps, TopK, sl, stream)
         var hcDone = false
-        gpuMoeDownSumGroupedTile32WmmaWithSh(outRefB.devPtr, pairB.devPtr, interGotB.devPtr,
+        gpuMoeDownSumGroupedTile32WmmaWithSh(outGotB.devPtr, pairB.devPtr, interGotB.devPtr,
                                              wtGotB.devPtr, metaB.devPtr, dExps, shD,
                                              NExps, TopK, sl, stream,
                                              hcXnOut = xnGotB.devPtr, hcResHc = resGotB.devPtr,
                                              hcInject = injB.devPtr, hcNormW = nwB.devPtr,
                                              hcMult = Hc, hcEps = Eps, hcCombinedOut = addr hcDone)
-        doAssert hcDone
+        doAssert not hcDone
+        gpuHcCombineGroupedRmsNorm(xnGotB.devPtr, resGotB.devPtr, outGotB.devPtr, injB.devPtr,
+                                   nwB.devPtr, Hc, DEmb, sl, Eps, stream)
 
         gpuMoeTopKWithShGate(idxRefB.devPtr, wtRefB.devPtr, logitsB.devPtr, xB.devPtr,
                              shGateWB.devPtr, NExps, TopK, DEmb, sl, stream)

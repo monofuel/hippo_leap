@@ -9148,9 +9148,10 @@ proc canMoeGroupedTile16WmmaWithSh*(gateExps, upExps, downExps, shGate, shUp, sh
        shGate.nRows != gateExps.nRows or shDown.nRows != downExps.nRows or
        (gateExps.nCols and 255) != 0 or (downExps.nCols and 255) != 0:
       return false
-    let needBytes = seqLen * (topK + 1) * downExps.nRows * sizeof(float32)
-    if needBytes <= 0 or needBytes > pairOutBytes:
-      return false
+    if seqLen < 17:
+      let needBytes = seqLen * (topK + 1) * downExps.nRows * sizeof(float32)
+      if needBytes <= 0 or needBytes > pairOutBytes:
+        return false
     let guOk = gateExps.qType == GgmlTypeQ4K and upExps.qType == GgmlTypeQ4K and
                shGate.qType == GgmlTypeQ4K and shUp.qType == GgmlTypeQ4K
     let dnOk = (downExps.qType == GgmlTypeQ4K and shDown.qType == GgmlTypeQ4K) or
@@ -9449,6 +9450,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
     var sW {.hippoShared.}: array[WmmaBm * WmmaStride64, uint16]
     var sX {.hippoShared.}: array[32 * WmmaStride64, uint16]
     var sSIdx {.hippoShared.}: array[32, cint]
+    var sTok {.hippoShared.}: array[32, cint]
     var sWt {.hippoShared.}: array[32, cfloat]
     let meta = cast[ptr UncheckedArray[int32]](grpMeta)
     let g = cint(blockIdx.y)
@@ -9462,11 +9464,14 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
     let wtsArr = cast[ptr UncheckedArray[cfloat]](weightsData)
     if tid < cnt:
       let ts = meta[mBase + 2'i32 + tid]
-      let si = (ts shr 8'i32) * totalSlots + (ts and 0xFF'i32)
+      let tok = ts shr 8'i32
+      let si = tok * totalSlots + (ts and 0xFF'i32)
       sSIdx[tid] = si
+      sTok[tid] = tok
       sWt[tid] = wtsArr[si]
     elif tid < 32'i32:
       sSIdx[tid] = -1'i32
+      sTok[tid] = 0'i32
       sWt[tid] = 0.0'f32
     hippoSyncthreads()
 
@@ -9585,7 +9590,8 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
           for i in 0 ..< 8:
             let lt = laneHi + cint(i * 2)
             if lt < cnt:
-              dst[sSIdx[lt] * nRows + r] = (hippoWmmaGetF32(acc, i) + sRed[int(lrOut) * 16 + int(lt)]) * sWt[lt]
+              wmmaAtomicAddF32Dev(addr dst[sTok[lt] * nRows + r],
+                                  (hippoWmmaGetF32(acc, i) + sRed[int(lrOut) * 16 + int(lt)]) * sWt[lt])
     else:
       let r = rowBase + lrOut
       if r < nRows:
@@ -9593,7 +9599,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         for i in 0 ..< 8:
           let lt = tBase + cint(i * 2)
           if lt < cnt:
-            dst[sSIdx[lt] * nRows + r] = hippoWmmaGetF32(acc, i) * sWt[lt]
+            wmmaAtomicAddF32Dev(addr dst[sTok[lt] * nRows + r], hippoWmmaGetF32(acc, i) * sWt[lt])
 
   proc moeDownGroupedTile32Q6KWmma64x32PipeWKernel(
     pairOut, interData, weightsData: ptr cfloat,
@@ -9605,6 +9611,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
     var sW {.hippoShared.}: array[WmmaBm * WmmaStride64, uint16]
     var sX {.hippoShared.}: array[32 * WmmaStride64, uint16]
     var sSIdx {.hippoShared.}: array[32, cint]
+    var sTok {.hippoShared.}: array[32, cint]
     var sWt {.hippoShared.}: array[32, cfloat]
     let meta = cast[ptr UncheckedArray[int32]](grpMeta)
     let g = cint(blockIdx.y)
@@ -9618,11 +9625,14 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
     let wtsArr = cast[ptr UncheckedArray[cfloat]](weightsData)
     if tid < cnt:
       let ts = meta[mBase + 2'i32 + tid]
-      let si = (ts shr 8'i32) * totalSlots + (ts and 0xFF'i32)
+      let tok = ts shr 8'i32
+      let si = tok * totalSlots + (ts and 0xFF'i32)
       sSIdx[tid] = si
+      sTok[tid] = tok
       sWt[tid] = wtsArr[si]
     elif tid < 32'i32:
       sSIdx[tid] = -1'i32
+      sTok[tid] = 0'i32
       sWt[tid] = 0.0'f32
     hippoSyncthreads()
 
@@ -9746,7 +9756,8 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
           for i in 0 ..< 8:
             let lt = laneHi + cint(i * 2)
             if lt < cnt:
-              dst[sSIdx[lt] * nRows + r] = (hippoWmmaGetF32(acc, i) + sRed[int(lrOut) * 16 + int(lt)]) * sWt[lt]
+              wmmaAtomicAddF32Dev(addr dst[sTok[lt] * nRows + r],
+                                  (hippoWmmaGetF32(acc, i) + sRed[int(lrOut) * 16 + int(lt)]) * sWt[lt])
     else:
       let r = rowBase + lrOut
       if r < nRows:
@@ -9754,7 +9765,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         for i in 0 ..< 8:
           let lt = tBase + cint(i * 2)
           if lt < cnt:
-            dst[sSIdx[lt] * nRows + r] = hippoWmmaGetF32(acc, i) * sWt[lt]
+            wmmaAtomicAddF32Dev(addr dst[sTok[lt] * nRows + r], hippoWmmaGetF32(acc, i) * sWt[lt])
 
 proc gpuMoeGateUpSiluGroupedTile32WmmaWithSh*(interOut, x, grpMeta: pointer,
                                               gateExps, upExps, shGate, shUp: GpuQuantMatrix,
@@ -9783,49 +9794,28 @@ proc gpuMoeDownSumGroupedTile32WmmaWithSh*(dstOut, pairOut, interBuf, weights, g
                                            hcInject: pointer = nil, hcNormW: pointer = nil,
                                            hcMult = 0, hcEps = 1e-6'f32,
                                            hcCombinedOut: ptr bool = nil) =
-  ## Launch single-pass PipeW WMMA 64x32 grouped MoE+Sh Down (1x weight read for 1..32 tokens), then deterministic reduce/HC combine.
+  ## Launch single-pass PipeW WMMA 64x32 grouped MoE+Sh Down (1x weight read for 1..32 tokens), accumulating directly into L2-resident FP32 dstOut via hardware unsafeAtomicAdd (zero pairOut traffic, zero moeReduce launch).
   if hcCombinedOut != nil:
     hcCombinedOut[] = false
   when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
     let maxGroups = 1 + min(nExperts, seqLen * topK)
     let gridDown = newDim3(((downExps.nRows + 63) div 64).uint32, maxGroups.uint32)
     let blk = newDim3(256'u32)
-    var pPtr = pairOut; var iPtr = interBuf; var wPtr = weights; var mPtr = grpMeta
+    hippoMemsetAsync(dstOut, 0, seqLen * downExps.nRows * sizeof(float32), stream)
+    var oPtr = dstOut; var iPtr = interBuf; var wPtr = weights; var mPtr = grpMeta
     var dPtr = downExps.buf.devPtr; var sdPtr = shDown.buf.devPtr
     var nc = downExps.nCols.cint; var nr = downExps.nRows.cint; var tk = topK.cint
     var dsb = downExps.sliceBytes.int64
     if downExps.qType == GgmlTypeQ4K:
       hippoLaunchKernel(moeDownGroupedTile32Q4KWmma64x32PipeWKernel,
                         gridDim = gridDown, blockDim = blk, stream = stream,
-                        args = hippoArgs(pPtr, iPtr, wPtr, dPtr, sdPtr, mPtr, nc, nr, tk, dsb))
+                        args = hippoArgs(oPtr, iPtr, wPtr, dPtr, sdPtr, mPtr, nc, nr, tk, dsb))
     else:
       hippoLaunchKernel(moeDownGroupedTile32Q6KWmma64x32PipeWKernel,
                         gridDim = gridDown, blockDim = blk, stream = stream,
-                        args = hippoArgs(pPtr, iPtr, wPtr, dPtr, sdPtr, mPtr, nc, nr, tk, dsb))
-
-    var ts = (topK + 1).cint
-    if downExps.nRows == 2048 and hcXnOut != nil and hcResHc != nil and
-       hcInject != nil and hcNormW != nil and hcMult > 0:
-      var xnp = hcXnOut; var rhp = hcResHc; var injp = hcInject; var nwp = hcNormW
-      var hcm = hcMult.cint; var eps = hcEps.cfloat
-      let gridHc = newDim3(hcMult.uint32, seqLen.uint32)
-      hippoLaunchKernel(moeReduceTile4HcCombineGroupedRmsNorm2048Kernel,
-                        gridDim = gridHc, blockDim = blk, stream = stream,
-                        args = hippoArgs(xnp, rhp, pPtr, injp, nwp, ts, hcm, eps))
-      if hcCombinedOut != nil:
-        hcCombinedOut[] = true
-      return
-
-    var oPtr = dstOut
-    if (downExps.nRows and 3) == 0:
-      let nVec = downExps.nRows div 4
-      let gridRed = newDim3(((nVec + GpuBlockSize - 1) div GpuBlockSize).uint32, seqLen.uint32)
-      hippoLaunchKernel(moeReduceTile4SlotsVec4Kernel, gridDim = gridRed, blockDim = blk, stream = stream,
-                        args = hippoArgs(oPtr, pPtr, nr, ts))
-    else:
-      let gridRed = newDim3(((downExps.nRows + GpuBlockSize - 1) div GpuBlockSize).uint32, seqLen.uint32)
-      hippoLaunchKernel(moeReduceTile4SlotsScalarKernel, gridDim = gridRed, blockDim = blk, stream = stream,
-                        args = hippoArgs(oPtr, pPtr, nr, ts))
+                        args = hippoArgs(oPtr, iPtr, wPtr, dPtr, sdPtr, mPtr, nc, nr, tk, dsb))
+    discard pairOut; discard hcXnOut; discard hcResHc; discard hcInject; discard hcNormW
+    discard hcMult; discard hcEps
   else:
     discard dstOut; discard pairOut; discard interBuf; discard weights; discard grpMeta
     discard downExps; discard shDown; discard nExperts; discard topK; discard seqLen; discard stream
