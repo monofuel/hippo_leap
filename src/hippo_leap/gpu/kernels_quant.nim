@@ -6733,6 +6733,88 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         if gt < seqLen:
           dst[gt * nRows + r] = hippoWmmaGetF32(acc, i)
 
+  proc linearF32Wmma16x32K4Kernel(
+    dstData, xData, wData: ptr cfloat,
+    nCols, nRows, seqLen: cint
+  ) {.hippoGlobal.} =
+    ## Opt #123: 256T (1M x 2N x 4K) Bk=128 F32->FP16 WMMA small-row router (45 VGPRs, Occ=16, 1x w read, seqLen 13..32).
+    const St128 = 136
+    var sW {.hippoShared.}: array[16 * St128, uint16]
+    var sX {.hippoShared.}: array[32 * St128, uint16]
+    var sRed {.hippoShared.}: array[4 * 16 * 32, cfloat]
+    let tid = cint(threadIdx.x)
+    let warpId = tid shr 5'i32
+    let lane = tid and 31'i32
+    let warpN = warpId and 1'i32
+    let warpK = warpId shr 1'i32
+    let lane16 = lane and 15'i32
+    let laneHi = lane shr 4'i32
+    let rowBase = cint(blockIdx.x) * 16'i32
+    let w = cast[ptr UncheckedArray[cfloat]](wData)
+    let x = cast[ptr UncheckedArray[cfloat]](xData)
+    let dst = cast[ptr UncheckedArray[cfloat]](dstData)
+
+    let wRow = tid shr 4'i32
+    let wCol8 = (tid and 15'i32) * 8'i32
+    let gRow = rowBase + wRow
+    let okW = gRow < nRows
+    let wDst = int(wRow) * St128 + int(wCol8)
+    let xTok0 = tid shr 4'i32
+    let xDst0 = int(xTok0) * St128 + int(wCol8)
+    let xDst1 = int(xTok0 + 16'i32) * St128 + int(wCol8)
+
+    var acc = hippoWmmaZeroF32()
+    let aRowBase = int(lane16) * St128 + int(warpK * 32'i32)
+    let bRowBase = int(warpN * 16'i32 + lane16) * St128 + int(warpK * 32'i32)
+
+    var kCol = 0'i32
+    while kCol < nCols:
+      var v0, v1, v2, v3: cfloat
+      if okW:
+        let wSrc = gRow * nCols + kCol + wCol8
+        loadX4(w, wSrc, v0, v1, v2, v3); wmmaStoreHalf4U64(sW, wDst, v0, v1, v2, v3)
+        loadX4(w, wSrc + 4'i32, v0, v1, v2, v3); wmmaStoreHalf4U64(sW, wDst + 4, v0, v1, v2, v3)
+      else:
+        cast[ptr uint64](addr sW[wDst])[] = 0'u64; cast[ptr uint64](addr sW[wDst + 4])[] = 0'u64
+      if xTok0 < seqLen:
+        let xSrc0 = xTok0 * nCols + kCol + wCol8
+        loadX4(x, xSrc0, v0, v1, v2, v3); wmmaStoreHalf4U64(sX, xDst0, v0, v1, v2, v3)
+        loadX4(x, xSrc0 + 4'i32, v0, v1, v2, v3); wmmaStoreHalf4U64(sX, xDst0 + 4, v0, v1, v2, v3)
+      else:
+        cast[ptr uint64](addr sX[xDst0])[] = 0'u64; cast[ptr uint64](addr sX[xDst0 + 4])[] = 0'u64
+      if xTok0 + 16'i32 < seqLen:
+        let xSrc1 = (xTok0 + 16'i32) * nCols + kCol + wCol8
+        loadX4(x, xSrc1, v0, v1, v2, v3); wmmaStoreHalf4U64(sX, xDst1, v0, v1, v2, v3)
+        loadX4(x, xSrc1 + 4'i32, v0, v1, v2, v3); wmmaStoreHalf4U64(sX, xDst1 + 4, v0, v1, v2, v3)
+      else:
+        cast[ptr uint64](addr sX[xDst1])[] = 0'u64; cast[ptr uint64](addr sX[xDst1 + 4])[] = 0'u64
+      hippoSyncthreads()
+
+      template sk(ko: static int) =
+        var fa {.noinit.}: HippoWmmaHalf16
+        var fb {.noinit.}: HippoWmmaHalf16
+        wmmaLoadFrag16Vec(fa, addr sW[aRowBase + ko])
+        wmmaLoadFrag16Vec(fb, addr sX[bRowBase + ko])
+        acc = hippoWmmaF32_16x16x16_f16(fb, fa, acc)
+        {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+      sk(0); sk(16)
+      hippoSyncthreads()
+      kCol = kCol + 128'i32
+
+    let tBase = warpN * 16'i32 + laneHi
+    for i in 0 ..< 8:
+      let lt = tBase + cint(i * 2)
+      sRed[(int(warpK) * 16 + int(lane16)) * 32 + int(lt)] = hippoWmmaGetF32(acc, i)
+    hippoSyncthreads()
+    if warpK == 0'i32:
+      let r = rowBase + lane16
+      if r < nRows:
+        for i in 0 ..< 8:
+          let lt = tBase + cint(i * 2)
+          if lt < seqLen:
+            let o0 = int(lane16) * 32 + int(lt)
+            dst[lt * nRows + r] = (sRed[o0] + sRed[512 + o0]) + (sRed[1024 + o0] + sRed[1536 + o0])
+
   defineWmmaPrefill32Bk64Kernel(linearQ4KWmma32Kernel, wmmaLoadTile64Q4K)
   defineWmmaPrefill64Bk64Kernel(linearQ4KWmma64Kernel, wmmaLoadTile64Q4K)
   defineWmmaPrefill64x128Kernel(linearQ4KWmma64x128Kernel, wmmaLoadTile64Q4KCoal4_256)
@@ -8021,6 +8103,14 @@ proc gpuLinear*(dst, x: pointer, w: GpuQuantMatrix, seqLen: int,
   case w.qType
   of GgmlTypeF32:
     when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+      if seqLen >= 13 and seqLen <= 32 and not accum and (not xIsFp16) and (not outIsFp16) and
+         w.nRows <= 512 and w.nCols >= 1024 and (w.nCols and 127) == 0:
+        var sl = seqLen.cint
+        let grid16 = newDim3(((w.nRows + 15) div 16).uint32, 1'u32)
+        hippoLaunchKernel(linearF32Wmma16x32K4Kernel, gridDim = grid16,
+                          blockDim = newDim3(256'u32), stream = stream,
+                          args = hippoArgs(dPtr, xPtr, wPtr, nc, nr, sl))
+        return
       if seqLen >= 64 and not accum and (w.nCols and 63) == 0:
         var sl = seqLen.cint
         if xIsFp16:

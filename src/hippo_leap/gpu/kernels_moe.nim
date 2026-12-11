@@ -6711,7 +6711,7 @@ proc canMoePrefillFlatWithShGate*(gateExps, upExps, downExps: GpuQuantMatrix,
     if not guOk or not dnOk or nExperts > 512 or downExps.nRows != 2048:
       return false
     let totalPairs = seqLen * topK
-    let minWmmaAvg = if gateExps.qType == GgmlTypeQ6K: MoeWmmaMinAvg16 else: 3
+    let minWmmaAvg = if gateExps.qType == GgmlTypeQ6K: MoeWmmaMinAvg16 else: 1
     let flat64MinAvg = if getMoeCuCount() < 32: 16 else: 24
     let useFlat64 = totalPairs >= flat64MinAvg * nExperts
     let tileBn = if useFlat64: WmmaBn64 else: WmmaBn32
@@ -6764,7 +6764,7 @@ proc gpuMoePrefillGrouped*(dstOut, interBuf, x, indices, weights: pointer,
 
     when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       let totalPairs = seqLen * topK
-      let minWmmaAvg = if gateExps.qType == GgmlTypeQ6K: MoeWmmaMinAvg16 else: 3
+      let minWmmaAvg = if gateExps.qType == GgmlTypeQ6K: MoeWmmaMinAvg16 else: 1
       let flat64MinAvg = if getMoeCuCount() < 32: 16 else: 24
       let useFlat64 = totalPairs >= flat64MinAvg * nExperts
       let tileBn = if useFlat64: WmmaBn64 else: WmmaBn32
