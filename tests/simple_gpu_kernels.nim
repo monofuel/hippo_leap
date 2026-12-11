@@ -12512,6 +12512,87 @@ proc testOpt114GroupedTile4Seq5To16(stream: HippoStream) =
           doAssert approxEq(resGot[i], resRef[i], max(5e-3'f32, abs(resRef[i]) * 5e-3'f32)),
             "Opt #114 grouped Tile4 MoE+HC res mismatch rQt=" & $rQt & " sl=" & $sl & " i=" & $i
 
+proc testOpt115Wmma64x16PipeWAndBf16Tile16(stream: HippoStream) =
+  ## Verify Opt #115 linearQ4KWmma64x16PipeWKernel, linearQ6KWmma64x16PipeWKernel, and linearBf16SmallRowTile16Kernel for seqLen in 5..16.
+  const
+    NCols = 1024
+    NRowsQ = 515 # non-multiple of 64 to exercise row tail guards
+    NRowsBf16 = 131
+  var xH = newSeq[float32](16 * NCols)
+  for i in 0 ..< xH.len:
+    xH[i] = float32(((i * 19 + 5) mod 31) - 15) * 0.02'f32
+  var xB = uploadGpuBuf(addr xH[0], xH.len * 4, stream)
+  var dstGotB = allocGpuBuf(16 * NRowsQ * 4)
+  var dstRefB = allocGpuBuf(16 * NRowsQ * 4)
+  defer:
+    freeGpuBuf(xB); freeGpuBuf(dstGotB); freeGpuBuf(dstRefB)
+
+  # 1. Q4_K and Q6_K PipeW WMMA 64x16 at seqLen in [5, 8, 12, 16].
+  let h1 = quant.floatToHalf(0.015'f32)
+  let h2 = quant.floatToHalf(0.012'f32)
+  for qt in [int32(GgmlTypeQ4K), int32(GgmlTypeQ6K)]:
+    let rb = rowSizeForType(qt, NCols)
+    var wBytes = newSeq[uint8](NRowsQ * rb)
+    for i in 0 ..< wBytes.len:
+      wBytes[i] = uint8((i * 29 + 13 + int(qt)) and 0xFF)
+    if qt == GgmlTypeQ4K:
+      for r in 0 ..< NRowsQ:
+        for b in 0 ..< (NCols div 256):
+          let off = r * rb + b * 144
+          wBytes[off] = uint8(h1 and 0xFF'u16); wBytes[off + 1] = uint8(h1 shr 8)
+          wBytes[off + 2] = uint8(h2 and 0xFF'u16); wBytes[off + 3] = uint8(h2 shr 8)
+          for k in 4 ..< 16: wBytes[off + k] = uint8((r + b + k) and 0x1F)
+    else:
+      for r in 0 ..< NRowsQ:
+        for b in 0 ..< (NCols div 256):
+          let off = r * rb + b * 210
+          for k in 192 ..< 208: wBytes[off + k] = cast[uint8](int8(((r + b + k) and 0x0F) - 8))
+          wBytes[off + 208] = uint8(h1 and 0xFF'u16); wBytes[off + 209] = uint8(h1 shr 8)
+    var wMat = GpuQuantMatrix(buf: uploadGpuBuf(addr wBytes[0], wBytes.len, stream),
+                              qType: qt, nCols: NCols, nRows: NRowsQ)
+    defer: freeGpuBuf(wMat.buf)
+    for t in 0 ..< 16:
+      let xp = cast[pointer](cast[uint](xB.devPtr) + uint(t * NCols * 4))
+      let dp = cast[pointer](cast[uint](dstRefB.devPtr) + uint(t * NRowsQ * 4))
+      gpuLinear(dp, xp, wMat, 1, stream)
+    hippoStreamSynchronize(stream)
+    var hRef = newSeq[float32](16 * NRowsQ)
+    hippoMemcpy(addr hRef[0], dstRefB.devPtr, hRef.len * 4, HippoMemcpyDeviceToHost)
+    for sl in [5, 8, 12, 16]:
+      gpuLinear(dstGotB.devPtr, xB.devPtr, wMat, sl, stream)
+      hippoStreamSynchronize(stream)
+      var hGot = newSeq[float32](sl * NRowsQ)
+      hippoMemcpy(addr hGot[0], dstGotB.devPtr, hGot.len * 4, HippoMemcpyDeviceToHost)
+      for i in 0 ..< hGot.len:
+        let tol = when HippoRuntime == "HIP": max(5e-3'f32, abs(hRef[i]) * 5e-3'f32) else: max(1e-4'f32, abs(hRef[i]) * 1e-4'f32)
+        doAssert approxEq(hGot[i], hRef[i], tol),
+          "Opt #115 Wmma64x16PipeW mismatch qt=" & $qt & " sl=" & $sl & " i=" & $i &
+          " got=" & $hGot[i] & " ref=" & $hRef[i]
+
+  # 2. BF16 SmallRow Tile16 at seqLen in [5, 8, 12, 16].
+  var bfH = newSeq[uint16](NRowsBf16 * NCols)
+  for i in 0 ..< bfH.len:
+    let f = float32(((i * 17 + 9) mod 29) - 14) * 0.02'f32
+    bfH[i] = uint16(cast[uint32](f) shr 16)
+  var bfMat = GpuQuantMatrix(buf: uploadGpuBuf(addr bfH[0], bfH.len * 2, stream),
+                             qType: int32(GgmlTypeBF16), nCols: NCols, nRows: NRowsBf16)
+  defer: freeGpuBuf(bfMat.buf)
+  for t in 0 ..< 16:
+    let xp = cast[pointer](cast[uint](xB.devPtr) + uint(t * NCols * 4))
+    let dp = cast[pointer](cast[uint](dstRefB.devPtr) + uint(t * NRowsBf16 * 4))
+    gpuLinear(dp, xp, bfMat, 1, stream)
+  hippoStreamSynchronize(stream)
+  var bfRef = newSeq[float32](16 * NRowsBf16)
+  hippoMemcpy(addr bfRef[0], dstRefB.devPtr, bfRef.len * 4, HippoMemcpyDeviceToHost)
+  for sl in [5, 8, 12, 16]:
+    gpuLinear(dstGotB.devPtr, xB.devPtr, bfMat, sl, stream)
+    hippoStreamSynchronize(stream)
+    var bfGot = newSeq[float32](sl * NRowsBf16)
+    hippoMemcpy(addr bfGot[0], dstGotB.devPtr, bfGot.len * 4, HippoMemcpyDeviceToHost)
+    for i in 0 ..< bfGot.len:
+      doAssert approxEq(bfGot[i], bfRef[i], max(1e-4'f32, abs(bfRef[i]) * 1e-4'f32)),
+        "Opt #115 linearBf16SmallRowTile16 mismatch sl=" & $sl & " i=" & $i
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -12605,6 +12686,7 @@ proc main() =
   testParallelMtpKernels(stream)
   testOpt113DraftLmHeadBatch(stream)
   testOpt114GroupedTile4Seq5To16(stream)
+  testOpt115Wmma64x16PipeWAndBf16Tile16(stream)
 
 when isMainModule:
   main()
