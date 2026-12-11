@@ -2442,27 +2442,37 @@ proc pleLookupAndUploadBatchMtp(engine: var HippoEngine, hp: HParams,
 
 proc canUseFp16HcXn(hp: HParams, wDownInject, wDown, wInject, wUp: GpuQuantMatrix,
                     seqLen: int, wantInject: bool, partBufBytes: int): bool =
-  ## Return true when HC prefill can keep xn in FP16 across GroupedRmsNorm -> DownInject -> UpGatedMean.
+  ## Return true when HC can keep xn in FP16 across GroupedRmsNorm -> DownInject -> UpGatedMean.
   when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
     let hc = hp.hcMult
     let lr = hp.hcLowRank
     let hcDim = hc * hp.nEmb
-    if seqLen < 128 or hp.nEmb != 2048 or hc <= 0 or hc > 4 or lr != 256 or (hcDim and 255) != 0:
+    if hp.nEmb != 2048 or hc <= 0 or hc > 4 or lr != 256 or (hcDim and 255) != 0:
       return false
-    if wUp.qType notin [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeQ8_0]:
+    let isSmallBatch = seqLen >= 5 and seqLen <= 32
+    let isPrefill = seqLen >= 128
+    if not isSmallBatch and not isPrefill:
       return false
     let hasFused = wDownInject.buf.devPtr != nil
     let qDown = if hasFused: wDownInject.qType else: wDown.qType
     let sepInj = not hasFused
     let effWantInj = wantInject and (hasFused or wInject.buf.devPtr != nil)
     let qInj = if effWantInj and sepInj: wInject.qType else: qDown
-    let downOk =
-      (qDown == GgmlTypeQ4K and qInj == GgmlTypeQ4K) or
-      (qDown == GgmlTypeQ5K and qInj == GgmlTypeQ5K) or
-      (qDown == GgmlTypeQ6K and qInj in [GgmlTypeQ4K, GgmlTypeQ6K]) or
-      (qDown == GgmlTypeQ8_0 and qInj == GgmlTypeQ8_0)
-    if not downOk:
-      return false
+    if isSmallBatch:
+      if wUp.qType != GgmlTypeQ4K or qInj != GgmlTypeQ4K or qDown notin [GgmlTypeQ4K, GgmlTypeQ6K]:
+        return false
+      if effWantInj and ((lr + 63) div 64) < hc:
+        return false
+    else:
+      if wUp.qType notin [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeQ8_0]:
+        return false
+      let downOk =
+        (qDown == GgmlTypeQ4K and qInj == GgmlTypeQ4K) or
+        (qDown == GgmlTypeQ5K and qInj == GgmlTypeQ5K) or
+        (qDown == GgmlTypeQ6K and qInj in [GgmlTypeQ4K, GgmlTypeQ6K]) or
+        (qDown == GgmlTypeQ8_0 and qInj == GgmlTypeQ8_0)
+      if not downOk:
+        return false
     let outCols = if effWantInj: lr + hc else: lr
     let sliceBytes = seqLen * outCols * sizeof(float32)
     sliceBytes > 0 and sliceBytes <= partBufBytes
@@ -4066,8 +4076,9 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
     timeOp(hcMs, stream):
       gpuHcInit(engine.ws.hcState.devPtr, engine.ws.act0.devPtr, hp.hcMult, hp.nEmb, seqLen, stream)
 
-    let useBf16Hc = (not isBatch) and (not useDevPos) and (not allTokenLogits) and
-                    seqLen >= 64 and hp.nEmb == 2048 and hp.nLayer >= 2 and
+    let useBf16Hc = (not useDevPos) and
+                    (seqLen >= 17 or ((not isBatch) and (not allTokenLogits) and seqLen >= 64)) and
+                    hp.nEmb == 2048 and hp.nLayer >= 2 and
                     engine.ws.hcStateBf16.devPtr != nil and
                     engine.ws.hcStateBf16.sizeBytes >= seqLen * hp.hcMult * hp.nEmb * sizeof(uint16)
 
@@ -4075,6 +4086,7 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
     var attnXnPrecomputed = false
     var attnXnIsFp16 = false
     var finalXnPrecomputed = false
+    var finalXnIsFp16 = false
     for l in 0 ..< hp.nLayer:
       let lw = engine.weights.layers[l]
       if lw.hasPle:
@@ -4173,7 +4185,7 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
       var fusedMoeHcIsTile4 = false
       var fusedMoeHcIsFinal = false
       if lw.moeRouterW.buf.devPtr != nil:
-        let nextCanFuseHc = useBf16Hc and hcInBf16 and hp.nEmb == 2048 and
+        let nextCanFuseHc = useBf16Hc and hcInBf16 and seqLen >= 64 and hp.nEmb == 2048 and
                             l < hp.nLayer - 1 and not engine.weights.layers[l + 1].hasPle
         var fuseNextXnF16 = false
         if nextCanFuseHc:
@@ -4252,11 +4264,18 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
                                          outFp16 = attnXnIsFp16, blockOutFp16 = ffnOutF16)
             attnXnPrecomputed = true
           elif l == hp.nLayer - 1 and not skipLmHead and (seqLen == 1 or allTokenLogits):
+            var emptyMatFinal: GpuQuantMatrix
+            finalXnIsFp16 = canUseFp16HcXn(hp, emptyMatFinal, engine.weights.outputHcDown, emptyMatFinal,
+                                           engine.weights.outputHcUp, seqLen, wantInject = false,
+                                           engine.ws.scratch1.sizeBytes)
             gpuHcCombineGroupedRmsNorm(engine.ws.hcScratch.devPtr, engine.ws.hcState.devPtr,
                                        engine.ws.scratch0.devPtr, engine.ws.hcInject.devPtr,
                                        engine.weights.outputHcNorm.devPtr,
                                        hp.hcMult, hp.nEmb, seqLen, hp.rmsEps, stream,
-                                       blockOutFp16 = ffnOutF16)
+                                       outFp16 = finalXnIsFp16, blockOutFp16 = ffnOutF16,
+                                       resHcIn = (if hcInBf16: engine.ws.hcStateBf16.devPtr else: engine.ws.hcState.devPtr),
+                                       resInBf16 = hcInBf16, resOutBf16 = false)
+            hcInBf16 = false
             finalXnPrecomputed = true
             attnXnIsFp16 = false
           else:
@@ -4286,7 +4305,8 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
       timeOp(hcMs, stream):
         runHcMix(engine, headHcPtr, engine.weights.outputHcNorm, emptyMat,
                  engine.weights.outputHcDown, emptyMat, engine.weights.outputHcUp,
-                 hp, logitsSeq, wantInject = false, xnPrecomputed = finalXnPrecomputed)
+                 hp, logitsSeq, wantInject = false, xnPrecomputed = finalXnPrecomputed,
+                 xnIsFp16 = finalXnIsFp16)
       timeOp(lmHeadMs, stream):
         if greedyArgmaxOut != nil and
            canFuseQ6KLmHeadArgmaxBatch(engine.weights.outputWeight.qType,
