@@ -197,6 +197,7 @@ type
     recReplay*: seq[GpuBuf]
     pleConvSnap*: seq[GpuBuf]
     snapMaxSteps*: int
+    snapMaxSlots*: int
     recParity*: int
 
   GpuWorkspace* = object
@@ -239,6 +240,7 @@ type
     posBuf*: GpuBuf
     batchPosBuf*: GpuBuf
     batchSlotBuf*: GpuBuf
+    batchSlotIdBuf*: GpuBuf
     argmaxResult*: GpuBuf
     candCounts*: GpuBuf
     candIds*: GpuBuf

@@ -378,15 +378,17 @@ proc generate*(ctx: var InferenceContext, text: string, maxTokens: int,
 
 when UseHippoEngine:
   proc generateBatchBench*(ctx: var InferenceContext, prompt: string, maxTokens, batchSize: int,
-                           rawPrompt = false,
+                           rawPrompt = false, mtpDrafts = 0,
+                           sampling: SamplingParams = defaultSamplingParams(),
                            chatOpts: ChatFormatOptions = ChatFormatOptions()): GenerateResult =
-    ## Benchmark greedy continuous-batched decode across `batchSize` simultaneous slots.
+    ## Benchmark continuous-batched decode (with optional parallel MTP) across `batchSize` simultaneous slots.
     if not ctx.loaded:
       raise newException(ValueError, "InferenceContext not loaded")
     acquire(ctx.lock)
     defer: release(ctx.lock)
 
     let hp = ctx.model.hparams
+    let useMtp = mtpDrafts > 0 and hasMtp(ctx.engine)
     let promptToks = if rawPrompt:
       tokenizeWithSpecial(ctx.vocab, prompt, addSpecial = false)
     else:
@@ -396,29 +398,91 @@ when UseHippoEngine:
     var curToks = newSeq[int32](batchSize)
     var slotIds = newSeq[int32](batchSize)
     var slotGen = newSeq[seq[int32]](batchSize)
+    var seenList = newSeq[Table[int32, int]](batchSize)
+    var rngList = newSeq[Rand](batchSize)
+    var samplings = newSeq[SamplingParams](batchSize)
     for b in 0 ..< batchSize:
       slotIds[b] = int32(b)
-      let logits = forwardPrefillSlot(ctx.engine, hp, slot = b, promptToks)
-      var bestIdx = 0
-      var bestVal = logits.data[0]
-      for k in 1 ..< logits.data.len:
-        if logits.data[k] > bestVal:
-          bestVal = logits.data[k]
-          bestIdx = k
-      curToks[b] = int32(bestIdx)
-      slotGen[b].add(curToks[b])
+      samplings[b] = sampling
+      seenList[b] = initTable[int32, int]()
+      rngList[b] = if sampling.seed.isSome:
+        initRand(sampling.seed.get + int64(b))
+      else:
+        initRand(int64(epochTime() * 1_000_000.0) xor int64(b * 9973))
+      var logits = forwardPrefillSlot(ctx.engine, hp, slot = b, promptToks, needMtp = useMtp)
+      let tok0 = if isGreedy(sampling):
+        var bestIdx = 0
+        var bestVal = logits.data[0]
+        for k in 1 ..< logits.data.len:
+          if logits.data[k] > bestVal:
+            bestVal = logits.data[k]
+            bestIdx = k
+        int32(bestIdx)
+      else:
+        sampleFromLogits(logits.data, seenList[b], sampling, rngList[b])
+      curToks[b] = tok0
+      slotGen[b].add(tok0)
+      seenList[b][tok0] = seenList[b].getOrDefault(tok0) + 1
     let prefillMs = (epochTime() - tPrefill0) * 1000.0
 
     let tDec0 = epochTime()
     var totalGpuMs = 0.0
     var totalDecodeToks = 0
-    for step in 1 ..< maxTokens:
-      let (nextToks, gMs) = forwardDecodeBatchGreedyTimed(ctx.engine, hp, slotIds, curToks)
-      totalGpuMs += gMs
-      totalDecodeToks += batchSize
+    var totalMtpSteps = 0
+    var totalMtpDrafts = 0
+    var totalMtpAccepted = 0
+    if useMtp:
+      var slotActive = newSeq[bool](batchSize)
       for b in 0 ..< batchSize:
-        curToks[b] = nextToks[b]
-        slotGen[b].add(nextToks[b])
+        slotActive[b] = slotGen[b].len < maxTokens
+      while true:
+        var activeIds: seq[int32]
+        var activeToks: seq[int32]
+        var activeMaxEmits: seq[int]
+        var activeSamplings: seq[SamplingParams]
+        var activeSeen: seq[Table[int32, int]]
+        var activeRngs: seq[Rand]
+        for b in 0 ..< batchSize:
+          if slotActive[b]:
+            activeIds.add(int32(b))
+            activeToks.add(curToks[b])
+            activeMaxEmits.add(max(maxTokens - slotGen[b].len, 1))
+            activeSamplings.add(samplings[b])
+            activeSeen.add(seenList[b])
+            activeRngs.add(rngList[b])
+        if activeIds.len == 0:
+          break
+        var emitted: seq[seq[int32]]
+        var accOut, draftOut: seq[int]
+        var stepMs = 0.0
+        forwardMtpStepBatchTimed(ctx.engine, hp, activeIds, activeToks, mtpDrafts,
+                                 activeMaxEmits, @[], activeSamplings, activeSeen, activeRngs,
+                                 emitted, accOut, draftOut, stepMs)
+        totalGpuMs += stepMs
+        for j, slId in activeIds:
+          let b = int(slId)
+          seenList[b] = activeSeen[j]
+          rngList[b] = activeRngs[j]
+          if draftOut[j] > 0:
+            inc totalMtpSteps
+            totalMtpDrafts += draftOut[j]
+            totalMtpAccepted += accOut[j]
+          for tok in emitted[j]:
+            if slotGen[b].len >= maxTokens:
+              break
+            curToks[b] = tok
+            slotGen[b].add(tok)
+            inc totalDecodeToks
+          if slotGen[b].len >= maxTokens:
+            slotActive[b] = false
+    else:
+      for step in 1 ..< maxTokens:
+        let (nextToks, gMs) = forwardDecodeBatchGreedyTimed(ctx.engine, hp, slotIds, curToks)
+        totalGpuMs += gMs
+        totalDecodeToks += batchSize
+        for b in 0 ..< batchSize:
+          curToks[b] = nextToks[b]
+          slotGen[b].add(nextToks[b])
     let elapsedMs = (epochTime() - tDec0) * 1000.0
 
     result.text = detokenize(ctx.vocab, slotGen[0])
@@ -428,4 +492,7 @@ when UseHippoEngine:
     result.prefillMs = prefillMs
     result.elapsedMs = elapsedMs
     result.gpuMs = totalGpuMs
+    result.mtpSteps = totalMtpSteps
+    result.mtpDrafts = totalMtpDrafts
+    result.mtpAccepted = totalMtpAccepted
     result.finishReason = "length"

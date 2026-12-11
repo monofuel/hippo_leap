@@ -925,7 +925,7 @@ proc attentionCausalPosQ8Kernel(dst, qData: ptr cfloat, kCache, vCache: ptr uint
 
 const
   AttnFlashMaxHeadDim* = 256
-  AttnSplitMaxSeq* = 8
+  AttnSplitMaxSeq* = 16
   AttnSplitMaxK* = 32
   Gqa8LdsStrideU64* = 65 # 64 uint64 (256 fp16) + 1 uint64 padding -> zero LDS bank conflicts
 

@@ -42,10 +42,14 @@ type
     tStart: float64
     prefillMs: float64
     gpuMs: float64
+    mtpSteps: int
+    mtpDrafts: int
+    mtpAccepted: int
 
   BatchSchedulerObj* = object
     ctx*: ptr InferenceContext
     maxSlots*: int
+    mtpDrafts*: int
     queueLock: Lock
     queueCond: Cond
     pending: seq[BatchJob]
@@ -115,6 +119,8 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
     let ctx = sched[].ctx
     let hp = ctx[].model.hparams
     let maxSlots = sched[].maxSlots
+    let mtpDrafts = sched[].mtpDrafts
+    let useMtp = mtpDrafts > 0 and hasMtp(ctx[].engine)
     var slots = newSeq[ActiveSlot](maxSlots)
 
     while true:
@@ -198,6 +204,7 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
           var cachedToks = 0
           var logits = try:
             let l = forwardPrefillSlot(ctx[].engine, hp, slot = s, job.promptTokens,
+                                       needMtp = useMtp,
                                        checkpointSplits = job.checkpointSplits)
             cachedToks = ctx[].engine.lastPrefixReused
             l
@@ -276,15 +283,43 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
         continue
 
       try:
-        var nextTokens = newSeq[int32](activeIds.len)
+        var emittedPerSlot = newSeq[seq[int32]](activeIds.len)
+        var accPerSlot = newSeq[int](activeIds.len)
+        var draftPerSlot = newSeq[int](activeIds.len)
         var stepMs = 0.0
-        if allGreedy:
+        var didMtpStep = false
+        if useMtp:
+          var maxEmits = newSeq[int](activeIds.len)
+          var samplings = newSeq[SamplingParams](activeIds.len)
+          var seenList = newSeq[Table[int32, int]](activeIds.len)
+          var rngList = newSeq[Rand](activeIds.len)
+          for j, slId in activeIds:
+            let s = int(slId)
+            maxEmits[j] = max(slots[s].maxGen - slots[s].generated.len, 1)
+            samplings[j] = slots[s].job.sampling
+            seenList[j] = slots[s].seenCounts
+            rngList[j] = slots[s].rng
+          acquire(ctx[].lock)
+          try:
+            forwardMtpStepBatchTimed(ctx[].engine, hp, activeIds, activeToks,
+                                     mtpDrafts, maxEmits, ctx[].vocab.stopTokenIds,
+                                     samplings, seenList, rngList,
+                                     emittedPerSlot, accPerSlot, draftPerSlot, stepMs)
+          finally:
+            release(ctx[].lock)
+          for j, slId in activeIds:
+            let s = int(slId)
+            slots[s].seenCounts = seenList[j]
+            slots[s].rng = rngList[j]
+          didMtpStep = true
+        elif allGreedy:
           acquire(ctx[].lock)
           let (nt, gMs) = try:
             forwardDecodeBatchGreedyTimed(ctx[].engine, hp, activeIds, activeToks)
           finally:
             release(ctx[].lock)
-          nextTokens = nt
+          for j in 0 ..< activeIds.len:
+            emittedPerSlot[j] = @[nt[j]]
           stepMs = gMs
         else:
           let deltaCutoff = max(6.0'f32, maxDeltaCutoff)
@@ -297,8 +332,8 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
           stepMs = gMs
           for j, slId in activeIds:
             let s = int(slId)
-            if isGreedy(slots[s].job.sampling):
-              nextTokens[j] = argmaxIds[j]
+            let tok = if isGreedy(slots[s].job.sampling):
+              argmaxIds[j]
             else:
               let params = slots[s].job.sampling
               var lcands = newSeqOfCap[LogitCandidate](cands[j].len)
@@ -315,17 +350,29 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
                     v -= params.presencePenalty
                 lcands.add(LogitCandidate(id: pair[0], logit: v, prob: 0.0'f32))
               let dist = buildSampleDistributionFromCands(lcands, params)
-              nextTokens[j] = sampleFromDistribution(dist, slots[s].rng)
+              sampleFromDistribution(dist, slots[s].rng)
+            emittedPerSlot[j] = @[tok]
 
         for j, slId in activeIds:
           let s = int(slId)
-          let nt = nextTokens[j]
-          slots[s].curToken = nt
-          slots[s].generated.add(nt)
-          slots[s].seenCounts[nt] = slots[s].seenCounts.getOrDefault(nt) + 1
           slots[s].gpuMs += stepMs
-          let hitStop = nt in ctx[].vocab.stopTokenIds
-          let hitLen = slots[s].generated.len >= slots[s].maxGen
+          if didMtpStep and draftPerSlot[j] > 0:
+            inc slots[s].mtpSteps
+            slots[s].mtpDrafts += draftPerSlot[j]
+            slots[s].mtpAccepted += accPerSlot[j]
+          var hitStop = false
+          var hitLen = false
+          for nt in emittedPerSlot[j]:
+            slots[s].curToken = nt
+            slots[s].generated.add(nt)
+            if not didMtpStep:
+              slots[s].seenCounts[nt] = slots[s].seenCounts.getOrDefault(nt) + 1
+            if nt in ctx[].vocab.stopTokenIds:
+              hitStop = true
+              break
+            if slots[s].generated.len >= slots[s].maxGen:
+              hitLen = true
+              break
           if hitStop or hitLen:
             emitSlotDelta(ctx[].vocab, slots[s], flushAll = true)
             let genText = ctx[].vocab.detokenize(slots[s].generated)
@@ -340,6 +387,9 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
               elapsedMs: (epochTime() - slots[s].tStart) * 1000.0,
               gpuMs: slots[s].gpuMs,
               finishReason: if hitStop: "stop" else: "length",
+              mtpSteps: slots[s].mtpSteps,
+              mtpDrafts: slots[s].mtpDrafts,
+              mtpAccepted: slots[s].mtpAccepted,
             )
             slots[s].inUse = false
             slots[s].job = nil
@@ -359,11 +409,12 @@ proc schedulerWorker(sched: ptr BatchSchedulerObj) {.thread.} =
   {.cast(gcsafe).}:
     schedulerWorkerBody(sched)
 
-proc startBatchScheduler*(ctx: ptr InferenceContext, maxSlots: int): BatchScheduler =
+proc startBatchScheduler*(ctx: ptr InferenceContext, maxSlots: int, mtpDrafts = 0): BatchScheduler =
   ## Start the background continuous-batching GPU worker thread for up to `maxSlots` slots.
   result = cast[BatchScheduler](allocShared0(sizeof(BatchSchedulerObj)))
   result[].ctx = ctx
   result[].maxSlots = clamp(maxSlots, 1, 8)
+  result[].mtpDrafts = max(mtpDrafts, 0)
   initLock(result[].queueLock)
   initCond(result[].queueCond)
   result[].running = true

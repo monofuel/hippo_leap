@@ -11908,6 +11908,352 @@ proc testOpt109FusedTile4MoeHc(stream: HippoStream) =
           "Opt #109 fused Tile4 MoE+HC mismatch rQt=" & $rQt & " sl=" & $sl &
           " maxRes=" & $maxRes & " maxXn=" & $maxXn
 
+proc testParallelMtpKernels(stream: HippoStream) =
+  ## Verify multi-slot batched MTP Conv1D, DeltaNet (with Snap0+replay), PLE conv, and QSA pool parity.
+  const
+    NSlots = 4
+    BatchSlots = 2
+    VerifyLen = 4
+    SnapMaxSteps = 3
+    NKHeads = 2
+    NVHeads = 4
+    HeadDim = 128
+    QDim = NKHeads * HeadDim
+    VDim = NVHeads * HeadDim
+    ConvDim = 2 * QDim + VDim
+    ConvK = 4
+    InStride = ConvDim + VDim
+    Eps = 1e-6'f32
+  let activeSlots = [3'i32, 1'i32]
+  let totalToks = BatchSlots * VerifyLen
+
+  # 1. Batched MTP Conv1D + SiLU + Z/QKV split + L2 norm + per-slot snapshots.
+  let convSlotElems = (ConvK - 1) * ConvDim
+  var convStInit = newSeq[float32](NSlots * convSlotElems)
+  for i in 0 ..< convStInit.len:
+    convStInit[i] = float32(((i * 13 + 7) mod 29) - 14) * 0.05'f32
+  var convWH = newSeq[float32](ConvDim * ConvK)
+  for i in 0 ..< convWH.len:
+    convWH[i] = float32(((i * 17 + 3) mod 23) - 11) * 0.04'f32
+  var inpH = newSeq[float32](totalToks * InStride)
+  for i in 0 ..< inpH.len:
+    inpH[i] = float32(((i * 19 + 5) mod 31) - 15) * 0.04'f32
+
+  var slotIdArr = [activeSlots[0].cint, activeSlots[1].cint]
+  var convStB = uploadGpuBuf(addr convStInit[0], convStInit.len * 4, stream)
+  var convWB = uploadGpuBuf(addr convWH[0], convWH.len * 4, stream)
+  var inpB = uploadGpuBuf(addr inpH[0], inpH.len * 4, stream)
+  var slotIdB = uploadGpuBuf(addr slotIdArr[0], BatchSlots * sizeof(cint), stream)
+  var qGotB = allocGpuBuf(totalToks * QDim * 4)
+  var kGotB = allocGpuBuf(totalToks * QDim * 4)
+  var vGotB = allocGpuBuf(totalToks * VDim * 4)
+  var zGotB = allocGpuBuf(totalToks * VDim * 4)
+  var convSnapGotB = allocGpuBuf(NSlots * SnapMaxSteps * convSlotElems * 4)
+  defer:
+    freeGpuBuf(convStB); freeGpuBuf(convWB); freeGpuBuf(inpB); freeGpuBuf(slotIdB)
+    freeGpuBuf(qGotB); freeGpuBuf(kGotB); freeGpuBuf(vGotB); freeGpuBuf(zGotB)
+    freeGpuBuf(convSnapGotB)
+
+  gpuConv1dSiluSplitL2NormBatchedMtp(convStB.devPtr, qGotB.devPtr, kGotB.devPtr, vGotB.devPtr,
+                                     zGotB.devPtr, inpB.devPtr, convWB.devPtr, slotIdB.devPtr,
+                                     int64(convSlotElems), InStride, NKHeads, HeadDim, VDim,
+                                     ConvK, BatchSlots, VerifyLen, SnapMaxSteps, Eps, stream,
+                                     snapOut = convSnapGotB.devPtr)
+  hippoStreamSynchronize(stream)
+
+  var convStGot = newSeq[float32](convStInit.len)
+  var qGot = newSeq[float32](totalToks * QDim)
+  var kGot = newSeq[float32](totalToks * QDim)
+  var vGot = newSeq[float32](totalToks * VDim)
+  var zGot = newSeq[float32](totalToks * VDim)
+  var convSnapGot = newSeq[float32](NSlots * SnapMaxSteps * convSlotElems)
+  hippoMemcpy(addr convStGot[0], convStB.devPtr, convStGot.len * 4, HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr qGot[0], qGotB.devPtr, qGot.len * 4, HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr kGot[0], kGotB.devPtr, kGot.len * 4, HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr vGot[0], vGotB.devPtr, vGot.len * 4, HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr zGot[0], zGotB.devPtr, zGot.len * 4, HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr convSnapGot[0], convSnapGotB.devPtr, convSnapGot.len * 4, HippoMemcpyDeviceToHost)
+
+  for b in 0 ..< BatchSlots:
+    let sl = int(activeSlots[b])
+    var stRefH = convStInit[sl * convSlotElems ..< (sl + 1) * convSlotElems]
+    var inRefH = inpH[b * VerifyLen * InStride ..< (b + 1) * VerifyLen * InStride]
+    var stRefB = uploadGpuBuf(addr stRefH[0], stRefH.len * 4, stream)
+    var inRefB = uploadGpuBuf(addr inRefH[0], inRefH.len * 4, stream)
+    var qRefB = allocGpuBuf(VerifyLen * QDim * 4)
+    var kRefB = allocGpuBuf(VerifyLen * QDim * 4)
+    var vRefB = allocGpuBuf(VerifyLen * VDim * 4)
+    var zRefB = allocGpuBuf(VerifyLen * VDim * 4)
+    var snRefB = allocGpuBuf(SnapMaxSteps * convSlotElems * 4)
+    gpuConv1dSiluSplitL2Norm(stRefB.devPtr, qRefB.devPtr, kRefB.devPtr, vRefB.devPtr,
+                             zRefB.devPtr, inRefB.devPtr, convWB.devPtr,
+                             InStride, NKHeads, HeadDim, VDim, ConvK, VerifyLen, Eps, stream,
+                             snapOut = snRefB.devPtr)
+    hippoStreamSynchronize(stream)
+    var stRef = newSeq[float32](convSlotElems)
+    var qRef = newSeq[float32](VerifyLen * QDim)
+    var kRef = newSeq[float32](VerifyLen * QDim)
+    var vRef = newSeq[float32](VerifyLen * VDim)
+    var zRef = newSeq[float32](VerifyLen * VDim)
+    var snRef = newSeq[float32](SnapMaxSteps * convSlotElems)
+    hippoMemcpy(addr stRef[0], stRefB.devPtr, stRef.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr qRef[0], qRefB.devPtr, qRef.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr kRef[0], kRefB.devPtr, kRef.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr vRef[0], vRefB.devPtr, vRef.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr zRef[0], zRefB.devPtr, zRef.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr snRef[0], snRefB.devPtr, snRef.len * 4, HippoMemcpyDeviceToHost)
+    freeGpuBuf(stRefB); freeGpuBuf(inRefB); freeGpuBuf(qRefB); freeGpuBuf(kRefB)
+    freeGpuBuf(vRefB); freeGpuBuf(zRefB); freeGpuBuf(snRefB)
+    for i in 0 ..< convSlotElems:
+      doAssert abs(convStGot[sl * convSlotElems + i] - stRef[i]) <= 1e-5'f32
+    for i in 0 ..< qRef.len:
+      doAssert abs(qGot[b * VerifyLen * QDim + i] - qRef[i]) <= 1e-5'f32
+      doAssert abs(kGot[b * VerifyLen * QDim + i] - kRef[i]) <= 1e-5'f32
+    for i in 0 ..< vRef.len:
+      doAssert abs(vGot[b * VerifyLen * VDim + i] - vRef[i]) <= 1e-5'f32
+      doAssert abs(zGot[b * VerifyLen * VDim + i] - zRef[i]) <= 1e-5'f32
+    for i in 0 ..< snRef.len:
+      doAssert abs(convSnapGot[sl * SnapMaxSteps * convSlotElems + i] - snRef[i]) <= 1e-5'f32
+  for sl in [0, 2]:
+    for i in 0 ..< convSlotElems:
+      doAssert convStGot[sl * convSlotElems + i] == convStInit[sl * convSlotElems + i]
+
+  # 2. Batched MTP DeltaNet (headDim=128) + Snap0 + replay rollback parity.
+  let recSlotElems = NVHeads * HeadDim * HeadDim
+  let replaySteps = max(SnapMaxSteps - 1, 1)
+  let replaySlotElems = replaySteps * deltaNetReplayStepElems(NKHeads, NVHeads)
+  var recStInit = newSeq[float32](NSlots * recSlotElems)
+  for i in 0 ..< recStInit.len:
+    recStInit[i] = float32(((i * 7 + 11) mod 23) - 11) * 0.02'f32
+  var gateH = newSeq[float32](totalToks * NVHeads)
+  var betaH = newSeq[float32](totalToks * NVHeads)
+  for i in 0 ..< gateH.len:
+    gateH[i] = -0.15'f32 - float32(i mod 5) * 0.05'f32
+    betaH[i] = 0.25'f32 + float32(i mod 4) * 0.1'f32
+  var dnNormH = newSeq[float32](HeadDim)
+  for i in 0 ..< HeadDim:
+    dnNormH[i] = 0.9'f32 + float32(i mod 7) * 0.03'f32
+
+  var recStB = uploadGpuBuf(addr recStInit[0], recStInit.len * 4, stream)
+  var gateB = uploadGpuBuf(addr gateH[0], gateH.len * 4, stream)
+  var betaB = uploadGpuBuf(addr betaH[0], betaH.len * 4, stream)
+  var dnNormB = uploadGpuBuf(addr dnNormH[0], dnNormH.len * 4, stream)
+  var dnOutGotB = allocGpuBuf(totalToks * VDim * 4)
+  when HippoWarpSize >= 32:
+    var recSnapB = allocGpuBuf(NSlots * recSlotElems * 4)
+    var recRepB = allocGpuBuf(NSlots * replaySlotElems * 4)
+    let repPtr = recRepB.devPtr
+  else:
+    var recSnapB = allocGpuBuf(NSlots * SnapMaxSteps * recSlotElems * 4)
+    var recRepB = allocGpuBuf(4)
+    let repPtr: pointer = nil
+  defer:
+    freeGpuBuf(recStB); freeGpuBuf(gateB); freeGpuBuf(betaB); freeGpuBuf(dnNormB)
+    freeGpuBuf(dnOutGotB); freeGpuBuf(recSnapB); freeGpuBuf(recRepB)
+
+  gpuDeltaNetStepGatedBatchedMtp(recStB.devPtr, qGotB.devPtr, kGotB.devPtr, vGotB.devPtr,
+                                 gateB.devPtr, betaB.devPtr, zGotB.devPtr, dnNormB.devPtr,
+                                 dnOutGotB.devPtr, slotIdB.devPtr,
+                                 int64(recSlotElems), int64(replaySlotElems),
+                                 NKHeads, NVHeads, HeadDim, HeadDim,
+                                 BatchSlots, VerifyLen, SnapMaxSteps, Eps, true, stream,
+                                 snapOut = recSnapB.devPtr, replayBuf = repPtr)
+  hippoStreamSynchronize(stream)
+
+  var recStGot = newSeq[float32](recStInit.len)
+  var dnOutGot = newSeq[float32](totalToks * VDim)
+  hippoMemcpy(addr recStGot[0], recStB.devPtr, recStGot.len * 4, HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr dnOutGot[0], dnOutGotB.devPtr, dnOutGot.len * 4, HippoMemcpyDeviceToHost)
+
+  for b in 0 ..< BatchSlots:
+    let sl = int(activeSlots[b])
+    var stRefH = recStInit[sl * recSlotElems ..< (sl + 1) * recSlotElems]
+    var qSubH = qGot[b * VerifyLen * QDim ..< (b + 1) * VerifyLen * QDim]
+    var kSubH = kGot[b * VerifyLen * QDim ..< (b + 1) * VerifyLen * QDim]
+    var vSubH = vGot[b * VerifyLen * VDim ..< (b + 1) * VerifyLen * VDim]
+    var zSubH = zGot[b * VerifyLen * VDim ..< (b + 1) * VerifyLen * VDim]
+    var gSubH = gateH[b * VerifyLen * NVHeads ..< (b + 1) * VerifyLen * NVHeads]
+    var bSubH = betaH[b * VerifyLen * NVHeads ..< (b + 1) * VerifyLen * NVHeads]
+    var stRefB = uploadGpuBuf(addr stRefH[0], stRefH.len * 4, stream)
+    var qSubB = uploadGpuBuf(addr qSubH[0], qSubH.len * 4, stream)
+    var kSubB = uploadGpuBuf(addr kSubH[0], kSubH.len * 4, stream)
+    var vSubB = uploadGpuBuf(addr vSubH[0], vSubH.len * 4, stream)
+    var zSubB = uploadGpuBuf(addr zSubH[0], zSubH.len * 4, stream)
+    var gSubB = uploadGpuBuf(addr gSubH[0], gSubH.len * 4, stream)
+    var bSubB = uploadGpuBuf(addr bSubH[0], bSubH.len * 4, stream)
+    var oRefB = allocGpuBuf(VerifyLen * VDim * 4)
+    var snRefB = allocGpuBuf(SnapMaxSteps * recSlotElems * 4)
+    discard gpuDeltaNetStepGated(stRefB.devPtr, qSubB.devPtr, kSubB.devPtr, vSubB.devPtr,
+                                 gSubB.devPtr, bSubB.devPtr, zSubB.devPtr, dnNormB.devPtr,
+                                 oRefB.devPtr, NKHeads, NVHeads, HeadDim, HeadDim, VerifyLen,
+                                 Eps, true, stream, snapOut = snRefB.devPtr)
+    hippoStreamSynchronize(stream)
+    var stRef = newSeq[float32](recSlotElems)
+    var oRef = newSeq[float32](VerifyLen * VDim)
+    var snRef = newSeq[float32](SnapMaxSteps * recSlotElems)
+    hippoMemcpy(addr stRef[0], stRefB.devPtr, stRef.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr oRef[0], oRefB.devPtr, oRef.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr snRef[0], snRefB.devPtr, snRef.len * 4, HippoMemcpyDeviceToHost)
+    for i in 0 ..< oRef.len:
+      doAssert abs(dnOutGot[b * VerifyLen * VDim + i] - oRef[i]) <= 1e-4'f32
+    for i in 0 ..< recSlotElems:
+      doAssert abs(recStGot[sl * recSlotElems + i] - stRef[i]) <= 1e-4'f32
+    when HippoWarpSize >= 32:
+      var repDstB = allocGpuBuf(recSlotElems * 4)
+      let rSnap0 = cast[pointer](cast[uint](recSnapB.devPtr) + uint(sl * recSlotElems * 4))
+      let rRep = cast[pointer](cast[uint](recRepB.devPtr) + uint(sl * replaySlotElems * 4))
+      for snapIdx in 0 ..< SnapMaxSteps:
+        if snapIdx == 0:
+          hippoMemcpyAsync(repDstB.devPtr, rSnap0, recSlotElems * 4, HippoMemcpyDeviceToDevice, stream)
+        else:
+          gpuDeltaNetReplayFromSnap0(repDstB.devPtr, rSnap0, rRep, NKHeads, NVHeads, snapIdx, stream)
+        hippoStreamSynchronize(stream)
+        var repGot = newSeq[float32](recSlotElems)
+        hippoMemcpy(addr repGot[0], repDstB.devPtr, recSlotElems * 4, HippoMemcpyDeviceToHost)
+        for i in 0 ..< recSlotElems:
+          doAssert abs(repGot[i] - snRef[snapIdx * recSlotElems + i]) <= 1e-4'f32
+      freeGpuBuf(repDstB)
+    freeGpuBuf(stRefB); freeGpuBuf(qSubB); freeGpuBuf(kSubB); freeGpuBuf(vSubB)
+    freeGpuBuf(zSubB); freeGpuBuf(gSubB); freeGpuBuf(bSubB); freeGpuBuf(oRefB); freeGpuBuf(snRefB)
+  for sl in [0, 2]:
+    for i in 0 ..< recSlotElems:
+      doAssert recStGot[sl * recSlotElems + i] == recStInit[sl * recSlotElems + i]
+
+  # 3. Batched MTP PLE dilated conv + per-slot snapshots.
+  const
+    PleHcDim = 256
+    PleKern = 4
+    PleDil = 3
+    PleHist = (PleKern - 1) * PleDil
+  let pleSlotElems = PleHist * PleHcDim
+  var pleStInit = newSeq[float32](NSlots * pleSlotElems)
+  for i in 0 ..< pleStInit.len:
+    pleStInit[i] = float32(((i * 11 + 3) mod 19) - 9) * 0.05'f32
+  var pleResInit = newSeq[float32](totalToks * PleHcDim)
+  var pleGtH = newSeq[float32](totalToks * PleHcDim)
+  var pleInH = newSeq[float32](totalToks * PleHcDim)
+  for i in 0 ..< pleResInit.len:
+    pleResInit[i] = float32(((i * 5 + 1) mod 17) - 8) * 0.05'f32
+    pleGtH[i] = float32(((i * 7 + 2) mod 13) - 6) * 0.05'f32
+    pleInH[i] = float32(((i * 9 + 4) mod 15) - 7) * 0.05'f32
+  var pleWH = newSeq[float32](PleHcDim * PleKern)
+  for i in 0 ..< pleWH.len:
+    pleWH[i] = float32(((i * 3 + 1) mod 11) - 5) * 0.08'f32
+
+  var pleStB = uploadGpuBuf(addr pleStInit[0], pleStInit.len * 4, stream)
+  var pleResB = uploadGpuBuf(addr pleResInit[0], pleResInit.len * 4, stream)
+  var pleGtB = uploadGpuBuf(addr pleGtH[0], pleGtH.len * 4, stream)
+  var pleInB = uploadGpuBuf(addr pleInH[0], pleInH.len * 4, stream)
+  var pleWB = uploadGpuBuf(addr pleWH[0], pleWH.len * 4, stream)
+  var pleSnapB = allocGpuBuf(NSlots * SnapMaxSteps * pleSlotElems * 4)
+  defer:
+    freeGpuBuf(pleStB); freeGpuBuf(pleResB); freeGpuBuf(pleGtB)
+    freeGpuBuf(pleInB); freeGpuBuf(pleWB); freeGpuBuf(pleSnapB)
+
+  gpuPleDilatedConvSiluAddBatchedMtp(pleStB.devPtr, pleResB.devPtr, pleGtB.devPtr,
+                                     pleInB.devPtr, pleWB.devPtr, slotIdB.devPtr,
+                                     int64(pleSlotElems), PleHcDim, PleKern, PleDil,
+                                     BatchSlots, VerifyLen, SnapMaxSteps, stream,
+                                     snapOut = pleSnapB.devPtr)
+  hippoStreamSynchronize(stream)
+
+  var pleStGot = newSeq[float32](pleStInit.len)
+  var pleResGot = newSeq[float32](pleResInit.len)
+  var pleSnapGot = newSeq[float32](NSlots * SnapMaxSteps * pleSlotElems)
+  hippoMemcpy(addr pleStGot[0], pleStB.devPtr, pleStGot.len * 4, HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr pleResGot[0], pleResB.devPtr, pleResGot.len * 4, HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr pleSnapGot[0], pleSnapB.devPtr, pleSnapGot.len * 4, HippoMemcpyDeviceToHost)
+
+  for b in 0 ..< BatchSlots:
+    let sl = int(activeSlots[b])
+    var stRefH = pleStInit[sl * pleSlotElems ..< (sl + 1) * pleSlotElems]
+    var resRefH = pleResInit[b * VerifyLen * PleHcDim ..< (b + 1) * VerifyLen * PleHcDim]
+    var gtRefH = pleGtH[b * VerifyLen * PleHcDim ..< (b + 1) * VerifyLen * PleHcDim]
+    var inRefH = pleInH[b * VerifyLen * PleHcDim ..< (b + 1) * VerifyLen * PleHcDim]
+    var stRefB = uploadGpuBuf(addr stRefH[0], stRefH.len * 4, stream)
+    var resRefB = uploadGpuBuf(addr resRefH[0], resRefH.len * 4, stream)
+    var gtRefB = uploadGpuBuf(addr gtRefH[0], gtRefH.len * 4, stream)
+    var inRefB = uploadGpuBuf(addr inRefH[0], inRefH.len * 4, stream)
+    var snRefB = allocGpuBuf(SnapMaxSteps * pleSlotElems * 4)
+    gpuPleDilatedConvSiluAdd(stRefB.devPtr, resRefB.devPtr, gtRefB.devPtr, inRefB.devPtr,
+                             pleWB.devPtr, PleHcDim, PleKern, PleDil, VerifyLen, stream,
+                             snapOut = snRefB.devPtr)
+    hippoStreamSynchronize(stream)
+    var stRef = newSeq[float32](pleSlotElems)
+    var resRef = newSeq[float32](VerifyLen * PleHcDim)
+    var snRef = newSeq[float32](SnapMaxSteps * pleSlotElems)
+    hippoMemcpy(addr stRef[0], stRefB.devPtr, stRef.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr resRef[0], resRefB.devPtr, resRef.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr snRef[0], snRefB.devPtr, snRef.len * 4, HippoMemcpyDeviceToHost)
+    freeGpuBuf(stRefB); freeGpuBuf(resRefB); freeGpuBuf(gtRefB); freeGpuBuf(inRefB); freeGpuBuf(snRefB)
+    for i in 0 ..< pleSlotElems:
+      doAssert abs(pleStGot[sl * pleSlotElems + i] - stRef[i]) <= 1e-5'f32
+    for i in 0 ..< resRef.len:
+      doAssert abs(pleResGot[b * VerifyLen * PleHcDim + i] - resRef[i]) <= 1e-5'f32
+    for i in 0 ..< snRef.len:
+      doAssert abs(pleSnapGot[sl * SnapMaxSteps * pleSlotElems + i] - snRef[i]) <= 1e-5'f32
+
+  # 4. Race-free batched QSA pool completion crossing a kpool=4 boundary inside one verify batch.
+  const
+    IdxDim = 64
+    KPool = 4
+    MaxCtx = 16
+    MaxPools = MaxCtx div KPool
+  var rawIdxH = newSeq[float32](NSlots * MaxCtx * IdxDim)
+  for i in 0 ..< rawIdxH.len:
+    rawIdxH[i] = float32(((i * 13 + 5) mod 23) - 11) * 0.05'f32
+  var kNormH = newSeq[float32](IdxDim)
+  for i in 0 ..< IdxDim:
+    kNormH[i] = 0.85'f32 + float32(i mod 5) * 0.06'f32
+  var newSrcH = newSeq[float32](totalToks * IdxDim)
+  for i in 0 ..< newSrcH.len:
+    newSrcH[i] = float32(((i * 17 + 1) mod 29) - 14) * 0.04'f32
+  var posArr = newSeq[cint](totalToks)
+  var slArr = newSeq[cint](totalToks)
+  for b in 0 ..< BatchSlots:
+    let sp = if b == 0: 2 else: 5
+    for v in 0 ..< VerifyLen:
+      posArr[b * VerifyLen + v] = cint(sp + v)
+      slArr[b * VerifyLen + v] = cint(activeSlots[b])
+  var rawIdxB = uploadGpuBuf(addr rawIdxH[0], rawIdxH.len * 4, stream)
+  var kNormB = uploadGpuBuf(addr kNormH[0], kNormH.len * 4, stream)
+  var newSrcB = uploadGpuBuf(addr newSrcH[0], newSrcH.len * 4, stream)
+  var posArrB = uploadGpuBuf(addr posArr[0], totalToks * sizeof(cint), stream)
+  var slArrB = uploadGpuBuf(addr slArr[0], totalToks * sizeof(cint), stream)
+  var poolGotB = allocGpuBuf(NSlots * MaxPools * IdxDim * 4)
+  zeroGpuBuf(poolGotB, stream)
+  defer:
+    freeGpuBuf(rawIdxB); freeGpuBuf(kNormB); freeGpuBuf(newSrcB)
+    freeGpuBuf(posArrB); freeGpuBuf(slArrB); freeGpuBuf(poolGotB)
+
+  gpuStoreIdxKRawBatched(rawIdxB.devPtr, newSrcB.devPtr, posArrB.devPtr, slArrB.devPtr,
+                         IdxDim, MaxCtx, totalToks, stream)
+  gpuQsaPoolCompletedBatched(rawIdxB.devPtr, poolGotB.devPtr, kNormB.devPtr,
+                             posArrB.devPtr, slArrB.devPtr,
+                             IdxDim, KPool, IdxDim, MaxCtx, MaxPools, totalToks,
+                             Eps, 10000.0'f32, stream)
+  hippoStreamSynchronize(stream)
+
+  var poolGot = newSeq[float32](NSlots * MaxPools * IdxDim)
+  hippoMemcpy(addr poolGot[0], poolGotB.devPtr, poolGot.len * 4, HippoMemcpyDeviceToHost)
+
+  # Slot 3 crossed pos=3 (pool 0) and slot 1 crossed pos=7 (pool 1); compare against gpuQsaPoolKeysRange.
+  for b in 0 ..< BatchSlots:
+    let sl = int(activeSlots[b])
+    let targetPool = if b == 0: 0 else: 1
+    var poolRefB = allocGpuBuf(MaxPools * IdxDim * 4)
+    let rawSlotPtr = cast[pointer](cast[uint](rawIdxB.devPtr) + uint(sl * MaxCtx * IdxDim * 4))
+    gpuQsaPoolKeysRange(poolRefB.devPtr, rawSlotPtr, kNormB.devPtr,
+                        IdxDim, KPool, IdxDim, targetPool, 1, Eps, 10000.0'f32, stream)
+    hippoStreamSynchronize(stream)
+    var poolRef = newSeq[float32](MaxPools * IdxDim)
+    hippoMemcpy(addr poolRef[0], poolRefB.devPtr, poolRef.len * 4, HippoMemcpyDeviceToHost)
+    freeGpuBuf(poolRefB)
+    for d in 0 ..< IdxDim:
+      let gotVal = poolGot[(sl * MaxPools + targetPool) * IdxDim + d]
+      let refVal = poolRef[targetPool * IdxDim + d]
+      doAssert abs(gotVal - refVal) <= 1e-5'f32
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -11998,6 +12344,7 @@ proc main() =
   testOpt105DeltaNetSnap0Replay(stream)
   testOpt108DraftLmHeadQuantArgmax(stream)
   testOpt109FusedTile4MoeHc(stream)
+  testParallelMtpKernels(stream)
 
 when isMainModule:
   main()

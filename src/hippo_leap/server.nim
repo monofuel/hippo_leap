@@ -48,8 +48,11 @@ proc runServer*(cfg: ServerConfig) =
       echo &"MTP speculative decoding enabled: {cfg.mtpDrafts} draft tokens/step"
     when UseHippoEngine:
       if effectiveSlots > 1:
-        inferScheduler = startBatchScheduler(addr ctx, effectiveSlots)
-        echo &"Continuous batching enabled: {effectiveSlots} parallel slots"
+        inferScheduler = startBatchScheduler(addr ctx, effectiveSlots, mtpDrafts = cfg.mtpDrafts)
+        if cfg.mtpDrafts > 0 and hasMtp(ctx.engine):
+          echo &"Continuous batching enabled: {effectiveSlots} parallel slots (MTP {cfg.mtpDrafts} drafts/step)"
+        else:
+          echo &"Continuous batching enabled: {effectiveSlots} parallel slots"
 
     if cfg.loraDir.len > 0:
       let discovered = discoverLoraAdapters(cfg.loraDir)
@@ -72,6 +75,8 @@ proc runServer*(cfg: ServerConfig) =
 
   var router: Router
   router.get("/health", healthHandler)
+  router.get("/healthz", healthHandler)
+  router.get("/v1/health", healthHandler)
   router.get("/v1/models", listModelsHandler)
   router.post("/v1/chat/completions", chatCompletionsHandler)
   router.post("/v1/responses", createResponseHandler)

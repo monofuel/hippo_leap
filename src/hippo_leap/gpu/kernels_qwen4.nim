@@ -9509,6 +9509,111 @@ proc gpuPleDilatedConvSiluAddBatched*(convState, resHc, gated, convIn, convW, sl
   hippoLaunchKernel(pleDilatedConvSiluAddBatchedKernel, gridDim = grid, blockDim = blk,
                     stream = stream, args = hippoArgs(stp, rp, gp, ip, wp, slp, pse, hd, k, d))
 
+proc pleDilatedConvSiluAddBatchedMtpKernel(convState, resHc, gated, convIn, convW,
+                                           snapOut: ptr cfloat,
+                                           slotArr: ptr cint, pleSlotElems: int64,
+                                           hcDim, kern, dil, verifyLen, snapMaxSteps: cint) {.hippoGlobal.} =
+  ## Batched MTP PLE dilated depthwise conv1d + SiLU + residual add with per-slot snapshots.
+  let ch = cint(blockIdx.x * blockDim.x + threadIdx.x)
+  if ch >= hcDim:
+    return
+  let b = cint(blockIdx.y)
+  let slot = cast[ptr UncheckedArray[cint]](slotArr)[b]
+  let st = cast[ptr UncheckedArray[cfloat]](
+    addr cast[ptr UncheckedArray[cfloat]](convState)[int64(slot) * pleSlotElems])
+  let snapBaseSlot = int64(slot) * int64(snapMaxSteps) * pleSlotElems
+  let snap = cast[ptr UncheckedArray[cfloat]](snapOut)
+  let res = cast[ptr UncheckedArray[cfloat]](resHc)
+  let gt = cast[ptr UncheckedArray[cfloat]](gated)
+  let inp = cast[ptr UncheckedArray[cfloat]](convIn)
+  let w = cast[ptr UncheckedArray[cfloat]](convW)
+  let hist = (kern - 1'i32) * dil
+  let wBase = ch * kern
+  let tokBase = b * verifyLen
+
+  var v = 0'i32
+  while v < verifyLen:
+    let t = tokBase + v
+    let pos = t * hcDim + ch
+    let xNew = inp[pos]
+    var sum = 0.0'f32
+    var k = 0'i32
+    while k < kern - 1'i32:
+      sum = hippoFmaf(st[(k * dil) * hcDim + ch], w[wBase + k], sum)
+      k = k + 1'i32
+    sum = hippoFmaf(xNew, w[wBase + kern - 1'i32], sum)
+    let convOut = sum / (1.0'f32 + hippoExpf(-sum))
+    res[pos] = res[pos] + gt[pos] + convOut
+
+    var h = 0'i32
+    while h < hist - 1'i32:
+      st[h * hcDim + ch] = st[(h + 1'i32) * hcDim + ch]
+      h = h + 1'i32
+    if hist > 0'i32:
+      st[(hist - 1'i32) * hcDim + ch] = xNew
+    if snapOut != nil and v < verifyLen - 1'i32:
+      let sb = snapBaseSlot + int64(v) * pleSlotElems
+      h = 0'i32
+      while h < hist:
+        snap[sb + int64(h) * int64(hcDim) + int64(ch)] = st[h * hcDim + ch]
+        h = h + 1'i32
+    v = v + 1'i32
+
+proc gpuPleDilatedConvSiluAddBatchedMtp*(convState, resHc, gated, convIn, convW,
+                                         slotIdBuf: pointer, pleSlotElems: int64,
+                                         hcDim, kern, dil, batchSlots, verifyLen,
+                                         snapMaxSteps: int, stream: HippoStream,
+                                         snapOut: pointer = nil) =
+  ## Run batched MTP PLE dilated depthwise conv1d + SiLU + residual add with per-slot snapshots.
+  let grid = newDim3(((hcDim + GpuBlockSize - 1) div GpuBlockSize).uint32, batchSlots.uint32)
+  let blk = newDim3(GpuBlockSize.uint32)
+  var stp = convState; var rp = resHc; var gp = gated; var ip = convIn; var wp = convW
+  var snp = snapOut; var slp = slotIdBuf; var pse = pleSlotElems
+  var hd = hcDim.cint; var k = kern.cint; var d = dil.cint
+  var vl = verifyLen.cint; var sms = snapMaxSteps.cint
+  hippoLaunchKernel(pleDilatedConvSiluAddBatchedMtpKernel, gridDim = grid, blockDim = blk,
+                    stream = stream,
+                    args = hippoArgs(stp, rp, gp, ip, wp, snp, slp, pse, hd, k, d, vl, sms))
+
+proc qsaPoolCompletedBatchedKernel(idxKCache, pooledOut, kNormW: ptr cfloat,
+                                   posArr, slotArr: ptr cint,
+                                   idxDim, kpool, ropeDim, maxContextLen, maxPools: cint,
+                                   eps, freqBase: cfloat) {.hippoGlobal.} =
+  ## Update any QSA indexer pools completed by batched tokens (race-free after raw idxK store).
+  var sdata {.hippoShared.}: array[GpuBlockSize, cfloat]
+  var sMean {.hippoShared.}: array[256, cfloat]
+  let t = cint(blockIdx.y)
+  let tid = int(threadIdx.x)
+  let pos = cast[ptr UncheckedArray[cint]](posArr)[t]
+  if ((pos + 1'i32) mod kpool) != 0'i32:
+    return
+  let slot = cast[ptr UncheckedArray[cint]](slotArr)[t]
+  let p = (pos + 1'i32) div kpool - 1'i32
+  let rawBase = int64(slot) * int64(maxContextLen) * int64(idxDim)
+  let raw = cast[ptr UncheckedArray[cfloat]](addr cast[ptr UncheckedArray[cfloat]](idxKCache)[rawBase])
+  let nw = cast[ptr UncheckedArray[cfloat]](kNormW)
+  let outp = cast[ptr UncheckedArray[cfloat]](pooledOut)
+  let outBase = (int64(slot) * int64(maxPools) + int64(p)) * int64(idxDim)
+  qsaPoolOnePoolBody(outp, raw, nw, sdata, sMean, p, idxDim, kpool, ropeDim,
+                     outBase, eps, freqBase, tid)
+
+proc gpuQsaPoolCompletedBatched*(idxKCache, pooledOut, kNormW, posBuf, slotBuf: pointer,
+                                 idxDim, kpool, ropeDim, maxContextLen, maxPools, totalToks: int,
+                                 eps, freqBase: float32, stream: HippoStream) =
+  ## Compute newly completed QSA indexer pools after raw batched idxK writes complete.
+  if totalToks <= 0 or kpool <= 0 or maxPools <= 0:
+    return
+  let grid = newDim3(1'u32, totalToks.uint32)
+  let blk = newDim3(GpuBlockSize.uint32)
+  var cp = idxKCache; var po = pooledOut; var nw = kNormW
+  var pp = posBuf; var slp = slotBuf
+  var id = idxDim.cint; var kpl = kpool.cint; var rd = ropeDim.cint
+  var mcl = maxContextLen.cint; var mp = maxPools.cint
+  var e = eps.cfloat; var fb = freqBase.cfloat
+  hippoLaunchKernel(qsaPoolCompletedBatchedKernel, gridDim = grid, blockDim = blk,
+                    stream = stream,
+                    args = hippoArgs(cp, po, nw, pp, slp, id, kpl, rd, mcl, mp, e, fb))
+
 proc storeIdxKRawBatchedKernel(idxKCache, idxKSrc: ptr cfloat, posArr, slotArr: ptr cint,
                                idxDim, maxContextLen: cint) {.hippoGlobal.} =
   ## Batched raw QSA indexer key store across independent slots.

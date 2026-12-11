@@ -224,7 +224,8 @@ proc cmdBench*(args: seq[string]) =
       stdout.flushFile()
       when UseHippoEngine:
         if batchSize > 1:
-          discard generateBatchBench(ctx, prompt, maxTokens, batchSize, rawPrompt = rawPrompt, chatOpts = chatOpts)
+          discard generateBatchBench(ctx, prompt, maxTokens, batchSize, rawPrompt = rawPrompt,
+                                     mtpDrafts = mtpDrafts, sampling = sampling, chatOpts = chatOpts)
           continue
       discard generate(ctx, prompt, maxTokens, rawPrompt = rawPrompt,
                        mtpDrafts = mtpDrafts, sampling = sampling, chatOpts = chatOpts)
@@ -245,7 +246,8 @@ proc cmdBench*(args: seq[string]) =
       let res = block:
         when UseHippoEngine:
           if batchSize > 1:
-            generateBatchBench(ctx, prompt, maxTokens, batchSize, rawPrompt = rawPrompt, chatOpts = chatOpts)
+            generateBatchBench(ctx, prompt, maxTokens, batchSize, rawPrompt = rawPrompt,
+                               mtpDrafts = mtpDrafts, sampling = sampling, chatOpts = chatOpts)
           else:
             generate(ctx, prompt, maxTokens, rawPrompt = rawPrompt,
                      mtpDrafts = mtpDrafts, sampling = sampling, chatOpts = chatOpts)

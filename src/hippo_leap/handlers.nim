@@ -127,11 +127,32 @@ proc jsonError(request: Request, code: int, msg, errType: string) =
   let body = $(%*{"error": {"message": msg, "type": errType}})
   request.respond(code, headers, body)
 
-proc healthHandler*(request: Request) =
-  ## Handle GET /health.
+proc healthHandler*(request: Request) {.gcsafe.} =
+  ## Handle GET /health and GET /healthz with server readiness and active backend capabilities.
   var headers: HttpHeaders
   headers["Content-Type"] = "application/json"
-  request.respond(200, headers, """{"status": "ok"}""")
+  var loaded = false
+  var modelId = ""
+  var parallelSlots = 1
+  var mtpDrafts = 0
+  {.cast(gcsafe).}:
+    loaded = inferCtx != nil and inferCtx[].loaded
+    modelId = inferBaseModelId
+    if inferScheduler != nil:
+      parallelSlots = inferScheduler[].maxSlots
+    if inferMtpDrafts > 0 and loaded:
+      when UseHippoEngine:
+        if hasMtp(inferCtx[].engine):
+          mtpDrafts = inferMtpDrafts
+  let body = $(%*{
+    "status": "ok",
+    "version": Version,
+    "loaded": loaded,
+    "model": modelId,
+    "parallel_slots": parallelSlots,
+    "mtp_drafts": mtpDrafts,
+  })
+  request.respond(200, headers, body)
 
 proc listModelsHandler*(request: Request) {.gcsafe.} =
   ## Handle GET /v1/models, listing the base model and any registered LoRA adapters.
