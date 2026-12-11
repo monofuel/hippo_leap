@@ -8684,6 +8684,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         wmmaLoadFrag16Vec(fa, addr sW[aRowBase + ko])
         wmmaLoadFrag16Vec(fb, addr sX[bRowBase + ko])
         accG = hippoWmmaF32_16x16x16_f16(fb, fa, accG)
+        {.emit: "__builtin_amdgcn_sched_barrier(0);".}
       skG(0)
       skG(16)
       hippoSyncthreads()
@@ -8706,6 +8707,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         wmmaLoadFrag16Vec(fa, addr sW[aRowBase + ko])
         wmmaLoadFrag16Vec(fb, addr sX[bRowBase + ko])
         accU = hippoWmmaF32_16x16x16_f16(fb, fa, accU)
+        {.emit: "__builtin_amdgcn_sched_barrier(0);".}
       skU(0)
       skU(16)
       hippoSyncthreads()
@@ -8857,6 +8859,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         wmmaLoadFrag16Vec(fa, addr sW[aRowBase + ko])
         wmmaLoadFrag16Vec(fb, addr sX[bRowBase + ko])
         acc = hippoWmmaF32_16x16x16_f16(fb, fa, acc)
+        {.emit: "__builtin_amdgcn_sched_barrier(0);".}
       sk(0)
       sk(16)
       hippoSyncthreads()
@@ -9004,6 +9007,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         wmmaLoadFrag16Vec(fa, addr sW[aRowBase + ko])
         wmmaLoadFrag16Vec(fb, addr sX[bRowBase + ko])
         acc = hippoWmmaF32_16x16x16_f16(fb, fa, acc)
+        {.emit: "__builtin_amdgcn_sched_barrier(0);".}
       sk(0)
       sk(16)
       hippoSyncthreads()
