@@ -12678,6 +12678,7 @@ proc testOpt116GroupedTile16WmmaMoe(stream: HippoStream) =
     var interGotB = allocGpuBuf(32 * TotalSlots * DInter * 4)
     var interRefB = allocGpuBuf(32 * TotalSlots * DInter * 4)
     var pairB = allocGpuBuf(32 * TotalSlots * DEmb * 4)
+    var outGotB = allocGpuBuf(32 * DEmb * 4)
     var outRefB = allocGpuBuf(32 * DEmb * 4)
     var resGotB = allocGpuBuf(32 * Hc * DEmb * 4)
     var resRefB = allocGpuBuf(32 * Hc * DEmb * 4)
@@ -12686,7 +12687,7 @@ proc testOpt116GroupedTile16WmmaMoe(stream: HippoStream) =
     defer:
       freeGpuBuf(xB); freeGpuBuf(shGateWB); freeGpuBuf(logitsB); freeGpuBuf(injB); freeGpuBuf(nwB)
       freeGpuBuf(idxGotB); freeGpuBuf(idxRefB); freeGpuBuf(wtGotB); freeGpuBuf(wtRefB); freeGpuBuf(metaB)
-      freeGpuBuf(interGotB); freeGpuBuf(interRefB); freeGpuBuf(pairB); freeGpuBuf(outRefB)
+      freeGpuBuf(interGotB); freeGpuBuf(interRefB); freeGpuBuf(pairB); freeGpuBuf(outGotB); freeGpuBuf(outRefB)
       freeGpuBuf(resGotB); freeGpuBuf(resRefB); freeGpuBuf(xnGotB); freeGpuBuf(xnRefB)
 
     var gExps = makeQMat116(int32(GgmlTypeQ4K), DInter, DEmb, NExps, 1)
@@ -12714,13 +12715,15 @@ proc testOpt116GroupedTile16WmmaMoe(stream: HippoStream) =
         gpuMoeGateUpSiluGroupedTile16WmmaWithSh(interGotB.devPtr, xB.devPtr, metaB.devPtr,
                                                 gExps, uExps, shG, shU, NExps, TopK, sl, stream)
         var hcDone = false
-        gpuMoeDownSumGroupedTile16WmmaWithSh(outRefB.devPtr, pairB.devPtr, interGotB.devPtr,
+        gpuMoeDownSumGroupedTile16WmmaWithSh(outGotB.devPtr, pairB.devPtr, interGotB.devPtr,
                                              wtGotB.devPtr, metaB.devPtr, dExps, shD,
                                              NExps, TopK, sl, stream,
                                              hcXnOut = xnGotB.devPtr, hcResHc = resGotB.devPtr,
                                              hcInject = injB.devPtr, hcNormW = nwB.devPtr,
                                              hcMult = Hc, hcEps = Eps, hcCombinedOut = addr hcDone)
-        doAssert hcDone
+        doAssert not hcDone
+        gpuHcCombineGroupedRmsNorm(xnGotB.devPtr, resGotB.devPtr, outGotB.devPtr,
+                                   injB.devPtr, nwB.devPtr, Hc, DEmb, sl, Eps, stream)
 
         gpuMoeTopKWithShGate(idxRefB.devPtr, wtRefB.devPtr, logitsB.devPtr, xB.devPtr,
                              shGateWB.devPtr, NExps, TopK, DEmb, sl, stream)
@@ -14027,6 +14030,207 @@ proc testOpt130DirectFp16PipeWAndLmHead(stream: HippoStream) =
       let tol = max(2e-3'f32, abs(aRef[i]) * 2e-3'f32)
       doAssert abs(g - aRef[i]) <= tol, "Opt #130 Attention Batched FP16 mismatch i=" & $i
 
+proc testOpt131DirectFp16HcUpDualTripleAndTile16(stream: HippoStream) =
+  ## Verify Opt #131 direct-FP16 hcUp (skipF32Out), Dual/Triple PipeW F16X, DeltaNet Q8_0 BA F16X, and BF16 small-row F16X.
+  when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+    const
+      NCols = 1024
+      NRowsA = 576
+      NRowsB = 512
+      NRowsC = 512
+      MaxSl = 32
+      Hc = 4
+      Lr = 256
+      NVHeads = 32
+      BfRows = 64
+
+    proc makeMat131(qType: int32, nRows, nCols, seed: int): GpuQuantMatrix =
+      let blkBytes = if qType == GgmlTypeQ4K: 144 else: 210
+      let nb = nRows * (nCols div 256)
+      var raw = newSeq[uint8](nb * blkBytes)
+      for b in 0 ..< nb:
+        let o = b * blkBytes
+        if qType == GgmlTypeQ4K:
+          raw[o] = 0x00'u8; raw[o + 1] = 0x26'u8
+          raw[o + 2] = 0x00'u8; raw[o + 3] = 0x22'u8
+          for i in 4 ..< 16: raw[o + i] = uint8((b * 3 + i + seed) and 0x1F)
+          for i in 16 ..< 144: raw[o + i] = uint8((b * 7 + i * 5 + seed) and 0xFF)
+        else:
+          for i in 0 ..< 192: raw[o + i] = uint8((b * 5 + i * 3 + seed) and 0xFF)
+          for i in 192 ..< 208: raw[o + i] = cast[uint8](int8(((b + i + seed) and 0x0F) - 8))
+          raw[o + 208] = 0x00'u8; raw[o + 209] = 0x24'u8
+      GpuQuantMatrix(buf: uploadGpuBuf(addr raw[0], raw.len, stream),
+                     qType: qType, nCols: nCols, nRows: nRows, sliceBytes: raw.len)
+
+    var xH = newSeq[float32](MaxSl * NCols)
+    for i in 0 ..< xH.len: xH[i] = float32(((i * 11 + 5) mod 29) - 14) * 0.04'f32
+    var x32B = uploadGpuBuf(addr xH[0], xH.len * 4, stream)
+    var x16B = allocGpuBuf(MaxSl * NCols * 2)
+    gpuConvertF32ToF16(x16B.devPtr, x32B.devPtr, MaxSl * NCols, stream)
+    var dARefB = allocGpuBuf(MaxSl * NRowsA * 4); var dAGotB = allocGpuBuf(MaxSl * NRowsA * 4)
+    var dBRefB = allocGpuBuf(MaxSl * NRowsB * 4); var dBGotB = allocGpuBuf(MaxSl * NRowsB * 4)
+    var dCRefB = allocGpuBuf(MaxSl * NRowsC * 4); var dCGotB = allocGpuBuf(MaxSl * NRowsC * 4)
+    defer:
+      freeGpuBuf(x32B); freeGpuBuf(x16B)
+      freeGpuBuf(dARefB); freeGpuBuf(dAGotB); freeGpuBuf(dBRefB); freeGpuBuf(dBGotB)
+      freeGpuBuf(dCRefB); freeGpuBuf(dCGotB)
+
+    var q4A = makeMat131(int32(GgmlTypeQ4K), NRowsA, NCols, 1)
+    var q6A = makeMat131(int32(GgmlTypeQ6K), NRowsA, NCols, 2)
+    var q4B = makeMat131(int32(GgmlTypeQ4K), NRowsB, NCols, 3)
+    var q6B = makeMat131(int32(GgmlTypeQ6K), NRowsB, NCols, 4)
+    var q4C = makeMat131(int32(GgmlTypeQ4K), NRowsC, NCols, 5)
+    var q6C = makeMat131(int32(GgmlTypeQ6K), NRowsC, NCols, 6)
+    defer:
+      freeGpuBuf(q4A.buf); freeGpuBuf(q6A.buf); freeGpuBuf(q4B.buf)
+      freeGpuBuf(q6B.buf); freeGpuBuf(q4C.buf); freeGpuBuf(q6C.buf)
+
+    # 1. Verify Dual PipeW F16X (Q4K+Q4K, Q6K+Q6K, Q6K+Q4K) across 64x16 and 64x32.
+    for sl in [8, 16, 24, 32]:
+      for mode in 0 .. 2:
+        let mA = if mode == 0: q4A else: q6A
+        let mB = if mode == 1: q6B else: q4B
+        doAssert canLinearPipeWDualFp16X(mA, mB, sl)
+        gpuLinearDual(dARefB.devPtr, dBRefB.devPtr, x32B.devPtr, mA, mB, sl, stream, xIsFp16 = false)
+        gpuLinearDual(dAGotB.devPtr, dBGotB.devPtr, x16B.devPtr, mA, mB, sl, stream, xIsFp16 = true)
+        hippoStreamSynchronize(stream)
+        var rA = newSeq[float32](sl * NRowsA); var gA = newSeq[float32](sl * NRowsA)
+        var rB = newSeq[float32](sl * NRowsB); var gB = newSeq[float32](sl * NRowsB)
+        hippoMemcpy(addr rA[0], dARefB.devPtr, rA.len * 4, HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr gA[0], dAGotB.devPtr, gA.len * 4, HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr rB[0], dBRefB.devPtr, rB.len * 4, HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr gB[0], dBGotB.devPtr, gB.len * 4, HippoMemcpyDeviceToHost)
+        for i in 0 ..< rA.len:
+          doAssert abs(gA[i] - rA[i]) <= max(1e-3'f32, abs(rA[i]) * 1e-3'f32),
+            "Opt #131 Dual PipeW F16X A mismatch sl=" & $sl & " mode=" & $mode & " i=" & $i
+        for i in 0 ..< rB.len:
+          doAssert abs(gB[i] - rB[i]) <= max(1e-3'f32, abs(rB[i]) * 1e-3'f32),
+            "Opt #131 Dual PipeW F16X B mismatch sl=" & $sl & " mode=" & $mode & " i=" & $i
+
+    # 2. Verify Triple PipeW F16X (Q4K, Q6K, Q4K+Q6K+Q6K) across 64x16 and 64x32.
+    for sl in [8, 16, 24, 32]:
+      for mode in 0 .. 2:
+        let mA = if mode == 1: q6A else: q4A
+        let mB = if mode == 0: q4B else: q6B
+        let mC = if mode == 0: q4C else: q6C
+        doAssert canLinearPipeWTripleFp16X(mA, mB, mC, sl)
+        gpuLinearTriple(dARefB.devPtr, dBRefB.devPtr, dCRefB.devPtr, x32B.devPtr, mA, mB, mC, sl, stream, xIsFp16 = false)
+        gpuLinearTriple(dAGotB.devPtr, dBGotB.devPtr, dCGotB.devPtr, x16B.devPtr, mA, mB, mC, sl, stream, xIsFp16 = true)
+        hippoStreamSynchronize(stream)
+        var rA = newSeq[float32](sl * NRowsA); var gA = newSeq[float32](sl * NRowsA)
+        var rB = newSeq[float32](sl * NRowsB); var gB = newSeq[float32](sl * NRowsB)
+        var rC = newSeq[float32](sl * NRowsC); var gC = newSeq[float32](sl * NRowsC)
+        hippoMemcpy(addr rA[0], dARefB.devPtr, rA.len * 4, HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr gA[0], dAGotB.devPtr, gA.len * 4, HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr rB[0], dBRefB.devPtr, rB.len * 4, HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr gB[0], dBGotB.devPtr, gB.len * 4, HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr rC[0], dCRefB.devPtr, rC.len * 4, HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr gC[0], dCGotB.devPtr, gC.len * 4, HippoMemcpyDeviceToHost)
+        for i in 0 ..< rA.len:
+          doAssert abs(gA[i] - rA[i]) <= max(1e-3'f32, abs(rA[i]) * 1e-3'f32),
+            "Opt #131 Triple PipeW F16X A mismatch sl=" & $sl & " mode=" & $mode & " i=" & $i
+        for i in 0 ..< rB.len:
+          doAssert abs(gB[i] - rB[i]) <= max(1e-3'f32, abs(rB[i]) * 1e-3'f32),
+            "Opt #131 Triple PipeW F16X B mismatch sl=" & $sl & " mode=" & $mode & " i=" & $i
+        for i in 0 ..< rC.len:
+          doAssert abs(gC[i] - rC[i]) <= max(1e-3'f32, abs(rC[i]) * 1e-3'f32),
+            "Opt #131 Triple PipeW F16X C mismatch sl=" & $sl & " mode=" & $mode & " i=" & $i
+
+    # 3. Verify hcUp direct FP16-only output (skipF32Out = true) across 64x16 and 64x32 with F32 and FP16 xn.
+    var xnH = newSeq[float32](MaxSl * Hc * NRowsB)
+    var loH = newSeq[float32](MaxSl * Lr)
+    for i in 0 ..< xnH.len: xnH[i] = float32(((i * 7 + 3) mod 23) - 11) * 0.05'f32
+    for i in 0 ..< loH.len: loH[i] = float32(((i * 5 + 1) mod 19) - 9) * 0.06'f32
+    var xn32B = uploadGpuBuf(addr xnH[0], xnH.len * 4, stream)
+    var xn16B = allocGpuBuf(xnH.len * 2)
+    gpuConvertF32ToF16(xn16B.devPtr, xn32B.devPtr, xnH.len, stream)
+    var loB = uploadGpuBuf(addr loH[0], loH.len * 4, stream)
+    var wUpM = makeMat131(int32(GgmlTypeQ4K), Hc * NRowsB, Lr, 9)
+    var hcRefB = allocGpuBuf(MaxSl * NRowsB * 4)
+    var hcGot16B = allocGpuBuf(MaxSl * NRowsB * 2)
+    defer:
+      freeGpuBuf(xn32B); freeGpuBuf(xn16B); freeGpuBuf(loB); freeGpuBuf(wUpM.buf)
+      freeGpuBuf(hcRefB); freeGpuBuf(hcGot16B)
+    for sl in [8, 16, 24, 32]:
+      for useXn16 in [false, true]:
+        let xnp = if useXn16: xn16B.devPtr else: xn32B.devPtr
+        doAssert gpuHcUpGatedMeanQuant(hcRefB.devPtr, xnp, loB.devPtr, wUpM.buf.devPtr,
+                                       int32(GgmlTypeQ4K), Hc, NRowsB, Lr, sl, stream,
+                                       xnIsFp16 = useXn16)
+        doAssert gpuHcUpGatedMeanQuant(hcRefB.devPtr, xnp, loB.devPtr, wUpM.buf.devPtr,
+                                       int32(GgmlTypeQ4K), Hc, NRowsB, Lr, sl, stream,
+                                       xnIsFp16 = useXn16, xFp16Out = hcGot16B.devPtr,
+                                       skipF32Out = true)
+        hippoStreamSynchronize(stream)
+        var rH = newSeq[float32](sl * NRowsB); var g16 = newSeq[uint16](sl * NRowsB)
+        hippoMemcpy(addr rH[0], hcRefB.devPtr, rH.len * 4, HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr g16[0], hcGot16B.devPtr, g16.len * 2, HippoMemcpyDeviceToHost)
+        for i in 0 ..< rH.len:
+          let g = quant.halfToFloat(g16[i])
+          doAssert abs(g - rH[i]) <= max(2e-3'f32, abs(rH[i]) * 2e-3'f32),
+            "Opt #131 hcUp OutF16 mismatch sl=" & $sl & " xn16=" & $useXn16 & " i=" & $i
+
+    # 4. Verify DeltaNet Q8_0 BA F16X at sl=8 (split and packed).
+    let nQ8Blks = 2 * NVHeads * (NCols div 32)
+    var q8Raw = newSeq[uint8](nQ8Blks * 34)
+    for b in 0 ..< nQ8Blks:
+      let o = b * 34
+      q8Raw[o] = 0x00'u8; q8Raw[o + 1] = 0x28'u8
+      for j in 0 ..< 32: q8Raw[o + 2 + j] = cast[uint8](int8(((b * 5 + j * 3) mod 31) - 15))
+    var dtH = newSeq[float32](NVHeads); var aH = newSeq[float32](NVHeads)
+    for i in 0 ..< NVHeads:
+      dtH[i] = 0.1'f32 * float32(i mod 5) - 0.2'f32
+      aH[i] = -0.3'f32 - 0.05'f32 * float32(i mod 4)
+    var q8B = uploadGpuBuf(addr q8Raw[0], q8Raw.len, stream)
+    var dtB = uploadGpuBuf(addr dtH[0], dtH.len * 4, stream)
+    var aB = uploadGpuBuf(addr aH[0], aH.len * 4, stream)
+    var gRefB = allocGpuBuf(8 * NVHeads * 4); var gGotB = allocGpuBuf(8 * NVHeads * 4)
+    var bRefB = allocGpuBuf(8 * NVHeads * 4); var bGotB = allocGpuBuf(8 * NVHeads * 4)
+    defer:
+      freeGpuBuf(q8B); freeGpuBuf(dtB); freeGpuBuf(aB)
+      freeGpuBuf(gRefB); freeGpuBuf(gGotB); freeGpuBuf(bRefB); freeGpuBuf(bGotB)
+    doAssert canDeltaNetBaFp16X(int32(GgmlTypeQ8_0), NCols, NVHeads, 8)
+    doAssert gpuDeltaNetBetaAlphaGateQuant(gRefB.devPtr, bRefB.devPtr, x32B.devPtr, q8B.devPtr, nil,
+                                           dtB.devPtr, aB.devPtr, int32(GgmlTypeQ8_0), NCols, NVHeads, 8,
+                                           isSplit = false, stream, xIsFp16 = false)
+    doAssert gpuDeltaNetBetaAlphaGateQuant(gGotB.devPtr, bGotB.devPtr, x16B.devPtr, q8B.devPtr, nil,
+                                           dtB.devPtr, aB.devPtr, int32(GgmlTypeQ8_0), NCols, NVHeads, 8,
+                                           isSplit = false, stream, xIsFp16 = true)
+    hippoStreamSynchronize(stream)
+    var gRef = newSeq[float32](8 * NVHeads); var gGot = newSeq[float32](8 * NVHeads)
+    var bRef = newSeq[float32](8 * NVHeads); var bGot = newSeq[float32](8 * NVHeads)
+    hippoMemcpy(addr gRef[0], gRefB.devPtr, gRef.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr gGot[0], gGotB.devPtr, gGot.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr bRef[0], bRefB.devPtr, bRef.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr bGot[0], bGotB.devPtr, bGot.len * 4, HippoMemcpyDeviceToHost)
+    for i in 0 ..< gRef.len:
+      doAssert abs(gGot[i] - gRef[i]) <= max(2e-3'f32, abs(gRef[i]) * 2e-3'f32),
+        "Opt #131 DeltaNet Q8_0 BA F16X gate mismatch i=" & $i
+      doAssert abs(bGot[i] - bRef[i]) <= max(2e-3'f32, abs(bRef[i]) * 2e-3'f32),
+        "Opt #131 DeltaNet Q8_0 BA F16X beta mismatch i=" & $i
+
+    # 5. Verify BF16 small-row Tile16 F16X across sl in [8, 16, 24, 32].
+    var bfRaw = newSeq[uint16](BfRows * NCols)
+    for i in 0 ..< bfRaw.len:
+      let fv = float32(((i * 9 + 7) mod 25) - 12) * 0.05'f32
+      bfRaw[i] = uint16(cast[uint32](fv) shr 16'u32)
+    var bfMat = GpuQuantMatrix(buf: uploadGpuBuf(addr bfRaw[0], bfRaw.len * 2, stream),
+                               qType: int32(GgmlTypeBF16), nCols: NCols, nRows: BfRows, sliceBytes: bfRaw.len * 2)
+    var bfRefB = allocGpuBuf(MaxSl * BfRows * 4); var bfGotB = allocGpuBuf(MaxSl * BfRows * 4)
+    defer:
+      freeGpuBuf(bfMat.buf); freeGpuBuf(bfRefB); freeGpuBuf(bfGotB)
+    for sl in [8, 16, 24, 32]:
+      doAssert canLinearBf16SmallRowFp16X(bfMat, sl)
+      gpuLinear(bfRefB.devPtr, x32B.devPtr, bfMat, sl, stream, xIsFp16 = false)
+      gpuLinear(bfGotB.devPtr, x16B.devPtr, bfMat, sl, stream, xIsFp16 = true)
+      hippoStreamSynchronize(stream)
+      var rF = newSeq[float32](sl * BfRows); var gF = newSeq[float32](sl * BfRows)
+      hippoMemcpy(addr rF[0], bfRefB.devPtr, rF.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr gF[0], bfGotB.devPtr, gF.len * 4, HippoMemcpyDeviceToHost)
+      for i in 0 ..< rF.len:
+        doAssert abs(gF[i] - rF[i]) <= max(2e-3'f32, abs(rF[i]) * 2e-3'f32),
+          "Opt #131 BF16 small-row F16X mismatch sl=" & $sl & " i=" & $i
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -14132,6 +14336,7 @@ proc main() =
   testOpt126DualTriplePipeW(stream)
   testOpt127HcFp16XnAndBf16Res(stream)
   testOpt130DirectFp16PipeWAndLmHead(stream)
+  testOpt131DirectFp16HcUpDualTripleAndTile16(stream)
 
 when isMainModule:
   main()

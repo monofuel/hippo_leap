@@ -8853,15 +8853,16 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
             dst[outIdx] = hippoFloatToHalf((gv / (1.0'f32 + hippoExpf(-gv))) * uv)
 
   proc moeDownGroupedTile16Q4KWmma64x16PipeWKernel(
-    pairOut, interData, weightsData: ptr cfloat,
+    dstOut, interData, weightsData: ptr cfloat,
     wDownExps, wShDown: ptr uint8,
     grpMeta: ptr int32,
     nCols, nRows, topK: cint, dsb: int64
   ) {.hippoGlobal.} =
-    ## Opt #116: 256T K-split2 PipeW Q4_K WMMA 64x16 grouped MoE+Sh Down (1 pass for up to 16 tokens/expert).
+    ## Opt #116/#131: 256T K-split2 PipeW Q4_K WMMA 64x16 grouped MoE+Sh Down accumulating directly into L2-resident FP32 dstOut via unsafeAtomicAdd.
     var sW {.hippoShared.}: array[WmmaBm * WmmaStride64, uint16]
     var sX {.hippoShared.}: array[16 * WmmaStride64, uint16]
     var sSIdx {.hippoShared.}: array[16, cint]
+    var sTok {.hippoShared.}: array[16, cint]
     var sWt {.hippoShared.}: array[16, cfloat]
     var sRed {.hippoShared.}: array[64 * 16, cfloat]
     let meta = cast[ptr UncheckedArray[int32]](grpMeta)
@@ -8876,11 +8877,14 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
     let wtsArr = cast[ptr UncheckedArray[cfloat]](weightsData)
     if tid < cnt:
       let ts = meta[mBase + 2'i32 + tid]
-      let si = (ts shr 8'i32) * totalSlots + (ts and 0xFF'i32)
+      let tok = ts shr 8'i32
+      let si = tok * totalSlots + (ts and 0xFF'i32)
       sSIdx[tid] = si
+      sTok[tid] = tok
       sWt[tid] = wtsArr[si]
     elif tid < 16'i32:
       sSIdx[tid] = -1'i32
+      sTok[tid] = 0'i32
       sWt[tid] = 0.0'f32
     hippoSyncthreads()
 
@@ -8901,7 +8905,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
     let isSh = expId < 0'i32
     let w = cast[ptr UncheckedArray[uint8]](if isSh: wShDown else: wDownExps)
     let x16 = cast[ptr UncheckedArray[uint16]](interData)
-    let dst = cast[ptr UncheckedArray[cfloat]](pairOut)
+    let dst = cast[ptr UncheckedArray[cfloat]](dstOut)
     var acc = hippoWmmaZeroF32()
     let aRowBase = int(warpM * 16'i32 + lane16) * WmmaStride64 + int(warpK * 32'i32)
     let bRowBase = int(lane16) * WmmaStride64 + int(warpK * 32'i32)
@@ -8991,18 +8995,20 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         for i in 0 ..< 8:
           let lt = laneHi + cint(i * 2)
           if lt < cnt:
-            dst[sSIdx[lt] * nRows + r] = (hippoWmmaGetF32(acc, i) + sRed[int(lrOut) * 16 + int(lt)]) * sWt[lt]
+            wmmaAtomicAddF32Dev(addr dst[sTok[lt] * nRows + r],
+                                (hippoWmmaGetF32(acc, i) + sRed[int(lrOut) * 16 + int(lt)]) * sWt[lt])
 
   proc moeDownGroupedTile16Q6KWmma64x16PipeWKernel(
-    pairOut, interData, weightsData: ptr cfloat,
+    dstOut, interData, weightsData: ptr cfloat,
     wDownExps, wShDown: ptr uint8,
     grpMeta: ptr int32,
     nCols, nRows, topK: cint, dsb: int64
   ) {.hippoGlobal.} =
-    ## Opt #116: 256T K-split2 PipeW Q6_K WMMA 64x16 grouped MoE+Sh Down (1 pass for up to 16 tokens/expert).
+    ## Opt #116/#131: 256T K-split2 PipeW Q6_K WMMA 64x16 grouped MoE+Sh Down accumulating directly into L2-resident FP32 dstOut via unsafeAtomicAdd.
     var sW {.hippoShared.}: array[WmmaBm * WmmaStride64, uint16]
     var sX {.hippoShared.}: array[16 * WmmaStride64, uint16]
     var sSIdx {.hippoShared.}: array[16, cint]
+    var sTok {.hippoShared.}: array[16, cint]
     var sWt {.hippoShared.}: array[16, cfloat]
     var sRed {.hippoShared.}: array[64 * 16, cfloat]
     let meta = cast[ptr UncheckedArray[int32]](grpMeta)
@@ -9017,11 +9023,14 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
     let wtsArr = cast[ptr UncheckedArray[cfloat]](weightsData)
     if tid < cnt:
       let ts = meta[mBase + 2'i32 + tid]
-      let si = (ts shr 8'i32) * totalSlots + (ts and 0xFF'i32)
+      let tok = ts shr 8'i32
+      let si = tok * totalSlots + (ts and 0xFF'i32)
       sSIdx[tid] = si
+      sTok[tid] = tok
       sWt[tid] = wtsArr[si]
     elif tid < 16'i32:
       sSIdx[tid] = -1'i32
+      sTok[tid] = 0'i32
       sWt[tid] = 0.0'f32
     hippoSyncthreads()
 
@@ -9042,7 +9051,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
     let isSh = expId < 0'i32
     let w = cast[ptr UncheckedArray[uint8]](if isSh: wShDown else: wDownExps)
     let x16 = cast[ptr UncheckedArray[uint16]](interData)
-    let dst = cast[ptr UncheckedArray[cfloat]](pairOut)
+    let dst = cast[ptr UncheckedArray[cfloat]](dstOut)
     var acc = hippoWmmaZeroF32()
     let aRowBase = int(warpM * 16'i32 + lane16) * WmmaStride64 + int(warpK * 32'i32)
     let bRowBase = int(lane16) * WmmaStride64 + int(warpK * 32'i32)
@@ -9137,21 +9146,19 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         for i in 0 ..< 8:
           let lt = laneHi + cint(i * 2)
           if lt < cnt:
-            dst[sSIdx[lt] * nRows + r] = (hippoWmmaGetF32(acc, i) + sRed[int(lrOut) * 16 + int(lt)]) * sWt[lt]
+            wmmaAtomicAddF32Dev(addr dst[sTok[lt] * nRows + r],
+                                (hippoWmmaGetF32(acc, i) + sRed[int(lrOut) * 16 + int(lt)]) * sWt[lt])
 
 proc canMoeGroupedTile16WmmaWithSh*(gateExps, upExps, downExps, shGate, shUp, shDown: GpuQuantMatrix,
                                     nExperts, topK, seqLen, pairOutBytes: int): bool =
-  ## Return true when single-pass Grouped Tile16 PipeW WMMA 64x16 MoE+Sh is supported for seqLen in 5..32.
+  ## Return true when single-pass Grouped Tile16/Tile32 PipeW WMMA MoE+Sh is supported for seqLen in 5..32.
   when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+    discard pairOutBytes
     if seqLen < 5 or seqLen > 32 or nExperts <= 0 or nExperts > 256 or
        topK <= 0 or topK > 32 or seqLen * topK > 256 or
        shGate.nRows != gateExps.nRows or shDown.nRows != downExps.nRows or
        (gateExps.nCols and 255) != 0 or (downExps.nCols and 255) != 0:
       return false
-    if seqLen < 17:
-      let needBytes = seqLen * (topK + 1) * downExps.nRows * sizeof(float32)
-      if needBytes <= 0 or needBytes > pairOutBytes:
-        return false
     let guOk = gateExps.qType == GgmlTypeQ4K and upExps.qType == GgmlTypeQ4K and
                shGate.qType == GgmlTypeQ4K and shUp.qType == GgmlTypeQ4K
     let dnOk = (downExps.qType == GgmlTypeQ4K and shDown.qType == GgmlTypeQ4K) or
@@ -9190,7 +9197,7 @@ proc gpuMoeDownSumGroupedTile16WmmaWithSh*(dstOut, pairOut, interBuf, weights, g
                                            hcInject: pointer = nil, hcNormW: pointer = nil,
                                            hcMult = 0, hcEps = 1e-6'f32,
                                            hcCombinedOut: ptr bool = nil) =
-  ## Launch single-pass PipeW WMMA 64x16 grouped MoE+Sh Down, then deterministic slot reduce (or fused HC combine+norm).
+  ## Launch single-pass PipeW WMMA 64x16 grouped MoE+Sh Down accumulating directly into L2-resident FP32 dstOut via unsafeAtomicAdd (zero pairOut traffic, zero moeReduce launch).
   if hcCombinedOut != nil:
     hcCombinedOut[] = false
   when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
@@ -9198,42 +9205,21 @@ proc gpuMoeDownSumGroupedTile16WmmaWithSh*(dstOut, pairOut, interBuf, weights, g
     let maxGroups = shGrps + min(nExperts * shGrps, seqLen * topK)
     let gridDown = newDim3(((downExps.nRows + 63) div 64).uint32, maxGroups.uint32)
     let blk = newDim3(256'u32)
-    var pPtr = pairOut; var iPtr = interBuf; var wPtr = weights; var mPtr = grpMeta
+    hippoMemsetAsync(dstOut, 0, seqLen * downExps.nRows * sizeof(float32), stream)
+    var oPtr = dstOut; var iPtr = interBuf; var wPtr = weights; var mPtr = grpMeta
     var dPtr = downExps.buf.devPtr; var sdPtr = shDown.buf.devPtr
     var nc = downExps.nCols.cint; var nr = downExps.nRows.cint; var tk = topK.cint
     var dsb = downExps.sliceBytes.int64
     if downExps.qType == GgmlTypeQ4K:
       hippoLaunchKernel(moeDownGroupedTile16Q4KWmma64x16PipeWKernel,
                         gridDim = gridDown, blockDim = blk, stream = stream,
-                        args = hippoArgs(pPtr, iPtr, wPtr, dPtr, sdPtr, mPtr, nc, nr, tk, dsb))
+                        args = hippoArgs(oPtr, iPtr, wPtr, dPtr, sdPtr, mPtr, nc, nr, tk, dsb))
     else:
       hippoLaunchKernel(moeDownGroupedTile16Q6KWmma64x16PipeWKernel,
                         gridDim = gridDown, blockDim = blk, stream = stream,
-                        args = hippoArgs(pPtr, iPtr, wPtr, dPtr, sdPtr, mPtr, nc, nr, tk, dsb))
-
-    var ts = (topK + 1).cint
-    if downExps.nRows == 2048 and hcXnOut != nil and hcResHc != nil and
-       hcInject != nil and hcNormW != nil and hcMult > 0:
-      var xnp = hcXnOut; var rhp = hcResHc; var injp = hcInject; var nwp = hcNormW
-      var hcm = hcMult.cint; var eps = hcEps.cfloat
-      let gridHc = newDim3(hcMult.uint32, seqLen.uint32)
-      hippoLaunchKernel(moeReduceTile4HcCombineGroupedRmsNorm2048Kernel,
-                        gridDim = gridHc, blockDim = blk, stream = stream,
-                        args = hippoArgs(xnp, rhp, pPtr, injp, nwp, ts, hcm, eps))
-      if hcCombinedOut != nil:
-        hcCombinedOut[] = true
-      return
-
-    var oPtr = dstOut
-    if (downExps.nRows and 3) == 0:
-      let nVec = downExps.nRows div 4
-      let gridRed = newDim3(((nVec + GpuBlockSize - 1) div GpuBlockSize).uint32, seqLen.uint32)
-      hippoLaunchKernel(moeReduceTile4SlotsVec4Kernel, gridDim = gridRed, blockDim = blk, stream = stream,
-                        args = hippoArgs(oPtr, pPtr, nr, ts))
-    else:
-      let gridRed = newDim3(((downExps.nRows + GpuBlockSize - 1) div GpuBlockSize).uint32, seqLen.uint32)
-      hippoLaunchKernel(moeReduceTile4SlotsScalarKernel, gridDim = gridRed, blockDim = blk, stream = stream,
-                        args = hippoArgs(oPtr, pPtr, nr, ts))
+                        args = hippoArgs(oPtr, iPtr, wPtr, dPtr, sdPtr, mPtr, nc, nr, tk, dsb))
+    discard pairOut; discard hcXnOut; discard hcResHc; discard hcInject; discard hcNormW
+    discard hcMult; discard hcEps
   else:
     discard dstOut; discard pairOut; discard interBuf; discard weights; discard grpMeta
     discard downExps; discard shDown; discard nExperts; discard topK; discard seqLen; discard stream
