@@ -1291,11 +1291,16 @@ when HippoWarpSize >= 32:
 
   proc linearF32SmallRowTile16Kernel(dstData, xData, wData: ptr cfloat,
                                      nCols, nRows, seqLen: cint) {.hippoGlobal.} =
-    ## Single-pass exact-FP32 8-warp/row GEMM for small-row matrices (MoE router) across seqLen in 5..16.
+    ## Single-pass exact-FP32 8-warp/row GEMM for small-row matrices (MoE router) across 16-token tiles.
     var sWarp {.hippoShared.}: array[16 * GpuWarpsPerBlock, cfloat]
     let row = cint(blockIdx.x)
     if row >= nRows:
       return
+    let tokBase = cint(blockIdx.y) * 16'i32
+    let rem = seqLen - tokBase
+    if rem <= 0'i32:
+      return
+    let tileLen = if rem > 16'i32: 16'i32 else: rem
     let tid = cint(threadIdx.x)
     let warpId = tid shr 5'i32
     let lane = tid and 31'i32
@@ -1317,43 +1322,51 @@ when HippoWarpSize >= 32:
         w2 = w[wBase + int64(c) + 2'i64]; w3 = w[wBase + int64(c) + 3'i64]
       template accTok(tIdx: cint, accVar: var cfloat) =
         var x0, x1, x2, x3: cfloat
-        loadX4(x, tIdx * nCols + c, x0, x1, x2, x3)
+        loadX4(x, (tokBase + tIdx) * nCols + c, x0, x1, x2, x3)
         accVar = hippoFmaf(w0, x0, hippoFmaf(w1, x1, hippoFmaf(w2, x2, hippoFmaf(w3, x3, accVar))))
-      accTok(0'i32, a0); accTok(1'i32, a1); accTok(2'i32, a2); accTok(3'i32, a3); accTok(4'i32, a4)
-      if seqLen > 5'i32: accTok(5'i32, a5)
-      if seqLen > 6'i32: accTok(6'i32, a6)
-      if seqLen > 7'i32: accTok(7'i32, a7)
-      if seqLen > 8'i32: accTok(8'i32, a8)
-      if seqLen > 9'i32: accTok(9'i32, a9)
-      if seqLen > 10'i32: accTok(10'i32, a10)
-      if seqLen > 11'i32: accTok(11'i32, a11)
-      if seqLen > 12'i32: accTok(12'i32, a12)
-      if seqLen > 13'i32: accTok(13'i32, a13)
-      if seqLen > 14'i32: accTok(14'i32, a14)
-      if seqLen > 15'i32: accTok(15'i32, a15)
+      accTok(0'i32, a0)
+      if tileLen > 1'i32: accTok(1'i32, a1)
+      if tileLen > 2'i32: accTok(2'i32, a2)
+      if tileLen > 3'i32: accTok(3'i32, a3)
+      if tileLen > 4'i32: accTok(4'i32, a4)
+      if tileLen > 5'i32: accTok(5'i32, a5)
+      if tileLen > 6'i32: accTok(6'i32, a6)
+      if tileLen > 7'i32: accTok(7'i32, a7)
+      if tileLen > 8'i32: accTok(8'i32, a8)
+      if tileLen > 9'i32: accTok(9'i32, a9)
+      if tileLen > 10'i32: accTok(10'i32, a10)
+      if tileLen > 11'i32: accTok(11'i32, a11)
+      if tileLen > 12'i32: accTok(12'i32, a12)
+      if tileLen > 13'i32: accTok(13'i32, a13)
+      if tileLen > 14'i32: accTok(14'i32, a14)
+      if tileLen > 15'i32: accTok(15'i32, a15)
       c = c + GpuBlockSize.cint * 4'i32
     template emitWarp(tIdx: cint, accVal: cfloat) =
       let sv = warpReduceSum(accVal)
       if lane == 0'i32:
         sWarp[tIdx * GpuWarpsPerBlock.cint + warpId] = sv
-    emitWarp(0'i32, a0); emitWarp(1'i32, a1); emitWarp(2'i32, a2); emitWarp(3'i32, a3); emitWarp(4'i32, a4)
-    if seqLen > 5'i32: emitWarp(5'i32, a5)
-    if seqLen > 6'i32: emitWarp(6'i32, a6)
-    if seqLen > 7'i32: emitWarp(7'i32, a7)
-    if seqLen > 8'i32: emitWarp(8'i32, a8)
-    if seqLen > 9'i32: emitWarp(9'i32, a9)
-    if seqLen > 10'i32: emitWarp(10'i32, a10)
-    if seqLen > 11'i32: emitWarp(11'i32, a11)
-    if seqLen > 12'i32: emitWarp(12'i32, a12)
-    if seqLen > 13'i32: emitWarp(13'i32, a13)
-    if seqLen > 14'i32: emitWarp(14'i32, a14)
-    if seqLen > 15'i32: emitWarp(15'i32, a15)
+    emitWarp(0'i32, a0)
+    if tileLen > 1'i32: emitWarp(1'i32, a1)
+    if tileLen > 2'i32: emitWarp(2'i32, a2)
+    if tileLen > 3'i32: emitWarp(3'i32, a3)
+    if tileLen > 4'i32: emitWarp(4'i32, a4)
+    if tileLen > 5'i32: emitWarp(5'i32, a5)
+    if tileLen > 6'i32: emitWarp(6'i32, a6)
+    if tileLen > 7'i32: emitWarp(7'i32, a7)
+    if tileLen > 8'i32: emitWarp(8'i32, a8)
+    if tileLen > 9'i32: emitWarp(9'i32, a9)
+    if tileLen > 10'i32: emitWarp(10'i32, a10)
+    if tileLen > 11'i32: emitWarp(11'i32, a11)
+    if tileLen > 12'i32: emitWarp(12'i32, a12)
+    if tileLen > 13'i32: emitWarp(13'i32, a13)
+    if tileLen > 14'i32: emitWarp(14'i32, a14)
+    if tileLen > 15'i32: emitWarp(15'i32, a15)
     hippoSyncthreads()
-    if tid < seqLen:
+    if tid < tileLen:
       let b = tid * GpuWarpsPerBlock.cint
       let v = (sWarp[b + 0'i32] + sWarp[b + 1'i32] + sWarp[b + 2'i32] + sWarp[b + 3'i32]) +
               (sWarp[b + 4'i32] + sWarp[b + 5'i32] + sWarp[b + 6'i32] + sWarp[b + 7'i32])
-      dst[tid * nRows + row] = v
+      dst[(tokBase + tid) * nRows + row] = v
 
 proc linearF32Kernel(dstData, xData, wData: ptr cfloat,
                      nCols, nRows: cint, accumFlag: cint) {.hippoGlobal.} =
@@ -1793,11 +1806,16 @@ when HippoWarpSize >= 32:
 
   proc linearBf16SmallRowTile16Kernel(dstData, xData: ptr cfloat, wData: ptr uint8,
                                       nCols, nRows, seqLen: cint) {.hippoGlobal.} =
-    ## Single-pass exact-FP32 8-warp/row BF16 GEMM for small-row matrices across seqLen in 5..16.
+    ## Single-pass exact-FP32 8-warp/row BF16 GEMM for small-row matrices across 16-token tiles.
     var sWarp {.hippoShared.}: array[16 * GpuWarpsPerBlock, cfloat]
     let row = cint(blockIdx.x)
     if row >= nRows:
       return
+    let tokBase = cint(blockIdx.y) * 16'i32
+    let rem = seqLen - tokBase
+    if rem <= 0'i32:
+      return
+    let tileLen = if rem > 16'i32: 16'i32 else: rem
     let tid = cint(threadIdx.x)
     let warpId = tid shr 5'i32
     let lane = tid and 31'i32
@@ -1820,43 +1838,51 @@ when HippoWarpSize >= 32:
       let w3 = cast[cfloat](ub and 0xFFFF0000'u32)
       template accTok(tIdx: cint, accVar: var cfloat) =
         var x0, x1, x2, x3: cfloat
-        loadX4(x, tIdx * nCols + c, x0, x1, x2, x3)
+        loadX4(x, (tokBase + tIdx) * nCols + c, x0, x1, x2, x3)
         accVar = hippoFmaf(w0, x0, hippoFmaf(w1, x1, hippoFmaf(w2, x2, hippoFmaf(w3, x3, accVar))))
-      accTok(0'i32, a0); accTok(1'i32, a1); accTok(2'i32, a2); accTok(3'i32, a3); accTok(4'i32, a4)
-      if seqLen > 5'i32: accTok(5'i32, a5)
-      if seqLen > 6'i32: accTok(6'i32, a6)
-      if seqLen > 7'i32: accTok(7'i32, a7)
-      if seqLen > 8'i32: accTok(8'i32, a8)
-      if seqLen > 9'i32: accTok(9'i32, a9)
-      if seqLen > 10'i32: accTok(10'i32, a10)
-      if seqLen > 11'i32: accTok(11'i32, a11)
-      if seqLen > 12'i32: accTok(12'i32, a12)
-      if seqLen > 13'i32: accTok(13'i32, a13)
-      if seqLen > 14'i32: accTok(14'i32, a14)
-      if seqLen > 15'i32: accTok(15'i32, a15)
+      accTok(0'i32, a0)
+      if tileLen > 1'i32: accTok(1'i32, a1)
+      if tileLen > 2'i32: accTok(2'i32, a2)
+      if tileLen > 3'i32: accTok(3'i32, a3)
+      if tileLen > 4'i32: accTok(4'i32, a4)
+      if tileLen > 5'i32: accTok(5'i32, a5)
+      if tileLen > 6'i32: accTok(6'i32, a6)
+      if tileLen > 7'i32: accTok(7'i32, a7)
+      if tileLen > 8'i32: accTok(8'i32, a8)
+      if tileLen > 9'i32: accTok(9'i32, a9)
+      if tileLen > 10'i32: accTok(10'i32, a10)
+      if tileLen > 11'i32: accTok(11'i32, a11)
+      if tileLen > 12'i32: accTok(12'i32, a12)
+      if tileLen > 13'i32: accTok(13'i32, a13)
+      if tileLen > 14'i32: accTok(14'i32, a14)
+      if tileLen > 15'i32: accTok(15'i32, a15)
       c = c + GpuBlockSize.cint * 4'i32
     template emitWarp(tIdx: cint, accVal: cfloat) =
       let sv = warpReduceSum(accVal)
       if lane == 0'i32:
         sWarp[tIdx * GpuWarpsPerBlock.cint + warpId] = sv
-    emitWarp(0'i32, a0); emitWarp(1'i32, a1); emitWarp(2'i32, a2); emitWarp(3'i32, a3); emitWarp(4'i32, a4)
-    if seqLen > 5'i32: emitWarp(5'i32, a5)
-    if seqLen > 6'i32: emitWarp(6'i32, a6)
-    if seqLen > 7'i32: emitWarp(7'i32, a7)
-    if seqLen > 8'i32: emitWarp(8'i32, a8)
-    if seqLen > 9'i32: emitWarp(9'i32, a9)
-    if seqLen > 10'i32: emitWarp(10'i32, a10)
-    if seqLen > 11'i32: emitWarp(11'i32, a11)
-    if seqLen > 12'i32: emitWarp(12'i32, a12)
-    if seqLen > 13'i32: emitWarp(13'i32, a13)
-    if seqLen > 14'i32: emitWarp(14'i32, a14)
-    if seqLen > 15'i32: emitWarp(15'i32, a15)
+    emitWarp(0'i32, a0)
+    if tileLen > 1'i32: emitWarp(1'i32, a1)
+    if tileLen > 2'i32: emitWarp(2'i32, a2)
+    if tileLen > 3'i32: emitWarp(3'i32, a3)
+    if tileLen > 4'i32: emitWarp(4'i32, a4)
+    if tileLen > 5'i32: emitWarp(5'i32, a5)
+    if tileLen > 6'i32: emitWarp(6'i32, a6)
+    if tileLen > 7'i32: emitWarp(7'i32, a7)
+    if tileLen > 8'i32: emitWarp(8'i32, a8)
+    if tileLen > 9'i32: emitWarp(9'i32, a9)
+    if tileLen > 10'i32: emitWarp(10'i32, a10)
+    if tileLen > 11'i32: emitWarp(11'i32, a11)
+    if tileLen > 12'i32: emitWarp(12'i32, a12)
+    if tileLen > 13'i32: emitWarp(13'i32, a13)
+    if tileLen > 14'i32: emitWarp(14'i32, a14)
+    if tileLen > 15'i32: emitWarp(15'i32, a15)
     hippoSyncthreads()
-    if tid < seqLen:
+    if tid < tileLen:
       let b = tid * GpuWarpsPerBlock.cint
       let v = (sWarp[b + 0'i32] + sWarp[b + 1'i32] + sWarp[b + 2'i32] + sWarp[b + 3'i32]) +
               (sWarp[b + 4'i32] + sWarp[b + 5'i32] + sWarp[b + 6'i32] + sWarp[b + 7'i32])
-      dst[tid * nRows + row] = v
+      dst[(tokBase + tid) * nRows + row] = v
 
   proc linearDualBf16SmallRowDecodeKernel(dstA, dstB, xData: ptr cfloat, wA, wB: ptr uint8,
                                           nCols, nRowsA, nRowsB: cint) {.hippoGlobal.} =
@@ -7801,9 +7827,10 @@ proc gpuLinear*(dst, x: pointer, w: GpuQuantMatrix, seqLen: int,
                             blockDim = newDim3(GpuBlockSize.uint32), stream = stream,
                             args = hippoArgs(dPtr, xPtr, wPtr, nc, nr, sl))
           return
-        if seqLen <= 16:
+        if seqLen <= 32:
           var sl = seqLen.cint
-          hippoLaunchKernel(linearF32SmallRowTile16Kernel, gridDim = newDim3(w.nRows.uint32),
+          let grid16 = newDim3(w.nRows.uint32, ((seqLen + 15) div 16).uint32)
+          hippoLaunchKernel(linearF32SmallRowTile16Kernel, gridDim = grid16,
                             blockDim = newDim3(GpuBlockSize.uint32), stream = stream,
                             args = hippoArgs(dPtr, xPtr, wPtr, nc, nr, sl))
           return
@@ -7860,9 +7887,10 @@ proc gpuLinear*(dst, x: pointer, w: GpuQuantMatrix, seqLen: int,
                             blockDim = newDim3(GpuBlockSize.uint32), stream = stream,
                             args = hippoArgs(dPtr, xPtr, wPtr, nc, nr, sl))
           return
-        if seqLen <= 16:
+        if seqLen <= 32:
           var sl = seqLen.cint
-          hippoLaunchKernel(linearBf16SmallRowTile16Kernel, gridDim = newDim3(w.nRows.uint32),
+          let grid16 = newDim3(w.nRows.uint32, ((seqLen + 15) div 16).uint32)
+          hippoLaunchKernel(linearBf16SmallRowTile16Kernel, gridDim = grid16,
                             blockDim = newDim3(GpuBlockSize.uint32), stream = stream,
                             args = hippoArgs(dPtr, xPtr, wPtr, nc, nr, sl))
           return

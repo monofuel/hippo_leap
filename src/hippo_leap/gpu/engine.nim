@@ -622,7 +622,7 @@ proc initWorkspace(ws: var GpuWorkspace, hp: HParams, maxSeqLen, maxContextLen: 
   let xFp16Dim = max(max(hp.nEmb, qDim), max(hp.ssmInnerSize, max(hp.nFfn, hp.sharedExpertFfnDim)))
   ensureGpuBuf(ws.xFp16, maxSeqLen * xFp16Dim * sizeof(uint16))
   let moePairMinBytes = if hp.nExperts > 0:
-    min(maxSeqLen, 16) * (hp.nExpertsUsed + 1) * hp.nEmb * sizeof(float32)
+    min(maxSeqLen, 32) * (hp.nExpertsUsed + 1) * hp.nEmb * sizeof(float32)
   else: 0
   ensureGpuBuf(ws.scratch0, tokBytes)
   ensureGpuBuf(ws.scratch1, max(tokBytes, moePairMinBytes))
@@ -659,7 +659,7 @@ proc initWorkspace(ws: var GpuWorkspace, hp: HParams, maxSeqLen, maxContextLen: 
     if ws.moeRouterDone.devPtr == nil:
       ensureGpuBuf(ws.moeRouterDone, 8 * sizeof(int32))
       zeroGpuBuf(ws.moeRouterDone, ws.stream)
-    ensureGpuBuf(ws.moeGrpMeta, (1 + 260 * 18) * sizeof(int32))
+    ensureGpuBuf(ws.moeGrpMeta, (1 + 290 * 18) * sizeof(int32))
 
   if hp.hcMult > 0:
     ensureGpuBuf(ws.hcState, maxSeqLen * hcDim * sizeof(float32))
@@ -3681,7 +3681,7 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                           lw.moeDownExps, lw.moeShDown, hp.nExpertsUsed, seqLen, stream)
     return
 
-  if seqLen >= 5 and seqLen <= 16 and canFuseShared and
+  if seqLen >= 5 and seqLen <= 32 and canFuseShared and
      engine.ws.moeGrpMeta.devPtr != nil and
      canMoeGroupedTile16WmmaWithSh(lw.moeGateExps, lw.moeUpExps, lw.moeDownExps,
                                    lw.moeShGate, lw.moeShUp, lw.moeShDown,

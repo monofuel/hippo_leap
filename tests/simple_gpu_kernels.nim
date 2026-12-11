@@ -12639,25 +12639,26 @@ proc testOpt116GroupedTile16WmmaMoe(stream: HippoStream) =
       GpuQuantMatrix(buf: uploadGpuBuf(addr data[0], data.len, stream),
                      qType: qt, nCols: nCols, nRows: nRows, sliceBytes: sliceBytes)
 
-    var xH = newSeq[float32](16 * DEmb)
+    var xH = newSeq[float32](32 * DEmb)
     for i in 0 ..< xH.len: xH[i] = float32(((i * 11 + 5) mod 23) - 11) * 0.025'f32
     var shGateWH = newSeq[float32](DEmb)
     for i in 0 ..< shGateWH.len: shGateWH[i] = float32(((i * 7 + 3) mod 19) - 9) * 0.02'f32
-    var logitsH = newSeq[float32](16 * NExps)
-    for t in 0 ..< 16:
+    var logitsH = newSeq[float32](32 * NExps)
+    for t in 0 ..< 32:
       for e in 0 ..< NExps:
         logitsH[t * NExps + e] = -4.0'f32 + float32((t * 5 + e * 3) mod 11) * 0.05'f32
+      # Expert 0 hits all 32 tokens (exercises cnt > 16 chunk splitting in Opt #119).
       logitsH[t * NExps + 0] = 9.0'f32 + float32(t) * 0.01'f32
-      if t < 7:
+      if t < 19:
         logitsH[t * NExps + 1] = 8.0'f32 + float32(t) * 0.01'f32
       if t < 5:
         logitsH[t * NExps + 2] = 7.0'f32 + float32(t) * 0.01'f32
       logitsH[t * NExps + (3 + (t mod 4))] = 6.0'f32
-      logitsH[t * NExps + (8 + t)] = 5.0'f32
+      logitsH[t * NExps + (8 + (t mod 16))] = 5.0'f32
 
-    var resH = newSeq[float32](16 * Hc * DEmb)
+    var resH = newSeq[float32](32 * Hc * DEmb)
     for i in 0 ..< resH.len: resH[i] = float32(((i * 9 + 3) mod 21) - 10) * 0.03'f32
-    var injH = newSeq[float32](16 * Hc)
+    var injH = newSeq[float32](32 * Hc)
     for i in 0 ..< injH.len: injH[i] = float32(((i * 7 + 1) mod 15) - 7) * 0.1'f32
     var nwH = newSeq[float32](Hc * DEmb)
     for i in 0 ..< nwH.len: nwH[i] = 0.85'f32 + float32((i * 5) mod 9) * 0.04'f32
@@ -12667,19 +12668,19 @@ proc testOpt116GroupedTile16WmmaMoe(stream: HippoStream) =
     var logitsB = uploadGpuBuf(addr logitsH[0], logitsH.len * 4, stream)
     var injB = uploadGpuBuf(addr injH[0], injH.len * 4, stream)
     var nwB = uploadGpuBuf(addr nwH[0], nwH.len * 4, stream)
-    var idxGotB = allocGpuBuf(16 * TopK * 4)
-    var idxRefB = allocGpuBuf(16 * TopK * 4)
-    var wtGotB = allocGpuBuf(16 * TotalSlots * 4)
-    var wtRefB = allocGpuBuf(16 * TotalSlots * 4)
-    var metaB = allocGpuBuf((1 + 260 * 18) * 4)
-    var interGotB = allocGpuBuf(16 * TotalSlots * DInter * 4)
-    var interRefB = allocGpuBuf(16 * TotalSlots * DInter * 4)
-    var pairB = allocGpuBuf(16 * TotalSlots * DEmb * 4)
-    var outRefB = allocGpuBuf(16 * DEmb * 4)
-    var resGotB = allocGpuBuf(16 * Hc * DEmb * 4)
-    var resRefB = allocGpuBuf(16 * Hc * DEmb * 4)
-    var xnGotB = allocGpuBuf(16 * Hc * DEmb * 4)
-    var xnRefB = allocGpuBuf(16 * Hc * DEmb * 4)
+    var idxGotB = allocGpuBuf(32 * TopK * 4)
+    var idxRefB = allocGpuBuf(32 * TopK * 4)
+    var wtGotB = allocGpuBuf(32 * TotalSlots * 4)
+    var wtRefB = allocGpuBuf(32 * TotalSlots * 4)
+    var metaB = allocGpuBuf((1 + 290 * 18) * 4)
+    var interGotB = allocGpuBuf(32 * TotalSlots * DInter * 4)
+    var interRefB = allocGpuBuf(32 * TotalSlots * DInter * 4)
+    var pairB = allocGpuBuf(32 * TotalSlots * DEmb * 4)
+    var outRefB = allocGpuBuf(32 * DEmb * 4)
+    var resGotB = allocGpuBuf(32 * Hc * DEmb * 4)
+    var resRefB = allocGpuBuf(32 * Hc * DEmb * 4)
+    var xnGotB = allocGpuBuf(32 * Hc * DEmb * 4)
+    var xnRefB = allocGpuBuf(32 * Hc * DEmb * 4)
     defer:
       freeGpuBuf(xB); freeGpuBuf(shGateWB); freeGpuBuf(logitsB); freeGpuBuf(injB); freeGpuBuf(nwB)
       freeGpuBuf(idxGotB); freeGpuBuf(idxRefB); freeGpuBuf(wtGotB); freeGpuBuf(wtRefB); freeGpuBuf(metaB)
@@ -12699,7 +12700,7 @@ proc testOpt116GroupedTile16WmmaMoe(stream: HippoStream) =
       defer:
         freeGpuBuf(dExps.buf); freeGpuBuf(shD.buf)
 
-      for sl in [6, 8, 12, 16]:
+      for sl in [6, 8, 12, 16, 24, 32]:
         doAssert canMoeGroupedTile16WmmaWithSh(gExps, uExps, dExps, shG, shU, shD,
                                               NExps, TopK, sl, pairB.sizeBytes)
         hippoMemcpy(resGotB.devPtr, addr resH[0], sl * Hc * DEmb * 4, HippoMemcpyHostToDevice)
@@ -12771,29 +12772,29 @@ proc testOpt117HcWmma64x16PipeW(stream: HippoStream) =
       GpuQuantMatrix(buf: uploadGpuBuf(addr data[0], data.len, stream),
                      qType: qt, nCols: nCols, nRows: nRows)
 
-    # 1. hcUpGatedMeanWmma64x16Q4KPipeWKernel vs sl=1 per-token reference.
-    var xnUpH = newSeq[float32](16 * Hc * NEmb)
+    # 1. hcUpGatedMeanWmma64x16Q4KPipeWKernel vs sl=1 per-token reference (sl in 5..32).
+    var xnUpH = newSeq[float32](32 * Hc * NEmb)
     for i in 0 ..< xnUpH.len: xnUpH[i] = float32(((i * 11 + 3) mod 23) - 11) * 0.03'f32
-    var loUpH = newSeq[float32](16 * Lr)
+    var loUpH = newSeq[float32](32 * Lr)
     for i in 0 ..< loUpH.len: loUpH[i] = float32(((i * 7 + 5) mod 19) - 9) * 0.03'f32
     var wUpMat = mkHc117(int32(GgmlTypeQ4K), Hc * NEmb, Lr, 11)
     var xnUpB = uploadGpuBuf(addr xnUpH[0], xnUpH.len * 4, stream)
     var loUpB = uploadGpuBuf(addr loUpH[0], loUpH.len * 4, stream)
-    var mixGotB = allocGpuBuf(16 * NEmb * 4)
-    var mixRefB = allocGpuBuf(16 * NEmb * 4)
+    var mixGotB = allocGpuBuf(32 * NEmb * 4)
+    var mixRefB = allocGpuBuf(32 * NEmb * 4)
     defer:
       freeGpuBuf(wUpMat.buf); freeGpuBuf(xnUpB); freeGpuBuf(loUpB)
       freeGpuBuf(mixGotB); freeGpuBuf(mixRefB)
-    for t in 0 ..< 16:
+    for t in 0 ..< 32:
       let xp = cast[pointer](cast[uint](xnUpB.devPtr) + uint(t * Hc * NEmb * 4))
       let lp = cast[pointer](cast[uint](loUpB.devPtr) + uint(t * Lr * 4))
       let mp = cast[pointer](cast[uint](mixRefB.devPtr) + uint(t * NEmb * 4))
       doAssert gpuHcUpGatedMeanQuant(mp, xp, lp, wUpMat.buf.devPtr, int32(GgmlTypeQ4K),
                                      Hc, NEmb, Lr, 1, stream)
     hippoStreamSynchronize(stream)
-    var mixRef = newSeq[float32](16 * NEmb)
+    var mixRef = newSeq[float32](32 * NEmb)
     hippoMemcpy(addr mixRef[0], mixRefB.devPtr, mixRef.len * 4, HippoMemcpyDeviceToHost)
-    for sl in [5, 8, 12, 16]:
+    for sl in [5, 8, 12, 16, 24, 32]:
       doAssert gpuHcUpGatedMeanQuant(mixGotB.devPtr, xnUpB.devPtr, loUpB.devPtr, wUpMat.buf.devPtr,
                                      int32(GgmlTypeQ4K), Hc, NEmb, Lr, sl, stream)
       hippoStreamSynchronize(stream)
@@ -12801,16 +12802,16 @@ proc testOpt117HcWmma64x16PipeW(stream: HippoStream) =
       hippoMemcpy(addr mixGot[0], mixGotB.devPtr, mixGot.len * 4, HippoMemcpyDeviceToHost)
       for i in 0 ..< mixGot.len:
         doAssert approxEq(mixGot[i], mixRef[i], max(5e-3'f32, abs(mixRef[i]) * 5e-3'f32)),
-          "Opt #117 hcUpGatedMeanWmma64x16Q4KPipeW mismatch sl=" & $sl & " i=" & $i &
+          "Opt #117/#119 hcUpGatedMeanWmma64x16Q4KPipeW mismatch sl=" & $sl & " i=" & $i &
           " got=" & $mixGot[i] & " ref=" & $mixRef[i]
 
-    # 2. Coal4/Vec128 hcDownInj1MBlk16 for Q4K, Q6K_Q4K, Q6K at sl in [5, 8, 12, 16].
-    var xnDnH = newSeq[float32](16 * HcDim)
+    # 2. hcDownInj4MBlk16PipeW (Q4K, Q6K_Q4K) & hcDownInj1MBlk16 (Q6K) at sl in [5, 8, 12, 16, 24, 32].
+    var xnDnH = newSeq[float32](32 * HcDim)
     for i in 0 ..< xnDnH.len: xnDnH[i] = float32(((i * 13 + 7) mod 25) - 12) * 0.025'f32
     var xnDnB = uploadGpuBuf(addr xnDnH[0], xnDnH.len * 4, stream)
-    var partB = allocGpuBuf(16 * 16 * (Lr + Hc) * 4)
-    var loGotB = allocGpuBuf(16 * Lr * 4); var loRefB = allocGpuBuf(16 * Lr * 4)
-    var injGotB = allocGpuBuf(16 * Hc * 4); var injRefB = allocGpuBuf(16 * Hc * 4)
+    var partB = allocGpuBuf(16 * 32 * (Lr + Hc) * 4)
+    var loGotB = allocGpuBuf(32 * Lr * 4); var loRefB = allocGpuBuf(32 * Lr * 4)
+    var injGotB = allocGpuBuf(32 * Hc * 4); var injRefB = allocGpuBuf(32 * Hc * 4)
     defer:
       freeGpuBuf(xnDnB); freeGpuBuf(partB)
       freeGpuBuf(loGotB); freeGpuBuf(loRefB); freeGpuBuf(injGotB); freeGpuBuf(injRefB)
@@ -12821,7 +12822,7 @@ proc testOpt117HcWmma64x16PipeW(stream: HippoStream) =
       var wI = mkHc117(qtI, Hc, HcDim, 22)
       defer:
         freeGpuBuf(wD.buf); freeGpuBuf(wI.buf)
-      for t in 0 ..< 16:
+      for t in 0 ..< 32:
         let xp = cast[pointer](cast[uint](xnDnB.devPtr) + uint(t * HcDim * 4))
         let lp = cast[pointer](cast[uint](loRefB.devPtr) + uint(t * Lr * 4))
         let ip = cast[pointer](cast[uint](injRefB.devPtr) + uint(t * Hc * 4))
@@ -12830,10 +12831,10 @@ proc testOpt117HcWmma64x16PipeW(stream: HippoStream) =
         gpuLinear(partB.devPtr, xp, wI, 1, stream)
         gpuHcScaleSiluSplit(partB.devPtr, ip, partB.devPtr, 0, Hc, 1, stream)
       hippoStreamSynchronize(stream)
-      var loRef = newSeq[float32](16 * Lr); var injRef = newSeq[float32](16 * Hc)
+      var loRef = newSeq[float32](32 * Lr); var injRef = newSeq[float32](32 * Hc)
       hippoMemcpy(addr loRef[0], loRefB.devPtr, loRef.len * 4, HippoMemcpyDeviceToHost)
       hippoMemcpy(addr injRef[0], injRefB.devPtr, injRef.len * 4, HippoMemcpyDeviceToHost)
-      for sl in [5, 8, 12, 16]:
+      for sl in [5, 8, 12, 16, 24, 32]:
         doAssert gpuHcDownInjectSiluPrefillWmma(loGotB.devPtr, injGotB.devPtr, partB.devPtr,
                                                 xnDnB.devPtr, wD.buf.devPtr, wI.buf.devPtr,
                                                 qtD, qtI, HcDim, Lr, Hc, sl, partB.sizeBytes,
@@ -12844,10 +12845,20 @@ proc testOpt117HcWmma64x16PipeW(stream: HippoStream) =
         hippoMemcpy(addr injGot[0], injGotB.devPtr, injGot.len * 4, HippoMemcpyDeviceToHost)
         for i in 0 ..< loGot.len:
           doAssert approxEq(loGot[i], loRef[i], max(5e-3'f32, abs(loRef[i]) * 5e-3'f32)),
-            "Opt #117 hcDownInj1MBlk16 lo mismatch qtD=" & $qtD & " sl=" & $sl & " i=" & $i
+            "Opt #117/#119 hcDownInj lo mismatch qtD=" & $qtD & " sl=" & $sl & " i=" & $i
         for i in 0 ..< injGot.len:
           doAssert approxEq(injGot[i], injRef[i], max(5e-3'f32, abs(injRef[i]) * 5e-3'f32)),
-            "Opt #117 hcDownInj1MBlk16 inj mismatch qtI=" & $qtI & " sl=" & $sl & " i=" & $i
+            "Opt #117/#119 hcDownInj inj mismatch qtI=" & $qtI & " sl=" & $sl & " i=" & $i
+        if sl == 16 or sl == 32:
+          doAssert gpuHcDownInjectSiluPrefillWmma(loGotB.devPtr, nil, partB.devPtr,
+                                                  xnDnB.devPtr, wD.buf.devPtr, nil,
+                                                  qtD, qtD, HcDim, Lr, Hc, sl, partB.sizeBytes,
+                                                  wantInject = false, separateInj = false, stream)
+          hippoStreamSynchronize(stream)
+          hippoMemcpy(addr loGot[0], loGotB.devPtr, loGot.len * 4, HippoMemcpyDeviceToHost)
+          for i in 0 ..< loGot.len:
+            doAssert approxEq(loGot[i], loRef[i], max(5e-3'f32, abs(loRef[i]) * 5e-3'f32)),
+              "Opt #119 hcDownInj noInj lo mismatch qtD=" & $qtD & " sl=" & $sl & " i=" & $i
 
 proc testOpt118DeltaNetDeferredPingPong(stream: HippoStream) =
   ## Verify Opt #118 mixed-parity batched MTP + in-place rollback + batched non-MTP DeltaNet bit-exact parity.
