@@ -1,11 +1,54 @@
 ## HTTP server entry point exposing OpenAI Chat Completions, Responses API, and LoRA routes.
 
 import
-  std/[os, strformat, strutils, times],
+  std/[os, posix, strformat, strutils, times],
   mummy, mummy/routers,
   ./[common, config, handlers, inference, safetensors, scheduler]
 
-var ctx: InferenceContext
+const
+  DrainPollMs = 50
+  DrainGraceSeconds = 15.0
+
+var
+  ctx: InferenceContext
+  sigStopFlag {.volatile.}: cint = 0
+  drainThread: Thread[void]
+
+proc handleShutdownSignal(sig: cint) {.noconv.} =
+  ## Signal-safe POSIX handler that marks the server for graceful drain on SIGTERM/SIGINT.
+  discard sig
+  sigStopFlag = 1
+
+proc drainWatcherBody() {.gcsafe.} =
+  ## Monitor shutdown signals or /admin/drain, wait for active requests to finish, then exit cleanly.
+  {.cast(gcsafe).}:
+    while sigStopFlag == 0 and not isDrainRequested():
+      sleep(DrainPollMs)
+
+    requestServerDrain()
+    let tStart = epochTime()
+    let activeNow = getActiveRequests()
+    echo &"[hippo_leap] Drain requested (active_requests={activeNow}); waiting up to {int(DrainGraceSeconds)}s..."
+    stdout.flushFile()
+
+    while getActiveRequests() > 0 and (epochTime() - tStart) < DrainGraceSeconds:
+      sleep(DrainPollMs)
+
+    let remaining = getActiveRequests()
+    if remaining == 0:
+      echo "[hippo_leap] All active requests drained cleanly; shutting down."
+    else:
+      echo &"[hippo_leap] Drain grace elapsed with {remaining} active request(s); shutting down."
+    stdout.flushFile()
+
+    if inferScheduler != nil:
+      stopBatchScheduler(inferScheduler)
+      inferScheduler = nil
+    quit(0)
+
+proc drainWatcherThread() {.thread.} =
+  ## Thread trampoline for graceful drain supervision.
+  drainWatcherBody()
 
 proc formatDisplayUrl(address: string, port: int): string =
   ## Return a clickable loopback URL for wildcard binds or the configured host URL.
@@ -18,8 +61,11 @@ proc formatDisplayUrl(address: string, port: int): string =
 proc runServer*(cfg: ServerConfig) =
   ## Start the mummy HTTP server with OpenAI-compatible Chat, Responses, and LoRA routes.
   initServerState()
+  setServerState(ssLoading)
   inferDefaultMaxTokens = cfg.maxTokens
   inferMtpDrafts = cfg.mtpDrafts
+  inferMaxContext = cfg.maxContextLen
+  inferKvQuant = if cfg.kvQuantQ8: "q8_0" else: "f16"
 
   echo &"Starting hippo_leap {Version} (bind {cfg.address}:{cfg.port})"
   stdout.flushFile()
@@ -73,10 +119,20 @@ proc runServer*(cfg: ServerConfig) =
     echo "WARNING: No model path set. Inference will be unavailable."
     echo "Set HIPPO_LEAP_MODEL=/path/to/model.gguf to enable inference."
 
+  setServerState(ssReady)
+  var sa: Sigaction
+  sa.sa_handler = handleShutdownSignal
+  discard sigemptyset(sa.sa_mask)
+  sa.sa_flags = 0
+  discard sigaction(SIGTERM, sa, nil)
+  discard sigaction(SIGINT, sa, nil)
+  createThread(drainThread, drainWatcherThread)
+
   var router: Router
   router.get("/health", healthHandler)
   router.get("/healthz", healthHandler)
   router.get("/v1/health", healthHandler)
+  router.post("/admin/drain", drainHandler)
   router.get("/v1/models", listModelsHandler)
   router.post("/v1/chat/completions", chatCompletionsHandler)
   router.post("/v1/responses", createResponseHandler)
