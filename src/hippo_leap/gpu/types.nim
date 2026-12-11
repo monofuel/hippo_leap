@@ -15,8 +15,24 @@ const
 type
   HippoAllocRef* = type(hippoMalloc(1))
 
+  PinnedHostAllocObj = object
+    hostPtr*: pointer
+    devPtr*: pointer
+    sizeBytes*: int
+    mapped*: bool
+
+  PinnedHostAllocRef* = ref PinnedHostAllocObj
+
+  PinnedHostBuf* = object
+    alloc*: PinnedHostAllocRef
+    hostPtr*: pointer
+    devPtr*: pointer
+    sizeBytes*: int
+
   GpuBuf* = object
     alloc*: HippoAllocRef
+    hostAlloc*: PinnedHostAllocRef
+    hostPtr*: pointer
     devPtr*: pointer
     sizeBytes*: int
 
@@ -165,6 +181,8 @@ type
   GpuKvCache* = object
     k*: seq[GpuBuf]
     v*: seq[GpuBuf]
+    stageK*: GpuBuf
+    stageV*: GpuBuf
     # Indexer K cache + persistent pooled/normed/RoPE K cache for Qwen4 QSA attention layers
     idxK*: seq[GpuBuf]
     idxKPool*: seq[GpuBuf]
@@ -176,6 +194,7 @@ type
     nSlots*: int
     slotCurLen*: seq[int]
     kvQuantQ8*: bool
+    hostKv*: bool
     kvSlotBytes*: int
     kvScaleOffBytes*: int
     idxKSlotBytes*: int
@@ -261,11 +280,45 @@ type
     eventsReady*: bool
     initialized*: bool
 
+proc `=destroy`(x: var PinnedHostAllocObj) =
+  ## Release page-locked host memory when the owning ref count reaches zero.
+  if x.hostPtr != nil:
+    try:
+      hippoHostFree(x.hostPtr)
+    except CatchableError:
+      discard
+    x.hostPtr = nil
+    x.devPtr = nil
+    x.sizeBytes = 0
+
+proc allocPinnedHostBuf*(sizeBytes: int, mapped = false): PinnedHostBuf =
+  ## Allocate page-locked host memory (optionally mapped into GPU address space for zero-copy kernels).
+  let allocSize = max(sizeBytes, 4)
+  let flags = if mapped: HippoHostAllocMapped else: HippoHostAllocDefault
+  let hp = hippoHostAlloc(allocSize, flags)
+  let dp = if mapped: hippoHostGetDevicePointer(hp) else: nil
+  let a = PinnedHostAllocRef(hostPtr: hp, devPtr: dp, sizeBytes: allocSize, mapped: mapped)
+  PinnedHostBuf(alloc: a, hostPtr: hp, devPtr: dp, sizeBytes: allocSize)
+
+proc freePinnedHostBuf*(buf: var PinnedHostBuf) =
+  ## Release reference to a page-locked host buffer.
+  buf.alloc = nil
+  buf.hostPtr = nil
+  buf.devPtr = nil
+  buf.sizeBytes = 0
+
 proc allocGpuBuf*(sizeBytes: int): GpuBuf =
   ## Allocate a GPU buffer via Hippo.
   let allocSize = max(sizeBytes, 4)
   let a = hippoMalloc(allocSize)
   GpuBuf(alloc: a, devPtr: a.p, sizeBytes: allocSize)
+
+proc allocHostMappedGpuBuf*(sizeBytes: int): GpuBuf =
+  ## Allocate mapped page-locked host memory exposed as a zero-copy GPU buffer.
+  let allocSize = max(sizeBytes, 4)
+  let pb = allocPinnedHostBuf(allocSize, mapped = true)
+  zeroMem(pb.hostPtr, allocSize)
+  GpuBuf(alloc: nil, hostAlloc: pb.alloc, hostPtr: pb.hostPtr, devPtr: pb.devPtr, sizeBytes: allocSize)
 
 proc uploadGpuBuf*(src: pointer, sizeBytes: int, stream: HippoStream = nil): GpuBuf =
   ## Allocate a GPU buffer and copy host bytes into it safely (unpinned mmap compatible).
@@ -299,11 +352,13 @@ proc uploadGpuBufStaged*(src: pointer, sizeBytes: int,
   hippoStreamSynchronize(stream)
 
 proc zeroGpuBuf*(buf: GpuBuf, stream: HippoStream = nil) =
-  ## Zero-fill an allocated GPU buffer.
+  ## Zero-fill an allocated GPU or mapped host buffer.
   if buf.devPtr == nil or buf.sizeBytes <= 0:
     return
   if stream != nil:
     hippoMemsetAsync(buf.devPtr, 0, buf.sizeBytes, stream)
+  elif buf.hostPtr != nil:
+    zeroMem(buf.hostPtr, buf.sizeBytes)
   else:
     hippoMemset(buf.devPtr, 0, buf.sizeBytes)
 
@@ -313,7 +368,9 @@ proc ensureGpuBuf*(buf: var GpuBuf, neededBytes: int) =
     buf = allocGpuBuf(neededBytes)
 
 proc freeGpuBuf*(buf: var GpuBuf) =
-  ## Release reference to a GPU buffer (ARC/ORC destructor calls hippoFree).
+  ## Release reference to a GPU or mapped host buffer (ARC/ORC destructor frees backing memory).
   buf.alloc = nil
+  buf.hostAlloc = nil
+  buf.hostPtr = nil
   buf.devPtr = nil
   buf.sizeBytes = 0

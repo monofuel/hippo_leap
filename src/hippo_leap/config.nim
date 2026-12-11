@@ -19,7 +19,9 @@ type
     loraPath*: string
     loraDir*: string
     hostEmbMode*: HostEmbMode
+    hostKv*: bool
     kvQuantQ8*: bool
+    prefixCacheRamGb*: float64
     skipVramCheck*: bool
 
 proc parseHostEmbMode*(s: string): HostEmbMode =
@@ -52,7 +54,9 @@ proc defaultConfig*(): ServerConfig =
     loraPath: "",
     loraDir: "",
     hostEmbMode: hemAuto,
+    hostKv: false,
     kvQuantQ8: false,
+    prefixCacheRamGb: -1.0,
     skipVramCheck: false,
   )
 
@@ -89,9 +93,15 @@ proc loadConfig*(): ServerConfig =
   let hostEmbEnv = getEnv("HIPPO_LEAP_HOST_EMB", "")
   if hostEmbEnv.len > 0:
     result.hostEmbMode = parseHostEmbMode(hostEmbEnv)
+  let hostKvEnv = getEnv("HIPPO_LEAP_HOST_KV", "").strip().toLowerAscii()
+  if hostKvEnv in ["1", "true", "yes", "on"]:
+    result.hostKv = true
   let kvQuantEnv = getEnv("HIPPO_LEAP_KV_QUANT", "")
   if kvQuantEnv.len > 0:
     result.kvQuantQ8 = parseKvQuantQ8(kvQuantEnv)
+  let prefixRamEnv = getEnv("HIPPO_LEAP_PREFIX_CACHE_RAM_GB", "").strip()
+  if prefixRamEnv.len > 0:
+    result.prefixCacheRamGb = parseFloat(prefixRamEnv)
   let noVramEnv = getEnv("HIPPO_LEAP_NO_VRAM_CHECK", "").strip().toLowerAscii()
   if noVramEnv in ["1", "true", "yes", "on"]:
     result.skipVramCheck = true

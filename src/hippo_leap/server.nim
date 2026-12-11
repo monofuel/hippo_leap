@@ -80,7 +80,9 @@ proc runServer*(cfg: ServerConfig) =
                                nSlots = effectiveSlots,
                                hostEmbMode = cfg.hostEmbMode,
                                skipVramCheck = cfg.skipVramCheck,
-                               kvQuantQ8 = cfg.kvQuantQ8)
+                               kvQuantQ8 = cfg.kvQuantQ8,
+                               hostKv = cfg.hostKv,
+                               prefixCacheRamGb = cfg.prefixCacheRamGb)
     inferCtx = addr ctx
     inferBaseModelId = extractFilename(cfg.modelPath)
     echo &"Model loaded in {epochTime() - t0:.1f}s: {inferBaseModelId} ({ctx.model.hparams.arch}, {ctx.model.hparams.nLayer} layers, {ctx.model.hparams.nVocab} vocab)"
@@ -88,8 +90,15 @@ proc runServer*(cfg: ServerConfig) =
       if ctx.engine.weights.tokEmbHostMapped:
         let savedMiB = int((ctx.engine.weights.tokEmbSavedBytes + 512'i64 * 1024'i64) div (1024'i64 * 1024'i64))
         echo &"Host-mapped token_embd.weight enabled (saved {savedMiB} MiB VRAM)"
+      if ctx.engine.kv.hostKv:
+        echo "Host-mapped KV/indexer cache enabled (pinned zero-copy host RAM; idxKPool in VRAM)"
       if ctx.engine.kv.kvQuantQ8:
         echo "Quantized KV cache enabled: q8_0"
+      if ctx.engine.prefixCacheMaxBytes > 0'i64:
+        let budgetGiB = float64(ctx.engine.prefixCacheMaxBytes) / (1024.0 * 1024.0 * 1024.0)
+        echo &"Pinned Host-RAM LRU prefix-state cache enabled (budget: {budgetGiB:.1f} GiB)"
+      else:
+        echo "Pinned Host-RAM LRU prefix-state cache disabled (budget: 0 GiB)"
     if cfg.mtpDrafts > 0:
       echo &"MTP speculative decoding enabled: {cfg.mtpDrafts} draft tokens/step"
     when UseHippoEngine:

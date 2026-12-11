@@ -154,4 +154,56 @@ static __device__ __forceinline__ void wmmaAtomicAddF32Dev(float* p, float v) {
   unsafeAtomicAdd(p, v);
 }
 
+static __device__ __forceinline__ void wmmaSchedBarrierDev() {
+  __builtin_amdgcn_sched_barrier(0);
+}
+
+static __device__ __forceinline__ void draftUnpackQ3ToFrag16Dev(void* fragPtr, unsigned int a, unsigned int b, unsigned short dBits) {
+  unsigned int dPair = (unsigned int)dBits | ((unsigned int)dBits << 16);
+  __half2 scale = *reinterpret_cast<__half2*>(&dPair);
+  unsigned int b515 = 0x60076007u;
+  __half2 bias = *reinterpret_cast<__half2*>(&b515);
+  unsigned int* dst = reinterpret_cast<unsigned int*>(fragPtr);
+  unsigned int bPair = (b & 0xFFu) | ((b << 8) & 0xFFFF0000u);
+  #define UNPACK_DR3(val, idx) do { \
+    unsigned int bits = (((val) & 0x00070007u) << 1) | 0x60006000u; \
+    __half2 h = *reinterpret_cast<__half2*>(&bits); \
+    __half2 r = __hmul2(__hsub2(h, bias), scale); \
+    dst[idx] = *reinterpret_cast<unsigned int*>(&r); \
+  } while(0)
+  UNPACK_DR3(a, 0);
+  UNPACK_DR3(a >> 3, 1);
+  UNPACK_DR3(a >> 6, 2);
+  UNPACK_DR3(a >> 9, 3);
+  UNPACK_DR3(a >> 12, 4);
+  UNPACK_DR3(bPair, 5);
+  UNPACK_DR3(bPair >> 3, 6);
+  unsigned int p7 = ((bPair >> 6) & 0x00030003u) | ((a >> 13) & 0x00040004u);
+  UNPACK_DR3(p7, 7);
+  #undef UNPACK_DR3
+}
+
+static __device__ __forceinline__ void draftUnpackQ2ToFrag16Dev(void* fragPtr, unsigned int a, unsigned short dBits) {
+  unsigned int dPair = (unsigned int)dBits | ((unsigned int)dBits << 16);
+  __half2 scale = *reinterpret_cast<__half2*>(&dPair);
+  unsigned int b513 = 0x60036003u;
+  __half2 bias = *reinterpret_cast<__half2*>(&b513);
+  unsigned int* dst = reinterpret_cast<unsigned int*>(fragPtr);
+  #define UNPACK_DR2(val, idx) do { \
+    unsigned int bits = (((val) & 0x00030003u) << 1) | 0x60006000u; \
+    __half2 h = *reinterpret_cast<__half2*>(&bits); \
+    __half2 r = __hmul2(__hsub2(h, bias), scale); \
+    dst[idx] = *reinterpret_cast<unsigned int*>(&r); \
+  } while(0)
+  UNPACK_DR2(a, 0);
+  UNPACK_DR2(a >> 2, 1);
+  UNPACK_DR2(a >> 4, 2);
+  UNPACK_DR2(a >> 6, 3);
+  UNPACK_DR2(a >> 8, 4);
+  UNPACK_DR2(a >> 10, 5);
+  UNPACK_DR2(a >> 12, 6);
+  UNPACK_DR2(a >> 14, 7);
+  #undef UNPACK_DR2
+}
+
 #endif

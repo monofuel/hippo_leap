@@ -87,7 +87,9 @@ proc loadInferenceContext*(modelPath: string, maxContextLen: int,
                            loadMtp = true, nSlots = 1,
                            hostEmbMode = hemAuto,
                            skipVramCheck = false,
-                           kvQuantQ8 = false): InferenceContext =
+                           kvQuantQ8 = false,
+                           hostKv = false,
+                           prefixCacheRamGb = -1.0): InferenceContext =
   ## Load a GGUF model, parse vocab, init KV/SSM caches, and upload weights to GPU.
   result.model = loadModel(modelPath)
   result.vocab = loadVocab(result.model.gguf)
@@ -96,13 +98,16 @@ proc loadInferenceContext*(modelPath: string, maxContextLen: int,
   when UseHippoEngine:
     result.engine = initEngine(result.model, maxContextLen, loadMtp = loadMtp, nSlots = nSlots,
                                hostEmbMode = hostEmbMode, skipVramCheck = skipVramCheck,
-                               kvQuantQ8 = kvQuantQ8)
+                               kvQuantQ8 = kvQuantQ8, hostKv = hostKv,
+                               prefixCacheRamGb = prefixCacheRamGb)
   else:
     discard nSlots
     discard loadMtp
     discard hostEmbMode
     discard skipVramCheck
     discard kvQuantQ8
+    discard hostKv
+    discard prefixCacheRamGb
     result.cache = initKvCache(result.model.hparams, maxContextLen)
     loadModelBackend(result.model, result.model.hparams)
   result.loaded = true

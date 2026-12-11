@@ -5103,6 +5103,9 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
   proc wmmaDsSwizzleXor16F32Dev*(v: cfloat): cfloat {.importc: "wmmaDsSwizzleXor16F32Dev", header: WmmaDevHelpersHeader.}
   proc wmmaWarpAllReduceSumSwizzleDev*(v: cfloat): cfloat {.importc: "wmmaWarpAllReduceSumSwizzleDev", header: WmmaDevHelpersHeader.}
   proc wmmaAtomicAddF32Dev*(p: ptr cfloat, v: cfloat) {.importc: "wmmaAtomicAddF32Dev", header: WmmaDevHelpersHeader.}
+  proc wmmaSchedBarrierDev*() {.importc: "wmmaSchedBarrierDev", header: WmmaDevHelpersHeader.}
+  proc draftUnpackQ3ToFrag16Dev(fragPtr: pointer, w0, w1: uint32, d16: uint16) {.importc: "draftUnpackQ3ToFrag16Dev", header: WmmaDevHelpersHeader.}
+  proc draftUnpackQ2ToFrag16Dev(fragPtr: pointer, w0: uint32, d16: uint16) {.importc: "draftUnpackQ2ToFrag16Dev", header: WmmaDevHelpersHeader.}
 
   template wmmaLoadFrag16Vec*(frag: var HippoWmmaHalf16, basePtr: pointer) =
     ## Vectorized 32-byte LDS fragment load (compiles to 2x ds_load_b128 instead of 16x ds_load_u16).
@@ -6399,7 +6402,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
           wmmaLoadFrag16Vec(fa, addr sW[aRowBase + ko])
           wmmaLoadFrag16Vec(fb, addr sX[bRowBase + ko])
           acc = hippoWmmaF32_16x16x16_f16(fb, fa, acc)
-          {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+          wmmaSchedBarrierDev()
         sk(0)
         sk(16)
         hippoSyncthreads()
@@ -6528,7 +6531,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
           wmmaLoadFrag16Vec(fa, addr sW[aRowBase + ko])
           wmmaLoadFrag16Vec(fb, addr sX[bRowBase + ko])
           acc = hippoWmmaF32_16x16x16_f16(fb, fa, acc)
-          {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+          wmmaSchedBarrierDev()
         sk(0)
         sk(16)
         hippoSyncthreads()
@@ -6659,14 +6662,14 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
             if okRow:
               dVal = hippoHalfToFloat(uint16(w[bsCur + 208'i64]) or (uint16(w[bsCur + 209'i64]) shl 8'u16))
               pfH(bsCur, 0'i32)
-        {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+        wmmaSchedBarrierDev()
         template sk(ko: static int) =
           var fa {.noinit.}: HippoWmmaHalf16
           var fb {.noinit.}: HippoWmmaHalf16
           wmmaLoadFrag16Vec(fa, addr sW[aRowBase + ko])
           wmmaLoadFrag16Vec(fb, addr sX[bRowBase + ko])
           acc = hippoWmmaF32_16x16x16_f16(fb, fa, acc)
-          {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+          wmmaSchedBarrierDev()
         sk(0); sk(16); sk(32); sk(48)
         hippoSyncthreads()
         kCol = nxtCol
@@ -6784,14 +6787,14 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
             bsCur = bsCur + 144'i64
             pfHdr(bsCur)
             pfQ(bsCur, 0'i32)
-        {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+        wmmaSchedBarrierDev()
         template sk(ko: static int) =
           var fa {.noinit.}: HippoWmmaHalf16
           var fb {.noinit.}: HippoWmmaHalf16
           wmmaLoadFrag16Vec(fa, addr sW[aRowBase + ko])
           wmmaLoadFrag16Vec(fb, addr sX[bRowBase + ko])
           acc = hippoWmmaF32_16x16x16_f16(fb, fa, acc)
-          {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+          wmmaSchedBarrierDev()
         sk(0); sk(16); sk(32); sk(48)
         hippoSyncthreads()
         kCol = nxtCol
@@ -6883,7 +6886,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
           wmmaLoadFrag16Vec(fa, addr sW[aRowBase + ko])
           wmmaLoadFrag16Vec(fb, addr sX[bRowBase + ko])
           acc = hippoWmmaF32_16x16x16_f16(fb, fa, acc)
-          {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+          wmmaSchedBarrierDev()
         sk(0); sk(16)
         hippoSyncthreads()
         kCol = kCol + 128'i32
@@ -9872,14 +9875,14 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
             bsCur = bsCur + 144'i64
             pfHdr(bsCur)
             pfQ(bsCur, 0'i32)
-        {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+        wmmaSchedBarrierDev()
         template sk(ko: static int) =
           var fa {.noinit.}: HippoWmmaHalf16
           var fb {.noinit.}: HippoWmmaHalf16
           wmmaLoadFrag16Vec(fa, addr sW[aRowBase + ko])
           wmmaLoadFrag16Vec(fb, addr sX[bRowBase + ko])
           acc = hippoWmmaF32_16x16x16_f16(fb, fa, acc)
-          {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+          wmmaSchedBarrierDev()
         sk(0); sk(16); sk(32); sk(48)
         hippoSyncthreads()
         kCol = nxtCol
@@ -9997,14 +10000,14 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
             if okRow:
               dVal = hippoHalfToFloat(uint16(w[bsCur + 208'i64]) or (uint16(w[bsCur + 209'i64]) shl 8'u16))
               pfH(bsCur, 0'i32)
-        {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+        wmmaSchedBarrierDev()
         template sk(ko: static int) =
           var fa {.noinit.}: HippoWmmaHalf16
           var fb {.noinit.}: HippoWmmaHalf16
           wmmaLoadFrag16Vec(fa, addr sW[aRowBase + ko])
           wmmaLoadFrag16Vec(fb, addr sX[bRowBase + ko])
           acc = hippoWmmaF32_16x16x16_f16(fb, fa, acc)
-          {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+          wmmaSchedBarrierDev()
         sk(0); sk(16); sk(32); sk(48)
         hippoSyncthreads()
         kCol = nxtCol
@@ -10117,7 +10120,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
           wmmaLoadFrag16Vec(fa, addr sW[aRowBase + ko])
           wmmaLoadFrag16Vec(fb, addr sX[bRowBase + ko])
           acc = hippoWmmaF32_16x16x16_f16(fb, fa, acc)
-          {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+          wmmaSchedBarrierDev()
         sk(0); sk(16)
         hippoSyncthreads()
         kCol = nxtCol
@@ -10241,7 +10244,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
           wmmaLoadFrag16Vec(fa, addr sW[aRowBase + ko])
           wmmaLoadFrag16Vec(fb, addr sX[bRowBase + ko])
           acc = hippoWmmaF32_16x16x16_f16(fb, fa, acc)
-          {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+          wmmaSchedBarrierDev()
         sk(0); sk(16)
         hippoSyncthreads()
         kCol = nxtCol
@@ -12374,7 +12377,7 @@ when HippoWarpSize >= 32:
 
         evalRow2(0'i32, a00, a01, a02, a03)
         when defined(HippoRuntime) and HippoRuntime == "HIP":
-          {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+          wmmaSchedBarrierDev()
         evalRow2(1'i32, a10, a11, a12, a13)
         hippoSyncthreads()
         chunk = chunk + 1'i32
@@ -12571,62 +12574,13 @@ when HippoWarpSize >= 32:
     defineDraftLmHeadArgmaxWmma64x16Kernel(draftLmHeadArgmaxQ2Wmma64x16Kernel, false)
     defineDraftLmHeadArgmaxWmma64x16Kernel(draftLmHeadArgmaxQ3Wmma64x16Kernel, true)
 
-    proc draftUnpackQ3ToFrag16(frag: var HippoWmmaHalf16, w0, w1: uint32, d16: uint16) {.hippoDevice, inline.} =
+    template draftUnpackQ3ToFrag16(frag: var HippoWmmaHalf16, w0, w1: uint32, d16: uint16) =
       ## Unpack 16 3-bit values directly into a HippoWmmaHalf16 fragment using IEEE FP16 0x6000 (512.0, ULP 0.5).
-      {.emit: """
-        unsigned short dBits = `d16`;
-        unsigned int dPair = (unsigned int)dBits | ((unsigned int)dBits << 16);
-        __half2 scale = *reinterpret_cast<__half2*>(&dPair);
-        unsigned int b515 = 0x60076007u;
-        __half2 bias = *reinterpret_cast<__half2*>(&b515);
-        unsigned int* dst = reinterpret_cast<unsigned int*>(&`frag`);
-        unsigned int a = `w0`;
-        unsigned int b = `w1`;
-        unsigned int bPair = (b & 0xFFu) | ((b << 8) & 0xFFFF0000u);
-        #define UNPACK_DR3(val, idx) do { \
-          unsigned int bits = (((val) & 0x00070007u) << 1) | 0x60006000u; \
-          __half2 h = *reinterpret_cast<__half2*>(&bits); \
-          __half2 r = __hmul2(__hsub2(h, bias), scale); \
-          dst[idx] = *reinterpret_cast<unsigned int*>(&r); \
-        } while(0)
-        UNPACK_DR3(a, 0);
-        UNPACK_DR3(a >> 3, 1);
-        UNPACK_DR3(a >> 6, 2);
-        UNPACK_DR3(a >> 9, 3);
-        UNPACK_DR3(a >> 12, 4);
-        UNPACK_DR3(bPair, 5);
-        UNPACK_DR3(bPair >> 3, 6);
-        unsigned int p7 = ((bPair >> 6) & 0x00030003u) | ((a >> 13) & 0x00040004u);
-        UNPACK_DR3(p7, 7);
-        #undef UNPACK_DR3
-      """.}
+      draftUnpackQ3ToFrag16Dev(addr frag, w0, w1, d16)
 
-    proc draftUnpackQ2ToFrag16(frag: var HippoWmmaHalf16, w0: uint32, d16: uint16) {.hippoDevice, inline.} =
+    template draftUnpackQ2ToFrag16(frag: var HippoWmmaHalf16, w0: uint32, d16: uint16) =
       ## Unpack 16 2-bit values directly into a HippoWmmaHalf16 fragment using IEEE FP16 0x6000 (512.0, ULP 0.5).
-      {.emit: """
-        unsigned short dBits = `d16`;
-        unsigned int dPair = (unsigned int)dBits | ((unsigned int)dBits << 16);
-        __half2 scale = *reinterpret_cast<__half2*>(&dPair);
-        unsigned int b513 = 0x60036003u;
-        __half2 bias = *reinterpret_cast<__half2*>(&b513);
-        unsigned int* dst = reinterpret_cast<unsigned int*>(&`frag`);
-        unsigned int a = `w0`;
-        #define UNPACK_DR2(val, idx) do { \
-          unsigned int bits = (((val) & 0x00030003u) << 1) | 0x60006000u; \
-          __half2 h = *reinterpret_cast<__half2*>(&bits); \
-          __half2 r = __hmul2(__hsub2(h, bias), scale); \
-          dst[idx] = *reinterpret_cast<unsigned int*>(&r); \
-        } while(0)
-        UNPACK_DR2(a, 0);
-        UNPACK_DR2(a >> 2, 1);
-        UNPACK_DR2(a >> 4, 2);
-        UNPACK_DR2(a >> 6, 3);
-        UNPACK_DR2(a >> 8, 4);
-        UNPACK_DR2(a >> 10, 5);
-        UNPACK_DR2(a >> 12, 6);
-        UNPACK_DR2(a >> 14, 7);
-        #undef UNPACK_DR2
-      """.}
+      draftUnpackQ2ToFrag16Dev(addr frag, w0, d16)
 
     template defineDraftLmHeadReg128_256TKernel(procName: untyped, is3Bit: static bool) =
       proc procName(partVal, partVal2: ptr cfloat, partIdx: ptr cint,
@@ -13262,7 +13216,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
           wmmaLoadFrag16Vec(fa, addr sW[aRowBase + ko])
           wmmaLoadFrag16Vec(fb, addr sX[bRowBase + ko])
           acc = hippoWmmaF32_16x16x16_f16(fb, fa, acc)
-          {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+          wmmaSchedBarrierDev()
         sk(0)
         sk(16)
         hippoSyncthreads()
@@ -13424,14 +13378,14 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
             if okRow:
               dVal = hippoHalfToFloat(uint16(w[bsCur + 208'i64]) or (uint16(w[bsCur + 209'i64]) shl 8'u16))
               pfH(bsCur, 0'i32)
-        {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+        wmmaSchedBarrierDev()
         template sk(ko: static int) =
           var fa {.noinit.}: HippoWmmaHalf16
           var fb {.noinit.}: HippoWmmaHalf16
           wmmaLoadFrag16Vec(fa, addr sW[aRowBase + ko])
           wmmaLoadFrag16Vec(fb, addr sX[bRowBase + ko])
           acc = hippoWmmaF32_16x16x16_f16(fb, fa, acc)
-          {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+          wmmaSchedBarrierDev()
         sk(0)
         sk(16)
         sk(32)

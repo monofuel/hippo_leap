@@ -7458,13 +7458,13 @@ when HippoWarpSize >= 32:
       if cnt == 4'i32:
         doT(xB0, g0, u0)
         when defined(HippoRuntime) and HippoRuntime == "HIP":
-          {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+          wmmaSchedBarrierDev()
         doT(xB1, g1, u1)
         when defined(HippoRuntime) and HippoRuntime == "HIP":
-          {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+          wmmaSchedBarrierDev()
         doT(xB2, g2, u2)
         when defined(HippoRuntime) and HippoRuntime == "HIP":
-          {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+          wmmaSchedBarrierDev()
         doT(xB3, g3, u3)
       else:
         doT(xB0, g0, u0)
@@ -7628,13 +7628,13 @@ when HippoWarpSize >= 32:
       if cnt == 4'i32:
         doT(xB0, g0, u0)
         when defined(HippoRuntime) and HippoRuntime == "HIP":
-          {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+          wmmaSchedBarrierDev()
         doT(xB1, g1, u1)
         when defined(HippoRuntime) and HippoRuntime == "HIP":
-          {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+          wmmaSchedBarrierDev()
         doT(xB2, g2, u2)
         when defined(HippoRuntime) and HippoRuntime == "HIP":
-          {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+          wmmaSchedBarrierDev()
         doT(xB3, g3, u3)
       else:
         doT(xB0, g0, u0)
@@ -8856,7 +8856,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
           wmmaLoadFrag16Vec(fa, addr sW[aRowBase + ko])
           wmmaLoadFrag16Vec(fb, addr sX[bRowBase + ko])
           accG = hippoWmmaF32_16x16x16_f16(fb, fa, accG)
-          {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+          wmmaSchedBarrierDev()
         skG(0)
         skG(16)
         hippoSyncthreads()
@@ -8879,7 +8879,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
           wmmaLoadFrag16Vec(fa, addr sW[aRowBase + ko])
           wmmaLoadFrag16Vec(fb, addr sX[bRowBase + ko])
           accU = hippoWmmaF32_16x16x16_f16(fb, fa, accU)
-          {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+          wmmaSchedBarrierDev()
         skU(0)
         skU(16)
         hippoSyncthreads()
@@ -9036,7 +9036,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         wmmaLoadFrag16Vec(fa, addr sW[aRowBase + ko])
         wmmaLoadFrag16Vec(fb, addr sX[bRowBase + ko])
         acc = hippoWmmaF32_16x16x16_f16(fb, fa, acc)
-        {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+        wmmaSchedBarrierDev()
       sk(0)
       sk(16)
       hippoSyncthreads()
@@ -9187,7 +9187,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         wmmaLoadFrag16Vec(fa, addr sW[aRowBase + ko])
         wmmaLoadFrag16Vec(fb, addr sX[bRowBase + ko])
         acc = hippoWmmaF32_16x16x16_f16(fb, fa, acc)
-        {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+        wmmaSchedBarrierDev()
       sk(0)
       sk(16)
       hippoSyncthreads()
@@ -9433,7 +9433,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
           wmmaLoadFrag16Vec(fa, addr sW[aRowBase + ko])
           wmmaLoadFrag16Vec(fb, addr sX[bRowBase + ko])
           accG = hippoWmmaF32_16x16x16_f16(fb, fa, accG)
-          {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+          wmmaSchedBarrierDev()
         skG(0); skG(16)
         if not useKSplit:
           skG(32); skG(48)
@@ -9456,7 +9456,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
           wmmaLoadFrag16Vec(fa, addr sW[aRowBase + ko])
           wmmaLoadFrag16Vec(fb, addr sX[bRowBase + ko])
           accU = hippoWmmaF32_16x16x16_f16(fb, fa, accU)
-          {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+          wmmaSchedBarrierDev()
         skU(0); skU(16)
         if not useKSplit:
           skU(32); skU(48)
@@ -9632,7 +9632,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         wmmaLoadFrag16Vec(fa, addr sW[aRowBase + ko])
         wmmaLoadFrag16Vec(fb, addr sX[bRowBase + ko])
         acc = hippoWmmaF32_16x16x16_f16(fb, fa, acc)
-        {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+        wmmaSchedBarrierDev()
       sk(0); sk(16)
       if not useKSplit:
         sk(32); sk(48)
@@ -9798,7 +9798,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         wmmaLoadFrag16Vec(fa, addr sW[aRowBase + ko])
         wmmaLoadFrag16Vec(fb, addr sX[bRowBase + ko])
         acc = hippoWmmaF32_16x16x16_f16(fb, fa, acc)
-        {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+        wmmaSchedBarrierDev()
       sk(0); sk(16)
       if not useKSplit:
         sk(32); sk(48)

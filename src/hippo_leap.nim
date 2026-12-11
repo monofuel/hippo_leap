@@ -25,7 +25,9 @@ Serve Options (override environment):
       --lora-dir <dir>       Directory of runtime LoRA adapters
       --host-emb             Keep token_embd.weight mapped in host RAM (default: auto on discrete GPUs)
       --no-host-emb          Upload token_embd.weight to GPU VRAM
+      --host-kv              Keep attention K/V and raw indexer K caches in pinned zero-copy host RAM
       --kv-quant <f16|q8_0>  KV cache storage quantization (default: f16)
+      --prefix-cache-ram-gb <gb>  Pinned host RAM budget in GiB for LRU prefix-state cache (default: auto, 0=off)
       --no-vram-check        Skip preflight discrete-GPU VRAM budget check
 
 Environment:
@@ -37,7 +39,9 @@ Environment:
   HIPPO_LEAP_MTP             MTP draft tokens per step (default: 0)
   HIPPO_LEAP_PARALLEL        Continuous-batching slots 1..8 (default: 1)
   HIPPO_LEAP_HOST_EMB        Host-map token_embd.weight: auto|on|off (default: auto)
+  HIPPO_LEAP_HOST_KV         Set to 1 to keep K/V + raw indexer K in pinned zero-copy host RAM
   HIPPO_LEAP_KV_QUANT        KV cache quantization: f16|q8_0 (default: f16)
+  HIPPO_LEAP_PREFIX_CACHE_RAM_GB  Host RAM budget in GiB for LRU prefix-state cache (default: auto)
   HIPPO_LEAP_NO_VRAM_CHECK   Set to 1 to skip preflight discrete-GPU VRAM check"""
 
 proc cmdServe(args: seq[string]) =
@@ -77,9 +81,14 @@ proc cmdServe(args: seq[string]) =
       cfg.hostEmbMode = hemOn
     of "--no-host-emb":
       cfg.hostEmbMode = hemOff
+    of "--host-kv":
+      cfg.hostKv = true
     of "--kv-quant":
       inc i
       if i < args.len: cfg.kvQuantQ8 = parseKvQuantQ8(args[i])
+    of "--prefix-cache-ram-gb":
+      inc i
+      if i < args.len: cfg.prefixCacheRamGb = parseFloat(args[i])
     of "--no-vram-check":
       cfg.skipVramCheck = true
     of "-h", "--help":

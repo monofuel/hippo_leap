@@ -14,7 +14,9 @@ proc testDefaultConfig() =
   doAssert cfg.loraPath == ""
   doAssert cfg.loraDir == ""
   doAssert cfg.hostEmbMode == hemAuto
+  doAssert cfg.hostKv == false
   doAssert cfg.kvQuantQ8 == false
+  doAssert cfg.prefixCacheRamGb < 0.0
   doAssert cfg.skipVramCheck == false
   echo "[OK] defaultConfig returns expected defaults"
 
@@ -29,7 +31,9 @@ proc testEnvOverride() =
   putEnv("HIPPO_LEAP_LORA", "/tmp/adapter")
   putEnv("HIPPO_LEAP_LORA_DIR", "/tmp/adapters")
   putEnv("HIPPO_LEAP_HOST_EMB", "on")
+  putEnv("HIPPO_LEAP_HOST_KV", "1")
   putEnv("HIPPO_LEAP_KV_QUANT", "q8_0")
+  putEnv("HIPPO_LEAP_PREFIX_CACHE_RAM_GB", "48")
   putEnv("HIPPO_LEAP_NO_VRAM_CHECK", "1")
   let cfg = loadConfig()
   doAssert cfg.port == 9090
@@ -41,7 +45,9 @@ proc testEnvOverride() =
   doAssert cfg.loraPath == "/tmp/adapter"
   doAssert cfg.loraDir == "/tmp/adapters"
   doAssert cfg.hostEmbMode == hemOn
+  doAssert cfg.hostKv == true
   doAssert cfg.kvQuantQ8 == true
+  doAssert cfg.prefixCacheRamGb == 48.0
   doAssert cfg.skipVramCheck == true
   delEnv("HIPPO_LEAP_PORT")
   delEnv("HIPPO_LEAP_ADDRESS")
@@ -52,7 +58,9 @@ proc testEnvOverride() =
   delEnv("HIPPO_LEAP_LORA")
   delEnv("HIPPO_LEAP_LORA_DIR")
   delEnv("HIPPO_LEAP_HOST_EMB")
+  delEnv("HIPPO_LEAP_HOST_KV")
   delEnv("HIPPO_LEAP_KV_QUANT")
+  delEnv("HIPPO_LEAP_PREFIX_CACHE_RAM_GB")
   delEnv("HIPPO_LEAP_NO_VRAM_CHECK")
   doAssert parseHostEmbMode("auto") == hemAuto
   doAssert parseHostEmbMode("1") == hemOn

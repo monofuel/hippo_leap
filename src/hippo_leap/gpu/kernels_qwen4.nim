@@ -5610,7 +5610,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
             wmmaLoadFrag16Vec(fa, addr sW[aRowBase + ko])
             wmmaLoadFrag16Vec(fb, addr sLo[bRowBase + kOff + ko])
             acc = hippoWmmaF32_16x16x16_f16(fb, fa, acc)
-            {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+            wmmaSchedBarrierDev()
           sk(0)
           sk(16)
           hippoSyncthreads()
@@ -5768,7 +5768,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
               pfHdr(bsCur)
               pfQ(bsCur, 0'i32)
 
-          {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+          wmmaSchedBarrierDev()
           let kOff = int(grp) * 64
           template sk(ko: static int) =
             var fa {.noinit.}: HippoWmmaHalf16
@@ -5776,7 +5776,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
             wmmaLoadFrag16Vec(fa, addr sW[aRowBase + ko])
             wmmaLoadFrag16Vec(fb, addr sLo[bRowBase + kOff + ko])
             acc = hippoWmmaF32_16x16x16_f16(fb, fa, acc)
-            {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+            wmmaSchedBarrierDev()
           sk(0); sk(16); sk(32); sk(48)
           hippoSyncthreads()
           grp = grp + 1'i32
@@ -8862,6 +8862,9 @@ proc canQsaDirectFp16Out*(nHead, nHeadKv, headDim, seqLen, kpool, nPools, nTopPo
     discard kpool; discard nPools; discard nTopPools
     false
 
+const
+  QsaScoreMaxSeq* = 128
+
 proc gpuQsaSparseAttention*(dst, q, kCache, vCache, idxQ, pooledK, scoresBuf, selPoolsBuf: pointer,
                             nHead, nHeadKv, headDim, nIdxHead, idxDim,
                             startPos, seqLen, kpool, nPools, nTopPools: int,
@@ -8875,41 +8878,50 @@ proc gpuQsaSparseAttention*(dst, q, kCache, vCache, idxQ, pooledK, scoresBuf, se
             declared(hippoWmmaF32_16x16x16_f16) and declared(hippoLoadU64)):
     discard outIsFp16; discard qIsFp16; discard gateIsFp16
   let blk = newDim3(GpuBlockSize.uint32)
-  var scOut = scoresBuf; var iq = idxQ; var pk = pooledK
+  var scOut = scoresBuf; var pk = pooledK
   var nih = nIdxHead.cint; var id = idxDim.cint; var kp = kpool.cint
   var sp = startPos.cint; var np = nPools.cint
   var idxScale = cfloat(1.0 / math.sqrt(float(idxDim)))
-  when HippoWarpSize >= 32:
-    var usedWmmaScore = false
-    when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
-      if seqLen >= 16 and idxDim == 128 and nPools >= 32:
-        var sl = seqLen.cint
-        let wmmaGrid = newDim3(((nPools + 63) div 64).uint32, ((seqLen + 63) div 64).uint32)
-        hippoLaunchKernel(qsaScorePoolsWmma128Kernel, gridDim = wmmaGrid,
-                          blockDim = newDim3(128'u32), stream = stream,
-                          args = hippoArgs(scOut, iq, pk, nih, kp, sp, sl, np, idxScale))
-        usedWmmaScore = true
-    if not usedWmmaScore:
-      if (idxDim and 3) == 0:
-        let warpGrid = newDim3(((nPools + GpuWarpsPerBlock - 1) div GpuWarpsPerBlock).uint32, seqLen.uint32)
-        hippoLaunchKernel(qsaScorePoolsWarpKernel, gridDim = warpGrid, blockDim = blk,
-                          stream = stream,
-                          args = hippoArgs(scOut, iq, pk, nih, id, kp, sp, np, idxScale))
-      else:
-        let scoreGrid = newDim3(((nPools + GpuBlockSize - 1) div GpuBlockSize).uint32, seqLen.uint32)
-        hippoLaunchKernel(qsaScorePoolsKernel, gridDim = scoreGrid, blockDim = blk,
-                          stream = stream,
-                          args = hippoArgs(scOut, iq, pk, nih, id, kp, sp, np, idxScale))
-  else:
-    let scoreGrid = newDim3(((nPools + GpuBlockSize - 1) div GpuBlockSize).uint32, seqLen.uint32)
-    hippoLaunchKernel(qsaScorePoolsKernel, gridDim = scoreGrid, blockDim = blk,
-                      stream = stream,
-                      args = hippoArgs(scOut, iq, pk, nih, id, kp, sp, np, idxScale))
+  var ntp = nTopPools.cint
+  var qOff = 0
+  while qOff < seqLen:
+    let qChunk = min(QsaScoreMaxSeq, seqLen - qOff)
+    var iq = cast[pointer](cast[uint](idxQ) + uint(qOff * nIdxHead * idxDim * sizeof(float32)))
+    var spChunk = cint(startPos + qOff)
+    when HippoWarpSize >= 32:
+      var usedWmmaScore = false
+      when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+        if qChunk >= 16 and idxDim == 128 and nPools >= 32:
+          var sl = qChunk.cint
+          let wmmaGrid = newDim3(((nPools + 63) div 64).uint32, ((qChunk + 63) div 64).uint32)
+          hippoLaunchKernel(qsaScorePoolsWmma128Kernel, gridDim = wmmaGrid,
+                            blockDim = newDim3(128'u32), stream = stream,
+                            args = hippoArgs(scOut, iq, pk, nih, kp, spChunk, sl, np, idxScale))
+          usedWmmaScore = true
+      if not usedWmmaScore:
+        if (idxDim and 3) == 0:
+          let warpGrid = newDim3(((nPools + GpuWarpsPerBlock - 1) div GpuWarpsPerBlock).uint32, qChunk.uint32)
+          hippoLaunchKernel(qsaScorePoolsWarpKernel, gridDim = warpGrid, blockDim = blk,
+                            stream = stream,
+                            args = hippoArgs(scOut, iq, pk, nih, id, kp, spChunk, np, idxScale))
+        else:
+          let scoreGrid = newDim3(((nPools + GpuBlockSize - 1) div GpuBlockSize).uint32, qChunk.uint32)
+          hippoLaunchKernel(qsaScorePoolsKernel, gridDim = scoreGrid, blockDim = blk,
+                            stream = stream,
+                            args = hippoArgs(scOut, iq, pk, nih, id, kp, spChunk, np, idxScale))
+    else:
+      let scoreGrid = newDim3(((nPools + GpuBlockSize - 1) div GpuBlockSize).uint32, qChunk.uint32)
+      hippoLaunchKernel(qsaScorePoolsKernel, gridDim = scoreGrid, blockDim = blk,
+                        stream = stream,
+                        args = hippoArgs(scOut, iq, pk, nih, id, kp, spChunk, np, idxScale))
 
-  let topGrid = newDim3(seqLen.uint32)
-  var selPtr = selPoolsBuf; var ntp = nTopPools.cint
-  hippoLaunchKernel(qsaTopKPoolsKernel, gridDim = topGrid, blockDim = blk,
-                    stream = stream, args = hippoArgs(selPtr, scOut, np, ntp))
+    let topGrid = newDim3(qChunk.uint32)
+    var selChunk = cast[pointer](cast[uint](selPoolsBuf) + uint(qOff * nTopPools * sizeof(int32)))
+    hippoLaunchKernel(qsaTopKPoolsKernel, gridDim = topGrid, blockDim = blk,
+                      stream = stream, args = hippoArgs(selChunk, scOut, np, ntp))
+    qOff += qChunk
+
+  var selPtr = selPoolsBuf
 
   let attnGrid = newDim3(nHead.uint32, seqLen.uint32)
   var dPtr = dst; var qPtr = q; var kcPtr = kCache; var vcPtr = vCache
@@ -11740,7 +11752,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
           wmmaLoadFrag16Vec(fa, addr sW[aRowBase + ko])
           wmmaLoadFrag16Vec(fb, addr sX[bRowBase + ko])
           acc = hippoWmmaF32_16x16x16_f16(fb, fa, acc)
-          {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+          wmmaSchedBarrierDev()
         sk(0)
         sk(16)
         hippoSyncthreads()
@@ -11960,7 +11972,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
           wmmaLoadFrag16Vec(fa, addr sW[aRowBase + ko])
           wmmaLoadFrag16Vec(fb, addr sX[bRowBase + ko])
           acc = hippoWmmaF32_16x16x16_f16(fb, fa, acc)
-          {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+          wmmaSchedBarrierDev()
         sk(0)
         sk(16)
         hippoSyncthreads()
@@ -12144,7 +12156,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         else:
           cast[ptr uint64](addr sW[oLo])[] = 0'u64; cast[ptr uint64](addr sW[oLo + 4])[] = 0'u64
           cast[ptr uint64](addr sW[oLo + 32])[] = 0'u64; cast[ptr uint64](addr sW[oLo + 36])[] = 0'u64
-        {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+        wmmaSchedBarrierDev()
 
         when fp16Xn:
           var xt {.noinit.}: WmmaX16Dev
@@ -12172,14 +12184,14 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
             bsCur = bsCur + 144'i64
             pfHdr(bsCur); pfQ(bsCur, 0'i32)
 
-        {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+        wmmaSchedBarrierDev()
         template sk(ko: static int) =
           var fa {.noinit.}: HippoWmmaHalf16
           var fb {.noinit.}: HippoWmmaHalf16
           wmmaLoadFrag16Vec(fa, addr sW[aRowBase + ko])
           wmmaLoadFrag16Vec(fb, addr sX[bRowBase + ko])
           acc = hippoWmmaF32_16x16x16_f16(fb, fa, acc)
-          {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+          wmmaSchedBarrierDev()
         sk(0); sk(16); sk(32); sk(48)
         hippoSyncthreads()
         kCol = nxtCol
@@ -12370,7 +12382,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         else:
           cast[ptr uint64](addr sW[oLo])[] = 0'u64; cast[ptr uint64](addr sW[oLo + 4])[] = 0'u64
           cast[ptr uint64](addr sW[oLo + 32])[] = 0'u64; cast[ptr uint64](addr sW[oLo + 36])[] = 0'u64
-        {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+        wmmaSchedBarrierDev()
 
         when fp16Xn:
           var xt {.noinit.}: WmmaX16Dev
@@ -12400,14 +12412,14 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
               dVal = hippoHalfToFloat(uint16(wD[bsCur + 208'i64]) or (uint16(wD[bsCur + 209'i64]) shl 8'u16))
               pfH(bsCur, 0'i32)
 
-        {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+        wmmaSchedBarrierDev()
         template sk(ko: static int) =
           var fa {.noinit.}: HippoWmmaHalf16
           var fb {.noinit.}: HippoWmmaHalf16
           wmmaLoadFrag16Vec(fa, addr sW[aRowBase + ko])
           wmmaLoadFrag16Vec(fb, addr sX[bRowBase + ko])
           acc = hippoWmmaF32_16x16x16_f16(fb, fa, acc)
-          {.emit: "__builtin_amdgcn_sched_barrier(0);".}
+          wmmaSchedBarrierDev()
         sk(0); sk(16); sk(32); sk(48)
         hippoSyncthreads()
         kCol = nxtCol
