@@ -823,10 +823,20 @@ static __device__ __forceinline__ void dnHippoStoreF32x4Nt(float* p, float x, fl
   dn_f32x4 v = {x, y, z, w};
   __builtin_nontemporal_store(v, reinterpret_cast<dn_f32x4*>(p));
 }
+static __device__ __forceinline__ void dnHippoStoreF32Nt(float* p, float x) {
+  __builtin_nontemporal_store(x, p);
+}
 """.}
   proc dnHippoStoreF32x4(p: ptr cfloat, x, y, z, w: cfloat) {.importcpp: "dnHippoStoreF32x4(@)", nodecl.}
   proc dnHippoLoadF32x4Nt(p: ptr cfloat, x, y, z, w: var cfloat) {.importcpp: "dnHippoLoadF32x4Nt(@)", nodecl.}
   proc dnHippoStoreF32x4Nt(p: ptr cfloat, x, y, z, w: cfloat) {.importcpp: "dnHippoStoreF32x4Nt(@)", nodecl.}
+  proc dnHippoStoreF32Nt(p: ptr cfloat, x: cfloat) {.importcpp: "dnHippoStoreF32Nt(@)", nodecl.}
+
+template dnStoreNtF32(arr: ptr UncheckedArray[cfloat], idx: int64, v: cfloat) =
+  when HippoRuntime == "HIP":
+    dnHippoStoreF32Nt(addr arr[idx], v)
+  else:
+    arr[idx] = v
 
 when HippoWarpSize >= 32:
   template dnLoad4(arr: ptr UncheckedArray[cfloat], idx: int64,
@@ -914,6 +924,31 @@ when HippoWarpSize >= 32:
       s0 = h0 + (q0 + (u0 + (a0 + b0))); s1 = h1 + (q1 + (u1 + (a1 + b1)))
       s2 = h2 + (q2 + (u2 + (a2 + b2))); s3 = h3 + (q3 + (u3 + (a3 + b3)))
 
+  template dnTree4SumF4(arr: untyped, warpId, lane: cint, s0, s1, s2, s3: var cfloat) =
+    ## Opt #134: 2-stage 4-warp tree reduction of 16 float4 rows in LDS (5 loads/warp vs 16 loads/warp, identical pairwise order).
+    block:
+      let l4 = int(lane) * 4
+      if warpId < 4'i32:
+        let baseW = int(warpId * 4'i32)
+        var a0, a1, a2, a3, b0, b1, b2, b3: cfloat
+        dnLdsLoad4(arr, baseW * 128 + l4, a0, a1, a2, a3)
+        dnLdsLoad4(arr, (baseW + 1) * 128 + l4, b0, b1, b2, b3)
+        var t0 = a0 + b0; var t1 = a1 + b1; var t2 = a2 + b2; var t3 = a3 + b3
+        dnLdsLoad4(arr, (baseW + 2) * 128 + l4, a0, a1, a2, a3)
+        dnLdsLoad4(arr, (baseW + 3) * 128 + l4, b0, b1, b2, b3)
+        # Write back to disjoint baseW slot (0, 4, 8, 12) so warps 0..3 never race on rows 1..3.
+        dnLdsStore4(arr, baseW * 128 + l4,
+                    t0 + (a0 + b0), t1 + (a1 + b1), t2 + (a2 + b2), t3 + (a3 + b3))
+      hippoSyncthreads()
+      var a0, a1, a2, a3, b0, b1, b2, b3: cfloat
+      dnLdsLoad4(arr, 0 * 128 + l4, a0, a1, a2, a3)
+      dnLdsLoad4(arr, 4 * 128 + l4, b0, b1, b2, b3)
+      var q0 = a0 + b0; var q1 = a1 + b1; var q2 = a2 + b2; var q3 = a3 + b3
+      dnLdsLoad4(arr, 8 * 128 + l4, a0, a1, a2, a3)
+      dnLdsLoad4(arr, 12 * 128 + l4, b0, b1, b2, b3)
+      s0 = q0 + (a0 + b0); s1 = q1 + (a1 + b1)
+      s2 = q2 + (a2 + b2); s3 = q3 + (a3 + b3)
+
   template dn128F4Step(sK, sO: untyped,
                        S, q, k, v, gate, beta, z, nw, o: ptr UncheckedArray[cfloat],
                        r00, r01, r02, r03, r10, r11, r12, r13,
@@ -924,7 +959,14 @@ when HippoWarpSize >= 32:
                        qScale, eps: cfloat, useSigmoidFlag: cint,
                        storeSInline: static bool,
                        snapPtr: ptr UncheckedArray[cfloat], doSnap: bool, snapBase: int64,
-                       outIsFp16: static bool = false) =
+                       outIsFp16: static bool = false,
+                       useTree4: static bool = false,
+                       saveRep: bool = false,
+                       repPtr: ptr UncheckedArray[cfloat] = nil,
+                       repStepBase: int64 = 0'i64,
+                       repH: cint = 0'i32, repNKHeads: cint = 0'i32,
+                       repNVHeads: cint = 0'i32, repT: cint = 0'i32,
+                       repQTokStride: cint = 0'i32, repVTokStride: cint = 0'i32) =
     block:
       var k0, k1, k2, k3, k4, k5, k6, k7: cfloat
       dnLoad4i(k, qkBase, k0, k1, k2, k3)
@@ -944,10 +986,14 @@ when HippoWarpSize >= 32:
       dnLdsStore4(sK, wSlot4, kv0, kv1, kv2, kv3)
       hippoSyncthreads()
 
-      let decay = hippoExpf(gate[gIdx])
+      let gRaw = gate[gIdx]
+      let decay = hippoExpf(gRaw)
       let b = beta[gIdx]
       var sk0, sk1, sk2, sk3: cfloat
-      dnSum16F4(sK, lane, sk0, sk1, sk2, sk3)
+      when useTree4:
+        dnTree4SumF4(sK, warpId, lane, sk0, sk1, sk2, sk3)
+      else:
+        dnSum16F4(sK, lane, sk0, sk1, sk2, sk3)
       let d0 = b * (v0 - sk0 * decay)
       let d1 = b * (v1 - sk1 * decay)
       let d2 = b * (v2 - sk2 * decay)
@@ -1015,6 +1061,16 @@ when HippoWarpSize >= 32:
         else:
           dnStore4i(o, vBase, gateApp(y0, z0, w0), gateApp(y1, z1, w1),
                     gateApp(y2, z2, w2), gateApp(y3, z3, w3))
+      elif saveRep:
+        if warpId == 1'i32:
+          dnStore4Nt(repPtr, repStepBase + int64(repQTokStride + repH * 128'i32 + vOff), v0, v1, v2, v3)
+          if lane == 0'i32:
+            dnStoreNtF32(repPtr, repStepBase + int64(repQTokStride + repVTokStride + repH), gRaw)
+            dnStoreNtF32(repPtr, repStepBase + int64(repQTokStride + repVTokStride + repNVHeads + repH), b)
+        elif warpId == 2'i32 and repH < repNKHeads:
+          var rk0, rk1, rk2, rk3: cfloat
+          dnLoad4i(k, repT * repQTokStride + repH * 128'i32 + vOff, rk0, rk1, rk2, rk3)
+          dnStore4Nt(repPtr, repStepBase + int64(repH * 128'i32 + vOff), rk0, rk1, rk2, rk3)
 
   proc deltaNetGated128F4SingleKernel(
     stateData, qData, kData, vData, gateData, betaData, zData, normW, outData: ptr cfloat,
@@ -2889,7 +2945,7 @@ proc conv1dSiluSplitL2NormBatchedMtpKernel(convState, qOut, kOut, vOut, zOut, in
                                            snapOut: ptr cfloat,
                                            slotArr: ptr cint, convSlotElems: int64,
                                            inStride, nKHeads, headDim, vDim, convK,
-                                           verifyLen, snapMaxSteps: cint,
+                                           verifyLen, snapMaxSteps, compactSnapFlag: cint,
                                            eps: cfloat) {.hippoGlobal.} =
   ## Batched MTP fused conv1d + SiLU + optional Z split + QKV split + L2 norm with per-slot snapshots.
   when HippoWarpSize >= 32:
@@ -2953,10 +3009,18 @@ proc conv1dSiluSplitL2NormBatchedMtpKernel(convState, qOut, kOut, vOut, zOut, in
       h1 = h2
       h2 = xNew
       if snapOut != nil and v < verifyLen - 1'i32:
-        let sb = snapBaseSlot + int64(v) * convSlotElems + int64(ch)
-        snap[sb] = h0
-        snap[sb + int64(convDim)] = h1
-        snap[sb + int64(2'i32 * convDim)] = h2
+        if compactSnapFlag != 0'i32:
+          if v == 0'i32:
+            # Opt #134: Store only snap[0] = [H1, H2, x0] non-temporally (3x less traffic, 0 L2 pollution).
+            let sb = snapBaseSlot + int64(ch)
+            dnStoreNtF32(snap, sb, h0)
+            dnStoreNtF32(snap, sb + int64(convDim), h1)
+            dnStoreNtF32(snap, sb + int64(2'i32 * convDim), h2)
+        else:
+          let sb = snapBaseSlot + int64(v) * convSlotElems + int64(ch)
+          snap[sb] = h0
+          snap[sb + int64(convDim)] = h1
+          snap[sb + int64(2'i32 * convDim)] = h2
     else:
       var k = 0'i32
       while k < histLen:
@@ -3020,7 +3084,8 @@ proc gpuConv1dSiluSplitL2NormBatchedMtp*(convState, qOut, kOut, vOut, zOut, inpu
                                          inStride, nKHeads, headDim, vDim, convK,
                                          batchSlots, verifyLen, snapMaxSteps: int,
                                          eps: float32, stream: HippoStream,
-                                         snapOut: pointer = nil) =
+                                         snapOut: pointer = nil,
+                                         compactSnap = false) =
   ## Run batched MTP fused conv1d + SiLU + optional Z/QKV split + Q/K L2 norm with per-slot snapshots.
   let convBlocks = 2 * nKHeads + (vDim div headDim)
   let totalBlocks = if zOut != nil: convBlocks + (vDim div headDim) else: convBlocks
@@ -3030,11 +3095,12 @@ proc gpuConv1dSiluSplitL2NormBatchedMtp*(convState, qOut, kOut, vOut, zOut, inpu
   var iP = input; var wP = convW; var snP = snapOut; var slP = slotIdBuf; var cse = convSlotElems
   var ins = inStride.cint; var nkh = nKHeads.cint; var hd = headDim.cint
   var vd = vDim.cint; var ck = convK.cint; var vl = verifyLen.cint; var sms = snapMaxSteps.cint
+  var csf = if compactSnap and convK == 4 and verifyLen >= 2 and verifyLen <= 4: 1'i32 else: 0'i32
   var e = eps.cfloat
   hippoLaunchKernel(conv1dSiluSplitL2NormBatchedMtpKernel, gridDim = grid, blockDim = blk,
                     stream = stream,
                     args = hippoArgs(stP, qP, kP, vP, zP, iP, wP, snP, slP, cse,
-                                     ins, nkh, hd, vd, ck, vl, sms, e))
+                                     ins, nkh, hd, vd, ck, vl, sms, csf, e))
 
 proc deltaNetRecurrentGatedBatchedMtpKernel(
   stateData, qData, kData, vData, gateData, betaData, zData, normW, outData, snapOut: ptr cfloat,
@@ -3202,18 +3268,8 @@ when HippoWarpSize >= 32:
         let qkBase = t * qTokStride + kh * 128'i32 + kBase
         let vBase = t * vTokStride + h * 128'i32 + vOff
         let gIdx = t * nVHeads + h
-        if deferPingPong and step < verifyLen - 1'i32 and warpId == 0'i32:
-          let sBase = repBaseSlot + int64(step) * replayStepStride
-          if h < nKHeads:
-            var rk0, rk1, rk2, rk3: cfloat
-            dnLoad4i(k, t * qTokStride + h * 128'i32 + vOff, rk0, rk1, rk2, rk3)
-            dnStore4(rep, sBase + int64(h * 128'i32 + vOff), rk0, rk1, rk2, rk3)
-          var rv0, rv1, rv2, rv3: cfloat
-          dnLoad4i(v, vBase, rv0, rv1, rv2, rv3)
-          dnStore4(rep, sBase + int64(qTokStride + h * 128'i32 + vOff), rv0, rv1, rv2, rv3)
-          if lane == 0'i32:
-            rep[sBase + int64(qTokStride + vTokStride + h)] = gate[gIdx]
-            rep[sBase + int64(qTokStride + vTokStride + nVHeads + h)] = beta[gIdx]
+        let saveStepRep = deferPingPong and step < verifyLen - 1'i32
+        let repStepBase = repBaseSlot + int64(step) * replayStepStride
         let doSnap = (snapOut != nil) and (not deferPingPong) and (step < verifyLen - 1'i32)
         let snapBase = snapBaseSlot + int64(step) * recSlotElems + colBase
         dn128F4Step(sK, sO, S, q, k, v, gate, beta, z, nw, o,
@@ -3223,7 +3279,11 @@ when HippoWarpSize >= 32:
                     r60, r61, r62, r63, r70, r71, r72, r73,
                     colBase, qkBase, vBase, gIdx, warpId, lane, vOff,
                     qScale, eps, useSigmoidFlag, storeSInline = false,
-                    snap, doSnap, snapBase, outIsFp16 = fp16Out)
+                    snap, doSnap, snapBase, outIsFp16 = fp16Out,
+                    useTree4 = true, saveRep = saveStepRep, repPtr = rep,
+                    repStepBase = repStepBase, repH = h, repNKHeads = nKHeads,
+                    repNVHeads = nVHeads, repT = t,
+                    repQTokStride = qTokStride, repVTokStride = vTokStride)
         step = step + 1'i32
 
       template wrFinal(a0, a1, a2, a3: cfloat, rowOff: static[int64]) =
@@ -3324,7 +3384,7 @@ when HippoWarpSize >= 32:
           var rv0, rv1, rv2, rv3: cfloat
           dnLoad4(rep, sBase + int64(qTokStride + h * 128'i32 + vOff), rv0, rv1, rv2, rv3)
           var sk0P, sk1P, sk2P, sk3P: cfloat
-          dnSum16F4(sK, lane, sk0P, sk1P, sk2P, sk3P)
+          dnTree4SumF4(sK, warpId, lane, sk0P, sk1P, sk2P, sk3P)
           let d0P = betaP * (rv0 - sk0P * decayP)
           let d1P = betaP * (rv1 - sk1P * decayP)
           let d2P = betaP * (rv2 - sk2P * decayP)
@@ -3348,18 +3408,8 @@ when HippoWarpSize >= 32:
         let qkBase = t * qTokStride + kh * 128'i32 + kBase
         let vBase = t * vTokStride + h * 128'i32 + vOff
         let gIdx = t * nVHeads + h
-        if deferPingPong and step < verifyLen - 1'i32 and warpId == 0'i32:
-          let sBase = repBaseSlot + int64(pending + step) * replayStepStride
-          if h < nKHeads:
-            var rk0, rk1, rk2, rk3: cfloat
-            dnLoad4i(k, t * qTokStride + h * 128'i32 + vOff, rk0, rk1, rk2, rk3)
-            dnStore4(rep, sBase + int64(h * 128'i32 + vOff), rk0, rk1, rk2, rk3)
-          var rv0, rv1, rv2, rv3: cfloat
-          dnLoad4i(v, vBase, rv0, rv1, rv2, rv3)
-          dnStore4(rep, sBase + int64(qTokStride + h * 128'i32 + vOff), rv0, rv1, rv2, rv3)
-          if lane == 0'i32:
-            rep[sBase + int64(qTokStride + vTokStride + h)] = gate[gIdx]
-            rep[sBase + int64(qTokStride + vTokStride + nVHeads + h)] = beta[gIdx]
+        let saveStepRep = deferPingPong and step < verifyLen - 1'i32
+        let repStepBase = repBaseSlot + int64(pending + step) * replayStepStride
         let doSnap = (snapOut != nil) and (not deferPingPong) and (step < verifyLen - 1'i32)
         let snapBase = if doSnap:
           int64(slot) * int64(snapMaxSteps) * recSlotElems + int64(step) * recSlotElems + colBase
@@ -3372,7 +3422,11 @@ when HippoWarpSize >= 32:
                     r60, r61, r62, r63, r70, r71, r72, r73,
                     colBase, qkBase, vBase, gIdx, warpId, lane, vOff,
                     qScale, eps, useSigmoidFlag, storeSInline = false,
-                    snap, doSnap, snapBase, outIsFp16 = fp16Out)
+                    snap, doSnap, snapBase, outIsFp16 = fp16Out,
+                    useTree4 = true, saveRep = saveStepRep, repPtr = rep,
+                    repStepBase = repStepBase, repH = h, repNKHeads = nKHeads,
+                    repNVHeads = nVHeads, repT = t,
+                    repQTokStride = qTokStride, repVTokStride = vTokStride)
         step = step + 1'i32
 
       template wrFinal(a0, a1, a2, a3: cfloat, rowOff: static[int64]) =
@@ -3427,6 +3481,74 @@ proc gpuRestoreSlotSnapsBatched*(dstPtrTable, srcPtrTable, slotIdsBuf, snapIdxsB
   var se = slotElemsF4.cint; var ms = maxSnapSteps.cint
   hippoLaunchKernel(restoreSlotSnapsBatchedKernel, gridDim = grid, blockDim = blk, stream = stream,
                     args = hippoArgs(dp, sp, slp, snp, se, ms))
+
+proc restoreConv4WindowBatchedKernel(
+  dstPtrs, srcPtrs: ptr uint64,
+  slotIds, snapIdxs: ptr cint,
+  convDimF4, maxSnapSteps, verifyLen: cint
+) {.hippoGlobal.} =
+  ## Opt #134: Reconstruct convK=4 history [sn, sn+1, sn+2] from compact snap[0] and current convState in 1 launch.
+  let vecIdx = cint(blockIdx.x) * GpuBlockSize.cint + cint(threadIdx.x)
+  if vecIdx >= convDimF4:
+    return
+  let j = cint(blockIdx.y)
+  let layer = cint(blockIdx.z)
+  let slot = cast[ptr UncheckedArray[cint]](slotIds)[j]
+  let sn = cast[ptr UncheckedArray[cint]](snapIdxs)[j]
+  let dstBase = cast[ptr UncheckedArray[cfloat]](cast[ptr UncheckedArray[uint64]](dstPtrs)[layer])
+  let srcBase = cast[ptr UncheckedArray[cfloat]](cast[ptr UncheckedArray[uint64]](srcPtrs)[layer])
+  let rowElems = int64(convDimF4) * 4'i64
+  let slotElems = 3'i64 * rowElems
+  let stBase = int64(slot) * slotElems + int64(vecIdx) * 4'i64
+  let sn0Base = int64(slot) * int64(maxSnapSteps) * slotElems + int64(vecIdx) * 4'i64
+  let shift = verifyLen - 1'i32
+
+  template ldRow(idx: cint, a0, a1, a2, a3: var cfloat) =
+    if idx < 3'i32:
+      let off = sn0Base + int64(idx) * rowElems
+      when HippoWarpSize >= 32:
+        dnLoad4(srcBase, off, a0, a1, a2, a3)
+      else:
+        a0 = srcBase[off]; a1 = srcBase[off + 1'i64]; a2 = srcBase[off + 2'i64]; a3 = srcBase[off + 3'i64]
+    else:
+      let off = stBase + int64(idx - shift) * rowElems
+      when HippoWarpSize >= 32:
+        dnLoad4(dstBase, off, a0, a1, a2, a3)
+      else:
+        a0 = dstBase[off]; a1 = dstBase[off + 1'i64]; a2 = dstBase[off + 2'i64]; a3 = dstBase[off + 3'i64]
+
+  template stRow(r: static[int64], a0, a1, a2, a3: cfloat) =
+    let off = stBase + r * rowElems
+    when HippoWarpSize >= 32:
+      dnStore4(dstBase, off, a0, a1, a2, a3)
+    else:
+      dstBase[off] = a0; dstBase[off + 1'i64] = a1; dstBase[off + 2'i64] = a2; dstBase[off + 3'i64] = a3
+
+  var r00, r01, r02, r03: cfloat
+  var r10, r11, r12, r13: cfloat
+  var r20, r21, r22, r23: cfloat
+  ldRow(sn, r00, r01, r02, r03)
+  ldRow(sn + 1'i32, r10, r11, r12, r13)
+  ldRow(sn + 2'i32, r20, r21, r22, r23)
+  stRow(0'i64, r00, r01, r02, r03)
+  stRow(1'i64, r10, r11, r12, r13)
+  stRow(2'i64, r20, r21, r22, r23)
+
+proc gpuRestoreConv4WindowBatched*(dstPtrTable, srcPtrTable, slotIdsBuf, snapIdxsBuf: pointer,
+                                   nLayers, nRej, rowBytes, maxSnapSteps, verifyLen: int,
+                                   stream: HippoStream) =
+  ## Reconstruct convK=4 history across all layers and rejected slots from compact snap[0] and convState.
+  if nLayers <= 0 or nRej <= 0 or rowBytes <= 0 or (rowBytes and 15) != 0:
+    return
+  let convDimF4 = rowBytes div 16
+  let grid = newDim3(((convDimF4 + GpuBlockSize - 1) div GpuBlockSize).uint32,
+                     nRej.uint32, nLayers.uint32)
+  let blk = newDim3(GpuBlockSize.uint32)
+  var dp = dstPtrTable; var sp = srcPtrTable
+  var slp = slotIdsBuf; var snp = snapIdxsBuf
+  var cdf = convDimF4.cint; var ms = maxSnapSteps.cint; var vl = verifyLen.cint
+  hippoLaunchKernel(restoreConv4WindowBatchedKernel, gridDim = grid, blockDim = blk, stream = stream,
+                    args = hippoArgs(dp, sp, slp, snp, cdf, ms, vl))
 
 proc gpuDeltaNetStepGatedBatchedMtp*(state, q, k, v, gate, beta, z, normW, output,
                                      slotIdBuf: pointer,

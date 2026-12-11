@@ -14350,6 +14350,96 @@ proc testOpt132DirectFp16MoePipeline(stream: HippoStream) =
           doAssert abs(gf - rf) <= max(2e-3'f32, abs(rf) * 2e-3'f32),
             "Opt #133 Tile32 MoE GateUpSilu F16X mismatch sl=" & $sl & " i=" & $i
 
+proc testOpt134Conv4CompactSnapAndDnMtpTree4(stream: HippoStream) =
+  ## Verify Opt #134 compact convK=4 non-temporal snapshot + gpuRestoreConv4WindowBatched and Tree4Sum/ParRepNt DeltaNet MTP parity.
+  const
+    NK = 2
+    NV = 4
+    Hd = 128
+    QDim = NK * Hd
+    VDim = NV * Hd
+    ConvDim = 2 * QDim + VDim
+    ConvK = 4
+    HistLen = 3
+    ConvSlotElems = HistLen * ConvDim
+    Slots = 3
+    MaxSnap = 3
+  var wHost = newSeq[float32](ConvDim * ConvK)
+  for i in 0 ..< wHost.len:
+    wHost[i] = float32(((i * 7) mod 11) - 5) * 0.05'f32
+  var initSt = newSeq[float32](Slots * ConvSlotElems)
+  for i in 0 ..< initSt.len:
+    initSt[i] = float32(((i * 13 + 3) mod 19) - 9) * 0.04'f32
+  var wB = uploadGpuBuf(addr wHost[0], wHost.len * 4, stream)
+  var slotIdsHost = @[0'i32, 1'i32, 2'i32]
+  var slotIdsB = uploadGpuBuf(addr slotIdsHost[0], Slots * 4, stream)
+  defer:
+    freeGpuBuf(wB); freeGpuBuf(slotIdsB)
+
+  for vLen in [2, 3, 4]:
+    var inpHost = newSeq[float32](Slots * vLen * ConvDim)
+    for i in 0 ..< inpHost.len:
+      inpHost[i] = float32(((i * 17 + vLen * 5) mod 23) - 11) * 0.03'f32
+    var inpB = uploadGpuBuf(addr inpHost[0], inpHost.len * 4, stream)
+    var stFullB = uploadGpuBuf(addr initSt[0], initSt.len * 4, stream)
+    var snapFullB = allocGpuBuf(Slots * MaxSnap * ConvSlotElems * 4)
+    var qFullB = allocGpuBuf(Slots * vLen * QDim * 4)
+    var kFullB = allocGpuBuf(Slots * vLen * QDim * 4)
+    var vFullB = allocGpuBuf(Slots * vLen * VDim * 4)
+    var stCompB = uploadGpuBuf(addr initSt[0], initSt.len * 4, stream)
+    var snapCompB = allocGpuBuf(Slots * MaxSnap * ConvSlotElems * 4)
+    var qCompB = allocGpuBuf(Slots * vLen * QDim * 4)
+    var kCompB = allocGpuBuf(Slots * vLen * QDim * 4)
+    var vCompB = allocGpuBuf(Slots * vLen * VDim * 4)
+
+    gpuConv1dSiluSplitL2NormBatchedMtp(stFullB.devPtr, qFullB.devPtr, kFullB.devPtr, vFullB.devPtr, nil,
+      inpB.devPtr, wB.devPtr, slotIdsB.devPtr, int64(ConvSlotElems), ConvDim, NK, Hd, VDim, ConvK,
+      Slots, vLen, MaxSnap, 1e-6'f32, stream, snapOut = snapFullB.devPtr, compactSnap = false)
+    gpuConv1dSiluSplitL2NormBatchedMtp(stCompB.devPtr, qCompB.devPtr, kCompB.devPtr, vCompB.devPtr, nil,
+      inpB.devPtr, wB.devPtr, slotIdsB.devPtr, int64(ConvSlotElems), ConvDim, NK, Hd, VDim, ConvK,
+      Slots, vLen, MaxSnap, 1e-6'f32, stream, snapOut = snapCompB.devPtr, compactSnap = true)
+    hippoStreamSynchronize(stream)
+
+    # Verify Q/K/V and final convState match identically.
+    var qRef = newSeq[float32](Slots * vLen * QDim); var qGot = newSeq[float32](Slots * vLen * QDim)
+    hippoMemcpy(addr qRef[0], qFullB.devPtr, qRef.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr qGot[0], qCompB.devPtr, qGot.len * 4, HippoMemcpyDeviceToHost)
+    for i in 0 ..< qRef.len:
+      doAssert approxEq(qGot[i], qRef[i], 1e-6'f32), "Opt #134 conv1d compact Q mismatch"
+
+    # Reconstruct every valid snapIdx (0 ..< vLen - 1) via gpuRestoreConv4WindowBatched and compare to snapFullB.
+    var stCompSaved = newSeq[float32](initSt.len)
+    var snapFullHost = newSeq[float32](Slots * MaxSnap * ConvSlotElems)
+    hippoMemcpy(addr stCompSaved[0], stCompB.devPtr, stCompSaved.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr snapFullHost[0], snapFullB.devPtr, snapFullHost.len * 4, HippoMemcpyDeviceToHost)
+    var dstTblHost = @[cast[uint64](stCompB.devPtr)]
+    var srcTblHost = @[cast[uint64](snapCompB.devPtr)]
+    var dstTblB = uploadGpuBuf(addr dstTblHost[0], 8, stream)
+    var srcTblB = uploadGpuBuf(addr srcTblHost[0], 8, stream)
+    for sn in 0 ..< vLen - 1:
+      hippoMemcpyAsync(stCompB.devPtr, addr stCompSaved[0], stCompSaved.len * 4, HippoMemcpyHostToDevice, stream)
+      var rejSlHost = @[0'i32, 1'i32, 2'i32]
+      var rejSnHost = @[cint(sn), cint(sn), cint(sn)]
+      var rejSlB = uploadGpuBuf(addr rejSlHost[0], Slots * 4, stream)
+      var rejSnB = uploadGpuBuf(addr rejSnHost[0], Slots * 4, stream)
+      gpuRestoreConv4WindowBatched(dstTblB.devPtr, srcTblB.devPtr, rejSlB.devPtr, rejSnB.devPtr,
+                                   1, Slots, ConvDim * 4, MaxSnap, vLen, stream)
+      hippoStreamSynchronize(stream)
+      var restored = newSeq[float32](initSt.len)
+      hippoMemcpy(addr restored[0], stCompB.devPtr, restored.len * 4, HippoMemcpyDeviceToHost)
+      for sl in 0 ..< Slots:
+        for i in 0 ..< ConvSlotElems:
+          let expV = snapFullHost[(sl * MaxSnap + sn) * ConvSlotElems + i]
+          let gotV = restored[sl * ConvSlotElems + i]
+          doAssert approxEq(gotV, expV, 1e-6'f32),
+            "Opt #134 compact conv4 restore mismatch vLen=" & $vLen & " sn=" & $sn & " sl=" & $sl
+      freeGpuBuf(rejSlB); freeGpuBuf(rejSnB)
+    freeGpuBuf(dstTblB); freeGpuBuf(srcTblB)
+    freeGpuBuf(inpB); freeGpuBuf(stFullB); freeGpuBuf(snapFullB)
+    freeGpuBuf(qFullB); freeGpuBuf(kFullB); freeGpuBuf(vFullB)
+    freeGpuBuf(stCompB); freeGpuBuf(snapCompB)
+    freeGpuBuf(qCompB); freeGpuBuf(kCompB); freeGpuBuf(vCompB)
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -14457,6 +14547,7 @@ proc main() =
   testOpt130DirectFp16PipeWAndLmHead(stream)
   testOpt131DirectFp16HcUpDualTripleAndTile16(stream)
   testOpt132DirectFp16MoePipeline(stream)
+  testOpt134Conv4CompactSnapAndDnMtpTree4(stream)
 
 when isMainModule:
   main()

@@ -1042,7 +1042,8 @@ proc rollbackSsmState(engine: var HippoEngine, hp: HParams, snapIdx: int, slot =
     hippoMemcpyAsync(pDst, pSrc, pleConvBytes, HippoMemcpyDeviceToDevice, stream)
 
 proc rollbackSsmStateBatchLazy(engine: var HippoEngine, hp: HParams,
-                               rejSlots, rejSnaps: openArray[cint]) =
+                               rejSlots, rejSnaps: openArray[cint],
+                               verifyLen = 0) =
   ## Roll back Conv1D/PLE via 1-launch batched kernels and defer DeltaNet replay in registers (0 ms S traffic!) up to DeltaNetMaxLazyReplay.
   let nRej = rejSlots.len
   if nRej == 0:
@@ -1062,7 +1063,12 @@ proc rollbackSsmStateBatchLazy(engine: var HippoEngine, hp: HParams,
     hippoMemcpyAsync(engine.ws.rollbackSnapIdxBuf.devPtr, unsafeAddr rejSnaps[0],
                      nRej * sizeof(cint), HippoMemcpyHostToDevice, stream)
   if engine.ssm.convState.len > 0:
-    if (convBytes and 15) == 0 and engine.ssm.convDstPtrTable.devPtr != nil:
+    if hp.ssmConvKernel == 4 and verifyLen >= 2 and verifyLen <= 4 and
+       (convBytes mod 48) == 0 and engine.ssm.convDstPtrTable.devPtr != nil:
+      gpuRestoreConv4WindowBatched(engine.ssm.convDstPtrTable.devPtr, engine.ssm.convSrcPtrTable.devPtr,
+                                   engine.ws.rollbackSlotIdsBuf.devPtr, engine.ws.rollbackSnapIdxBuf.devPtr,
+                                   engine.ssm.convState.len, nRej, convBytes div 3, maxSteps, verifyLen, stream)
+    elif (convBytes and 15) == 0 and engine.ssm.convDstPtrTable.devPtr != nil:
       gpuRestoreSlotSnapsBatched(engine.ssm.convDstPtrTable.devPtr, engine.ssm.convSrcPtrTable.devPtr,
                                  engine.ws.rollbackSlotIdsBuf.devPtr, engine.ws.rollbackSnapIdxBuf.devPtr,
                                  engine.ssm.convState.len, nRej, convBytes, maxSteps, stream)
@@ -3520,11 +3526,16 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
   if isBatch:
     template launchBatchConv(zOutPtr, inPtr: pointer, inStrideVal: int) =
       if batchVerifyLen > 1:
+        let compactConvSnap = convSnapPtr != nil and hp.ssmConvKernel == 4 and
+          batchVerifyLen >= 2 and batchVerifyLen <= 4 and
+          useDeltaNetSnap0Replay(hp) and engine.ssm.recReplay.len == engine.ssm.recState.len and
+          (engine.ssm.convSlotBytes mod 48) == 0 and engine.ssm.convDstPtrTable.devPtr != nil
         gpuConv1dSiluSplitL2NormBatchedMtp(convStPtr, qPtr, kPtr, vPtr, zOutPtr, inPtr,
                                            lw.ssmConv1dW.devPtr, engine.ws.batchSlotIdBuf.devPtr,
                                            convSlotElems, inStrideVal, nKHeads, headDim, vDim,
                                            hp.ssmConvKernel, batchSlots, batchVerifyLen,
-                                           maxSnapSteps, hp.rmsEps, stream, snapOut = convSnapPtr)
+                                           maxSnapSteps, hp.rmsEps, stream, snapOut = convSnapPtr,
+                                           compactSnap = compactConvSnap)
       else:
         gpuConv1dSiluSplitL2NormBatched(convStPtr, qPtr, kPtr, vPtr, zOutPtr, inPtr,
                                         lw.ssmConv1dW.devPtr, engine.ws.batchSlotBuf.devPtr,
@@ -6769,7 +6780,7 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
       commitSsmState(engine, hp, slot = sl)
 
   if rejSlots.len > 0:
-    rollbackSsmStateBatchLazy(engine, hp, rejSlots, rejSnaps)
+    rollbackSsmStateBatchLazy(engine, hp, rejSlots, rejSnaps, verifyLen)
 
   # Phase D: Save true trunk hidden state per slot and refresh MTP KV for all accepted drafts in one batch.
   var catchupToks: seq[int32]
