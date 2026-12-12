@@ -15,7 +15,7 @@ type
     name*: string
     scale*: float32
 
-  BatchJob = ref object
+  BatchJobObj = object
     loraOnly: bool
     promptTokens: seq[int32]
     checkpointSplits: seq[int]
@@ -30,6 +30,8 @@ type
     done: bool
     errMsg: string
     result: GenerateResult
+
+  BatchJob = ptr BatchJobObj
 
   ActiveSlot = object
     inUse: bool
@@ -502,7 +504,10 @@ proc generateTurnsBatched*(sched: BatchScheduler, turns: seq[ChatTurn], maxToken
     return GenerateResult(text: "", finishReason: "cancelled")
   let promptTokens = encodeChatTokens(sched[].ctx[].vocab, turns, chatOpts)
   let ckptSplits = findCheckpointSplits(sched[].ctx[].vocab, promptTokens)
-  var job = BatchJob(
+  # Stack-owned BatchJobObj avoids cross-thread ORC cycle-collector refcounting
+  # (BatchJobObj contains a closure callback); worker only ever sees a raw ptr
+  # and this frame does not return until jobObj.done is signaled under jobObj.lock.
+  var jobObj = BatchJobObj(
     promptTokens: promptTokens,
     checkpointSplits: ckptSplits,
     maxTokens: maxTokens,
@@ -511,65 +516,74 @@ proc generateTurnsBatched*(sched: BatchScheduler, turns: seq[ChatTurn], maxToken
     isCancelled: isCancelled,
     done: false,
   )
-  initLock(job.lock)
-  initCond(job.cond)
+  initLock(jobObj.lock)
+  initCond(jobObj.cond)
   defer:
-    deinitCond(job.cond)
-    deinitLock(job.lock)
+    deinitCond(jobObj.cond)
+    deinitLock(jobObj.lock)
 
+  let job: BatchJob = addr jobObj
   acquire(sched[].queueLock)
   sched[].pending.add(job)
   signal(sched[].queueCond)
   release(sched[].queueLock)
 
+  var cbErr: ref CatchableError = nil
   while true:
-    acquire(job.lock)
-    while job.deltas.len == 0 and not job.done:
-      wait(job.cond, job.lock)
+    acquire(jobObj.lock)
+    while jobObj.deltas.len == 0 and not jobObj.done:
+      wait(jobObj.cond, jobObj.lock)
     var localDeltas: seq[string]
-    if job.deltas.len > 0:
-      localDeltas = move(job.deltas)
-    let isDone = job.done
-    release(job.lock)
+    if jobObj.deltas.len > 0:
+      localDeltas = move(jobObj.deltas)
+    let isDone = jobObj.done
+    release(jobObj.lock)
 
-    if onToken != nil and not job.cancelled.load(moAcquire):
-      for d in localDeltas:
-        onToken(d)
-        if isCancelled != nil and isCancelled():
-          job.cancelled.store(true, moRelease)
-          break
+    if cbErr == nil and onToken != nil and not jobObj.cancelled.load(moAcquire):
+      try:
+        for d in localDeltas:
+          onToken(d)
+          if isCancelled != nil and isCancelled():
+            jobObj.cancelled.store(true, moRelease)
+            break
+      except CatchableError as e:
+        cbErr = e
+        jobObj.cancelled.store(true, moRelease)
     elif isCancelled != nil and isCancelled():
-      job.cancelled.store(true, moRelease)
+      jobObj.cancelled.store(true, moRelease)
     if isDone:
       break
 
-  if job.errMsg.len > 0:
-    raise newException(ValueError, job.errMsg)
-  job.result
+  if cbErr != nil:
+    raise cbErr
+  if jobObj.errMsg.len > 0:
+    raise newException(ValueError, jobObj.errMsg)
+  jobObj.result
 
 proc swapLoraBatched*(sched: BatchScheduler, loraReq: BatchLoraReq) =
   ## Drain active batch slots on the GPU worker and apply a runtime LoRA load/unload safely.
-  var job = BatchJob(
+  var jobObj = BatchJobObj(
     loraOnly: true,
     loraReq: loraReq,
     done: false,
   )
-  initLock(job.lock)
-  initCond(job.cond)
+  initLock(jobObj.lock)
+  initCond(jobObj.cond)
   defer:
-    deinitCond(job.cond)
-    deinitLock(job.lock)
+    deinitCond(jobObj.cond)
+    deinitLock(jobObj.lock)
 
+  let job: BatchJob = addr jobObj
   acquire(sched[].queueLock)
   sched[].pending.add(job)
   signal(sched[].queueCond)
   release(sched[].queueLock)
 
-  acquire(job.lock)
-  while not job.done:
-    wait(job.cond, job.lock)
-  let err = job.errMsg
-  release(job.lock)
+  acquire(jobObj.lock)
+  while not jobObj.done:
+    wait(jobObj.cond, jobObj.lock)
+  let err = jobObj.errMsg
+  release(jobObj.lock)
 
   if err.len > 0:
     raise newException(ValueError, err)
