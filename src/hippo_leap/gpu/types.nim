@@ -187,6 +187,10 @@ type
     pleTableRowBytes*: int
     pleTableHeadDim*: int
     pleTableScale*: float32
+    pleTableBytes*: int64
+    plePrefaultedBytes*: int64
+    plePrefaultMs*: float64
+    pleResident*: bool
     layers*: seq[GpuLayer]
     mtp*: GpuMtpWeights
     loaded*: bool

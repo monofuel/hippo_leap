@@ -4,7 +4,7 @@
 ## streams UTF-8 token deltas back to waiting Mummy HTTP handler threads with zero busy-wait.
 
 import
-  std/[locks, options, random, tables, times],
+  std/[atomics, locks, options, random, tables, times],
   ./[inference, model, sampling, tokenizer]
 
 type
@@ -22,6 +22,8 @@ type
     maxTokens: int
     sampling: SamplingParams
     loraReq: BatchLoraReq
+    isCancelled: CancelCallback
+    cancelled: Atomic[bool]
     lock: Lock
     cond: Cond
     deltas: seq[string]
@@ -66,6 +68,17 @@ proc pushDelta(job: BatchJob, delta: string) =
   job.deltas.add(delta)
   signal(job.cond)
   release(job.lock)
+
+proc jobCancelled(job: BatchJob): bool {.inline.} =
+  ## Return true when a batch job has been cancelled by client disconnect.
+  if job == nil:
+    return true
+  if job.cancelled.load(moAcquire):
+    return true
+  if job.isCancelled != nil and job.isCancelled():
+    job.cancelled.store(true, moRelease)
+    return true
+  false
 
 proc finishJob(job: BatchJob, res: GenerateResult, errMsg = "") =
   ## Mark a batch job completed and wake its waiting HTTP handler thread.
@@ -141,6 +154,12 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
       var admitted: seq[(int, BatchJob)]
       while sched[].pending.len > 0:
         let nextJob = sched[].pending[0]
+        if (not nextJob.loraOnly) and jobCancelled(nextJob):
+          sched[].pending.delete(0)
+          finishJob(nextJob, GenerateResult(text: "", promptTokens: nextJob.promptTokens.len,
+                                            totalTokens: nextJob.promptTokens.len,
+                                            finishReason: "cancelled"))
+          continue
         if nextJob.loraOnly:
           if activeCount > 0 or admitted.len > 0:
             break
@@ -190,6 +209,11 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
         let s = pair[0]
         let job = pair[1]
         let t0 = epochTime()
+        if jobCancelled(job):
+          finishJob(job, GenerateResult(text: "", promptTokens: job.promptTokens.len,
+                                        totalTokens: job.promptTokens.len,
+                                        finishReason: "cancelled"))
+          continue
         if job.promptTokens.len == 0:
           finishJob(job, GenerateResult(text: "", finishReason: "stop"))
           continue
@@ -200,16 +224,28 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
           continue
 
         try:
+          let slotCancel: CancelCallback = proc(): bool {.gcsafe.} = jobCancelled(job)
           acquire(ctx[].lock)
           var cachedToks = 0
+          var prefillCancelled = false
           var logits = try:
             let l = forwardPrefillSlot(ctx[].engine, hp, slot = s, job.promptTokens,
                                        needMtp = useMtp,
-                                       checkpointSplits = job.checkpointSplits)
+                                       checkpointSplits = job.checkpointSplits,
+                                       isCancelled = slotCancel)
             cachedToks = ctx[].engine.lastPrefixReused
+            prefillCancelled = ctx[].engine.lastPrefillCancelled
             l
           finally:
             release(ctx[].lock)
+          if prefillCancelled or jobCancelled(job):
+            let elapsedMs = (epochTime() - t0) * 1000.0
+            finishJob(job, GenerateResult(text: "", promptTokens: job.promptTokens.len,
+                                          cachedPromptTokens: cachedToks,
+                                          totalTokens: job.promptTokens.len,
+                                          prefillMs: elapsedMs, elapsedMs: elapsedMs,
+                                          finishReason: "cancelled"))
+            continue
           let prefillMs = (epochTime() - t0) * 1000.0
           var rng = if job.sampling.seed.isSome:
             initRand(job.sampling.seed.get)
@@ -260,6 +296,28 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
           slots[s].inUse = false
           slots[s].job = nil
           finishJob(job, GenerateResult(), errMsg = e.msg)
+
+      # Evict any disconnected/cancelled active slots immediately before launching the next GPU step.
+      for s in 0 ..< maxSlots:
+        if slots[s].inUse and jobCancelled(slots[s].job):
+          let job = slots[s].job
+          let res = GenerateResult(
+            text: ctx[].vocab.detokenize(slots[s].generated),
+            promptTokens: job.promptTokens.len,
+            cachedPromptTokens: slots[s].cachedPromptTokens,
+            completionTokens: slots[s].generated.len,
+            totalTokens: job.promptTokens.len + slots[s].generated.len,
+            prefillMs: slots[s].prefillMs,
+            elapsedMs: (epochTime() - slots[s].tStart) * 1000.0,
+            gpuMs: slots[s].gpuMs,
+            finishReason: "cancelled",
+            mtpSteps: slots[s].mtpSteps,
+            mtpDrafts: slots[s].mtpDrafts,
+            mtpAccepted: slots[s].mtpAccepted,
+          )
+          slots[s].inUse = false
+          slots[s].job = nil
+          finishJob(job, res)
 
       # Collect active slots for one batched GPU decode step.
       var activeIds: seq[int32]
@@ -437,8 +495,11 @@ proc generateTurnsBatched*(sched: BatchScheduler, turns: seq[ChatTurn], maxToken
                            sampling: SamplingParams = defaultSamplingParams(),
                            chatOpts: ChatFormatOptions = ChatFormatOptions(),
                            loraReq: BatchLoraReq = BatchLoraReq(),
-                           onToken: TokenCallback = nil): GenerateResult =
+                           onToken: TokenCallback = nil,
+                           isCancelled: CancelCallback = nil): GenerateResult =
   ## Submit a chat generation request to the continuous-batching scheduler and stream deltas as they arrive.
+  if isCancelled != nil and isCancelled():
+    return GenerateResult(text: "", finishReason: "cancelled")
   let promptTokens = encodeChatTokens(sched[].ctx[].vocab, turns, chatOpts)
   let ckptSplits = findCheckpointSplits(sched[].ctx[].vocab, promptTokens)
   var job = BatchJob(
@@ -447,6 +508,7 @@ proc generateTurnsBatched*(sched: BatchScheduler, turns: seq[ChatTurn], maxToken
     maxTokens: maxTokens,
     sampling: sampling,
     loraReq: loraReq,
+    isCancelled: isCancelled,
     done: false,
   )
   initLock(job.lock)
@@ -470,9 +532,14 @@ proc generateTurnsBatched*(sched: BatchScheduler, turns: seq[ChatTurn], maxToken
     let isDone = job.done
     release(job.lock)
 
-    if onToken != nil:
+    if onToken != nil and not job.cancelled.load(moAcquire):
       for d in localDeltas:
         onToken(d)
+        if isCancelled != nil and isCancelled():
+          job.cancelled.store(true, moRelease)
+          break
+    elif isCancelled != nil and isCancelled():
+      job.cancelled.store(true, moRelease)
     if isDone:
       break
 

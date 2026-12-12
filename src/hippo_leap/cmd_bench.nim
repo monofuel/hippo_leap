@@ -194,6 +194,14 @@ proc cmdBench*(args: seq[string]) =
     if ctx.engine.weights.tokEmbHostMapped:
       let savedMiB = int((ctx.engine.weights.tokEmbSavedBytes + 512'i64 * 1024'i64) div (1024'i64 * 1024'i64))
       echo &"Host-mapped token_embd.weight: enabled (saved {savedMiB} MiB VRAM)"
+    if ctx.engine.weights.hasPleTable and ctx.engine.weights.pleTableBytes > 0'i64:
+      let pleMiB = int((ctx.engine.weights.pleTableBytes + 512'i64 * 1024'i64) div (1024'i64 * 1024'i64))
+      if ctx.engine.weights.pleResident:
+        if ctx.engine.weights.plePrefaultedBytes > 0'i64:
+          let pfMiB = int((ctx.engine.weights.plePrefaultedBytes + 512'i64 * 1024'i64) div (1024'i64 * 1024'i64))
+          echo &"PLE table: resident ({pleMiB} MiB, prefaulted {pfMiB} MiB in {ctx.engine.weights.plePrefaultMs / 1000.0:.2f}s)"
+        else:
+          echo &"PLE table: resident ({pleMiB} MiB, already cached)"
     if ctx.engine.kv.hostKv:
       echo "Host-mapped KV/indexer cache: enabled (pinned zero-copy host RAM)"
     if ctx.engine.kv.kvQuantQ8:

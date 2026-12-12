@@ -110,14 +110,26 @@ proc createEngineStream*(priorityMode: StreamPriority): tuple[
 when defined(linux):
   const
     LinuxMadvRandom = 1'i32
+    LinuxMadvSequential = 2'i32
+    LinuxMadvWillNeed = 3'i32
     LinuxMadvDontNeed = 4'i32
     LinuxFadvRandom = 1'i32
+    LinuxFadvSequential = 2'i32
+    LinuxFadvWillNeed = 3'i32
     LinuxFadvDontNeed = 4'i32
 
   proc cPosixMadvise(p: pointer, length: csize_t, advice: cint): cint {.
     importc: "posix_madvise", header: "<sys/mman.h>".}
   proc cPosixFadvise(fd: cint, offset: int64, length: int64, advice: cint): cint {.
     importc: "posix_fadvise", header: "<fcntl.h>".}
+  proc cMincore(p: pointer, length: csize_t, vec: ptr uint8): cint {.
+    importc: "mincore", header: "<sys/mman.h>".}
+  proc cPread(fd: cint, buf: pointer, count: csize_t, offset: int64): int {.
+    importc: "pread", header: "<unistd.h>".}
+  proc cOpenRdOnly(path: cstring, flags: cint): cint {.
+    importc: "open", header: "<fcntl.h>".}
+  proc cCloseFd(fd: cint): cint {.
+    importc: "close", header: "<unistd.h>".}
 
   proc linuxTotalRamBytes(): int64 =
     ## Return host MemTotal in bytes from /proc/meminfo, or 0 if unavailable.
@@ -129,6 +141,96 @@ when defined(linux):
         if parts.len >= 2:
           return parseBiggestInt(parts[1]) * 1024'i64
     0'i64
+
+  proc linuxAvailRamBytes(): int64 =
+    ## Return host MemAvailable in bytes from /proc/meminfo, or 0 if unavailable.
+    if not fileExists("/proc/meminfo"):
+      return 0'i64
+    for line in readFile("/proc/meminfo").splitLines():
+      if line.startsWith("MemAvailable:"):
+        let parts = line.splitWhitespace()
+        if parts.len >= 2:
+          return parseBiggestInt(parts[1]) * 1024'i64
+    0'i64
+
+  proc prefaultPleTableRange(shard: GgufShard, pleStart, pleEnd: int): tuple[
+      resident: bool, prefaultedBytes: int64, elapsedMs: float64] =
+    ## Sequentially stream any cold pages of Qwen4's host-mmap'd PLE table into Linux page cache
+    ## at full sequential NFS/NVMe speed so Turn-1 prefill and decode avoid random 4 KB page faults.
+    let pleSpan = pleEnd - pleStart
+    if pleSpan <= 0 or pleEnd > shard.size:
+      return (false, 0'i64, 0.0)
+    let envOpt = getEnv("HIPPO_LEAP_PREFAULT_PLE", "").strip().toLowerAscii()
+    if envOpt in ["0", "false", "off", "no"]:
+      return (false, 0'i64, 0.0)
+    let availRam = linuxAvailRamBytes()
+    let totalRam = linuxTotalRamBytes()
+    let minHeadroom = 8'i64 * 1024'i64 * 1024'i64 * 1024'i64
+    if availRam > 0'i64 and availRam < int64(pleSpan) + minHeadroom and
+       (totalRam == 0'i64 or totalRam < int64(pleSpan) + 24'i64 * 1024'i64 * 1024'i64 * 1024'i64):
+      return (false, 0'i64, 0.0)
+
+    let t0 = epochTime()
+    const
+      WindowBytes = 64 * 1024 * 1024
+      ReadChunkBytes = 4 * 1024 * 1024
+      WindowPages = WindowBytes div ZeroCopyPageBytes
+    var mcVec = newSeq[uint8](WindowPages)
+    var readBuf = newSeq[byte](ReadChunkBytes)
+    var fd = shard.mem.handle
+    var ownedFd = false
+    if fd < 0 and shard.path.len > 0:
+      fd = cOpenRdOnly(shard.path.cstring, 0'i32)
+      ownedFd = fd >= 0
+    defer:
+      if ownedFd and fd >= 0:
+        discard cCloseFd(fd)
+    discard cPosixMadvise(cast[pointer](addr shard.data[pleStart]), csize_t(pleSpan), LinuxMadvSequential)
+    if fd >= 0:
+      discard cPosixFadvise(fd, int64(pleStart), int64(pleSpan), LinuxFadvSequential)
+
+    var prefaulted = 0'i64
+    var wOff = pleStart
+    while wOff < pleEnd:
+      let wLen = min(WindowBytes, pleEnd - wOff)
+      let nPages = (wLen + ZeroCopyPageBytes - 1) div ZeroCopyPageBytes
+      var allRes = false
+      if cMincore(cast[pointer](addr shard.data[wOff]), csize_t(wLen), addr mcVec[0]) == 0'i32:
+        allRes = true
+        for p in 0 ..< nPages:
+          if (mcVec[p] and 1'u8) == 0'u8:
+            allRes = false
+            break
+      if not allRes:
+        if fd >= 0:
+          let nextOff = wOff + wLen
+          if nextOff < pleEnd:
+            let nextLen = min(WindowBytes, pleEnd - nextOff)
+            discard cPosixFadvise(fd, int64(nextOff), int64(nextLen), LinuxFadvWillNeed)
+          var rOff = wOff
+          while rOff < wOff + wLen:
+            let toRead = min(ReadChunkBytes, wOff + wLen - rOff)
+            let got = cPread(fd, addr readBuf[0], csize_t(toRead), int64(rOff))
+            if got <= 0:
+              break
+            rOff += got
+            prefaulted += int64(got)
+        else:
+          discard cPosixMadvise(cast[pointer](addr shard.data[wOff]), csize_t(wLen), LinuxMadvWillNeed)
+          var pOff = wOff
+          while pOff < wOff + wLen:
+            let pByte = cast[ptr byte](addr shard.data[pOff])
+            var v: byte
+            {.emit: [v, " = *(volatile unsigned char*)", pByte, ";"].}
+            readBuf[0] = readBuf[0] xor v
+            pOff += ZeroCopyPageBytes
+          prefaulted += int64(wLen)
+      wOff += wLen
+
+    if fd >= 0:
+      discard cPosixFadvise(fd, int64(pleStart), int64(pleSpan), LinuxFadvRandom)
+    let elapsedMs = (epochTime() - t0) * 1000.0
+    (true, prefaulted, elapsedMs)
 
   proc releaseCopiedMmapRange(shard: GgufShard, fileOff, byteLen: int) =
     ## Evict already-copied GPU weight pages from Linux page cache while keeping adjacent tensors hot.
@@ -211,6 +313,7 @@ type
     lastPrefixRestoreMs*: float64
     lastPrefixReused*: int
     lastPrefillStartPos*: int
+    lastPrefillCancelled*: bool
     hostPleBuf*: seq[float32]
     maxContextLen*: int
     zeroCopyRegions*: seq[ZeroCopyRegion]
@@ -1709,11 +1812,16 @@ proc initEngine*(m: var Model, maxContextLen: int, loadMtp = true, nSlots = 1,
         for d in 1 ..< int(pleInfo.nDims):
           pleRows *= int(pleInfo.ne[d])
         let pleBytes = pleRows * result.weights.pleTableRowBytes
+        result.weights.pleTableBytes = int64(pleBytes)
         let pleShard = m.gguf.shards[pleInfo.shardIdx]
         let pleOff = int(pleShard.dataOffset + pleInfo.offset)
         let pleStart = (pleOff div ZeroCopyPageBytes) * ZeroCopyPageBytes
         let pleEnd = min(((pleOff + pleBytes + ZeroCopyPageBytes - 1) div ZeroCopyPageBytes) * ZeroCopyPageBytes, pleShard.size)
         if pleEnd > pleStart:
+          let pf = prefaultPleTableRange(pleShard, pleStart, pleEnd)
+          result.weights.pleResident = pf.resident
+          result.weights.plePrefaultedBytes = pf.prefaultedBytes
+          result.weights.plePrefaultMs = pf.elapsedMs
           discard cPosixMadvise(cast[pointer](addr pleShard.data[pleStart]), csize_t(pleEnd - pleStart), LinuxMadvRandom)
           if pleShard.mem.handle >= 0:
             discard cPosixFadvise(pleShard.mem.handle, int64(pleStart), int64(pleEnd - pleStart), LinuxFadvRandom)
@@ -5439,11 +5547,16 @@ proc initMtpAfterPrefill*(engine: var HippoEngine, hp: HParams,
 
 proc forwardPrefillRangeChunked(engine: var HippoEngine, hp: HParams,
                                 tokens: openArray[int32], rangeStart, rangeEnd: int,
-                                needMtp, computeFinalLogits: bool) =
+                                needMtp, computeFinalLogits: bool,
+                                isCancelled: proc(): bool {.gcsafe.} = nil): bool =
   ## Prefill tokens[rangeStart ..< rangeEnd] in memory-bounded PrefillChunkSize chunks,
   ## skipping lm_head on non-final chunks and populating MTP incrementally on non-final chunks.
+  ## Returns false if aborted early via isCancelled (leaving live cache consistent at chunk boundary).
   var pos = rangeStart
   while pos < rangeEnd:
+    if isCancelled != nil and isCancelled():
+      engine.lastPrefillCancelled = true
+      return false
     let cEnd = min(pos + PrefillChunkSize, rangeEnd)
     let isFinal = computeFinalLogits and (cEnd == rangeEnd)
     engine.lastPrefillStartPos = pos
@@ -5452,15 +5565,21 @@ proc forwardPrefillRangeChunked(engine: var HippoEngine, hp: HParams,
     if needMtp and engine.weights.mtp.present and not isFinal:
       initMtpChunk(engine, hp, tokens.toOpenArray(pos, cEnd - 1), pos)
     pos = cEnd
+  true
 
 proc forwardPrefillLastLogits*(engine: var HippoEngine, hp: HParams,
                                tokens: openArray[int32],
                                needMtp = false,
-                               checkpointSplits: openArray[int] = []): Tensor =
+                               checkpointSplits: openArray[int] = [],
+                               isCancelled: proc(): bool {.gcsafe.} = nil): Tensor =
   ## Run prefill on `tokens` (reusing live GPU prefix or host-RAM checkpoints when enabled)
   ## and return last-token logits [1, nVocab] on host.
+  engine.lastPrefillCancelled = false
   if tokens.len == 0:
     raise newException(ValueError, "empty prompt tokens")
+  if isCancelled != nil and isCancelled():
+    engine.lastPrefillCancelled = true
+    return newTensor(@[1, hp.nVocab])
   let maxReuse = tokens.len - 1
   let loraKey = currentLoraKey(engine)
   let hasRecurrent = engine.ssm.convState.len > 0 or engine.ssm.recState.len > 0 or
@@ -5537,14 +5656,20 @@ proc forwardPrefillLastLogits*(engine: var HippoEngine, hp: HParams,
       if splitPos > startPos and splitPos <= maxReuse and
          splitPos >= MinCheckpointTokens and
          (startPos == 0 or splitPos - startPos >= MinCheckpointStepTokens):
-        forwardPrefillRangeChunked(engine, hp, tokens, startPos, splitPos,
-                                   needMtp = needMtp, computeFinalLogits = false)
+        if not forwardPrefillRangeChunked(engine, hp, tokens, startPos, splitPos,
+                                          needMtp = needMtp, computeFinalLogits = false,
+                                          isCancelled = isCancelled):
+          hippoStreamSynchronize(engine.ws.stream)
+          return newTensor(@[1, hp.nVocab])
         savePrefixCheckpoint(engine, hp)
         startPos = splitPos
 
   engine.lastPrefillStartPos = startPos
-  forwardPrefillRangeChunked(engine, hp, tokens, startPos, tokens.len,
-                             needMtp = needMtp, computeFinalLogits = true)
+  if not forwardPrefillRangeChunked(engine, hp, tokens, startPos, tokens.len,
+                                    needMtp = needMtp, computeFinalLogits = true,
+                                    isCancelled = isCancelled):
+    hippoStreamSynchronize(engine.ws.stream)
+    return newTensor(@[1, hp.nVocab])
   hippoStreamSynchronize(engine.ws.stream)
   result = newTensor(@[1, hp.nVocab])
   hippoMemcpy(addr result.data[0], engine.ws.act0.devPtr,
@@ -6447,13 +6572,18 @@ proc forwardMtpStepStochasticTimed*(engine: var HippoEngine, hp: HParams,
 
 proc forwardPrefillSlotRangeChunked(engine: var HippoEngine, hp: HParams, slot: int,
                                     tokens: openArray[int32], rangeStart, rangeEnd: int,
-                                    needMtp, computeFinalLogits: bool) =
+                                    needMtp, computeFinalLogits: bool,
+                                    isCancelled: proc(): bool {.gcsafe.} = nil): bool =
   ## Prefill tokens[rangeStart ..< rangeEnd] into `slot` in memory-bounded PrefillChunkSize chunks.
+  ## Returns false if aborted early via isCancelled (leaving slot cache consistent at chunk boundary).
   if rangeStart > 0:
     flushPendingDeltaNetReplay(engine, hp, slot = slot)
   let stream = engine.ws.stream
   var pos = rangeStart
   while pos < rangeEnd:
+    if isCancelled != nil and isCancelled():
+      engine.lastPrefillCancelled = true
+      return false
     let cEnd = min(pos + PrefillChunkSize, rangeEnd)
     let cLen = cEnd - pos
     let isFinal = computeFinalLogits and (cEnd == rangeEnd)
@@ -6489,19 +6619,25 @@ proc forwardPrefillSlotRangeChunked(engine: var HippoEngine, hp: HParams, slot: 
     if needMtp and engine.weights.mtp.present and not isFinal:
       initMtpChunkSlot(engine, hp, slot, tokens.toOpenArray(pos, cEnd - 1), pos)
     pos = cEnd
+  true
 
 proc forwardPrefillSlot*(engine: var HippoEngine, hp: HParams, slot: int,
                          tokens: openArray[int32],
                          needMtp = false,
-                         checkpointSplits: openArray[int] = []): Tensor =
+                         checkpointSplits: openArray[int] = [],
+                         isCancelled: proc(): bool {.gcsafe.} = nil): Tensor =
   ## Prefill `tokens` into `slot` (reusing live slot prefix or shared host-RAM checkpoints
   ## across slots when prefix caching is enabled) and return last-token logits.
+  engine.lastPrefillCancelled = false
   if slot < 0 or slot >= engine.nSlots:
     raise newException(ValueError, "invalid slot index: " & $slot)
   if tokens.len == 0:
     raise newException(ValueError, "empty prompt tokens")
   if tokens.len > engine.maxContextLen:
     raise newException(ValueError, "prompt exceeds maxContextLen")
+  if isCancelled != nil and isCancelled():
+    engine.lastPrefillCancelled = true
+    return newTensor(@[1, hp.nVocab])
 
   let maxReuse = tokens.len - 1
   let loraKey = currentLoraKey(engine)
@@ -6589,14 +6725,20 @@ proc forwardPrefillSlot*(engine: var HippoEngine, hp: HParams, slot: int,
       if splitPos > startPos and splitPos <= maxReuse and
          splitPos >= MinCheckpointTokens and
          (startPos == 0 or splitPos - startPos >= MinCheckpointStepTokens):
-        forwardPrefillSlotRangeChunked(engine, hp, slot, tokens, startPos, splitPos,
-                                       needMtp = needMtp, computeFinalLogits = false)
+        if not forwardPrefillSlotRangeChunked(engine, hp, slot, tokens, startPos, splitPos,
+                                              needMtp = needMtp, computeFinalLogits = false,
+                                              isCancelled = isCancelled):
+          hippoStreamSynchronize(engine.ws.stream)
+          return newTensor(@[1, hp.nVocab])
         savePrefixCheckpoint(engine, hp, slot = slot)
         startPos = splitPos
 
   engine.lastPrefillStartPos = startPos
-  forwardPrefillSlotRangeChunked(engine, hp, slot, tokens, startPos, tokens.len,
-                                 needMtp = needMtp, computeFinalLogits = true)
+  if not forwardPrefillSlotRangeChunked(engine, hp, slot, tokens, startPos, tokens.len,
+                                        needMtp = needMtp, computeFinalLogits = true,
+                                        isCancelled = isCancelled):
+    hippoStreamSynchronize(engine.ws.stream)
+    return newTensor(@[1, hp.nVocab])
 
   hippoStreamSynchronize(engine.ws.stream)
   result = newTensor(@[1, hp.nVocab])

@@ -20,6 +20,7 @@ else:
 
 type
   TokenCallback* = proc(delta: string) {.closure.}
+  CancelCallback* = proc(): bool {.closure, gcsafe.}
 
   LoraStatus* = object
     active*: bool
@@ -172,10 +173,13 @@ proc clearPrefixCache*(ctx: var InferenceContext) =
     clearPrefixCache(ctx.engine)
 
 proc findCheckpointSplits*(vocab: Vocab, tokens: openArray[int32]): seq[int] =
-  ## Return up to two turn-end (<|im_end|>/EOS) boundaries: system prompt end and last turn end.
+  ## Return up to three turn-end (<|im_end|>/EOS) boundaries: tools/first system block end,
+  ## second system block end (Qwen4 puts tools + user system prompt in separate system turns),
+  ## and the last turn end before the assistant generation prompt.
   if tokens.len < 40:
     return @[]
   var firstEnd = -1
+  var secondEnd = -1
   var lastEnd = -1
   for i in 0 ..< tokens.len - 3:
     if tokens[i] in vocab.stopTokenIds:
@@ -183,10 +187,16 @@ proc findCheckpointSplits*(vocab: Vocab, tokens: openArray[int32]): seq[int] =
       if splitPos >= 32:
         if firstEnd < 0:
           firstEnd = splitPos
+        elif secondEnd < 0 and splitPos >= firstEnd + 64:
+          secondEnd = splitPos
         lastEnd = splitPos
   if firstEnd > 0:
     result.add(firstEnd)
-    if lastEnd >= firstEnd + 64:
+    var prev = firstEnd
+    if secondEnd > 0 and secondEnd >= prev + 64:
+      result.add(secondEnd)
+      prev = secondEnd
+    if lastEnd >= prev + 64:
       result.add(lastEnd)
 
 proc activeLoraStatus*(ctx: InferenceContext): LoraStatus =
@@ -204,12 +214,16 @@ proc activeLoraStatus*(ctx: InferenceContext): LoraStatus =
 proc generateFromTokens(ctx: var InferenceContext, promptTokens: seq[int32],
                         maxTokens: int, mtpDrafts = 0,
                         sampling: SamplingParams = defaultSamplingParams(),
-                        onToken: TokenCallback = nil): GenerateResult =
+                        onToken: TokenCallback = nil,
+                        isCancelled: CancelCallback = nil): GenerateResult =
   ## Run prefill + decode loop from pre-tokenized prompt IDs and emit optional text deltas.
   let t0 = epochTime()
   if promptTokens.len == 0:
     return GenerateResult(text: "", promptTokens: 0, completionTokens: 0,
                           totalTokens: 0, elapsedMs: 0.0, finishReason: "stop")
+  if isCancelled != nil and isCancelled():
+    return GenerateResult(text: "", promptTokens: promptTokens.len, completionTokens: 0,
+                          totalTokens: promptTokens.len, elapsedMs: 0.0, finishReason: "cancelled")
 
   let hp = ctx.model.hparams
   let maxGen = min(maxTokens, ctx.maxContextLen - promptTokens.len)
@@ -233,8 +247,16 @@ proc generateFromTokens(ctx: var InferenceContext, promptTokens: seq[int32],
     let splits = findCheckpointSplits(ctx.vocab, promptTokens)
     var logits = forwardPrefillLastLogits(ctx.engine, hp, promptTokens,
                                           needMtp = useMtp,
-                                          checkpointSplits = splits)
+                                          checkpointSplits = splits,
+                                          isCancelled = isCancelled)
     cachedPromptTokens = ctx.engine.lastPrefixReused
+    if ctx.engine.lastPrefillCancelled or (isCancelled != nil and isCancelled()):
+      let elapsedMs = (epochTime() - t0) * 1000.0
+      return GenerateResult(text: "", promptTokens: promptTokens.len,
+                            cachedPromptTokens: cachedPromptTokens,
+                            completionTokens: 0, totalTokens: promptTokens.len,
+                            prefillMs: elapsedMs, elapsedMs: elapsedMs,
+                            finishReason: "cancelled")
     if useMtp:
       initMtpAfterPrefill(ctx.engine, hp, promptTokens)
   else:
@@ -271,11 +293,12 @@ proc generateFromTokens(ctx: var InferenceContext, promptTokens: seq[int32],
   var totalMtpDrafts = 0
   var totalMtpAccepted = 0
   var hitStop = nextToken in ctx.vocab.stopTokenIds
+  var hitCancel = isCancelled != nil and isCancelled()
 
   when UseHippoEngine:
     if useMtp:
       var emitted: seq[int32]
-      while generated.len < maxGen and not hitStop:
+      while generated.len < maxGen and not hitStop and not hitCancel:
         var stepMs: float32
         var stepAcc, stepDrafted: int
         let remaining = maxGen - generated.len
@@ -300,9 +323,11 @@ proc generateFromTokens(ctx: var InferenceContext, promptTokens: seq[int32],
           if generated.len >= maxGen:
             break
         emitDeltaIfNeeded()
+        if isCancelled != nil and isCancelled():
+          hitCancel = true
     elif greedy:
       for i in 1 ..< maxGen:
-        if hitStop:
+        if hitStop or hitCancel:
           break
         var stepMs: float32
         nextToken = forwardDecodeTokenTimed(ctx.engine, hp, nextToken, stepMs)
@@ -311,9 +336,11 @@ proc generateFromTokens(ctx: var InferenceContext, promptTokens: seq[int32],
         if nextToken in ctx.vocab.stopTokenIds:
           hitStop = true
         emitDeltaIfNeeded()
+        if isCancelled != nil and isCancelled():
+          hitCancel = true
     else:
       for i in 1 ..< maxGen:
-        if hitStop:
+        if hitStop or hitCancel:
           break
         var stepMs: float32
         nextToken = forwardDecodeTokenSampledTimed(ctx.engine, hp, nextToken,
@@ -324,9 +351,11 @@ proc generateFromTokens(ctx: var InferenceContext, promptTokens: seq[int32],
         if nextToken in ctx.vocab.stopTokenIds:
           hitStop = true
         emitDeltaIfNeeded()
+        if isCancelled != nil and isCancelled():
+          hitCancel = true
   else:
     for i in 1 ..< maxGen:
-      if hitStop:
+      if hitStop or hitCancel:
         break
       var stepMs: float32
       nextToken = forwardDecodeTokenTimed(ctx.model, nextToken, ctx.cache, stepMs)
@@ -335,12 +364,17 @@ proc generateFromTokens(ctx: var InferenceContext, promptTokens: seq[int32],
       if nextToken in ctx.vocab.stopTokenIds:
         hitStop = true
       emitDeltaIfNeeded()
+      if isCancelled != nil and isCancelled():
+        hitCancel = true
 
-  emitDeltaIfNeeded(flushAll = true)
+  if not hitCancel:
+    emitDeltaIfNeeded(flushAll = true)
 
   let t1 = epochTime()
   let outText = ctx.vocab.detokenize(generated)
-  let finishReason = if hitStop: "stop" else: "length"
+  let finishReason = if hitCancel: "cancelled"
+                     elif hitStop: "stop"
+                     else: "length"
 
   result = GenerateResult(
     text: outText,
@@ -361,20 +395,26 @@ proc generateTurns*(ctx: var InferenceContext, turns: seq[ChatTurn], maxTokens: 
                     mtpDrafts = 0,
                     sampling: SamplingParams = defaultSamplingParams(),
                     chatOpts: ChatFormatOptions = ChatFormatOptions(),
-                    onToken: TokenCallback = nil): GenerateResult =
+                    onToken: TokenCallback = nil,
+                    isCancelled: CancelCallback = nil): GenerateResult =
   ## Run multi-turn chat generation under the context lock.
+  if isCancelled != nil and isCancelled():
+    return GenerateResult(text: "", finishReason: "cancelled")
   acquire(ctx.lock)
   defer: release(ctx.lock)
   let promptTokens = encodeChatTokens(ctx.vocab, turns, chatOpts)
   generateFromTokens(ctx, promptTokens, maxTokens, mtpDrafts = mtpDrafts,
-                     sampling = sampling, onToken = onToken)
+                     sampling = sampling, onToken = onToken, isCancelled = isCancelled)
 
 proc generate*(ctx: var InferenceContext, text: string, maxTokens: int,
                rawPrompt = false, mtpDrafts = 0,
                sampling: SamplingParams = defaultSamplingParams(),
                chatOpts: ChatFormatOptions = ChatFormatOptions(),
-               onToken: TokenCallback = nil): GenerateResult =
+               onToken: TokenCallback = nil,
+               isCancelled: CancelCallback = nil): GenerateResult =
   ## Run prefill + decode loop (with optional Qwen4 MTP speculative decoding) and return timing stats.
+  if isCancelled != nil and isCancelled():
+    return GenerateResult(text: "", finishReason: "cancelled")
   acquire(ctx.lock)
   defer: release(ctx.lock)
   let promptTokens = if rawPrompt:
@@ -382,7 +422,7 @@ proc generate*(ctx: var InferenceContext, text: string, maxTokens: int,
   else:
     encodePromptTokens(ctx.vocab, text, chatOpts)
   generateFromTokens(ctx, promptTokens, maxTokens, mtpDrafts = mtpDrafts,
-                     sampling = sampling, onToken = onToken)
+                     sampling = sampling, onToken = onToken, isCancelled = isCancelled)
 
 when UseHippoEngine:
   proc generateBatchBench*(ctx: var InferenceContext, prompt: string, maxTokens, batchSize: int,

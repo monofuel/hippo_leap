@@ -68,6 +68,7 @@ type
     shardIdx*: int
 
   GgufShard* = object
+    path*: string
     mem*: MemFile
     data*: ptr UncheckedArray[byte]
     size*: int
@@ -212,6 +213,7 @@ proc openSingleShard(path: string, shardIdx: int,
                      tensorsOut: var seq[GgufTensorInfo],
                      alignmentOut: var uint32): GgufShard =
   ## Open one GGUF file shard, parsing its KV entries and tensor headers.
+  result.path = path
   result.mem = memfiles.open(path, fmRead)
   result.data = cast[ptr UncheckedArray[byte]](result.mem.mem)
   result.size = result.mem.size

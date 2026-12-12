@@ -177,7 +177,8 @@ proc applyModelLoraSelection(modelName: string) =
 
 proc runGenerateTurns(turns: seq[ChatTurn], maxTokens: int, modelName: string,
                       sampling: SamplingParams, chatOpts: ChatFormatOptions,
-                      onToken: TokenCallback = nil): GenerateResult =
+                      onToken: TokenCallback = nil,
+                      isCancelled: CancelCallback = nil): GenerateResult =
   ## Dispatch generation through the continuous-batching scheduler when enabled, else single-slot.
   if inferScheduler != nil:
     let loraReq = resolveBatchLoraReq(modelName)
@@ -187,6 +188,7 @@ proc runGenerateTurns(turns: seq[ChatTurn], maxTokens: int, modelName: string,
       chatOpts = chatOpts,
       loraReq = loraReq,
       onToken = onToken,
+      isCancelled = isCancelled,
     )
   generateTurns(
     inferCtx[], turns, maxTokens,
@@ -194,6 +196,7 @@ proc runGenerateTurns(turns: seq[ChatTurn], maxTokens: int, modelName: string,
     sampling = sampling,
     chatOpts = chatOpts,
     onToken = onToken,
+    isCancelled = isCancelled,
   )
 
 proc jsonError(request: Request, code: int, msg, errType: string) =
@@ -478,39 +481,55 @@ proc chatCompletionsHandler*(request: Request) {.gcsafe.} =
       var streamParser = initStreamOutputParser(startedInThink, callIdPrefix, parsed.chatOpts.tools,
                                                 allowToolCalls = parsed.chatOpts.tools.len > 0)
       var emittedToolCalls = 0
+      var clientDisconnected = not request.isConnected()
 
       proc emitDeltas(deltas: seq[StreamDelta]) =
+        if clientDisconnected:
+          return
         for d in deltas:
           case d.kind
           of sdkReasoning:
             if d.text.len > 0:
-              request.sendChunk(formatChatChunkDelta(chatId, effectiveModel, createdTs, "",
-                                                     reasoningContent = d.text))
+              if not request.sendChunk(formatChatChunkDelta(chatId, effectiveModel, createdTs, "",
+                                                            reasoningContent = d.text)):
+                clientDisconnected = true
+                return
           of sdkContent:
             if d.text.len > 0:
-              request.sendChunk(formatChatChunkDelta(chatId, effectiveModel, createdTs, d.text))
+              if not request.sendChunk(formatChatChunkDelta(chatId, effectiveModel, createdTs, d.text)):
+                clientDisconnected = true
+                return
           of sdkToolCall:
-            request.sendChunk(formatChatChunkToolCall(chatId, effectiveModel, createdTs,
-                                                      d.toolCall, emittedToolCalls))
+            if not request.sendChunk(formatChatChunkToolCall(chatId, effectiveModel, createdTs,
+                                                             d.toolCall, emittedToolCalls)):
+              clientDisconnected = true
+              return
             inc emittedToolCalls
 
       let onTok: TokenCallback = proc(delta: string) =
         emitDeltas(streamParser.feed(delta))
 
+      let reqRef = request
+      let checkCancel: CancelCallback = proc(): bool {.gcsafe.} =
+        clientDisconnected or not reqRef.isConnected()
+
       try:
         genResult = runGenerateTurns(parsed.turns, maxTok, parsed.model,
                                      sampling = parsed.sampling,
                                      chatOpts = parsed.chatOpts,
-                                     onToken = onTok)
-        emitDeltas(streamParser.flush())
-        let finishReason = if emittedToolCalls > 0: "tool_calls"
-                           elif genResult.finishReason.len > 0: genResult.finishReason
-                           else: "stop"
-        request.sendChunk(formatChatChunkDelta(chatId, effectiveModel, createdTs, "", finishReason))
-        if parsed.includeUsage:
-          request.sendChunk(formatChatChunkUsage(chatId, effectiveModel, createdTs,
-                                                 genResult.promptTokens, genResult.completionTokens))
-        request.sendChunk(formatChatStreamDone())
+                                     onToken = onTok,
+                                     isCancelled = checkCancel)
+        if not checkCancel():
+          emitDeltas(streamParser.flush())
+        if not checkCancel():
+          let finishReason = if emittedToolCalls > 0: "tool_calls"
+                             elif genResult.finishReason.len > 0: genResult.finishReason
+                             else: "stop"
+          discard request.sendChunk(formatChatChunkDelta(chatId, effectiveModel, createdTs, "", finishReason))
+          if parsed.includeUsage:
+            discard request.sendChunk(formatChatChunkUsage(chatId, effectiveModel, createdTs,
+                                                           genResult.promptTokens, genResult.completionTokens))
+          discard request.sendChunk(formatChatStreamDone())
       finally:
         request.finishStream()
       return
@@ -578,7 +597,7 @@ proc createResponseHandler*(request: Request) {.gcsafe.} =
 
     if parsed.stream:
       request.startStream(200, sseHeaders())
-      request.sendChunk(formatResponseStreamStart(
+      var clientDisconnected = not request.sendChunk(formatResponseStreamStart(
         respId, msgId, effectiveModel, createdAt,
         parsed.instructions, parsed.previousResponseId,
         parsed.maxOutputTokens, parsed.metadata, some(true),
@@ -594,6 +613,8 @@ proc createResponseHandler*(request: Request) {.gcsafe.} =
       var toolIdx = 0
 
       proc emitResponseDeltas(deltas: seq[StreamDelta]) =
+        if clientDisconnected:
+          return
         for d in deltas:
           case d.kind
           of sdkReasoning:
@@ -602,64 +623,79 @@ proc createResponseHandler*(request: Request) {.gcsafe.} =
                 reasoningOutIdx = nextOutIdx
                 inc nextOutIdx
                 sawReasoning = true
-              request.sendChunk(formatResponseReasoningDelta(respId, d.text, reasoningOutIdx))
+              if not request.sendChunk(formatResponseReasoningDelta(respId, d.text, reasoningOutIdx)):
+                clientDisconnected = true
+                return
           of sdkContent:
             if d.text.len > 0:
               if not msgOpened:
                 msgOutIdx = nextOutIdx
                 inc nextOutIdx
                 msgOpened = true
-                request.sendChunk(formatResponseMessageOpen(msgId, msgOutIdx))
-              request.sendChunk(formatResponseTextDelta(msgId, d.text, msgOutIdx))
+                if not request.sendChunk(formatResponseMessageOpen(msgId, msgOutIdx)):
+                  clientDisconnected = true
+                  return
+              if not request.sendChunk(formatResponseTextDelta(msgId, d.text, msgOutIdx)):
+                clientDisconnected = true
+                return
           of sdkToolCall:
             inc toolIdx
             let outIdx = nextOutIdx
             inc nextOutIdx
-            request.sendChunk(formatResponseToolCallEvents(respId, d.toolCall, outIdx, toolIdx))
+            if not request.sendChunk(formatResponseToolCallEvents(respId, d.toolCall, outIdx, toolIdx)):
+              clientDisconnected = true
+              return
 
       let onTok: TokenCallback = proc(delta: string) =
         emitResponseDeltas(streamParser.feed(delta))
+
+      let reqRef = request
+      let checkCancel: CancelCallback = proc(): bool {.gcsafe.} =
+        clientDisconnected or not reqRef.isConnected()
 
       try:
         let genResult = runGenerateTurns(allTurns, maxTok, parsed.model,
                                          sampling = parsed.sampling,
                                          chatOpts = parsed.chatOpts,
-                                         onToken = onTok)
-        emitResponseDeltas(streamParser.flush())
-        let parsedOut = parseAssistantOutput(genResult.text, startedInThink,
-                                             callIdPrefix, parsed.chatOpts.tools,
-                                             allowToolCalls = parsed.chatOpts.tools.len > 0)
-        let statusStr = if genResult.completionTokens == 0 and genResult.finishReason == "length":
-          "incomplete"
-        else:
-          "completed"
-        let resp = buildOpenAiResponse(
-          respId = respId,
-          msgId = msgId,
-          modelName = effectiveModel,
-          outText = parsedOut.content,
-          inputTokens = genResult.promptTokens,
-          outputTokens = genResult.completionTokens,
-          status = statusStr,
-          instructions = parsed.instructions,
-          previousResponseId = parsed.previousResponseId,
-          maxOutputTokens = parsed.maxOutputTokens,
-          metadata = parsed.metadata,
-          storeFlag = some(true),
-          reasoningText = parsedOut.reasoning,
-          toolCalls = parsedOut.toolCalls,
-        )
-        var fullHistory = allTurns
-        fullHistory.add(ChatTurn(
-          role: "assistant",
-          content: parsedOut.content,
-          reasoning: parsedOut.reasoning,
-          toolCalls: parsedOut.toolCalls,
-        ))
-        putResponse(responseStore, resp, fullHistory)
-        request.sendChunk(formatResponseStreamEnd(resp, msgId,
-                                                  closeMessage = msgOpened,
-                                                  msgOutputIndex = msgOutIdx))
+                                         onToken = onTok,
+                                         isCancelled = checkCancel)
+        if not checkCancel():
+          emitResponseDeltas(streamParser.flush())
+        if not checkCancel():
+          let parsedOut = parseAssistantOutput(genResult.text, startedInThink,
+                                               callIdPrefix, parsed.chatOpts.tools,
+                                               allowToolCalls = parsed.chatOpts.tools.len > 0)
+          let statusStr = if genResult.completionTokens == 0 and genResult.finishReason == "length":
+            "incomplete"
+          else:
+            "completed"
+          let resp = buildOpenAiResponse(
+            respId = respId,
+            msgId = msgId,
+            modelName = effectiveModel,
+            outText = parsedOut.content,
+            inputTokens = genResult.promptTokens,
+            outputTokens = genResult.completionTokens,
+            status = statusStr,
+            instructions = parsed.instructions,
+            previousResponseId = parsed.previousResponseId,
+            maxOutputTokens = parsed.maxOutputTokens,
+            metadata = parsed.metadata,
+            storeFlag = some(true),
+            reasoningText = parsedOut.reasoning,
+            toolCalls = parsedOut.toolCalls,
+          )
+          var fullHistory = allTurns
+          fullHistory.add(ChatTurn(
+            role: "assistant",
+            content: parsedOut.content,
+            reasoning: parsedOut.reasoning,
+            toolCalls: parsedOut.toolCalls,
+          ))
+          putResponse(responseStore, resp, fullHistory)
+          discard request.sendChunk(formatResponseStreamEnd(resp, msgId,
+                                                            closeMessage = msgOpened,
+                                                            msgOutputIndex = msgOutIdx))
       finally:
         request.finishStream()
       return
