@@ -475,8 +475,14 @@ proc chatCompletionsHandler*(request: Request) {.gcsafe.} =
         return
 
     startedInThink = promptStartsInThink(inferCtx[].vocab, parsed.chatOpts)
+    let thinkingEnabled = normalizeReasoningEffort(parsed.chatOpts.reasoningEffort) != "off"
     let effectiveSampling = resolveRequestSampling(parsed.sampling, parsed.samplingOverrides,
                                                    inferCtx[].model.hparams.arch, parsed.chatOpts)
+    let effortTag = if parsed.chatOpts.reasoningEffort.len > 0: parsed.chatOpts.reasoningEffort else: "default"
+    stderr.writeLine(&"[hippo_leap] req /v1/chat/completions model={effectiveModel} stream={parsed.stream} effort={effortTag} " &
+                     formatSamplingLog(effectiveSampling, parsed.samplingOverrides,
+                                       inferCtx[].model.hparams.arch, thinkingEnabled))
+    stderr.flushFile()
 
     if parsed.stream:
       request.startStream(200, sseHeaders())
@@ -596,8 +602,14 @@ proc createResponseHandler*(request: Request) {.gcsafe.} =
     let callIdPrefix = "call_" & respId
     let createdAt = epochTime().int
     let startedInThink = promptStartsInThink(inferCtx[].vocab, parsed.chatOpts)
+    let thinkingEnabled = normalizeReasoningEffort(parsed.chatOpts.reasoningEffort) != "off"
     let effectiveSampling = resolveRequestSampling(parsed.sampling, parsed.samplingOverrides,
                                                    inferCtx[].model.hparams.arch, parsed.chatOpts)
+    let effortTag = if parsed.chatOpts.reasoningEffort.len > 0: parsed.chatOpts.reasoningEffort else: "default"
+    stderr.writeLine(&"[hippo_leap] req /v1/responses model={effectiveModel} stream={parsed.stream} effort={effortTag} " &
+                     formatSamplingLog(effectiveSampling, parsed.samplingOverrides,
+                                       inferCtx[].model.hparams.arch, thinkingEnabled))
+    stderr.flushFile()
 
     if parsed.stream:
       request.startStream(200, sseHeaders())

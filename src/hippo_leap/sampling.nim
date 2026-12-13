@@ -34,7 +34,7 @@ const
   Qwen4ThinkTopP = 0.95'f32
   Qwen4ThinkTopK = 20
   Qwen4ThinkMinP = 0.0'f32
-  Qwen4ThinkPresencePenalty = 0.0'f32
+  Qwen4ThinkPresencePenalty = 1.0'f32
   Qwen4ThinkRepeatPenalty = 1.0'f32
   Qwen4NoThinkTemp = 0.7'f32
   Qwen4NoThinkTopP = 0.80'f32
@@ -101,6 +101,22 @@ proc resolveSamplingParams*(parsed: SamplingParams, overrides: SamplingOverrides
 proc isGreedy*(p: SamplingParams): bool =
   ## Return true when sampling reduces to pure argmax with no temperature or repetition penalties.
   p.temperature <= 0.0'f32 and p.presencePenalty == 0.0'f32 and p.repeatPenalty == 1.0'f32
+
+proc formatSamplingLog*(resolved: SamplingParams, overrides: SamplingOverrides,
+                        arch: string, thinkingEnabled: bool): string =
+  ## Format effective sampling parameters with (cli) vs (def) source tags for request diagnostics.
+  template srcTag(flag: bool): string =
+    if flag: "cli" else: "def"
+  result = "arch=" & arch &
+    " think=" & $thinkingEnabled &
+    " temp=" & formatFloat(resolved.temperature, ffDecimal, 2) & "(" & srcTag(overrides.hasTemperature) & ")" &
+    " top_p=" & formatFloat(resolved.topP, ffDecimal, 2) & "(" & srcTag(overrides.hasTopP) & ")" &
+    " top_k=" & $resolved.topK & "(" & srcTag(overrides.hasTopK) & ")" &
+    " min_p=" & formatFloat(resolved.minP, ffDecimal, 2) & "(" & srcTag(overrides.hasMinP) & ")" &
+    " pres_pen=" & formatFloat(resolved.presencePenalty, ffDecimal, 2) & "(" & srcTag(overrides.hasPresencePenalty) & ")" &
+    " rep_pen=" & formatFloat(resolved.repeatPenalty, ffDecimal, 2) & "(" & srcTag(overrides.hasRepeatPenalty) & ")"
+  if resolved.seed.isSome:
+    result.add(" seed=" & $resolved.seed.get & "(" & srcTag(overrides.hasSeed) & ")")
 
 proc argmaxLast*(logits: Tensor, nVocab: int): int32 =
   ## Return the best token ID from the final logits position.
