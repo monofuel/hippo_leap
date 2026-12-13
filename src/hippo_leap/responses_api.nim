@@ -18,6 +18,7 @@ type
     metadata*: Option[Table[string, string]]
     chatOpts*: ChatFormatOptions
     sampling*: SamplingParams
+    samplingOverrides*: SamplingOverrides
 
   ParsedChatReq* = object
     model*: string
@@ -27,6 +28,7 @@ type
     includeUsage*: bool
     chatOpts*: ChatFormatOptions
     sampling*: SamplingParams
+    samplingOverrides*: SamplingOverrides
 
   ParsedAssistantOutput* = object
     reasoning*: string
@@ -177,23 +179,39 @@ proc extractContentText(node: JsonNode): string =
   else:
     return ""
 
-proc parseSamplingParams(root: JsonNode): SamplingParams =
-  ## Parse OpenAI and llama.cpp sampling fields from a JSON request body.
-  result = defaultSamplingParams()
+proc parseSamplingParams(root: JsonNode): tuple[params: SamplingParams, overrides: SamplingOverrides] =
+  ## Parse OpenAI, llama.cpp, and HF/vLLM sampling fields and track which fields were explicitly provided.
+  result.params = defaultSamplingParams()
   if root.hasKey("temperature") and root["temperature"].kind in {JInt, JFloat}:
-    result.temperature = float32(root["temperature"].getFloat())
+    result.params.temperature = float32(root["temperature"].getFloat())
+    result.overrides.hasTemperature = true
   if root.hasKey("top_p") and root["top_p"].kind in {JInt, JFloat}:
-    result.topP = float32(root["top_p"].getFloat())
+    result.params.topP = float32(root["top_p"].getFloat())
+    result.overrides.hasTopP = true
   if root.hasKey("top_k") and root["top_k"].kind == JInt:
-    result.topK = root["top_k"].getInt()
+    result.params.topK = root["top_k"].getInt()
+    result.overrides.hasTopK = true
   if root.hasKey("min_p") and root["min_p"].kind in {JInt, JFloat}:
-    result.minP = float32(root["min_p"].getFloat())
+    result.params.minP = float32(root["min_p"].getFloat())
+    result.overrides.hasMinP = true
   if root.hasKey("presence_penalty") and root["presence_penalty"].kind in {JInt, JFloat}:
-    result.presencePenalty = float32(root["presence_penalty"].getFloat())
+    result.params.presencePenalty = float32(root["presence_penalty"].getFloat())
+    result.overrides.hasPresencePenalty = true
   if root.hasKey("repeat_penalty") and root["repeat_penalty"].kind in {JInt, JFloat}:
-    result.repeatPenalty = float32(root["repeat_penalty"].getFloat())
+    result.params.repeatPenalty = float32(root["repeat_penalty"].getFloat())
+    result.overrides.hasRepeatPenalty = true
+  elif root.hasKey("repetition_penalty") and root["repetition_penalty"].kind in {JInt, JFloat}:
+    result.params.repeatPenalty = float32(root["repetition_penalty"].getFloat())
+    result.overrides.hasRepeatPenalty = true
   if root.hasKey("seed") and root["seed"].kind == JInt:
-    result.seed = some(int64(root["seed"].getBiggestInt()))
+    result.params.seed = some(int64(root["seed"].getBiggestInt()))
+    result.overrides.hasSeed = true
+
+proc resolveRequestSampling*(parsed: SamplingParams, overrides: SamplingOverrides,
+                             arch: string, chatOpts: ChatFormatOptions): SamplingParams =
+  ## Resolve effective per-request sampling parameters using architecture and thinking-mode defaults.
+  let thinkingEnabled = normalizeReasoningEffort(chatOpts.reasoningEffort) != "off"
+  resolveSamplingParams(parsed, overrides, arch, thinkingEnabled)
 
 proc parseChatFormatOptions(root: JsonNode): ChatFormatOptions =
   ## Parse reasoning effort, thinking toggles, and tool definitions from a JSON request body.
@@ -285,7 +303,9 @@ proc parseResponseRequest*(body: string): ParsedResponseReq =
     raise newException(ValueError, "request body must be a JSON object")
 
   result.chatOpts = parseChatFormatOptions(root)
-  result.sampling = parseSamplingParams(root)
+  let (parsedSampling, parsedOverrides) = parseSamplingParams(root)
+  result.sampling = parsedSampling
+  result.samplingOverrides = parsedOverrides
 
   if root.hasKey("model") and root["model"].kind == JString:
     result.model = root["model"].getStr()
@@ -366,7 +386,9 @@ proc parseChatCompletionRequest*(body: string): ParsedChatReq =
     raise newException(ValueError, "request body must be a JSON object")
 
   result.chatOpts = parseChatFormatOptions(root)
-  result.sampling = parseSamplingParams(root)
+  let (parsedSampling, parsedOverrides) = parseSamplingParams(root)
+  result.sampling = parsedSampling
+  result.samplingOverrides = parsedOverrides
 
   if root.hasKey("model") and root["model"].kind == JString:
     result.model = root["model"].getStr()

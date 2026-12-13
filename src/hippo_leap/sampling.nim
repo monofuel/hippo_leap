@@ -14,6 +14,15 @@ type
     repeatPenalty*: float32
     seed*: Option[int64]
 
+  SamplingOverrides* = object
+    hasTemperature*: bool
+    hasTopP*: bool
+    hasTopK*: bool
+    hasMinP*: bool
+    hasPresencePenalty*: bool
+    hasRepeatPenalty*: bool
+    hasSeed*: bool
+
   LogitCandidate* = object
     id*: int32
     logit*: float32
@@ -21,6 +30,18 @@ type
 
 const
   MinNegLogProbWindow = 20.0'f32
+  Qwen4ThinkTemp = 1.0'f32
+  Qwen4ThinkTopP = 0.95'f32
+  Qwen4ThinkTopK = 20
+  Qwen4ThinkMinP = 0.0'f32
+  Qwen4ThinkPresencePenalty = 0.0'f32
+  Qwen4ThinkRepeatPenalty = 1.0'f32
+  Qwen4NoThinkTemp = 0.7'f32
+  Qwen4NoThinkTopP = 0.80'f32
+  Qwen4NoThinkTopK = 20
+  Qwen4NoThinkMinP = 0.0'f32
+  Qwen4NoThinkPresencePenalty = 1.5'f32
+  Qwen4NoThinkRepeatPenalty = 1.0'f32
 
 proc defaultSamplingParams*(): SamplingParams =
   ## Return default greedy sampling parameters matching deterministic inference.
@@ -33,6 +54,49 @@ proc defaultSamplingParams*(): SamplingParams =
     repeatPenalty: 1.0'f32,
     seed: none(int64),
   )
+
+proc defaultQwen4SamplingParams*(thinkingEnabled: bool): SamplingParams =
+  ## Return official Qwen4 recommended sampling defaults for thinking or non-thinking mode.
+  if thinkingEnabled:
+    SamplingParams(
+      temperature: Qwen4ThinkTemp,
+      topP: Qwen4ThinkTopP,
+      topK: Qwen4ThinkTopK,
+      minP: Qwen4ThinkMinP,
+      presencePenalty: Qwen4ThinkPresencePenalty,
+      repeatPenalty: Qwen4ThinkRepeatPenalty,
+      seed: none(int64),
+    )
+  else:
+    SamplingParams(
+      temperature: Qwen4NoThinkTemp,
+      topP: Qwen4NoThinkTopP,
+      topK: Qwen4NoThinkTopK,
+      minP: Qwen4NoThinkMinP,
+      presencePenalty: Qwen4NoThinkPresencePenalty,
+      repeatPenalty: Qwen4NoThinkRepeatPenalty,
+      seed: none(int64),
+    )
+
+proc resolveSamplingParams*(parsed: SamplingParams, overrides: SamplingOverrides,
+                            arch: string, thinkingEnabled: bool): SamplingParams =
+  ## Resolve architecture-aware sampling defaults while preserving every explicit client override.
+  let isQwen4 = arch.toLowerAscii().startsWith("qwen4")
+  result = if isQwen4: defaultQwen4SamplingParams(thinkingEnabled) else: defaultSamplingParams()
+  if overrides.hasTemperature:
+    result.temperature = parsed.temperature
+  if overrides.hasTopP:
+    result.topP = parsed.topP
+  if overrides.hasTopK:
+    result.topK = parsed.topK
+  if overrides.hasMinP:
+    result.minP = parsed.minP
+  if overrides.hasPresencePenalty:
+    result.presencePenalty = parsed.presencePenalty
+  if overrides.hasRepeatPenalty:
+    result.repeatPenalty = parsed.repeatPenalty
+  if overrides.hasSeed:
+    result.seed = parsed.seed
 
 proc isGreedy*(p: SamplingParams): bool =
   ## Return true when sampling reduces to pure argmax with no temperature or repetition penalties.
@@ -88,7 +152,7 @@ proc extractLastLogits*(logits: Tensor, nVocab: int, dst: var seq[float32]) =
 proc computeLogitDeltaCutoff*(params: SamplingParams): float32 =
   ## Return the maximum distance below maxLogit that can survive min-p / log-prob truncation.
   if params.temperature <= 0.0'f32:
-    return 0.0'f32
+    return max(0.0'f32, params.presencePenalty)
   var delta = MinNegLogProbWindow * params.temperature
   if params.minP > 0.0'f32 and params.minP < 1.0'f32:
     let minPDelta = -params.temperature * ln(params.minP)

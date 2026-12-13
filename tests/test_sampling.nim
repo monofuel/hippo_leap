@@ -130,6 +130,45 @@ proc testLosslessSpeculativeSampling() =
   let empAcc = float64(acceptedCount) / float64(Trials)
   doAssert abs(empAcc - 0.65) < 0.01
 
+proc testQwen4ModeAwareSamplingDefaults() =
+  ## Verify Qwen4 mode-aware sampling defaults and per-field client overrides.
+  let empty = defaultSamplingParams()
+  let noOverrides = SamplingOverrides()
+
+  # Non-Qwen4 architectures stay greedy by default.
+  let llamaDef = resolveSamplingParams(empty, noOverrides, "llama", thinkingEnabled = true)
+  doAssert isGreedy(llamaDef)
+  doAssert llamaDef.temperature == 0.0'f32 and llamaDef.topP == 1.0'f32 and llamaDef.topK == 0
+
+  # Qwen4 thinking mode defaults: temp=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0, repeat_penalty=1.0.
+  let q4Think = resolveSamplingParams(empty, noOverrides, "qwen4exp", thinkingEnabled = true)
+  doAssert abs(q4Think.temperature - 1.0'f32) < 1e-6'f32
+  doAssert abs(q4Think.topP - 0.95'f32) < 1e-6'f32
+  doAssert q4Think.topK == 20
+  doAssert abs(q4Think.minP - 0.0'f32) < 1e-6'f32
+  doAssert abs(q4Think.presencePenalty - 0.0'f32) < 1e-6'f32
+  doAssert abs(q4Think.repeatPenalty - 1.0'f32) < 1e-6'f32
+  doAssert not isGreedy(q4Think)
+
+  # Qwen4 non-thinking mode defaults: temp=0.7, top_p=0.80, top_k=20, min_p=0.0, presence_penalty=1.5, repeat_penalty=1.0.
+  let q4NoThink = resolveSamplingParams(empty, noOverrides, "qwen4exp", thinkingEnabled = false)
+  doAssert abs(q4NoThink.temperature - 0.7'f32) < 1e-6'f32
+  doAssert abs(q4NoThink.topP - 0.80'f32) < 1e-6'f32
+  doAssert q4NoThink.topK == 20
+  doAssert abs(q4NoThink.minP - 0.0'f32) < 1e-6'f32
+  doAssert abs(q4NoThink.presencePenalty - 1.5'f32) < 1e-6'f32
+  doAssert abs(q4NoThink.repeatPenalty - 1.0'f32) < 1e-6'f32
+
+  # Per-field explicit client overrides must win while omitted fields keep mode defaults.
+  var custom = defaultSamplingParams()
+  custom.temperature = 0.0'f32
+  custom.presencePenalty = 0.0'f32
+  let ovGreedy = SamplingOverrides(hasTemperature: true, hasPresencePenalty: true)
+  let resolvedGreedy = resolveSamplingParams(custom, ovGreedy, "qwen4exp", thinkingEnabled = false)
+  doAssert isGreedy(resolvedGreedy)
+  doAssert abs(resolvedGreedy.topP - 0.80'f32) < 1e-6'f32
+  doAssert resolvedGreedy.topK == 20
+
 when isMainModule:
   testArgmaxLastRowMajor()
   testArgmaxLastColMajor()
@@ -138,3 +177,4 @@ when isMainModule:
   testTopKMinPTopPAndDeterminism()
   testLargeVocabSamplingSpeed()
   testLosslessSpeculativeSampling()
+  testQwen4ModeAwareSamplingDefaults()

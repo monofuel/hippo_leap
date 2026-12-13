@@ -4,7 +4,7 @@ import
   std/[json, options, strutils, tables],
   jsony,
   openai_leap/common as oai_common,
-  hippo_leap/[responses_api, tokenizer]
+  hippo_leap/[responses_api, sampling, tokenizer]
 
 proc testMultiTurnTemplates() =
   ## Verify multi-turn formatting across ChatML and Llama 3 chat templates.
@@ -324,6 +324,64 @@ proc testResponseFormatAndNoToolCalls() =
     gotText.add(d.text)
   doAssert gotText == rawLeaked
 
+proc testQwen4DefaultSamplingResolution() =
+  ## Verify Qwen4 mode-aware sampling resolution across omitted fields, null fields, and explicit overrides.
+  # 1. Omitted sampling fields -> thinking defaults on qwen4exp.
+  let bareChat = parseChatCompletionRequest($(%*{
+    "model": "qwen4",
+    "messages": [{"role": "user", "content": "hi"}],
+  }))
+  doAssert not bareChat.samplingOverrides.hasTemperature
+  let sThink = resolveRequestSampling(bareChat.sampling, bareChat.samplingOverrides, "qwen4exp", bareChat.chatOpts)
+  doAssert abs(sThink.temperature - 1.0'f32) < 1e-6'f32
+  doAssert abs(sThink.topP - 0.95'f32) < 1e-6'f32
+  doAssert sThink.topK == 20
+  doAssert abs(sThink.presencePenalty - 0.0'f32) < 1e-6'f32
+  doAssert abs(sThink.repeatPenalty - 1.0'f32) < 1e-6'f32
+
+  # 2. Non-thinking via reasoning_effort="off" or enable_thinking=false -> non-thinking defaults.
+  for offBody in [
+    $(%*{"model": "qwen4", "reasoning_effort": "off", "messages": [{"role": "user", "content": "hi"}]}),
+    $(%*{"model": "qwen4", "reasoning_effort": "none", "messages": [{"role": "user", "content": "hi"}]}),
+    $(%*{"model": "qwen4", "enable_thinking": false, "messages": [{"role": "user", "content": "hi"}]}),
+    $(%*{"model": "qwen4", "chat_template_kwargs": {"enable_thinking": false}, "temperature": newJNull(), "messages": [{"role": "user", "content": "hi"}]}),
+  ]:
+    let p = parseChatCompletionRequest(offBody)
+    let s = resolveRequestSampling(p.sampling, p.samplingOverrides, "qwen4exp", p.chatOpts)
+    doAssert abs(s.temperature - 0.7'f32) < 1e-6'f32
+    doAssert abs(s.topP - 0.80'f32) < 1e-6'f32
+    doAssert s.topK == 20
+    doAssert abs(s.minP - 0.0'f32) < 1e-6'f32
+    doAssert abs(s.presencePenalty - 1.5'f32) < 1e-6'f32
+    doAssert abs(s.repeatPenalty - 1.0'f32) < 1e-6'f32
+
+  # 3. Explicit client overrides + repetition_penalty alias + Responses API path.
+  let overrideResp = parseResponseRequest($(%*{
+    "model": "qwen4",
+    "input": "hello",
+    "reasoning": {"effort": "off"},
+    "temperature": 0.2,
+    "presence_penalty": 0.0,
+    "repetition_penalty": 1.15,
+    "seed": 42,
+  }))
+  let sOv = resolveRequestSampling(overrideResp.sampling, overrideResp.samplingOverrides, "qwen4exp", overrideResp.chatOpts)
+  doAssert abs(sOv.temperature - 0.2'f32) < 1e-6'f32
+  doAssert abs(sOv.topP - 0.80'f32) < 1e-6'f32
+  doAssert sOv.topK == 20
+  doAssert abs(sOv.presencePenalty - 0.0'f32) < 1e-6'f32
+  doAssert abs(sOv.repeatPenalty - 1.15'f32) < 1e-6'f32
+  doAssert sOv.seed == some(42'i64)
+
+  # 4. Explicit temperature=0 in thinking mode overrides temperature to 0 (greedy).
+  let zeroTemp = parseChatCompletionRequest($(%*{
+    "model": "qwen4",
+    "temperature": 0,
+    "messages": [{"role": "user", "content": "hi"}],
+  }))
+  let sZero = resolveRequestSampling(zeroTemp.sampling, zeroTemp.samplingOverrides, "qwen4exp", zeroTemp.chatOpts)
+  doAssert isGreedy(sZero)
+
 when isMainModule:
   testMultiTurnTemplates()
   testRequestParsingAndRoundTrip()
@@ -332,3 +390,4 @@ when isMainModule:
   testStreamOutputParser()
   testChatRequestAndResponseFormats()
   testResponseFormatAndNoToolCalls()
+  testQwen4DefaultSamplingResolution()

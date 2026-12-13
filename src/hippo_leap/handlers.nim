@@ -475,6 +475,8 @@ proc chatCompletionsHandler*(request: Request) {.gcsafe.} =
         return
 
     startedInThink = promptStartsInThink(inferCtx[].vocab, parsed.chatOpts)
+    let effectiveSampling = resolveRequestSampling(parsed.sampling, parsed.samplingOverrides,
+                                                   inferCtx[].model.hparams.arch, parsed.chatOpts)
 
     if parsed.stream:
       request.startStream(200, sseHeaders())
@@ -515,7 +517,7 @@ proc chatCompletionsHandler*(request: Request) {.gcsafe.} =
 
       try:
         genResult = runGenerateTurns(parsed.turns, maxTok, parsed.model,
-                                     sampling = parsed.sampling,
+                                     sampling = effectiveSampling,
                                      chatOpts = parsed.chatOpts,
                                      onToken = onTok,
                                      isCancelled = checkCancel)
@@ -536,7 +538,7 @@ proc chatCompletionsHandler*(request: Request) {.gcsafe.} =
 
     try:
       genResult = runGenerateTurns(parsed.turns, maxTok, parsed.model,
-                                   sampling = parsed.sampling,
+                                   sampling = effectiveSampling,
                                    chatOpts = parsed.chatOpts)
     except CatchableError as e:
       jsonError(request, 500, e.msg, "server_error")
@@ -594,6 +596,8 @@ proc createResponseHandler*(request: Request) {.gcsafe.} =
     let callIdPrefix = "call_" & respId
     let createdAt = epochTime().int
     let startedInThink = promptStartsInThink(inferCtx[].vocab, parsed.chatOpts)
+    let effectiveSampling = resolveRequestSampling(parsed.sampling, parsed.samplingOverrides,
+                                                   inferCtx[].model.hparams.arch, parsed.chatOpts)
 
     if parsed.stream:
       request.startStream(200, sseHeaders())
@@ -655,7 +659,7 @@ proc createResponseHandler*(request: Request) {.gcsafe.} =
 
       try:
         let genResult = runGenerateTurns(allTurns, maxTok, parsed.model,
-                                         sampling = parsed.sampling,
+                                         sampling = effectiveSampling,
                                          chatOpts = parsed.chatOpts,
                                          onToken = onTok,
                                          isCancelled = checkCancel)
@@ -703,7 +707,7 @@ proc createResponseHandler*(request: Request) {.gcsafe.} =
     var genResult: GenerateResult
     try:
       genResult = runGenerateTurns(allTurns, maxTok, parsed.model,
-                                   sampling = parsed.sampling,
+                                   sampling = effectiveSampling,
                                    chatOpts = parsed.chatOpts)
     except CatchableError as e:
       jsonError(request, 500, e.msg, "server_error")
