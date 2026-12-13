@@ -34,7 +34,7 @@ const
   Qwen4ThinkTopP = 0.95'f32
   Qwen4ThinkTopK = 20
   Qwen4ThinkMinP = 0.0'f32
-  Qwen4ThinkPresencePenalty = 1.0'f32
+  Qwen4ThinkPresencePenalty = 0.0'f32
   Qwen4ThinkRepeatPenalty = 1.0'f32
   Qwen4NoThinkTemp = 0.7'f32
   Qwen4NoThinkTopP = 0.80'f32

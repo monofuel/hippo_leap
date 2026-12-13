@@ -336,7 +336,7 @@ proc testQwen4DefaultSamplingResolution() =
   doAssert abs(sThink.temperature - 1.0'f32) < 1e-6'f32
   doAssert abs(sThink.topP - 0.95'f32) < 1e-6'f32
   doAssert sThink.topK == 20
-  doAssert abs(sThink.presencePenalty - 1.0'f32) < 1e-6'f32
+  doAssert abs(sThink.presencePenalty - 0.0'f32) < 1e-6'f32
   doAssert abs(sThink.repeatPenalty - 1.0'f32) < 1e-6'f32
 
   # 2. Non-thinking via reasoning_effort="off" or enable_thinking=false -> non-thinking defaults.
@@ -373,27 +373,16 @@ proc testQwen4DefaultSamplingResolution() =
   doAssert abs(sOv.repeatPenalty - 1.15'f32) < 1e-6'f32
   doAssert sOv.seed == some(42'i64)
 
-  # 4. Explicit temperature=0 keeps per-field presence_penalty default; explicit presence_penalty=0 gives pure greedy.
+  # 4. Explicit temperature=0 in thinking mode overrides temperature to 0 (greedy since thinking pres_pen=0.0).
   let zeroTemp = parseChatCompletionRequest($(%*{
     "model": "qwen4",
     "temperature": 0,
     "messages": [{"role": "user", "content": "hi"}],
   }))
   let sZero = resolveRequestSampling(zeroTemp.sampling, zeroTemp.samplingOverrides, "qwen4exp", zeroTemp.chatOpts)
-  doAssert abs(sZero.temperature - 0.0'f32) < 1e-6'f32
-  doAssert abs(sZero.presencePenalty - 1.0'f32) < 1e-6'f32
-  doAssert not isGreedy(sZero)
+  doAssert isGreedy(sZero)
   let zeroLog = formatSamplingLog(sZero, zeroTemp.samplingOverrides, "qwen4exp", thinkingEnabled = true)
-  doAssert "temp=0.00(cli)" in zeroLog and "pres_pen=1.00(def)" in zeroLog
-
-  let pureGreedy = parseChatCompletionRequest($(%*{
-    "model": "qwen4",
-    "temperature": 0,
-    "presence_penalty": 0,
-    "messages": [{"role": "user", "content": "hi"}],
-  }))
-  let sGreedy = resolveRequestSampling(pureGreedy.sampling, pureGreedy.samplingOverrides, "qwen4exp", pureGreedy.chatOpts)
-  doAssert isGreedy(sGreedy)
+  doAssert "temp=0.00(cli)" in zeroLog and "pres_pen=0.00(def)" in zeroLog
 
 when isMainModule:
   testMultiTurnTemplates()
