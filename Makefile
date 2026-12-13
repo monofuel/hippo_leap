@@ -1,4 +1,4 @@
-.PHONY: sync test test-kernels test-scheduler integration-test e2e-test build build-hippo build-megakernel build-naive build-graph tools bench bench-gpu
+.PHONY: sync test test-kernels test-scheduler test-moe-lora-grouped integration-test e2e-test build build-hippo build-megakernel build-naive build-graph tools bench bench-gpu
 
 NIMBY_SYNC_FLAGS ?=
 TARGET_MACHINE ?= azem
@@ -81,6 +81,10 @@ test-kernels:
 # CPU-only BatchScheduler multi-threaded ORC / LoRA swap regression test (no GPU needed)
 test-scheduler:
 	nim cpp -d:HippoRuntime:SIMPLE --threads:on --mm:orc -d:useMalloc -d:release $(NIM_TEST_FLAGS) -r tests/simple_scheduler_lora.nim
+
+# Grouped/batched routed-MoE LoRA numerical equivalence test (CPU SIMPLE; use --cc:hipcc -d:HippoRuntime:HIP for GPU E2E)
+test-moe-lora-grouped:
+	nim cpp -d:HippoRuntime:SIMPLE -d:release -d:useMalloc $(NIM_TEST_FLAGS) -r tests/simple_moe_lora_grouped.nim
 
 # GPU integration tests (requires nim cpp + hipcc)
 integration-test:

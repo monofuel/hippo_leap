@@ -1,0 +1,626 @@
+## Fast numerical equivalence test comparing grouped/batched routed-MoE LoRA kernels
+## (CSR tile-grouped prefill + grpMeta Tile32/Tile4 batched decode) against the unbatched reference.
+
+import
+  std/[math, random, strformat],
+  hippo,
+  ../src/hippo_leap/[model, quant],
+  ../src/hippo_leap/gpu/[types, kernels_lora, kernels_moe, kernels_quant]
+
+proc buildCsrTiles(indices: seq[int32], nExperts, topK, seqLen, tileBn: int): tuple[
+    counts, offsets, tiles, pairs: seq[int32], maxTiles: int] =
+  ## Build exact moeBuildTilesKernel CSR metadata on host for equivalence verification.
+  let total = seqLen * topK
+  result.counts = newSeq[int32](nExperts)
+  result.offsets = newSeq[int32](nExperts)
+  result.pairs = newSeq[int32](total)
+  for i in 0 ..< total:
+    inc result.counts[indices[i]]
+  result.maxTiles = total div tileBn + nExperts
+  result.tiles = newSeq[int32](result.maxTiles)
+  var cursor = newSeq[int32](nExperts)
+  var running = 0'i32
+  var nTiles = 0
+  for e in 0 ..< nExperts:
+    let c = result.counts[e]
+    result.offsets[e] = running
+    cursor[e] = running
+    var ps = 0'i32
+    while ps < c:
+      result.tiles[nTiles] = (int32(e) shl 16'i32) or ps
+      inc nTiles
+      ps += int32(tileBn)
+    running += c
+  while nTiles < result.maxTiles:
+    result.tiles[nTiles] = -1'i32
+    inc nTiles
+  for i in 0 ..< total:
+    let e = int(indices[i])
+    let pos = int(cursor[e])
+    inc cursor[e]
+    result.pairs[pos] = int32(((i div topK) shl 8) or (i mod topK))
+
+proc buildGrpMeta(indices: seq[int32], nExperts, topK, seqLen, metaStride: int): tuple[
+    meta: seq[int32], maxGroups: int] =
+  ## Build exact Tile32 (stride=34) or Tile4 (stride=6) grpMeta with shared expert group(s) (expId=-1).
+  let maxPerGrp = metaStride - 2
+  var buckets = newSeq[seq[int32]](nExperts)
+  for t in 0 ..< seqLen:
+    for s in 0 ..< topK:
+      let e = int(indices[t * topK + s])
+      buckets[e].add(int32((t shl 8) or s))
+  var groups: seq[tuple[e: int32, items: seq[int32]]]
+  # Group 0..: shared expert chunks (expId = -1) matching Tile32 / Tile4 kernels.
+  var t = 0
+  while t < seqLen:
+    var items: seq[int32]
+    let chunk = min(maxPerGrp, seqLen - t)
+    for dt in 0 ..< chunk:
+      items.add(int32(((t + dt) shl 8) or topK))
+    groups.add((-1'i32, items))
+    t += chunk
+  for e in 0 ..< nExperts:
+    var off = 0
+    while off < buckets[e].len:
+      let chunk = min(maxPerGrp, buckets[e].len - off)
+      groups.add((int32(e), buckets[e][off ..< off + chunk]))
+      off += chunk
+  result.maxGroups = groups.len + 4
+  result.meta = newSeq[int32](1 + result.maxGroups * metaStride)
+  result.meta[0] = int32(groups.len)
+  for g, grp in groups:
+    let mBase = 1 + g * metaStride
+    result.meta[mBase] = grp.e
+    result.meta[mBase + 1] = int32(grp.items.len)
+    for k, ts in grp.items:
+      result.meta[mBase + 2 + k] = ts
+
+proc randF32(rng: var Rand, n: int, scale: float32): seq[float32] =
+  ## Generate reproducible pseudo-random float32 values in [-scale, scale].
+  result = newSeq[float32](n)
+  for i in 0 ..< n:
+    result[i] = float32(rng.rand(-1.0 .. 1.0)) * scale
+
+proc packF16(src: seq[float32]): seq[uint16] =
+  ## Convert float32 slice to IEEE-754 half-precision uint16 values.
+  result = newSeq[uint16](src.len)
+  for i, v in src:
+    result[i] = quant.floatToHalf(v)
+
+proc testCsrTileEquivalence(tileBn, seqLen, nExperts, topK, inDim, guOutDim, dnInDim, dnOutDim, rank: int,
+                            scale: float32, xIsFp16: bool) =
+  ## Verify CSR tile-grouped Gate+Up and Down LoRA match unbatched reference kernels.
+  var rng = initRand(42 + tileBn * 7 + (if xIsFp16: 1 else: 0))
+  let totalPairs = seqLen * topK
+  var indices = newSeq[int32](totalPairs)
+  var weights = newSeq[float32](totalPairs)
+  for t in 0 ..< seqLen:
+    var sumW = 0.0'f32
+    for s in 0 ..< topK:
+      # Skew expert routing so some experts exceed tileBn (>32 / >64), some have 1..17, and some have 0.
+      let e = if s == 0: 0 elif s == 1: 1 else: int(rng.rand(0 ..< nExperts))
+      indices[t * topK + s] = int32(e)
+      let w = float32(rng.rand(0.05 .. 1.0))
+      weights[t * topK + s] = w
+      sumW += w
+    for s in 0 ..< topK:
+      weights[t * topK + s] /= sumW
+
+  let xF32 = randF32(rng, seqLen * inDim, 0.5'f32)
+  let xF16 = packF16(xF32)
+  let xRefF32 = block:
+    var v = newSeq[float32](xF32.len)
+    for i in 0 ..< xF32.len:
+      v[i] = if xIsFp16: quant.halfToFloat(xF16[i]) else: xF32[i]
+    v
+  let aGuF16 = packF16(randF32(rng, nExperts * rank * inDim, 0.25'f32))
+  let bTGuF16 = packF16(randF32(rng, nExperts * rank * guOutDim, 0.25'f32))
+
+  let csr = buildCsrTiles(indices, nExperts, topK, seqLen, tileBn)
+
+  let dXRef = uploadGpuBuf(unsafeAddr xRefF32[0], xRefF32.len * sizeof(float32))
+  let dXGrp = if xIsFp16:
+    uploadGpuBuf(unsafeAddr xF16[0], xF16.len * sizeof(uint16))
+  else:
+    uploadGpuBuf(unsafeAddr xF32[0], xF32.len * sizeof(float32))
+  let dAGu = uploadGpuBuf(unsafeAddr aGuF16[0], aGuF16.len * sizeof(uint16))
+  let dBTGu = uploadGpuBuf(unsafeAddr bTGuF16[0], bTGuF16.len * sizeof(uint16))
+  let dIdx = uploadGpuBuf(unsafeAddr indices[0], indices.len * sizeof(int32))
+  let dW = uploadGpuBuf(unsafeAddr weights[0], weights.len * sizeof(float32))
+  let dCounts = uploadGpuBuf(unsafeAddr csr.counts[0], csr.counts.len * sizeof(int32))
+  let dOffsets = uploadGpuBuf(unsafeAddr csr.offsets[0], csr.offsets.len * sizeof(int32))
+  let dTiles = uploadGpuBuf(unsafeAddr csr.tiles[0], csr.tiles.len * sizeof(int32))
+  let dPairs = uploadGpuBuf(unsafeAddr csr.pairs[0], csr.pairs.len * sizeof(int32))
+  let dTmp = allocGpuBuf(totalPairs * rank * sizeof(float32))
+  let dOutRef = allocGpuBuf(totalPairs * guOutDim * sizeof(float32))
+  let dOutGrp = allocGpuBuf(totalPairs * guOutDim * sizeof(float32))
+
+  gpuMoeLoraGateUpDelta(dOutRef.devPtr, dTmp.devPtr, dXRef.devPtr,
+                        dAGu.devPtr, dBTGu.devPtr, dIdx.devPtr,
+                        inDim, guOutDim, rank, topK, seqLen, scale)
+  gpuMoeLoraGateUpDeltaGroupedTiles(dOutGrp.devPtr, dTmp.devPtr, dXGrp.devPtr,
+                                    dAGu.devPtr, dBTGu.devPtr,
+                                    dCounts.devPtr, dOffsets.devPtr, dTiles.devPtr, dPairs.devPtr,
+                                    inDim, guOutDim, rank, tileBn, csr.maxTiles, scale,
+                                    xIsFp16 = xIsFp16)
+  hippoSynchronize()
+
+  var outRef = newSeq[float32](totalPairs * guOutDim)
+  var outGrp = newSeq[float32](totalPairs * guOutDim)
+  hippoMemcpy(addr outRef[0], dOutRef.devPtr, outRef.len * sizeof(float32), HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr outGrp[0], dOutGrp.devPtr, outGrp.len * sizeof(float32), HippoMemcpyDeviceToHost)
+
+  var maxGuDiff = 0.0'f32
+  for pos in 0 ..< totalPairs:
+    let p = csr.pairs[pos]
+    let pairIdx = int(p shr 8'i32) * topK + int(p and 0xFF'i32)
+    for o in 0 ..< guOutDim:
+      let diff = abs(outRef[pairIdx * guOutDim + o] - outGrp[pos * guOutDim + o])
+      if diff > maxGuDiff:
+        maxGuDiff = diff
+  doAssert maxGuDiff < 1e-4'f32, &"CSR GateUp mismatch (tileBn={tileBn}, xIsFp16={xIsFp16}): maxDiff={maxGuDiff}"
+
+  # Down LoRA equivalence: inter in pair order (ref) vs CSR order (grouped, FP16 or FP32).
+  let interF32 = randF32(rng, totalPairs * dnInDim, 0.5'f32)
+  let interF16 = packF16(interF32)
+  var interRefF32 = newSeq[float32](totalPairs * dnInDim)
+  var interCsrF16 = newSeq[uint16](totalPairs * dnInDim)
+  var interCsrF32 = newSeq[float32](totalPairs * dnInDim)
+  for pos in 0 ..< totalPairs:
+    let p = csr.pairs[pos]
+    let pairIdx = int(p shr 8'i32) * topK + int(p and 0xFF'i32)
+    for c in 0 ..< dnInDim:
+      let v16 = interF16[pairIdx * dnInDim + c]
+      let v32 = if xIsFp16: quant.halfToFloat(v16) else: interF32[pairIdx * dnInDim + c]
+      interRefF32[pairIdx * dnInDim + c] = v32
+      interCsrF16[pos * dnInDim + c] = v16
+      interCsrF32[pos * dnInDim + c] = v32
+
+  let aDnF16 = packF16(randF32(rng, nExperts * rank * dnInDim, 0.25'f32))
+  let bTDnF16 = packF16(randF32(rng, nExperts * rank * dnOutDim, 0.25'f32))
+  let baseY = randF32(rng, seqLen * dnOutDim, 1.0'f32)
+
+  let dInterRef = uploadGpuBuf(unsafeAddr interRefF32[0], interRefF32.len * sizeof(float32))
+  let dInterCsr = if xIsFp16:
+    uploadGpuBuf(unsafeAddr interCsrF16[0], interCsrF16.len * sizeof(uint16))
+  else:
+    uploadGpuBuf(unsafeAddr interCsrF32[0], interCsrF32.len * sizeof(float32))
+  let dADn = uploadGpuBuf(unsafeAddr aDnF16[0], aDnF16.len * sizeof(uint16))
+  let dBTDn = uploadGpuBuf(unsafeAddr bTDnF16[0], bTDnF16.len * sizeof(uint16))
+  let dYRef = uploadGpuBuf(unsafeAddr baseY[0], baseY.len * sizeof(float32))
+  let dYGrp = uploadGpuBuf(unsafeAddr baseY[0], baseY.len * sizeof(float32))
+
+  gpuMoeLoraDownAdd(dYRef.devPtr, dTmp.devPtr, dInterRef.devPtr,
+                    dADn.devPtr, dBTDn.devPtr, dIdx.devPtr, dW.devPtr,
+                    dnInDim, dnOutDim, rank, topK, seqLen, scale)
+  gpuMoeLoraDownAddGroupedTiles(dYGrp.devPtr, dTmp.devPtr, dInterCsr.devPtr,
+                                dADn.devPtr, dBTDn.devPtr,
+                                dCounts.devPtr, dOffsets.devPtr, dTiles.devPtr, dPairs.devPtr,
+                                dW.devPtr, dnInDim, dnOutDim, rank, topK, tileBn, csr.maxTiles,
+                                scale, interIsFp16 = xIsFp16)
+  hippoSynchronize()
+
+  var yRef = newSeq[float32](seqLen * dnOutDim)
+  var yGrp = newSeq[float32](seqLen * dnOutDim)
+  hippoMemcpy(addr yRef[0], dYRef.devPtr, yRef.len * sizeof(float32), HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr yGrp[0], dYGrp.devPtr, yGrp.len * sizeof(float32), HippoMemcpyDeviceToHost)
+
+  var maxDnDiff = 0.0'f32
+  for i in 0 ..< yRef.len:
+    let diff = abs(yRef[i] - yGrp[i])
+    if diff > maxDnDiff:
+      maxDnDiff = diff
+  doAssert maxDnDiff < 1e-4'f32, &"CSR Down mismatch (tileBn={tileBn}, xIsFp16={xIsFp16}): maxDiff={maxDnDiff}"
+  echo &"PASS CSR tileBn={tileBn} xIsFp16={xIsFp16}: guMaxDiff={maxGuDiff:.2e}, dnMaxDiff={maxDnDiff:.2e}"
+
+proc testGrpMetaEquivalence(metaStride, seqLen, nExperts, topK, inDim, guOutDim, dnInDim, dnOutDim, rank: int,
+                            scale: float32, useFp16: bool) =
+  ## Verify grpMeta (Tile32 stride=34 / Tile4 stride=6) Gate+Up and Down LoRA match unbatched reference.
+  var rng = initRand(99 + metaStride * 13 + (if useFp16: 1 else: 0))
+  let totalPairs = seqLen * topK
+  var indices = newSeq[int32](totalPairs)
+  var weights = newSeq[float32](totalPairs)
+  var weightsWithSh = newSeq[float32](seqLen * (topK + 1))
+  for t in 0 ..< seqLen:
+    var sumW = 0.0'f32
+    for s in 0 ..< topK:
+      let e = if s == 0: 0 else: int(rng.rand(0 ..< nExperts))
+      indices[t * topK + s] = int32(e)
+      let w = float32(rng.rand(0.05 .. 1.0))
+      weights[t * topK + s] = w
+      sumW += w
+    for s in 0 ..< topK:
+      weights[t * topK + s] /= sumW
+      weightsWithSh[t * (topK + 1) + s] = weights[t * topK + s]
+    weightsWithSh[t * (topK + 1) + topK] = 0.77'f32
+
+  let xF32 = randF32(rng, seqLen * inDim, 0.5'f32)
+  let xF16 = packF16(xF32)
+  var xRefF32 = newSeq[float32](xF32.len)
+  for i in 0 ..< xF32.len:
+    xRefF32[i] = if useFp16: quant.halfToFloat(xF16[i]) else: xF32[i]
+
+  let aGuF16 = packF16(randF32(rng, nExperts * rank * inDim, 0.25'f32))
+  let bTGuF16 = packF16(randF32(rng, nExperts * rank * guOutDim, 0.25'f32))
+  let gm = buildGrpMeta(indices, nExperts, topK, seqLen, metaStride)
+
+  let dXRef = uploadGpuBuf(unsafeAddr xRefF32[0], xRefF32.len * sizeof(float32))
+  let dXGrp = if useFp16:
+    uploadGpuBuf(unsafeAddr xF16[0], xF16.len * sizeof(uint16))
+  else:
+    uploadGpuBuf(unsafeAddr xF32[0], xF32.len * sizeof(float32))
+  let dAGu = uploadGpuBuf(unsafeAddr aGuF16[0], aGuF16.len * sizeof(uint16))
+  let dBTGu = uploadGpuBuf(unsafeAddr bTGuF16[0], bTGuF16.len * sizeof(uint16))
+  let dIdx = uploadGpuBuf(unsafeAddr indices[0], indices.len * sizeof(int32))
+  let dW = uploadGpuBuf(unsafeAddr weights[0], weights.len * sizeof(float32))
+  let dWSh = uploadGpuBuf(unsafeAddr weightsWithSh[0], weightsWithSh.len * sizeof(float32))
+  let dMeta = uploadGpuBuf(unsafeAddr gm.meta[0], gm.meta.len * sizeof(int32))
+  let dTmp = allocGpuBuf(totalPairs * rank * sizeof(float32))
+  let dOutRef = allocGpuBuf(totalPairs * guOutDim * sizeof(float32))
+  let dOutGrp = allocGpuBuf(totalPairs * guOutDim * sizeof(float32))
+
+  gpuMoeLoraGateUpDelta(dOutRef.devPtr, dTmp.devPtr, dXRef.devPtr,
+                        dAGu.devPtr, dBTGu.devPtr, dIdx.devPtr,
+                        inDim, guOutDim, rank, topK, seqLen, scale)
+  gpuMoeLoraGateUpDeltaGroupedMeta(dOutGrp.devPtr, dTmp.devPtr, dXGrp.devPtr,
+                                   dAGu.devPtr, dBTGu.devPtr, dMeta.devPtr,
+                                   inDim, guOutDim, rank, topK, metaStride, gm.maxGroups,
+                                   scale, xIsFp16 = useFp16)
+  hippoSynchronize()
+
+  var outRef = newSeq[float32](totalPairs * guOutDim)
+  var outGrp = newSeq[float32](totalPairs * guOutDim)
+  hippoMemcpy(addr outRef[0], dOutRef.devPtr, outRef.len * sizeof(float32), HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr outGrp[0], dOutGrp.devPtr, outGrp.len * sizeof(float32), HippoMemcpyDeviceToHost)
+
+  var maxGuDiff = 0.0'f32
+  for i in 0 ..< outRef.len:
+    let diff = abs(outRef[i] - outGrp[i])
+    if diff > maxGuDiff:
+      maxGuDiff = diff
+  doAssert maxGuDiff < 1e-4'f32, &"grpMeta GateUp mismatch (stride={metaStride}, useFp16={useFp16}): maxDiff={maxGuDiff}"
+
+  # Down LoRA with (topK+1) inter & weight stride (matching GroupedTile32/Tile4WithSh layout).
+  let interF32 = randF32(rng, totalPairs * dnInDim, 0.5'f32)
+  let interF16 = packF16(interF32)
+  var interRefF32 = newSeq[float32](totalPairs * dnInDim)
+  var interShF16 = newSeq[uint16](seqLen * (topK + 1) * dnInDim)
+  var interShF32 = newSeq[float32](seqLen * (topK + 1) * dnInDim)
+  for t in 0 ..< seqLen:
+    for s in 0 ..< topK:
+      let pIdx = t * topK + s
+      let shIdx = t * (topK + 1) + s
+      for c in 0 ..< dnInDim:
+        let v16 = interF16[pIdx * dnInDim + c]
+        let v32 = if useFp16: quant.halfToFloat(v16) else: interF32[pIdx * dnInDim + c]
+        interRefF32[pIdx * dnInDim + c] = v32
+        interShF16[shIdx * dnInDim + c] = v16
+        interShF32[shIdx * dnInDim + c] = v32
+
+  let aDnF16 = packF16(randF32(rng, nExperts * rank * dnInDim, 0.25'f32))
+  let bTDnF16 = packF16(randF32(rng, nExperts * rank * dnOutDim, 0.25'f32))
+  let baseY = randF32(rng, seqLen * dnOutDim, 1.0'f32)
+
+  let dInterRef = uploadGpuBuf(unsafeAddr interRefF32[0], interRefF32.len * sizeof(float32))
+  let dInterSh = if useFp16:
+    uploadGpuBuf(unsafeAddr interShF16[0], interShF16.len * sizeof(uint16))
+  else:
+    uploadGpuBuf(unsafeAddr interShF32[0], interShF32.len * sizeof(float32))
+  let dADn = uploadGpuBuf(unsafeAddr aDnF16[0], aDnF16.len * sizeof(uint16))
+  let dBTDn = uploadGpuBuf(unsafeAddr bTDnF16[0], bTDnF16.len * sizeof(uint16))
+  let dYRef = uploadGpuBuf(unsafeAddr baseY[0], baseY.len * sizeof(float32))
+  let dYGrp = uploadGpuBuf(unsafeAddr baseY[0], baseY.len * sizeof(float32))
+
+  gpuMoeLoraDownAdd(dYRef.devPtr, dTmp.devPtr, dInterRef.devPtr,
+                    dADn.devPtr, dBTDn.devPtr, dIdx.devPtr, dW.devPtr,
+                    dnInDim, dnOutDim, rank, topK, seqLen, scale)
+  gpuMoeLoraDownAddGroupedMeta(dYGrp.devPtr, dTmp.devPtr, dInterSh.devPtr,
+                               dADn.devPtr, dBTDn.devPtr, dMeta.devPtr, dWSh.devPtr,
+                               dnInDim, dnOutDim, rank, topK,
+                               weightStride = topK + 1, interSlotStride = topK + 1,
+                               metaStride = metaStride, maxGroups = gm.maxGroups,
+                               scale = scale, interIsFp16 = useFp16)
+  hippoSynchronize()
+
+  var yRef = newSeq[float32](seqLen * dnOutDim)
+  var yGrp = newSeq[float32](seqLen * dnOutDim)
+  hippoMemcpy(addr yRef[0], dYRef.devPtr, yRef.len * sizeof(float32), HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr yGrp[0], dYGrp.devPtr, yGrp.len * sizeof(float32), HippoMemcpyDeviceToHost)
+
+  var maxDnDiff = 0.0'f32
+  for i in 0 ..< yRef.len:
+    let diff = abs(yRef[i] - yGrp[i])
+    if diff > maxDnDiff:
+      maxDnDiff = diff
+  doAssert maxDnDiff < 1e-4'f32, &"grpMeta Down mismatch (stride={metaStride}, useFp16={useFp16}): maxDiff={maxDnDiff}"
+  echo &"PASS grpMeta stride={metaStride} useFp16={useFp16}: guMaxDiff={maxGuDiff:.2e}, dnMaxDiff={maxDnDiff:.2e}"
+
+proc makeFakeQuant(qType: int32, nBytes, seed: int): seq[uint8] =
+  ## Build valid synthetic Q4_K / Q6_K quantized blocks with small scales for stable numerical testing.
+  let blkBytes = if qType == GgmlTypeQ4K: 144 else: 210
+  result = newSeq[uint8](nBytes)
+  for b in 0 ..< (nBytes div blkBytes):
+    let o = b * blkBytes
+    let d16 = quant.floatToHalf(0.008'f32 * float32(1 + ((b + seed) and 3)))
+    if qType == GgmlTypeQ4K:
+      let m16 = quant.floatToHalf(0.004'f32 * float32(1 + ((b + seed) and 3)))
+      result[o + 0] = uint8(d16 and 0xFF'u16); result[o + 1] = uint8(d16 shr 8)
+      result[o + 2] = uint8(m16 and 0xFF'u16); result[o + 3] = uint8(m16 shr 8)
+      for j in 0 ..< 12:
+        result[o + 4 + j] = uint8(((b * 7 + seed * 11 + j * 5) and 0x1F) + 1)
+      for j in 0 ..< 128:
+        result[o + 16 + j] = uint8((b * 13 + seed * 3 + j * 17) and 0xFF)
+    else:
+      # Q6_K: 128 ql + 64 qh + 16 scales + 2 d
+      for j in 0 ..< 128:
+        result[o + j] = uint8((b * 11 + seed * 5 + j * 13) and 0xFF)
+      for j in 0 ..< 64:
+        result[o + 128 + j] = uint8((b * 7 + seed * 3 + j * 19) and 0xFF)
+      for j in 0 ..< 16:
+        result[o + 192 + j] = cast[uint8](int8(((b + seed + j) mod 7) - 3))
+      result[o + 208] = uint8(d16 and 0xFF'u16); result[o + 209] = uint8(d16 shr 8)
+
+proc testFullMoeLayerParity() =
+  ## End-to-end Q4_K gate/up + Q6_K down + routed-MoE LoRA parity across Prefill Flat32/Flat64, Tile32, and Tile4.
+  when HippoRuntime == "HIP":
+    const
+      NExperts = 8
+      TopK = 4
+      NEmb = 512
+      ExpFfn = 512
+      Rank = 8
+    var rng = initRand(2026)
+    let guSliceBytes = ExpFfn * (NEmb div 256) * 144
+    let dnSliceBytes = NEmb * (ExpFfn div 256) * 210
+    let wGateBytes = makeFakeQuant(GgmlTypeQ4K, NExperts * guSliceBytes, 1)
+    let wUpBytes = makeFakeQuant(GgmlTypeQ4K, NExperts * guSliceBytes, 2)
+    let wDnBytes = makeFakeQuant(GgmlTypeQ6K, NExperts * dnSliceBytes, 3)
+    let wShGateBytes = makeFakeQuant(GgmlTypeQ4K, guSliceBytes, 4)
+    let wShUpBytes = makeFakeQuant(GgmlTypeQ4K, guSliceBytes, 5)
+    let wShDnBytes = makeFakeQuant(GgmlTypeQ6K, dnSliceBytes, 6)
+
+    let matGate = GpuQuantMatrix(buf: uploadGpuBuf(unsafeAddr wGateBytes[0], wGateBytes.len),
+                                 nCols: NEmb, nRows: ExpFfn, qType: int32(GgmlTypeQ4K),
+                                 sliceBytes: guSliceBytes, nSlices: NExperts)
+    let matUp = GpuQuantMatrix(buf: uploadGpuBuf(unsafeAddr wUpBytes[0], wUpBytes.len),
+                               nCols: NEmb, nRows: ExpFfn, qType: int32(GgmlTypeQ4K),
+                               sliceBytes: guSliceBytes, nSlices: NExperts)
+    let matDn = GpuQuantMatrix(buf: uploadGpuBuf(unsafeAddr wDnBytes[0], wDnBytes.len),
+                               nCols: ExpFfn, nRows: NEmb, qType: int32(GgmlTypeQ6K),
+                               sliceBytes: dnSliceBytes, nSlices: NExperts)
+    let matShGate = GpuQuantMatrix(buf: uploadGpuBuf(unsafeAddr wShGateBytes[0], wShGateBytes.len),
+                                   nCols: NEmb, nRows: ExpFfn, qType: int32(GgmlTypeQ4K),
+                                   sliceBytes: guSliceBytes, nSlices: 1)
+    let matShUp = GpuQuantMatrix(buf: uploadGpuBuf(unsafeAddr wShUpBytes[0], wShUpBytes.len),
+                                 nCols: NEmb, nRows: ExpFfn, qType: int32(GgmlTypeQ4K),
+                                 sliceBytes: guSliceBytes, nSlices: 1)
+    let matShDn = GpuQuantMatrix(buf: uploadGpuBuf(unsafeAddr wShDnBytes[0], wShDnBytes.len),
+                                 nCols: ExpFfn, nRows: NEmb, qType: int32(GgmlTypeQ6K),
+                                 sliceBytes: dnSliceBytes, nSlices: 1)
+
+    let aGuF16 = packF16(randF32(rng, NExperts * Rank * NEmb, 0.08'f32))
+    let bTGuF16 = packF16(randF32(rng, NExperts * Rank * (2 * ExpFfn), 0.08'f32))
+    let aDnF16 = packF16(randF32(rng, NExperts * Rank * ExpFfn, 0.08'f32))
+    let bTDnF16 = packF16(randF32(rng, NExperts * Rank * NEmb, 0.08'f32))
+    let bankGu = GpuMoeLoraBank(
+      a: uploadGpuBuf(unsafeAddr aGuF16[0], aGuF16.len * sizeof(uint16)),
+      bT: uploadGpuBuf(unsafeAddr bTGuF16[0], bTGuF16.len * sizeof(uint16)),
+      nExperts: NExperts, inDim: NEmb, outDim: 2 * ExpFfn, rank: Rank, scale: 1.7'f32,
+    )
+    let bankDn = GpuMoeLoraBank(
+      a: uploadGpuBuf(unsafeAddr aDnF16[0], aDnF16.len * sizeof(uint16)),
+      bT: uploadGpuBuf(unsafeAddr bTDnF16[0], bTDnF16.len * sizeof(uint16)),
+      nExperts: NExperts, inDim: ExpFfn, outDim: NEmb, rank: Rank, scale: 1.7'f32,
+    )
+
+    # 1. Full gpuMoePrefillGrouped (Flat32 at seqLen=32 & Flat64 at seqLen=96) vs unbatched reference.
+    for seqLen in [32, 96]:
+      let totalPairs = seqLen * TopK
+      var indices = newSeq[int32](totalPairs)
+      var weights = newSeq[float32](totalPairs)
+      for t in 0 ..< seqLen:
+        var sumW = 0.0'f32
+        for s in 0 ..< TopK:
+          indices[t * TopK + s] = int32((t * 3 + s * 2) mod NExperts)
+          let w = float32(rng.rand(0.1 .. 1.0))
+          weights[t * TopK + s] = w
+          sumW += w
+        for s in 0 ..< TopK:
+          weights[t * TopK + s] /= sumW
+      let xF32 = randF32(rng, seqLen * NEmb, 0.3'f32)
+      let xF16 = packF16(xF32)
+      var xF16Ref = newSeq[float32](xF32.len)
+      for i in 0 ..< xF32.len:
+        xF16Ref[i] = quant.halfToFloat(xF16[i])
+
+      let dXRef = uploadGpuBuf(unsafeAddr xF16Ref[0], xF16Ref.len * sizeof(float32))
+      let dXF16 = uploadGpuBuf(unsafeAddr xF16[0], xF16.len * sizeof(uint16))
+      let dIdx = uploadGpuBuf(unsafeAddr indices[0], indices.len * sizeof(int32))
+      let dW = uploadGpuBuf(unsafeAddr weights[0], weights.len * sizeof(float32))
+      let dTmp = allocGpuBuf(totalPairs * Rank * sizeof(float32))
+      let dGuDelta = allocGpuBuf(totalPairs * (2 * ExpFfn) * sizeof(float32))
+      let dInterRef = allocGpuBuf(totalPairs * ExpFfn * sizeof(float32))
+      let dInterGrp = allocGpuBuf(totalPairs * ExpFfn * sizeof(float32))
+      let dOutRef = allocGpuBuf(seqLen * NEmb * sizeof(float32))
+      let dOutGrp = allocGpuBuf(seqLen * NEmb * sizeof(float32))
+      let dCounts = allocGpuBuf(NExperts * sizeof(int32))
+      let dOffsets = allocGpuBuf(NExperts * sizeof(int32))
+      let dActive = allocGpuBuf((totalPairs + NExperts) * sizeof(int32))
+      let dPairs = allocGpuBuf(totalPairs * sizeof(int32))
+      let dPairOut = allocGpuBuf(totalPairs * NEmb * sizeof(float32))
+
+      # Reference: unbatched Gate+Up+LoRA -> unbatched Down -> unbatched Down LoRA.
+      gpuMoeLoraGateUpDelta(dGuDelta.devPtr, dTmp.devPtr, dXRef.devPtr,
+                            bankGu.a.devPtr, bankGu.bT.devPtr, dIdx.devPtr,
+                            bankGu.inDim, bankGu.outDim, bankGu.rank, TopK, seqLen, bankGu.scale)
+      gpuMoeGateUpSilu(dInterRef.devPtr, dXRef.devPtr, dIdx.devPtr,
+                       matGate, matUp, TopK, seqLen, nil, dGateUp = dGuDelta.devPtr)
+      gpuMoeDownSum(dOutRef.devPtr, dInterRef.devPtr, dIdx.devPtr, dW.devPtr,
+                    matDn, TopK, seqLen, nil)
+      gpuMoeLoraDownAdd(dOutRef.devPtr, dTmp.devPtr, dInterRef.devPtr,
+                        bankDn.a.devPtr, bankDn.bT.devPtr, dIdx.devPtr, dW.devPtr,
+                        bankDn.inDim, bankDn.outDim, bankDn.rank, TopK, seqLen, bankDn.scale)
+
+      # Grouped prefill: WMMA Flat32/Flat64 + CSR grouped LoRA.
+      let ok = gpuMoePrefillGrouped(dOutGrp.devPtr, dInterGrp.devPtr, dXRef.devPtr,
+                                    dIdx.devPtr, dW.devPtr,
+                                    dCounts.devPtr, dOffsets.devPtr, dActive.devPtr, dPairs.devPtr,
+                                    matGate, matUp, matDn, NExperts, TopK, seqLen, nil,
+                                    pairOutBuf = dPairOut.devPtr, pairOutBytes = dPairOut.sizeBytes,
+                                    activeBufBytes = dActive.sizeBytes, xFp16 = dXF16.devPtr,
+                                    moeGu = bankGu, moeDown = bankDn,
+                                    loraTmp = dTmp.devPtr, loraGuDelta = dGuDelta.devPtr)
+      doAssert ok, &"gpuMoePrefillGrouped returned false for seqLen={seqLen}"
+      hippoSynchronize()
+
+      var refH = newSeq[float32](seqLen * NEmb)
+      var grpH = newSeq[float32](seqLen * NEmb)
+      hippoMemcpy(addr refH[0], dOutRef.devPtr, refH.len * sizeof(float32), HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr grpH[0], dOutGrp.devPtr, grpH.len * sizeof(float32), HippoMemcpyDeviceToHost)
+      var maxDiff = 0.0'f32
+      var maxAbs = 0.0'f32
+      for i in 0 ..< refH.len:
+        let d = abs(refH[i] - grpH[i])
+        if d > maxDiff: maxDiff = d
+        if abs(refH[i]) > maxAbs: maxAbs = abs(refH[i])
+      # FP16 WMMA inter + BF16 pairOut vs FP32 unbatched reference: expect tight ~1% relative tolerance.
+      doAssert maxDiff < max(0.05'f32, maxAbs * 0.02'f32),
+        &"Full Prefill MoE+LoRA parity failed (seqLen={seqLen}): maxDiff={maxDiff}, maxAbs={maxAbs}"
+      echo &"PASS Full Prefill MoE+LoRA seqLen={seqLen}: maxDiff={maxDiff:.4e} (maxAbs={maxAbs:.4e})"
+
+    # 2. Full GroupedTile32WmmaWithSh (seqLen=16) & GroupedTile4WithSh (seqLen=4) vs unbatched + shared ref.
+    for cfg in [(16, 34, true), (4, 6, false)]:
+      let seqLen = cfg[0]
+      let metaStride = cfg[1]
+      let useTile32 = cfg[2]
+      let totalPairs = seqLen * TopK
+      var indices = newSeq[int32](totalPairs)
+      var weights = newSeq[float32](totalPairs)
+      var weightsSh = newSeq[float32](seqLen * (TopK + 1))
+      for t in 0 ..< seqLen:
+        var sumW = 0.0'f32
+        for s in 0 ..< TopK:
+          indices[t * TopK + s] = int32((t * 3 + s * 2) mod NExperts)
+          let w = float32(rng.rand(0.1 .. 1.0))
+          weights[t * TopK + s] = w
+          sumW += w
+        for s in 0 ..< TopK:
+          weights[t * TopK + s] /= sumW
+          weightsSh[t * (TopK + 1) + s] = weights[t * TopK + s]
+        weightsSh[t * (TopK + 1) + TopK] = 0.5'f32
+      let gm = buildGrpMeta(indices, NExperts, TopK, seqLen, metaStride)
+      let xF32 = randF32(rng, seqLen * NEmb, 0.3'f32)
+      let xF16 = packF16(xF32)
+      var xRef = newSeq[float32](xF32.len)
+      for i in 0 ..< xF32.len:
+        xRef[i] = if useTile32: quant.halfToFloat(xF16[i]) else: xF32[i]
+
+      let dXRef = uploadGpuBuf(unsafeAddr xRef[0], xRef.len * sizeof(float32))
+      let dXF16 = uploadGpuBuf(unsafeAddr xF16[0], xF16.len * sizeof(uint16))
+      let dIdx = uploadGpuBuf(unsafeAddr indices[0], indices.len * sizeof(int32))
+      let dW = uploadGpuBuf(unsafeAddr weights[0], weights.len * sizeof(float32))
+      let dWSh = uploadGpuBuf(unsafeAddr weightsSh[0], weightsSh.len * sizeof(float32))
+      let dMeta = uploadGpuBuf(unsafeAddr gm.meta[0], gm.meta.len * sizeof(int32))
+      let dTmp = allocGpuBuf(totalPairs * Rank * sizeof(float32))
+      let dGuDelta = allocGpuBuf(totalPairs * (2 * ExpFfn) * sizeof(float32))
+      let dInterRef = allocGpuBuf(totalPairs * ExpFfn * sizeof(float32))
+      let dInterGrp = allocGpuBuf(seqLen * (TopK + 1) * ExpFfn * sizeof(float32))
+      let dOutRef = allocGpuBuf(seqLen * NEmb * sizeof(float32))
+      let dOutGrp = allocGpuBuf(seqLen * NEmb * sizeof(float32))
+      let dShInter = allocGpuBuf(seqLen * ExpFfn * sizeof(float32))
+      let dShTmp = allocGpuBuf(seqLen * ExpFfn * sizeof(float32))
+      let dShOut = allocGpuBuf(seqLen * NEmb * sizeof(float32))
+      let dPairOut = allocGpuBuf(seqLen * (TopK + 1) * NEmb * sizeof(float32))
+
+      # Reference: unbatched routed + LoRA + separate shared expert * 0.5.
+      gpuMoeLoraGateUpDelta(dGuDelta.devPtr, dTmp.devPtr, dXRef.devPtr,
+                            bankGu.a.devPtr, bankGu.bT.devPtr, dIdx.devPtr,
+                            bankGu.inDim, bankGu.outDim, bankGu.rank, TopK, seqLen, bankGu.scale)
+      gpuMoeGateUpSilu(dInterRef.devPtr, dXRef.devPtr, dIdx.devPtr,
+                       matGate, matUp, TopK, seqLen, nil, dGateUp = dGuDelta.devPtr)
+      gpuMoeDownSum(dOutRef.devPtr, dInterRef.devPtr, dIdx.devPtr, dW.devPtr,
+                    matDn, TopK, seqLen, nil)
+      gpuMoeLoraDownAdd(dOutRef.devPtr, dTmp.devPtr, dInterRef.devPtr,
+                        bankDn.a.devPtr, bankDn.bT.devPtr, dIdx.devPtr, dW.devPtr,
+                        bankDn.inDim, bankDn.outDim, bankDn.rank, TopK, seqLen, bankDn.scale)
+      gpuFusedGateUpSilu(dShInter.devPtr, dXRef.devPtr, dShTmp.devPtr, matShGate, matShUp, seqLen, nil)
+      gpuLinear(dShOut.devPtr, dShInter.devPtr, matShDn, seqLen, nil)
+      hippoSynchronize()
+      var refH = newSeq[float32](seqLen * NEmb)
+      var shH = newSeq[float32](seqLen * NEmb)
+      hippoMemcpy(addr refH[0], dOutRef.devPtr, refH.len * sizeof(float32), HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr shH[0], dShOut.devPtr, shH.len * sizeof(float32), HippoMemcpyDeviceToHost)
+      for i in 0 ..< refH.len:
+        refH[i] += 0.5'f32 * shH[i]
+
+      # Grouped Tile32 / Tile4 WithSh + grpMeta grouped LoRA.
+      let xPtr = if useTile32: dXF16.devPtr else: dXRef.devPtr
+      gpuMoeLoraGateUpDeltaGroupedMeta(dGuDelta.devPtr, dTmp.devPtr, xPtr,
+                                       bankGu.a.devPtr, bankGu.bT.devPtr, dMeta.devPtr,
+                                       bankGu.inDim, bankGu.outDim, bankGu.rank, TopK,
+                                       metaStride, gm.maxGroups, bankGu.scale, xIsFp16 = useTile32)
+      if useTile32:
+        gpuMoeGateUpSiluGroupedTile32WmmaWithSh(dInterGrp.devPtr, xPtr, dMeta.devPtr,
+                                                matGate, matUp, matShGate, matShUp,
+                                                NExperts, TopK, seqLen, nil,
+                                                xIsFp16 = true, dGateUp = dGuDelta.devPtr)
+        gpuMoeDownSumGroupedTile32WmmaWithSh(dOutGrp.devPtr, dPairOut.devPtr, dInterGrp.devPtr,
+                                             dWSh.devPtr, dMeta.devPtr, matDn, matShDn,
+                                             NExperts, TopK, seqLen, nil)
+      else:
+        gpuMoeGateUpSiluGroupedTile4WithSh(dInterGrp.devPtr, dXRef.devPtr, dMeta.devPtr,
+                                           matGate, matUp, matShGate, matShUp,
+                                           TopK, seqLen, nil, dGateUp = dGuDelta.devPtr)
+        gpuMoeDownSumGroupedTile4WithSh(dOutGrp.devPtr, dPairOut.devPtr, dInterGrp.devPtr,
+                                        dWSh.devPtr, dMeta.devPtr, matDn, matShDn,
+                                        TopK, seqLen, nil)
+      gpuMoeLoraDownAddGroupedMeta(dOutGrp.devPtr, dTmp.devPtr, dInterGrp.devPtr,
+                                   bankDn.a.devPtr, bankDn.bT.devPtr, dMeta.devPtr, dWSh.devPtr,
+                                   bankDn.inDim, bankDn.outDim, bankDn.rank, TopK,
+                                   weightStride = TopK + 1, interSlotStride = TopK + 1,
+                                   metaStride = metaStride, maxGroups = gm.maxGroups,
+                                   scale = bankDn.scale, interIsFp16 = useTile32)
+      hippoSynchronize()
+
+      var grpH = newSeq[float32](seqLen * NEmb)
+      hippoMemcpy(addr grpH[0], dOutGrp.devPtr, grpH.len * sizeof(float32), HippoMemcpyDeviceToHost)
+      var maxDiff = 0.0'f32
+      var maxAbs = 0.0'f32
+      for i in 0 ..< refH.len:
+        let d = abs(refH[i] - grpH[i])
+        if d > maxDiff: maxDiff = d
+        if abs(refH[i]) > maxAbs: maxAbs = abs(refH[i])
+      let tol = if useTile32: max(0.05'f32, maxAbs * 0.02'f32) else: 1e-3'f32
+      doAssert maxDiff < tol,
+        &"Full GroupedTile MoE+LoRA parity failed (seqLen={seqLen}, tile32={useTile32}): maxDiff={maxDiff}, maxAbs={maxAbs}"
+      echo &"PASS Full GroupedTile MoE+LoRA seqLen={seqLen} tile32={useTile32}: maxDiff={maxDiff:.4e} (maxAbs={maxAbs:.4e})"
+
+proc main() =
+  ## Run focused numerical equivalence suite for CSR tile-grouped and grpMeta-grouped routed-MoE LoRA.
+  # CSR tile-grouped prefill (tileBn=32 & 64, F32 & FP16 inputs, rank=8 & rank=20 > LoraRegRankMax).
+  testCsrTileEquivalence(tileBn = 32, seqLen = 40, nExperts = 12, topK = 4,
+                         inDim = 128, guOutDim = 256, dnInDim = 128, dnOutDim = 128,
+                         rank = 8, scale = 1.7'f32, xIsFp16 = false)
+  testCsrTileEquivalence(tileBn = 64, seqLen = 72, nExperts = 16, topK = 4,
+                         inDim = 128, guOutDim = 256, dnInDim = 128, dnOutDim = 128,
+                         rank = 8, scale = 1.7'f32, xIsFp16 = true)
+  testCsrTileEquivalence(tileBn = 32, seqLen = 24, nExperts = 8, topK = 4,
+                         inDim = 64, guOutDim = 128, dnInDim = 64, dnOutDim = 64,
+                         rank = 20, scale = 0.85'f32, xIsFp16 = true)
+
+  # grpMeta Tile32 (stride=34, B=4 MTP=3 seqLen=16) & Tile4 (stride=6, B=1 MTP=3 seqLen=4).
+  testGrpMetaEquivalence(metaStride = 34, seqLen = 16, nExperts = 12, topK = 4,
+                         inDim = 128, guOutDim = 256, dnInDim = 128, dnOutDim = 128,
+                         rank = 8, scale = 1.7'f32, useFp16 = true)
+  testGrpMetaEquivalence(metaStride = 34, seqLen = 16, nExperts = 12, topK = 4,
+                         inDim = 128, guOutDim = 256, dnInDim = 128, dnOutDim = 128,
+                         rank = 8, scale = 1.7'f32, useFp16 = false)
+  testGrpMetaEquivalence(metaStride = 6, seqLen = 4, nExperts = 12, topK = 4,
+                         inDim = 128, guOutDim = 256, dnInDim = 128, dnOutDim = 128,
+                         rank = 8, scale = 1.7'f32, useFp16 = false)
+
+  # End-to-end Q4_K+Q6_K MoE+LoRA layer parity (Prefill Flat32/Flat64, GroupedTile32, GroupedTile4).
+  testFullMoeLayerParity()
+  echo "ALL GROUPED MOE LORA EQUIVALENCE TESTS PASSED!"
+
+main()
