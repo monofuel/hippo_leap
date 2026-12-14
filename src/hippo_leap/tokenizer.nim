@@ -747,6 +747,61 @@ proc promptStartsInThink*(v: Vocab, opts: ChatFormatOptions = ChatFormatOptions(
   isQwen4Template(v) and not opts.omitGenerationPrompt and
     normalizeReasoningEffort(opts.reasoningEffort) != "off"
 
+proc countReasoningTokens*(v: Vocab, generated: openArray[int32], startedInThink: bool): int =
+  ## Count generated non-stop tokens emitted inside the <think>...</think> reasoning span.
+  if generated.len == 0:
+    return 0
+  let thinkOpenId = if v.tokenToId.hasKey("<think>"): int32(v.tokenToId["<think>"]) else: -1'i32
+  let thinkCloseId = if v.tokenToId.hasKey("</think>"): int32(v.tokenToId["</think>"]) else: -1'i32
+  if thinkOpenId >= 0'i32 or thinkCloseId >= 0'i32:
+    var inThink = startedInThink
+    for tok in generated:
+      if tok in v.stopTokenIds:
+        break
+      if inThink:
+        if thinkCloseId >= 0'i32 and tok == thinkCloseId:
+          inThink = false
+        else:
+          inc result
+      elif thinkOpenId >= 0'i32 and tok == thinkOpenId:
+        inThink = true
+    return
+
+  var spans: seq[tuple[startByte, endByte: int]]
+  var fullText = ""
+  for tok in generated:
+    if tok in v.stopTokenIds:
+      break
+    let startByte = fullText.len
+    fullText.add(v.detokenize(@[tok]))
+    spans.add((startByte, fullText.len))
+
+  var inThink = startedInThink
+  var pos = 0
+  var thinkRanges: seq[tuple[lo, hi: int]]
+  while pos < fullText.len:
+    if inThink:
+      let closeIdx = fullText.find("</think>", pos)
+      if closeIdx < 0:
+        thinkRanges.add((pos, fullText.len))
+        break
+      if closeIdx > pos:
+        thinkRanges.add((pos, closeIdx))
+      pos = closeIdx + "</think>".len
+      inThink = false
+    else:
+      let openIdx = fullText.find("<think>", pos)
+      if openIdx < 0:
+        break
+      pos = openIdx + "<think>".len
+      inThink = true
+
+  for sp in spans:
+    for r in thinkRanges:
+      if sp.startByte < r.hi and sp.endByte > r.lo:
+        inc result
+        break
+
 proc normalizeToolDefinition(tool: JsonNode): JsonNode =
   ## Normalize a Chat Completions or Responses API tool schema to Qwen4's {type, function} shape.
   if tool.kind != JObject:

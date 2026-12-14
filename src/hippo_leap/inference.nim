@@ -35,6 +35,7 @@ type
     promptTokens*: int
     cachedPromptTokens*: int
     completionTokens*: int
+    reasoningTokens*: int
     totalTokens*: int
     prefillMs*: float64
     elapsedMs*: float64
@@ -322,7 +323,8 @@ proc generateFromTokens(ctx: var InferenceContext, promptTokens: seq[int32],
                         sampling: SamplingParams = defaultSamplingParams(),
                         onToken: TokenCallback = nil,
                         isCancelled: CancelCallback = nil,
-                        vision: VisionPromptInput = VisionPromptInput()): GenerateResult =
+                        vision: VisionPromptInput = VisionPromptInput(),
+                        startedInThink = false): GenerateResult =
   ## Run prefill + decode loop from pre-tokenized prompt IDs and emit optional text deltas.
   let t0 = epochTime()
   if promptTokens.len == 0:
@@ -489,6 +491,7 @@ proc generateFromTokens(ctx: var InferenceContext, promptTokens: seq[int32],
     promptTokens: promptTokens.len,
     cachedPromptTokens: cachedPromptTokens,
     completionTokens: generated.len,
+    reasoningTokens: countReasoningTokens(ctx.vocab, generated, startedInThink),
     totalTokens: promptTokens.len + generated.len,
     prefillMs: prefillMs,
     elapsedMs: (t1 - t0) * 1000.0,
@@ -511,16 +514,18 @@ proc generateTurns*(ctx: var InferenceContext, turns: seq[ChatTurn], maxTokens: 
     return GenerateResult(text: "", finishReason: "cancelled")
   acquire(ctx.lock)
   defer: release(ctx.lock)
+  let startedInThink = promptStartsInThink(ctx.vocab, chatOpts)
   when UseHippoEngine:
     let (promptTokens, vision) = prepareMultimodalPrompt(ctx, turns, chatOpts, allowFilePath = allowFilePath)
     generateFromTokens(ctx, promptTokens, maxTokens, mtpDrafts = mtpDrafts,
                        sampling = sampling, onToken = onToken, isCancelled = isCancelled,
-                       vision = vision)
+                       vision = vision, startedInThink = startedInThink)
   else:
     discard allowFilePath
     let promptTokens = encodeChatTokens(ctx.vocab, turns, chatOpts)
     generateFromTokens(ctx, promptTokens, maxTokens, mtpDrafts = mtpDrafts,
-                       sampling = sampling, onToken = onToken, isCancelled = isCancelled)
+                       sampling = sampling, onToken = onToken, isCancelled = isCancelled,
+                       startedInThink = startedInThink)
 
 proc generate*(ctx: var InferenceContext, text: string, maxTokens: int,
                rawPrompt = false, mtpDrafts = 0,
@@ -537,8 +542,10 @@ proc generate*(ctx: var InferenceContext, text: string, maxTokens: int,
     tokenizeWithSpecial(ctx.vocab, text, addSpecial = false)
   else:
     encodePromptTokens(ctx.vocab, text, chatOpts)
+  let startedInThink = (not rawPrompt) and promptStartsInThink(ctx.vocab, chatOpts)
   generateFromTokens(ctx, promptTokens, maxTokens, mtpDrafts = mtpDrafts,
-                     sampling = sampling, onToken = onToken, isCancelled = isCancelled)
+                     sampling = sampling, onToken = onToken, isCancelled = isCancelled,
+                     startedInThink = startedInThink)
 
 when UseHippoEngine:
   proc generateBatchBench*(ctx: var InferenceContext, prompt: string, maxTokens, batchSize: int,

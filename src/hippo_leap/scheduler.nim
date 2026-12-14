@@ -22,6 +22,7 @@ type
     when UseHippoEngine:
       vision: VisionPromptInput
     maxTokens: int
+    startedInThink: bool
     sampling: SamplingParams
     loraReq: BatchLoraReq
     isCancelled: CancelCallback
@@ -286,6 +287,7 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
               promptTokens: job.promptTokens.len,
               cachedPromptTokens: cachedToks,
               completionTokens: slots[s].generated.len,
+              reasoningTokens: countReasoningTokens(ctx[].vocab, slots[s].generated, job.startedInThink),
               totalTokens: job.promptTokens.len + slots[s].generated.len,
               prefillMs: prefillMs,
               elapsedMs: (epochTime() - t0) * 1000.0,
@@ -311,6 +313,7 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
             promptTokens: job.promptTokens.len,
             cachedPromptTokens: slots[s].cachedPromptTokens,
             completionTokens: slots[s].generated.len,
+            reasoningTokens: countReasoningTokens(ctx[].vocab, slots[s].generated, job.startedInThink),
             totalTokens: job.promptTokens.len + slots[s].generated.len,
             prefillMs: slots[s].prefillMs,
             elapsedMs: (epochTime() - slots[s].tStart) * 1000.0,
@@ -445,6 +448,7 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
               promptTokens: job.promptTokens.len,
               cachedPromptTokens: slots[s].cachedPromptTokens,
               completionTokens: slots[s].generated.len,
+              reasoningTokens: countReasoningTokens(ctx[].vocab, slots[s].generated, job.startedInThink),
               totalTokens: job.promptTokens.len + slots[s].generated.len,
               prefillMs: slots[s].prefillMs,
               elapsedMs: (epochTime() - slots[s].tStart) * 1000.0,
@@ -528,6 +532,7 @@ proc generateTurnsBatched*(sched: BatchScheduler, turns: seq[ChatTurn], maxToken
     promptTokens: promptTokens,
     checkpointSplits: ckptSplits,
     maxTokens: maxTokens,
+    startedInThink: promptStartsInThink(sched[].ctx[].vocab, chatOpts),
     sampling: sampling,
     loraReq: loraReq,
     isCancelled: isCancelled,

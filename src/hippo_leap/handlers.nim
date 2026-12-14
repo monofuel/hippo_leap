@@ -542,7 +542,8 @@ proc chatCompletionsHandler*(request: Request) {.gcsafe.} =
           discard request.sendChunk(formatChatChunkDelta(chatId, effectiveModel, createdTs, "", finishReason))
           if parsed.includeUsage:
             discard request.sendChunk(formatChatChunkUsage(chatId, effectiveModel, createdTs,
-                                                           genResult.promptTokens, genResult.completionTokens))
+                                                           genResult.promptTokens, genResult.completionTokens,
+                                                           genResult.reasoningTokens))
           discard request.sendChunk(formatChatStreamDone())
       finally:
         request.finishStream()
@@ -563,7 +564,8 @@ proc chatCompletionsHandler*(request: Request) {.gcsafe.} =
                                        allowToolCalls = parsed.chatOpts.tools.len > 0)
   let body = formatChatCompletionResp(chatId, effectiveModel, createdTs, parsedOut,
                                       genResult.finishReason,
-                                      genResult.promptTokens, genResult.completionTokens)
+                                      genResult.promptTokens, genResult.completionTokens,
+                                      genResult.reasoningTokens)
   request.respond(200, headers, body)
 
 proc createResponseHandler*(request: Request) {.gcsafe.} =
@@ -721,10 +723,11 @@ proc createResponseHandler*(request: Request) {.gcsafe.} =
             reasoning: parsedOut.reasoning,
             toolCalls: parsedOut.toolCalls,
           ))
-          putResponse(responseStore, resp, fullHistory)
+          putResponse(responseStore, resp, fullHistory, genResult.reasoningTokens)
           discard request.sendChunk(formatResponseStreamEnd(resp, msgId,
                                                             closeMessage = msgOpened,
-                                                            msgOutputIndex = msgOutIdx))
+                                                            msgOutputIndex = msgOutIdx,
+                                                            reasoningTokens = genResult.reasoningTokens))
       finally:
         request.finishStream()
       return
@@ -772,11 +775,11 @@ proc createResponseHandler*(request: Request) {.gcsafe.} =
       reasoning: parsedOut.reasoning,
       toolCalls: parsedOut.toolCalls,
     ))
-    putResponse(responseStore, resp, fullHistory)
+    putResponse(responseStore, resp, fullHistory, genResult.reasoningTokens)
 
     var headers: HttpHeaders
     headers["Content-Type"] = "application/json"
-    request.respond(200, headers, toOpenAiJson(resp))
+    request.respond(200, headers, toOpenAiResponseJson(resp, genResult.reasoningTokens))
 
 proc getResponseHandler*(request: Request) {.gcsafe.} =
   ## Handle GET /v1/responses/@id.
@@ -789,7 +792,7 @@ proc getResponseHandler*(request: Request) {.gcsafe.} =
       return
     var headers: HttpHeaders
     headers["Content-Type"] = "application/json"
-    request.respond(200, headers, toOpenAiJson(found.get.response))
+    request.respond(200, headers, toOpenAiResponseJson(found.get.response, found.get.reasoningTokens))
 
 proc deleteResponseHandler*(request: Request) {.gcsafe.} =
   ## Handle DELETE /v1/responses/@id.

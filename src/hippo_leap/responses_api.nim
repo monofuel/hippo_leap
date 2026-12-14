@@ -65,6 +65,7 @@ type
   StoredResponse* = object
     response*: OpenAiResponse
     turns*: seq[ChatTurn]
+    reasoningTokens*: int
 
   ResponseStore* = object
     lock*: Lock
@@ -106,6 +107,16 @@ proc toOpenAiJson*(v: OpenAiResponse): string =
   ## Serialize an OpenAiResponse to JSON with unset Option fields omitted.
   toJson(v)
 
+proc toOpenAiResponseJson*(v: OpenAiResponse, reasoningTokens = 0): string =
+  ## Serialize an OpenAiResponse to JSON, attaching usage.output_tokens_details.reasoning_tokens.
+  let raw = toOpenAiJson(v)
+  if v.usage.isNone:
+    return raw
+  var node = parseJson(raw)
+  if node.kind == JObject and node.hasKey("usage") and node["usage"].kind == JObject:
+    node["usage"]["output_tokens_details"] = %*{"reasoning_tokens": reasoningTokens}
+  $node
+
 proc toOpenAiJson*(v: CreateResponseReq): string =
   ## Serialize a CreateResponseReq to JSON with unset Option fields omitted.
   toJson(v)
@@ -127,13 +138,14 @@ proc nextResponseIds*(store: var ResponseStore): tuple[respId, msgId: string] =
   let ts = epochTime().int64
   result = (&"resp_{ts}_{store.nextSeq}", &"msg_{ts}_{store.nextSeq}")
 
-proc putResponse*(store: var ResponseStore, resp: OpenAiResponse, turns: seq[ChatTurn]) =
+proc putResponse*(store: var ResponseStore, resp: OpenAiResponse, turns: seq[ChatTurn],
+                  reasoningTokens = 0) =
   ## Store a completed response and its conversation history, evicting oldest beyond capacity.
   acquire(store.lock)
   defer: release(store.lock)
   if not store.entries.hasKey(resp.id):
     store.order.add(resp.id)
-  store.entries[resp.id] = StoredResponse(response: resp, turns: turns)
+  store.entries[resp.id] = StoredResponse(response: resp, turns: turns, reasoningTokens: reasoningTokens)
   while store.order.len > MaxStoredResponses:
     let oldest = store.order[0]
     store.order.delete(0)
@@ -891,7 +903,8 @@ proc buildOpenAiResponse*(respId, msgId, modelName, outText: string,
 proc formatChatCompletionResp*(chatId, modelName: string, created: int,
                                parsed: ParsedAssistantOutput,
                                finishReason: string,
-                               promptTokens, completionTokens: int): string =
+                               promptTokens, completionTokens: int,
+                               reasoningTokens = 0): string =
   ## Format a non-streaming /v1/chat/completions JSON response with reasoning_content and tool_calls.
   var msgObj = %*{
     "role": "assistant",
@@ -930,6 +943,9 @@ proc formatChatCompletionResp*(chatId, modelName: string, created: int,
       "prompt_tokens": promptTokens,
       "completion_tokens": completionTokens,
       "total_tokens": promptTokens + completionTokens,
+      "completion_tokens_details": {
+        "reasoning_tokens": reasoningTokens,
+      },
     },
   }
   $payload
@@ -1075,10 +1091,11 @@ proc formatResponseToolCallEvents*(respId: string, tc: ChatToolCall,
   })))
 
 proc formatResponseStreamEnd*(resp: OpenAiResponse, msgId: string,
-                              closeMessage = true, msgOutputIndex = 0): string =
+                              closeMessage = true, msgOutputIndex = 0,
+                              reasoningTokens = 0): string =
   ## Format the closing OpenAI Responses API SSE events including response.completed.
   let fullText = if resp.output_text.isSome: resp.output_text.get else: ""
-  let completedJson = parseJson(toOpenAiJson(resp))
+  let completedJson = parseJson(toOpenAiResponseJson(resp, reasoningTokens))
   if closeMessage:
     result.add(sseEvent("response.output_text.done", $(%*{
       "type": "response.output_text.done",
@@ -1110,7 +1127,8 @@ proc formatResponseStreamEnd*(resp: OpenAiResponse, msgId: string,
     })))
   result.add(sseEvent("response.completed", $(%*{"type": "response.completed", "response": completedJson})))
 
-proc formatResponseSse*(resp: OpenAiResponse, msgId: string, deltas: seq[string]): string =
+proc formatResponseSse*(resp: OpenAiResponse, msgId: string, deltas: seq[string],
+                        reasoningTokens = 0): string =
   ## Format a completed response and its token deltas as an OpenAI Responses API SSE stream.
   result.add(formatResponseStreamStart(
     resp.id, msgId, resp.model, resp.created_at,
@@ -1123,7 +1141,7 @@ proc formatResponseSse*(resp: OpenAiResponse, msgId: string, deltas: seq[string]
       result.add(formatResponseTextDelta(msgId, d))
   elif fullText.len > 0:
     result.add(formatResponseTextDelta(msgId, fullText))
-  result.add(formatResponseStreamEnd(resp, msgId))
+  result.add(formatResponseStreamEnd(resp, msgId, reasoningTokens = reasoningTokens))
 
 proc formatChatChunkDelta*(chatId, modelName: string, created: int,
                            content: string, finishReason = "",
@@ -1179,7 +1197,8 @@ proc formatChatChunkToolCall*(chatId, modelName: string, created: int,
   "data: " & $chunk & "\n\n"
 
 proc formatChatChunkUsage*(chatId, modelName: string, created: int,
-                           promptTokens, completionTokens: int): string =
+                           promptTokens, completionTokens: int,
+                           reasoningTokens = 0): string =
   ## Format the trailing Chat Completions usage SSE chunk emitted when stream_options.include_usage is true.
   let chunk = %*{
     "id": chatId,
@@ -1192,6 +1211,9 @@ proc formatChatChunkUsage*(chatId, modelName: string, created: int,
       "prompt_tokens": promptTokens,
       "completion_tokens": completionTokens,
       "total_tokens": promptTokens + completionTokens,
+      "completion_tokens_details": {
+        "reasoning_tokens": reasoningTokens,
+      },
     },
   }
   "data: " & $chunk & "\n\n"
