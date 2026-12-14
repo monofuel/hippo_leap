@@ -297,10 +297,23 @@ type
     candCounts*: GpuBuf
     candIds*: GpuBuf
     candVals*: GpuBuf
+    visionEmbsBuf*: GpuBuf
+    visionEmbMapBuf*: GpuBuf
+    mropePosBuf*: GpuBuf
+    qsaPoolMropePosBuf*: GpuBuf
     benchStartEvt*: HippoEvent
     benchEndEvt*: HippoEvent
     eventsReady*: bool
     initialized*: bool
+
+  VisionPromptInput* = object
+    embeddings*: seq[float32]
+    embMap*: seq[int32]
+    mropeT*: seq[int32]
+    mropeH*: seq[int32]
+    mropeW*: seq[int32]
+    ropePosOffset*: int
+    visionKey*: string
 
 proc `=destroy`(x: var PinnedHostAllocObj) =
   ## Release page-locked host memory when the owning ref count reaches zero.

@@ -15,6 +15,7 @@
       commonLibraries = with pkgs; [
         curl
         openssl
+        libwebp
       ];
       commonInputs = commonLibraries ++ (with pkgs; [
         nim

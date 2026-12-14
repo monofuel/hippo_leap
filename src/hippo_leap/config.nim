@@ -29,6 +29,9 @@ type
     prefixCacheRamGb*: float64
     streamPriority*: StreamPriority
     skipVramCheck*: bool
+    mmprojPath*: string
+    hostMmprojMode*: HostEmbMode
+    imageMaxTokens*: int
 
 proc parseHostEmbMode*(s: string): HostEmbMode =
   ## Parse host-mapped token embedding mode from CLI/env ("auto", "on"/"1"/"true", "off"/"0"/"false").
@@ -81,6 +84,9 @@ proc defaultConfig*(): ServerConfig =
     prefixCacheRamGb: -1.0,
     streamPriority: spHigh,
     skipVramCheck: false,
+    mmprojPath: "",
+    hostMmprojMode: hemAuto,
+    imageMaxTokens: 46 * 46,
   )
 
 proc loadConfig*(): ServerConfig =
@@ -131,3 +137,12 @@ proc loadConfig*(): ServerConfig =
   let noVramEnv = getEnv("HIPPO_LEAP_NO_VRAM_CHECK", "").strip().toLowerAscii()
   if noVramEnv in ["1", "true", "yes", "on"]:
     result.skipVramCheck = true
+  let mmprojEnv = getEnv("HIPPO_LEAP_MMPROJ", "").strip()
+  if mmprojEnv.len > 0:
+    result.mmprojPath = mmprojEnv
+  let hostMmprojEnv = getEnv("HIPPO_LEAP_HOST_MMPROJ", "")
+  if hostMmprojEnv.len > 0:
+    result.hostMmprojMode = parseHostEmbMode(hostMmprojEnv)
+  let imgMaxTokEnv = getEnv("HIPPO_LEAP_IMAGE_MAX_TOKENS", "").strip()
+  if imgMaxTokEnv.len > 0:
+    result.imageMaxTokens = parseInt(imgMaxTokEnv)

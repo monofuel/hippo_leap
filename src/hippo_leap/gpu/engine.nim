@@ -10,7 +10,7 @@ import
   std/[algorithm, math, os, random, strformat, strutils, tables, times],
   hippo,
   ../[config, gguf_loader, model, quant, safetensors, sampling, tensor],
-  ./[types, kernels_norm, kernels_quant, kernels_attn, kernels_deltanet, kernels_moe, kernels_qwen4, kernels_lora]
+  ./[types, kernels_norm, kernels_quant, kernels_attn, kernels_deltanet, kernels_moe, kernels_qwen4, kernels_lora, kernels_vision]
 
 when defined(profileHippo):
 
@@ -271,6 +271,10 @@ type
     hasMtp*: bool
     mtpValidLen*: int
     kvQuantQ8*: bool
+    ropePosOffset*: int
+    mropeT*: seq[int32]
+    mropeH*: seq[int32]
+    mropeW*: seq[int32]
     slab*: PinnedHostBuf
     totalBytes*: int64
     kvK*: seq[SlabSlice]
@@ -302,6 +306,12 @@ type
     slotCachedLoraKey*: seq[string]
     mtpValidLen*: int
     slotMtpValidLen*: seq[int]
+    slotRopePosOffset*: seq[int]
+    slotMropeT*: seq[seq[int32]]
+    slotMropeH*: seq[seq[int32]]
+    slotMropeW*: seq[seq[int32]]
+    activeChunkHasVision*: bool
+    activeChunkHasMrope*: bool
     prefixCheckpoints*: seq[PrefixCheckpoint]
     prefixTick*: int64
     prefixCacheEnabled*: bool
@@ -928,6 +938,10 @@ proc initCaches(engine: var HippoEngine, hp: HParams, maxContextLen: int,
   engine.slotCachedTokens = newSeq[seq[int32]](slots)
   engine.slotCachedLoraKey = newSeq[string](slots)
   engine.slotMtpValidLen = newSeq[int](slots)
+  engine.slotRopePosOffset = newSeq[int](slots)
+  engine.slotMropeT = newSeq[seq[int32]](slots)
+  engine.slotMropeH = newSeq[seq[int32]](slots)
+  engine.slotMropeW = newSeq[seq[int32]](slots)
   let totalAttnMapLen = hp.nLayer + (if engine.weights.mtp.present: 1 else: 0)
   let kvBytes = kvSlotBytesForConfig(maxContextLen, hp.nHeadKv, hp.headDim, kvQuantQ8)
   let kvScaleOffBytes = if kvQuantQ8: maxContextLen * hp.nHeadKv * hp.headDim else: 0
@@ -1331,6 +1345,12 @@ proc resetSlot*(engine: var HippoEngine, slot: int) =
   engine.slotCachedTokens[slot].setLen(0)
   if slot < engine.slotMtpValidLen.len:
     engine.slotMtpValidLen[slot] = 0
+  if slot < engine.slotRopePosOffset.len:
+    engine.slotRopePosOffset[slot] = 0
+  if slot < engine.slotMropeT.len:
+    engine.slotMropeT[slot].setLen(0)
+    engine.slotMropeH[slot].setLen(0)
+    engine.slotMropeW[slot].setLen(0)
   if slot == 0:
     engine.kv.curLen = 0
     engine.prevTokens.setLen(0)
@@ -1370,6 +1390,14 @@ proc resetCaches*(engine: var HippoEngine) =
     engine.slotCachedTokens[s].setLen(0)
   for s in 0 ..< engine.slotMtpValidLen.len:
     engine.slotMtpValidLen[s] = 0
+  for s in 0 ..< engine.slotRopePosOffset.len:
+    engine.slotRopePosOffset[s] = 0
+  for s in 0 ..< engine.slotMropeT.len:
+    engine.slotMropeT[s].setLen(0)
+    engine.slotMropeH[s].setLen(0)
+    engine.slotMropeW[s].setLen(0)
+  engine.activeChunkHasVision = false
+  engine.activeChunkHasMrope = false
   if engine.ssm.recSlotParity.len > 0 and engine.ssm.recSlotParity[0] != 0'i8:
     invalidateSlot0DecodeGraphs(engine)
   for s in 0 ..< engine.ssm.recSlotParity.len:
@@ -1459,7 +1487,12 @@ proc savePrefixCheckpoint(engine: var HippoEngine, hp: HParams, slot = 0,
   let tokCount = slotToks.len
   if tokCount < MinCheckpointTokens:
     return
-  let loraKey = currentLoraKey(engine)
+  let loraKey = if slot < engine.slotCachedLoraKey.len and engine.slotCachedLoraKey[slot].len > 0:
+                  engine.slotCachedLoraKey[slot]
+                elif slot == 0 and engine.cachedLoraKey.len > 0:
+                  engine.cachedLoraKey
+                else:
+                  currentLoraKey(engine)
   inc engine.prefixTick
 
   let mtpSlot = if engine.weights.mtp.present: engine.kv.attnLayerMap[hp.nLayer] else: -1
@@ -1493,6 +1526,10 @@ proc savePrefixCheckpoint(engine: var HippoEngine, hp: HParams, slot = 0,
     hasMtp: wantMtp,
     mtpValidLen: if wantMtp: min(slotMtpLen, tokCount) else: 0,
     kvQuantQ8: engine.kv.kvQuantQ8,
+    ropePosOffset: if slot < engine.slotRopePosOffset.len: engine.slotRopePosOffset[slot] else: 0,
+    mropeT: if slot < engine.slotMropeT.len: engine.slotMropeT[slot] else: @[],
+    mropeH: if slot < engine.slotMropeH.len: engine.slotMropeH[slot] else: @[],
+    mropeW: if slot < engine.slotMropeW.len: engine.slotMropeW[slot] else: @[],
     kvK: newSeq[SlabSlice](nAttn),
     kvV: newSeq[SlabSlice](nAttn),
     kvKScale: newSeq[SlabSlice](nAttn),
@@ -1737,6 +1774,12 @@ proc restorePrefixCheckpoint(engine: var HippoEngine, hp: HParams, ckptIdx: int,
   engine.slotCachedLoraKey[slot] = engine.prefixCheckpoints[ckptIdx].loraKey
   if slot < engine.slotMtpValidLen.len:
     engine.slotMtpValidLen[slot] = engine.prefixCheckpoints[ckptIdx].mtpValidLen
+  if slot < engine.slotRopePosOffset.len:
+    engine.slotRopePosOffset[slot] = engine.prefixCheckpoints[ckptIdx].ropePosOffset
+  if slot < engine.slotMropeT.len:
+    engine.slotMropeT[slot] = engine.prefixCheckpoints[ckptIdx].mropeT
+    engine.slotMropeH[slot] = engine.prefixCheckpoints[ckptIdx].mropeH
+    engine.slotMropeW[slot] = engine.prefixCheckpoints[ckptIdx].mropeW
   if hp.arch == "qwen4exp":
     engine.slotPrevTokens[slot] = engine.prefixCheckpoints[ckptIdx].tokens
   else:
@@ -3227,6 +3270,97 @@ proc runPleLayer(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                              hcDim, hp.pleConvKernel, hp.pleNgramSize, seqLen, stream,
                              snapOut = snapPtr)
 
+proc mropeSections(hp: HParams): tuple[s0, s1, s2: int] {.inline.} =
+  ## Return Qwen4 interleaved M-RoPE (t, h, w) pair counts per rotary half-dim.
+  if hp.ropeDimSections.len >= 3:
+    (int(hp.ropeDimSections[0]), int(hp.ropeDimSections[1]), int(hp.ropeDimSections[2]))
+  else:
+    let ropeDim = if hp.ropeDim > 0: hp.ropeDim else: hp.headDim
+    let half = ropeDim shr 1
+    let a = half div 3
+    let b = (half - a) div 2
+    (half - a - b, a, b)
+
+proc uploadPoolMropePos(engine: var HippoEngine, slot, compressRatio,
+                        firstPool, newPools: int) =
+  ## Upload 3D M-RoPE positions [3 * newPools] for QSA indexer pool blocks [firstPool ..< firstPool + newPools].
+  if newPools <= 0:
+    return
+  let ropeOff = if slot < engine.slotRopePosOffset.len: engine.slotRopePosOffset[slot] else: 0
+  let hasSlotMrope = slot < engine.slotMropeT.len and engine.slotMropeT[slot].len > 0
+  var hostPos = newSeq[cint](3 * newPools)
+  for i in 0 ..< newPools:
+    let firstCell = (firstPool + i) * compressRatio
+    if hasSlotMrope and firstCell < engine.slotMropeT[slot].len:
+      hostPos[i] = cint(engine.slotMropeT[slot][firstCell])
+      hostPos[newPools + i] = cint(engine.slotMropeH[slot][firstCell])
+      hostPos[2 * newPools + i] = cint(engine.slotMropeW[slot][firstCell])
+    else:
+      let p = cint(firstCell + ropeOff)
+      hostPos[i] = p
+      hostPos[newPools + i] = p
+      hostPos[2 * newPools + i] = p
+  ensureGpuBuf(engine.ws.qsaPoolMropePosBuf, hostPos.len * sizeof(cint))
+  hippoMemcpy(engine.ws.qsaPoolMropePosBuf.devPtr, addr hostPos[0],
+              hostPos.len * sizeof(cint), HippoMemcpyHostToDevice)
+
+proc prepareChunkVisionState(engine: var HippoEngine, hp: HParams,
+                             vision: VisionPromptInput,
+                             chunkStart, chunkLen, slot: int) =
+  ## Upload vision embeddings, embMap, and 3D M-RoPE positions for prefill chunk [chunkStart ..< chunkStart+chunkLen].
+  engine.activeChunkHasVision = false
+  engine.activeChunkHasMrope = false
+  if vision.visionKey.len == 0 or chunkLen <= 0:
+    return
+  if vision.embMap.len >= chunkStart + chunkLen and vision.embeddings.len > 0:
+    var hasImgInChunk = false
+    var chunkMap = newSeq[cint](chunkLen)
+    for i in 0 ..< chunkLen:
+      let vIdx = vision.embMap[chunkStart + i]
+      chunkMap[i] = cint(vIdx)
+      if vIdx >= 0'i32:
+        hasImgInChunk = true
+    if hasImgInChunk:
+      let embBytes = vision.embeddings.len * sizeof(float32)
+      ensureGpuBuf(engine.ws.visionEmbsBuf, embBytes)
+      hippoMemcpy(engine.ws.visionEmbsBuf.devPtr, unsafeAddr vision.embeddings[0],
+                  embBytes, HippoMemcpyHostToDevice)
+      ensureGpuBuf(engine.ws.visionEmbMapBuf, chunkLen * sizeof(cint))
+      hippoMemcpy(engine.ws.visionEmbMapBuf.devPtr, addr chunkMap[0],
+                  chunkLen * sizeof(cint), HippoMemcpyHostToDevice)
+      engine.activeChunkHasVision = true
+
+  if vision.mropeT.len >= chunkStart + chunkLen and
+     vision.mropeH.len >= chunkStart + chunkLen and
+     vision.mropeW.len >= chunkStart + chunkLen:
+    var mPos = newSeq[cint](3 * chunkLen)
+    for i in 0 ..< chunkLen:
+      let idx = chunkStart + i
+      mPos[i] = cint(vision.mropeT[idx])
+      mPos[chunkLen + i] = cint(vision.mropeH[idx])
+      mPos[2 * chunkLen + i] = cint(vision.mropeW[idx])
+    ensureGpuBuf(engine.ws.mropePosBuf, mPos.len * sizeof(cint))
+    hippoMemcpy(engine.ws.mropePosBuf.devPtr, addr mPos[0],
+                mPos.len * sizeof(cint), HippoMemcpyHostToDevice)
+    engine.activeChunkHasMrope = true
+    if slot < engine.slotMropeT.len:
+      let needLen = chunkStart + chunkLen
+      if engine.slotMropeT[slot].len < needLen:
+        engine.slotMropeT[slot].setLen(needLen)
+        engine.slotMropeH[slot].setLen(needLen)
+        engine.slotMropeW[slot].setLen(needLen)
+      for i in 0 ..< chunkLen:
+        let idx = chunkStart + i
+        engine.slotMropeT[slot][idx] = vision.mropeT[idx]
+        engine.slotMropeH[slot][idx] = vision.mropeH[idx]
+        engine.slotMropeW[slot][idx] = vision.mropeW[idx]
+  discard hp
+
+proc clearChunkVisionState(engine: var HippoEngine) {.inline.} =
+  ## Reset transient per-chunk multimodal prefill flags after chunk execution.
+  engine.activeChunkHasVision = false
+  engine.activeChunkHasMrope = false
+
 proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                        hp: HParams, startPos, seqLen: int, hasQGate: bool,
                        isQwen4 = false, useDevPos = false, useSparse = false,
@@ -3569,6 +3703,10 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
       maybeLoraAdd(engine, s0, s1, engine.lora.layers[layerIdx].wo, seqLen)
     return
 
+  let ropeOff = if slotIdx < engine.slotRopePosOffset.len: engine.slotRopePosOffset[slotIdx] else: 0
+  let useMrope = (not useDevPos) and (not isBatch) and (engine.activeChunkHasMrope or ropeOff != 0)
+  let (mSec0, mSec1, mSec2) = mropeSections(hp)
+
   var xF16: pointer = nil
   if (not useDevPos) and seqLen >= 64 and engine.ws.xFp16.devPtr != nil and
      engine.ws.xFp16.sizeBytes >= seqLen * hp.nEmb * sizeof(uint16) and
@@ -3578,7 +3716,7 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
       gpuConvertF32ToF16(xF16, xNorm, seqLen * hp.nEmb, stream)
 
   var qGateOutFp16 = false
-  if (not useDevPos) and hasQGate and hp.headDim <= GpuBlockSize:
+  if (not useDevPos) and (not useMrope) and hasQGate and hp.headDim <= GpuBlockSize:
     let totalCtxPre = startPos + seqLen
     let nPoolsPre = if lw.compressRatio > 0: totalCtxPre div lw.compressRatio else: 0
     let nTopPoolsPre = if lw.compressRatio > 0 and hp.indexerTopK > 0:
@@ -3594,7 +3732,7 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
     else:
       qGateOutFp16 = canAttentionDirectFp16Out(hp.nHead, hp.nHeadKv, hp.headDim, startPos, seqLen)
 
-  if hp.headDim <= GpuBlockSize:
+  if (not useMrope) and hp.headDim <= GpuBlockSize:
     if hasQGate:
       let wqOutF16 = linearMaybeFp16X(s3, xNorm, xF16, lw.wq, seqLen, stream,
                                       outIsFp16 = (not useDevPos) and (not hasLora))
@@ -3651,16 +3789,16 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
   else:
     if hasQGate:
       # wq produces interleaved [Q_h, Gate_h] into s3 -> split into Q (s0) and Gate (s2).
-      gpuLinear(s3, xNorm, lw.wq, seqLen, stream)
+      linearMaybeFp16X(s3, xNorm, xF16, lw.wq, seqLen, stream)
       if hasLora:
         maybeLoraAdd(engine, s3, xNorm, engine.lora.layers[layerIdx].wq, seqLen)
       gpuDeinterleaveQGate(s0, s2, s3, hp.nHead, hp.headDim, seqLen, stream)
     else:
-      gpuLinear(s0, xNorm, lw.wq, seqLen, stream)
+      linearMaybeFp16X(s0, xNorm, xF16, lw.wq, seqLen, stream)
       if hasLora:
         maybeLoraAdd(engine, s0, xNorm, engine.lora.layers[layerIdx].wq, seqLen)
 
-    gpuLinear(s1, xNorm, lw.wk, seqLen, stream)
+    linearMaybeFp16X(s1, xNorm, xF16, lw.wk, seqLen, stream)
     if hasLora:
       maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].wk, seqLen)
     if lw.attnQNorm.devPtr != nil:
@@ -3671,12 +3809,17 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
     if useDevPos:
       gpuRopeDevPos(s0, posPtr, hp.nHead, hp.headDim, ropeDim, seqLen, hp.ropeFreqBase, neox, stream)
       gpuRopeDevPos(s1, posPtr, hp.nHeadKv, hp.headDim, ropeDim, seqLen, hp.ropeFreqBase, neox, stream)
+    elif engine.activeChunkHasMrope:
+      gpuImRope(s0, engine.ws.mropePosBuf.devPtr, hp.nHead, hp.headDim, ropeDim, seqLen,
+                mSec0, mSec1, mSec2, hp.ropeFreqBase, stream)
+      gpuImRope(s1, engine.ws.mropePosBuf.devPtr, hp.nHeadKv, hp.headDim, ropeDim, seqLen,
+                mSec0, mSec1, mSec2, hp.ropeFreqBase, stream)
     else:
-      gpuRope(s0, hp.nHead, hp.headDim, ropeDim, startPos, seqLen, hp.ropeFreqBase, neox, stream)
-      gpuRope(s1, hp.nHeadKv, hp.headDim, ropeDim, startPos, seqLen, hp.ropeFreqBase, neox, stream)
+      gpuRope(s0, hp.nHead, hp.headDim, ropeDim, startPos + ropeOff, seqLen, hp.ropeFreqBase, neox, stream)
+      gpuRope(s1, hp.nHeadKv, hp.headDim, ropeDim, startPos + ropeOff, seqLen, hp.ropeFreqBase, neox, stream)
 
     # Compute V into s3 (s2 holds attn gate when hasQGate).
-    gpuLinear(s3, xNorm, lw.wv, seqLen, stream)
+    linearMaybeFp16X(s3, xNorm, xF16, lw.wv, seqLen, stream)
     if hasLora:
       maybeLoraAdd(engine, s3, xNorm, engine.lora.layers[layerIdx].wv, seqLen)
     if useDevPos:
@@ -3787,23 +3930,44 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
         let firstPool = startPos div lw.compressRatio
         let newPools = (totalCtx div lw.compressRatio) - firstPool
         if newPools > 0:
-          gpuQsaPoolKeysRange(idxKPoolPtr, idxKPtr, lw.indexerKNorm.devPtr,
-                              hp.indexerHeadSize, lw.compressRatio, ropeDim,
-                              firstPool, newPools, hp.rmsEps, hp.ropeFreqBase, stream)
+          if useMrope:
+            uploadPoolMropePos(engine, slotIdx, lw.compressRatio, firstPool, newPools)
+            gpuQsaPoolKeysMrope(idxKPoolPtr, idxKPtr, lw.indexerKNorm.devPtr,
+                                engine.ws.qsaPoolMropePosBuf.devPtr,
+                                hp.indexerHeadSize, lw.compressRatio, ropeDim,
+                                firstPool, newPools, mSec0, mSec1, mSec2,
+                                hp.rmsEps, hp.ropeFreqBase, stream)
+          else:
+            gpuQsaPoolKeysRange(idxKPoolPtr, idxKPtr, lw.indexerKNorm.devPtr,
+                                hp.indexerHeadSize, lw.compressRatio, ropeDim,
+                                firstPool, newPools, hp.rmsEps, hp.ropeFreqBase, stream)
       if willSparse:
         let pooledPtr = if canPoolCache: idxKPoolPtr else: engine.ws.qsaPoolK.devPtr
         if not canPoolCache:
-          gpuQsaPoolKeys(engine.ws.qsaPoolK.devPtr, idxKPtr,
-                         lw.indexerKNorm.devPtr, hp.indexerHeadSize, lw.compressRatio,
-                         ropeDim, nPools, hp.rmsEps, hp.ropeFreqBase, stream)
-        if hp.indexerHeadSize <= GpuBlockSize:
+          if useMrope:
+            uploadPoolMropePos(engine, slotIdx, lw.compressRatio, 0, nPools)
+            gpuQsaPoolKeysMrope(engine.ws.qsaPoolK.devPtr, idxKPtr, lw.indexerKNorm.devPtr,
+                                engine.ws.qsaPoolMropePosBuf.devPtr,
+                                hp.indexerHeadSize, lw.compressRatio, ropeDim,
+                                0, nPools, mSec0, mSec1, mSec2,
+                                hp.rmsEps, hp.ropeFreqBase, stream)
+          else:
+            gpuQsaPoolKeys(engine.ws.qsaPoolK.devPtr, idxKPtr,
+                           lw.indexerKNorm.devPtr, hp.indexerHeadSize, lw.compressRatio,
+                           ropeDim, nPools, hp.rmsEps, hp.ropeFreqBase, stream)
+        if engine.activeChunkHasMrope:
+          gpuRmsNormHeads(s3, lw.indexerQNorm.devPtr, hp.indexerNHead, hp.indexerHeadSize,
+                          seqLen, hp.rmsEps, stream)
+          gpuImRope(s3, engine.ws.mropePosBuf.devPtr, hp.indexerNHead, hp.indexerHeadSize,
+                    ropeDim, seqLen, mSec0, mSec1, mSec2, hp.ropeFreqBase, stream)
+        elif hp.indexerHeadSize <= GpuBlockSize:
           gpuPrepQGateRmsRope(s3, nil, s3, lw.indexerQNorm.devPtr,
-                              hp.indexerNHead, hp.indexerHeadSize, ropeDim, startPos, seqLen,
+                              hp.indexerNHead, hp.indexerHeadSize, ropeDim, startPos + ropeOff, seqLen,
                               hasQGate = false, hp.rmsEps, hp.ropeFreqBase, neox, stream)
         else:
           gpuRmsNormHeads(s3, lw.indexerQNorm.devPtr, hp.indexerNHead, hp.indexerHeadSize,
                           seqLen, hp.rmsEps, stream)
-          gpuRope(s3, hp.indexerNHead, hp.indexerHeadSize, ropeDim, startPos, seqLen,
+          gpuRope(s3, hp.indexerNHead, hp.indexerHeadSize, ropeDim, startPos + ropeOff, seqLen,
                   hp.ropeFreqBase, neox, stream)
         let qsaDirectF16 = (not hasLora) and canLinearWmmaFp16X(lw.wo, seqLen) and
                            engine.ws.xFp16.devPtr != nil and
@@ -3940,7 +4104,10 @@ proc runGatedAttentionKvOnly(engine: var HippoEngine, lw: GpuLayer, layerIdx: in
                                      hp.rmsEps, hp.ropeFreqBase, stream)
     return
 
-  if hp.headDim <= GpuBlockSize:
+  let ropeOffKv = if slotIdx < engine.slotRopePosOffset.len: engine.slotRopePosOffset[slotIdx] else: 0
+  let useMropeKv = (not useDevPos) and (not isBatch) and (engine.activeChunkHasMrope or ropeOffKv != 0)
+  let (kvSec0, kvSec1, kvSec2) = mropeSections(hp)
+  if (not useMropeKv) and hp.headDim <= GpuBlockSize:
     if useDevPos:
       gpuPrepKvRmsRopeStoreDevPos(kvKPtr, kvVPtr,
                                   s1, s3, lw.attnKNorm.devPtr, posPtr,
@@ -3960,8 +4127,13 @@ proc runGatedAttentionKvOnly(engine: var HippoEngine, lw: GpuLayer, layerIdx: in
       gpuRopeDevPos(s1, posPtr, hp.nHeadKv, hp.headDim, ropeDim, seqLen, hp.ropeFreqBase, neox, stream)
       gpuStoreKvDevPos(kvKPtr, kvVPtr, s1, s3, posPtr, kvDim, seqLen, stream,
                        kvScaleOffBytes = kvScaleOff)
+    elif engine.activeChunkHasMrope:
+      gpuImRope(s1, engine.ws.mropePosBuf.devPtr, hp.nHeadKv, hp.headDim, ropeDim, seqLen,
+                kvSec0, kvSec1, kvSec2, hp.ropeFreqBase, stream)
+      gpuStoreKv(kvKPtr, kvVPtr, s1, s3, kvDim, startPos, seqLen, stream,
+                 kvScaleOffBytes = kvScaleOff)
     else:
-      gpuRope(s1, hp.nHeadKv, hp.headDim, ropeDim, startPos, seqLen, hp.ropeFreqBase, neox, stream)
+      gpuRope(s1, hp.nHeadKv, hp.headDim, ropeDim, startPos + ropeOffKv, seqLen, hp.ropeFreqBase, neox, stream)
       gpuStoreKv(kvKPtr, kvVPtr, s1, s3, kvDim, startPos, seqLen, stream,
                  kvScaleOffBytes = kvScaleOff)
 
@@ -3986,9 +4158,17 @@ proc runGatedAttentionKvOnly(engine: var HippoEngine, lw: GpuLayer, layerIdx: in
         let firstPool = startPos div lw.compressRatio
         let newPools = (totalCtx div lw.compressRatio) - firstPool
         if newPools > 0:
-          gpuQsaPoolKeysRange(idxKPoolPtr, idxKPtr, lw.indexerKNorm.devPtr,
-                              hp.indexerHeadSize, lw.compressRatio, ropeDim,
-                              firstPool, newPools, hp.rmsEps, hp.ropeFreqBase, stream)
+          if useMropeKv:
+            uploadPoolMropePos(engine, slotIdx, lw.compressRatio, firstPool, newPools)
+            gpuQsaPoolKeysMrope(idxKPoolPtr, idxKPtr, lw.indexerKNorm.devPtr,
+                                engine.ws.qsaPoolMropePosBuf.devPtr,
+                                hp.indexerHeadSize, lw.compressRatio, ropeDim,
+                                firstPool, newPools, kvSec0, kvSec1, kvSec2,
+                                hp.rmsEps, hp.ropeFreqBase, stream)
+          else:
+            gpuQsaPoolKeysRange(idxKPoolPtr, idxKPtr, lw.indexerKNorm.devPtr,
+                                hp.indexerHeadSize, lw.compressRatio, ropeDim,
+                                firstPool, newPools, hp.rmsEps, hp.ropeFreqBase, stream)
 
 proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                  hp: HParams, seqLen: int, isQwen4 = false, saveSnap = false,
@@ -4821,6 +5001,9 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
   let stream = engine.ws.stream
   gpuEmbedding(engine.ws.act0.devPtr, engine.weights.tokEmb,
                engine.ws.tokenIdBuf.devPtr, seqLen, stream)
+  if engine.activeChunkHasVision and (not useDevPos) and (not isBatch):
+    gpuSpliceVisionEmbeddings(engine.ws.act0.devPtr, engine.ws.visionEmbsBuf.devPtr,
+                              engine.ws.visionEmbMapBuf.devPtr, seqLen, hp.nEmb, stream)
 
   if hp.arch == "qwen4exp":
     timeOp(hcMs, stream):
@@ -5334,7 +5517,7 @@ proc forwardDecodeTokenTimed*(engine: var HippoEngine, hp: HParams,
 
   when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
     let gMode = qsaGraphMode(hp, startPos + 1)
-    if gMode >= 0:
+    if gMode >= 0 and (engine.slotRopePosOffset.len == 0 or engine.slotRopePosOffset[0] == 0):
       let useSparse = gMode == 1
       if not useSparse:
         if not engine.decodeGraphReady:
@@ -5407,7 +5590,7 @@ proc forwardDecodeTokenLogitsTimed*(engine: var HippoEngine, hp: HParams,
 
   when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
     let gMode = qsaGraphMode(hp, startPos + 1)
-    if gMode >= 0:
+    if gMode >= 0 and (engine.slotRopePosOffset.len == 0 or engine.slotRopePosOffset[0] == 0):
       let useSparse = gMode == 1
       if not useSparse:
         if not engine.decodeGraphReady:
@@ -5473,6 +5656,9 @@ proc runMtpForwardBody(engine: var HippoEngine, hp: HParams, hInPtr: pointer,
 
   gpuEmbedding(engine.ws.act0.devPtr, engine.weights.tokEmb,
                engine.ws.tokenIdBuf.devPtr, seqLen, stream)
+  if engine.activeChunkHasVision and (not useDevPos) and (not isBatch):
+    gpuSpliceVisionEmbeddings(engine.ws.act0.devPtr, engine.ws.visionEmbsBuf.devPtr,
+                              engine.ws.visionEmbMapBuf.devPtr, seqLen, hp.nEmb, stream)
   gpuRmsNorm(engine.ws.act1.devPtr, engine.ws.act0.devPtr,
              mtp.eNorm.devPtr, hp.nEmb, seqLen, hp.rmsEps, stream)
   gpuRmsNorm(engine.ws.scratch1.devPtr, hInPtr,
@@ -5645,20 +5831,26 @@ proc initMtpChunk(engine: var HippoEngine, hp: HParams,
   initMtpChunkSlot(engine, hp, 0, tokens, startPos)
 
 proc initMtpAfterPrefill*(engine: var HippoEngine, hp: HParams,
-                          promptTokens: openArray[int32]) =
+                          promptTokens: openArray[int32],
+                          vision: VisionPromptInput = VisionPromptInput()) =
   ## Populate MTP KV cache over any uninitialized prompt suffix and save pending_h.
   if not engine.weights.mtp.present or promptTokens.len == 0:
     return
   if engine.mtpValidLen >= promptTokens.len:
     return
   let startPos = engine.lastPrefillStartPos
-  initMtpChunk(engine, hp, promptTokens.toOpenArray(startPos, promptTokens.len - 1), startPos)
+  prepareChunkVisionState(engine, hp, vision, startPos, promptTokens.len - startPos, slot = 0)
+  try:
+    initMtpChunk(engine, hp, promptTokens.toOpenArray(startPos, promptTokens.len - 1), startPos)
+  finally:
+    clearChunkVisionState(engine)
   hippoStreamSynchronize(engine.ws.stream)
 
 proc forwardPrefillRangeChunked(engine: var HippoEngine, hp: HParams,
                                 tokens: openArray[int32], rangeStart, rangeEnd: int,
                                 needMtp, computeFinalLogits: bool,
-                                isCancelled: proc(): bool {.gcsafe.} = nil): bool =
+                                isCancelled: proc(): bool {.gcsafe.} = nil,
+                                vision: VisionPromptInput = VisionPromptInput()): bool =
   ## Prefill tokens[rangeStart ..< rangeEnd] in memory-bounded PrefillChunkSize chunks,
   ## skipping lm_head on non-final chunks and populating MTP incrementally on non-final chunks.
   ## Returns false if aborted early via isCancelled (leaving live cache consistent at chunk boundary).
@@ -5670,10 +5862,14 @@ proc forwardPrefillRangeChunked(engine: var HippoEngine, hp: HParams,
     let cEnd = min(pos + PrefillChunkSize, rangeEnd)
     let isFinal = computeFinalLogits and (cEnd == rangeEnd)
     engine.lastPrefillStartPos = pos
-    forwardTokensGpu(engine, hp, tokens.toOpenArray(pos, cEnd - 1), pos,
-                     skipLmHead = not isFinal)
-    if needMtp and engine.weights.mtp.present and not isFinal:
-      initMtpChunk(engine, hp, tokens.toOpenArray(pos, cEnd - 1), pos)
+    prepareChunkVisionState(engine, hp, vision, pos, cEnd - pos, slot = 0)
+    try:
+      forwardTokensGpu(engine, hp, tokens.toOpenArray(pos, cEnd - 1), pos,
+                       skipLmHead = not isFinal)
+      if needMtp and engine.weights.mtp.present and not isFinal:
+        initMtpChunk(engine, hp, tokens.toOpenArray(pos, cEnd - 1), pos)
+    finally:
+      clearChunkVisionState(engine)
     pos = cEnd
   true
 
@@ -5681,7 +5877,8 @@ proc forwardPrefillLastLogits*(engine: var HippoEngine, hp: HParams,
                                tokens: openArray[int32],
                                needMtp = false,
                                checkpointSplits: openArray[int] = [],
-                               isCancelled: proc(): bool {.gcsafe.} = nil): Tensor =
+                               isCancelled: proc(): bool {.gcsafe.} = nil,
+                               vision: VisionPromptInput = VisionPromptInput()): Tensor =
   ## Run prefill on `tokens` (reusing live GPU prefix or host-RAM checkpoints when enabled)
   ## and return last-token logits [1, nVocab] on host.
   engine.lastPrefillCancelled = false
@@ -5691,7 +5888,8 @@ proc forwardPrefillLastLogits*(engine: var HippoEngine, hp: HParams,
     engine.lastPrefillCancelled = true
     return newTensor(@[1, hp.nVocab])
   let maxReuse = tokens.len - 1
-  let loraKey = currentLoraKey(engine)
+  let baseLoraKey = currentLoraKey(engine)
+  let loraKey = if vision.visionKey.len > 0: baseLoraKey & "|v:" & vision.visionKey else: baseLoraKey
   let hasRecurrent = engine.ssm.convState.len > 0 or engine.ssm.recState.len > 0 or
                      engine.ssm.pleConvState.len > 0
 
@@ -5768,7 +5966,7 @@ proc forwardPrefillLastLogits*(engine: var HippoEngine, hp: HParams,
          (startPos == 0 or splitPos - startPos >= MinCheckpointStepTokens):
         if not forwardPrefillRangeChunked(engine, hp, tokens, startPos, splitPos,
                                           needMtp = needMtp, computeFinalLogits = false,
-                                          isCancelled = isCancelled):
+                                          isCancelled = isCancelled, vision = vision):
           hippoStreamSynchronize(engine.ws.stream)
           return newTensor(@[1, hp.nVocab])
         savePrefixCheckpoint(engine, hp)
@@ -5777,16 +5975,25 @@ proc forwardPrefillLastLogits*(engine: var HippoEngine, hp: HParams,
   engine.lastPrefillStartPos = startPos
   if not forwardPrefillRangeChunked(engine, hp, tokens, startPos, tokens.len,
                                     needMtp = needMtp, computeFinalLogits = true,
-                                    isCancelled = isCancelled):
+                                    isCancelled = isCancelled, vision = vision):
     hippoStreamSynchronize(engine.ws.stream)
     return newTensor(@[1, hp.nVocab])
+  if engine.slotRopePosOffset.len > 0:
+    engine.slotRopePosOffset[0] = vision.ropePosOffset
+  if vision.visionKey.len > 0 and engine.slotCachedLoraKey.len > 0:
+    engine.slotCachedLoraKey[0] = loraKey
+    engine.cachedLoraKey = loraKey
   hippoStreamSynchronize(engine.ws.stream)
   result = newTensor(@[1, hp.nVocab])
   hippoMemcpy(addr result.data[0], engine.ws.act0.devPtr,
               hp.nVocab * sizeof(float32), HippoMemcpyDeviceToHost)
   if needMtp and engine.weights.mtp.present and engine.mtpValidLen < tokens.len:
     let mtpStart = engine.lastPrefillStartPos
-    initMtpChunk(engine, hp, tokens.toOpenArray(mtpStart, tokens.len - 1), mtpStart)
+    prepareChunkVisionState(engine, hp, vision, mtpStart, tokens.len - mtpStart, slot = 0)
+    try:
+      initMtpChunk(engine, hp, tokens.toOpenArray(mtpStart, tokens.len - 1), mtpStart)
+    finally:
+      clearChunkVisionState(engine)
     hippoStreamSynchronize(engine.ws.stream)
 
 when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
@@ -5910,7 +6117,8 @@ proc forwardMtpStepTimed*(engine: var HippoEngine, hp: HParams,
   when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
     let gModeStart = qsaGraphMode(hp, startPos + 1)
     let gModeEnd = qsaGraphMode(hp, startPos + verifyMax)
-    let mtpGraphMode = if slot == 0 and gModeStart >= 0 and gModeStart == gModeEnd: gModeStart else: -1
+    let ropeZero = slot >= engine.slotRopePosOffset.len or engine.slotRopePosOffset[slot] == 0
+    let mtpGraphMode = if slot == 0 and ropeZero and gModeStart >= 0 and gModeStart == gModeEnd: gModeStart else: -1
     if mtpGraphMode >= 0:
       let useSparse = mtpGraphMode == 1
       if not useSparse:
@@ -6349,7 +6557,7 @@ proc forwardDecodeTokenSampledTimed*(engine: var HippoEngine, hp: HParams,
   var ranGraph = false
   when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
     let gMode = qsaGraphMode(hp, startPos + 1)
-    if gMode >= 0:
+    if gMode >= 0 and (engine.slotRopePosOffset.len == 0 or engine.slotRopePosOffset[0] == 0):
       let useSparse = gMode == 1
       if not useSparse:
         if not engine.decodeGraphReady:
@@ -6466,7 +6674,8 @@ proc forwardMtpStepStochasticTimed*(engine: var HippoEngine, hp: HParams,
   when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
     let gModeStart = qsaGraphMode(hp, startPos + 1)
     let gModeEnd = qsaGraphMode(hp, startPos + verifyMax)
-    let mtpGraphMode = if slot == 0 and gModeStart >= 0 and gModeStart == gModeEnd: gModeStart else: -1
+    let ropeZero = slot >= engine.slotRopePosOffset.len or engine.slotRopePosOffset[slot] == 0
+    let mtpGraphMode = if slot == 0 and ropeZero and gModeStart >= 0 and gModeStart == gModeEnd: gModeStart else: -1
     if mtpGraphMode >= 0:
       let useSparse = mtpGraphMode == 1
       if not useSparse:
@@ -6683,7 +6892,8 @@ proc forwardMtpStepStochasticTimed*(engine: var HippoEngine, hp: HParams,
 proc forwardPrefillSlotRangeChunked(engine: var HippoEngine, hp: HParams, slot: int,
                                     tokens: openArray[int32], rangeStart, rangeEnd: int,
                                     needMtp, computeFinalLogits: bool,
-                                    isCancelled: proc(): bool {.gcsafe.} = nil): bool =
+                                    isCancelled: proc(): bool {.gcsafe.} = nil,
+                                    vision: VisionPromptInput = VisionPromptInput()): bool =
   ## Prefill tokens[rangeStart ..< rangeEnd] into `slot` in memory-bounded PrefillChunkSize chunks.
   ## Returns false if aborted early via isCancelled (leaving slot cache consistent at chunk boundary).
   if rangeStart > 0:
@@ -6712,22 +6922,26 @@ proc forwardPrefillSlotRangeChunked(engine: var HippoEngine, hp: HParams, slot: 
         pleLookupAndUpload(engine, hp, tokens.toOpenArray(pos, cEnd - 1),
                            startPos = pos, slotIdx = slot, outFp16 = pleF16)
 
-    forwardGpuBody(engine, hp, cLen, startPos = pos, useDevPos = false,
-                   slotIdx = slot, skipLmHead = not isFinal, pleEmbIsFp16 = pleF16)
+    prepareChunkVisionState(engine, hp, vision, pos, cLen, slot = slot)
+    try:
+      forwardGpuBody(engine, hp, cLen, startPos = pos, useDevPos = false,
+                     slotIdx = slot, skipLmHead = not isFinal, pleEmbIsFp16 = pleF16)
 
-    for ti in pos ..< cEnd:
-      engine.slotCachedTokens[slot].add(tokens[ti])
-      if hp.arch == "qwen4exp":
-        engine.slotPrevTokens[slot].add(tokens[ti])
-      if slot == 0:
-        engine.cachedTokens.add(tokens[ti])
+      for ti in pos ..< cEnd:
+        engine.slotCachedTokens[slot].add(tokens[ti])
         if hp.arch == "qwen4exp":
-          engine.prevTokens.add(tokens[ti])
-    engine.kv.slotCurLen[slot] = cEnd
-    if slot == 0:
-      engine.kv.curLen = cEnd
-    if needMtp and engine.weights.mtp.present and not isFinal:
-      initMtpChunkSlot(engine, hp, slot, tokens.toOpenArray(pos, cEnd - 1), pos)
+          engine.slotPrevTokens[slot].add(tokens[ti])
+        if slot == 0:
+          engine.cachedTokens.add(tokens[ti])
+          if hp.arch == "qwen4exp":
+            engine.prevTokens.add(tokens[ti])
+      engine.kv.slotCurLen[slot] = cEnd
+      if slot == 0:
+        engine.kv.curLen = cEnd
+      if needMtp and engine.weights.mtp.present and not isFinal:
+        initMtpChunkSlot(engine, hp, slot, tokens.toOpenArray(pos, cEnd - 1), pos)
+    finally:
+      clearChunkVisionState(engine)
     pos = cEnd
   true
 
@@ -6735,7 +6949,8 @@ proc forwardPrefillSlot*(engine: var HippoEngine, hp: HParams, slot: int,
                          tokens: openArray[int32],
                          needMtp = false,
                          checkpointSplits: openArray[int] = [],
-                         isCancelled: proc(): bool {.gcsafe.} = nil): Tensor =
+                         isCancelled: proc(): bool {.gcsafe.} = nil,
+                         vision: VisionPromptInput = VisionPromptInput()): Tensor =
   ## Prefill `tokens` into `slot` (reusing live slot prefix or shared host-RAM checkpoints
   ## across slots when prefix caching is enabled) and return last-token logits.
   engine.lastPrefillCancelled = false
@@ -6750,7 +6965,8 @@ proc forwardPrefillSlot*(engine: var HippoEngine, hp: HParams, slot: int,
     return newTensor(@[1, hp.nVocab])
 
   let maxReuse = tokens.len - 1
-  let loraKey = currentLoraKey(engine)
+  let baseLoraKey = currentLoraKey(engine)
+  let loraKey = if vision.visionKey.len > 0: baseLoraKey & "|v:" & vision.visionKey else: baseLoraKey
   let hasRecurrent = engine.ssm.convState.len > 0 or engine.ssm.recState.len > 0 or
                      engine.ssm.pleConvState.len > 0
 
@@ -6837,7 +7053,7 @@ proc forwardPrefillSlot*(engine: var HippoEngine, hp: HParams, slot: int,
          (startPos == 0 or splitPos - startPos >= MinCheckpointStepTokens):
         if not forwardPrefillSlotRangeChunked(engine, hp, slot, tokens, startPos, splitPos,
                                               needMtp = needMtp, computeFinalLogits = false,
-                                              isCancelled = isCancelled):
+                                              isCancelled = isCancelled, vision = vision):
           hippoStreamSynchronize(engine.ws.stream)
           return newTensor(@[1, hp.nVocab])
         savePrefixCheckpoint(engine, hp, slot = slot)
@@ -6846,9 +7062,11 @@ proc forwardPrefillSlot*(engine: var HippoEngine, hp: HParams, slot: int,
   engine.lastPrefillStartPos = startPos
   if not forwardPrefillSlotRangeChunked(engine, hp, slot, tokens, startPos, tokens.len,
                                         needMtp = needMtp, computeFinalLogits = true,
-                                        isCancelled = isCancelled):
+                                        isCancelled = isCancelled, vision = vision):
     hippoStreamSynchronize(engine.ws.stream)
     return newTensor(@[1, hp.nVocab])
+  if slot < engine.slotRopePosOffset.len:
+    engine.slotRopePosOffset[slot] = vision.ropePosOffset
 
   hippoStreamSynchronize(engine.ws.stream)
   result = newTensor(@[1, hp.nVocab])
@@ -6857,7 +7075,11 @@ proc forwardPrefillSlot*(engine: var HippoEngine, hp: HParams, slot: int,
   let curMtpLen = if slot < engine.slotMtpValidLen.len: engine.slotMtpValidLen[slot] else: 0
   if needMtp and engine.weights.mtp.present and curMtpLen < tokens.len:
     let mtpStart = engine.lastPrefillStartPos
-    initMtpChunkSlot(engine, hp, slot, tokens.toOpenArray(mtpStart, tokens.len - 1), mtpStart)
+    prepareChunkVisionState(engine, hp, vision, mtpStart, tokens.len - mtpStart, slot = slot)
+    try:
+      initMtpChunkSlot(engine, hp, slot, tokens.toOpenArray(mtpStart, tokens.len - 1), mtpStart)
+    finally:
+      clearChunkVisionState(engine)
     hippoStreamSynchronize(engine.ws.stream)
 
 proc batchHasSparseQsa(hp: HParams, batchPos: openArray[cint]): bool {.inline.} =
@@ -6915,6 +7137,49 @@ proc forwardDecodeBatchGreedyTimed*(engine: var HippoEngine, hp: HParams,
   let batchSize = tokens.len
   if batchSize <= 0 or batchSize != slots.len or batchSize > GpuMaxBatchSlots:
     raise newException(ValueError, "invalid batch size for decode: " & $batchSize)
+
+  var anyMropeOff = false
+  for sl in slots:
+    let s = int(sl)
+    if s >= 0 and s < engine.slotRopePosOffset.len and engine.slotRopePosOffset[s] != 0:
+      anyMropeOff = true
+      break
+  if anyMropeOff:
+    result.nextTokens = newSeq[int32](batchSize)
+    var totMs = 0.0
+    let stream = engine.ws.stream
+    for i in 0 ..< batchSize:
+      let sl = int(slots[i])
+      flushPendingDeltaNetReplay(engine, hp, slot = sl)
+      let p = engine.kv.slotCurLen[sl]
+      if p >= engine.maxContextLen:
+        raise newException(ValueError, "KV cache full on slot " & $sl)
+      var tokVal = tokens[i]
+      hippoEventRecord(engine.ws.benchStartEvt, stream)
+      hippoMemcpyAsync(engine.ws.tokenIdBuf.devPtr, addr tokVal, sizeof(int32),
+                       HippoMemcpyHostToDevice, stream)
+      if hp.arch == "qwen4exp":
+        pleLookupAndUpload(engine, hp, [tokVal], p, slotIdx = sl)
+      forwardGpuBody(engine, hp, 1, p, useDevPos = false, slotIdx = sl)
+      gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream)
+      hippoEventRecord(engine.ws.benchEndEvt, stream)
+      var nextTok: cint
+      hippoMemcpyAsync(addr nextTok, engine.ws.argmaxResult.devPtr, sizeof(cint),
+                       HippoMemcpyDeviceToHost, stream)
+      hippoStreamSynchronize(stream)
+      totMs += hippoEventElapsedTime(engine.ws.benchStartEvt, engine.ws.benchEndEvt)
+      result.nextTokens[i] = int32(nextTok)
+      engine.kv.slotCurLen[sl] = p + 1
+      engine.slotCachedTokens[sl].add(tokVal)
+      if hp.arch == "qwen4exp":
+        engine.slotPrevTokens[sl].add(tokVal)
+      if sl == 0:
+        engine.kv.curLen = p + 1
+        engine.cachedTokens.add(tokVal)
+        if hp.arch == "qwen4exp":
+          engine.prevTokens.add(tokVal)
+    result.gpuMs = totMs
+    return
 
   var batchPos = newSeq[cint](batchSize)
   var batchSlotsC = newSeq[cint](batchSize)
@@ -7004,6 +7269,62 @@ proc forwardDecodeBatchCandidatesTimed*(engine: var HippoEngine, hp: HParams,
   let batchSize = tokens.len
   if batchSize <= 0 or batchSize != slots.len or batchSize > GpuMaxBatchSlots:
     raise newException(ValueError, "invalid batch size for decode: " & $batchSize)
+
+  var anyMropeOff = false
+  for sl in slots:
+    let s = int(sl)
+    if s >= 0 and s < engine.slotRopePosOffset.len and engine.slotRopePosOffset[s] != 0:
+      anyMropeOff = true
+      break
+  if anyMropeOff:
+    result.argmax = newSeq[int32](batchSize)
+    result.cands = newSeq[seq[(int32, float32)]](batchSize)
+    var totMs = 0.0
+    var rowBuf: seq[float32]
+    let stream = engine.ws.stream
+    for i in 0 ..< batchSize:
+      let sl = int(slots[i])
+      flushPendingDeltaNetReplay(engine, hp, slot = sl)
+      let p = engine.kv.slotCurLen[sl]
+      if p >= engine.maxContextLen:
+        raise newException(ValueError, "KV cache full on slot " & $sl)
+      var tokVal = tokens[i]
+      hippoEventRecord(engine.ws.benchStartEvt, stream)
+      hippoMemcpyAsync(engine.ws.tokenIdBuf.devPtr, addr tokVal, sizeof(int32),
+                       HippoMemcpyHostToDevice, stream)
+      if hp.arch == "qwen4exp":
+        pleLookupAndUpload(engine, hp, [tokVal], p, slotIdx = sl)
+      forwardGpuBody(engine, hp, 1, p, useDevPos = false, slotIdx = sl)
+      gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream)
+      hippoEventRecord(engine.ws.benchEndEvt, stream)
+      var nextTok: cint
+      hippoMemcpyAsync(addr nextTok, engine.ws.argmaxResult.devPtr, sizeof(cint),
+                       HippoMemcpyDeviceToHost, stream)
+      hippoStreamSynchronize(stream)
+      totMs += hippoEventElapsedTime(engine.ws.benchStartEvt, engine.ws.benchEndEvt)
+      result.argmax[i] = int32(nextTok)
+      let wantC = needCands.len == 0 or (i < needCands.len and needCands[i])
+      if wantC:
+        if rowBuf.len != hp.nVocab:
+          rowBuf = newSeq[float32](hp.nVocab)
+        hippoMemcpy(addr rowBuf[0], engine.ws.act0.devPtr, hp.nVocab * sizeof(float32),
+                    HippoMemcpyDeviceToHost)
+        let maxVal = rowBuf[int(nextTok)]
+        let floorVal = maxVal - deltaCutoff
+        for v in 0 ..< hp.nVocab:
+          if rowBuf[v] >= floorVal:
+            result.cands[i].add((int32(v), rowBuf[v]))
+      engine.kv.slotCurLen[sl] = p + 1
+      engine.slotCachedTokens[sl].add(tokVal)
+      if hp.arch == "qwen4exp":
+        engine.slotPrevTokens[sl].add(tokVal)
+      if sl == 0:
+        engine.kv.curLen = p + 1
+        engine.cachedTokens.add(tokVal)
+        if hp.arch == "qwen4exp":
+          engine.prevTokens.add(tokVal)
+    result.gpuMs = totMs
+    return
 
   var batchPos = newSeq[cint](batchSize)
   var batchSlotsC = newSeq[cint](batchSize)
@@ -7226,19 +7547,28 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
   acceptedOut = newSeq[int](batchSize)
   draftedOut = newSeq[int](batchSize)
 
-  if batchSize == 1:
-    let sl = int(slots[0])
-    var gMs32 = 0.0'f32
-    if isGreedy(samplings[0]):
-      forwardMtpStepTimed(engine, hp, lastTokens[0], nDrafts, maxEmits[0], stopTokenIds,
-                          emittedOut[0], acceptedOut[0], draftedOut[0], gMs32, slot = sl)
-      for tok in emittedOut[0]:
-        seenCounts[0][tok] = seenCounts[0].getOrDefault(tok) + 1
-    else:
-      forwardMtpStepStochasticTimed(engine, hp, lastTokens[0], nDrafts, maxEmits[0], stopTokenIds,
-                                    seenCounts[0], samplings[0], rngs[0],
-                                    emittedOut[0], acceptedOut[0], draftedOut[0], gMs32, slot = sl)
-    gpuMs = float64(gMs32)
+  var anyMropeOff = false
+  for sl in slots:
+    let s = int(sl)
+    if s >= 0 and s < engine.slotRopePosOffset.len and engine.slotRopePosOffset[s] != 0:
+      anyMropeOff = true
+      break
+  if batchSize == 1 or anyMropeOff:
+    var totMs = 0.0
+    for j in 0 ..< batchSize:
+      let sl = int(slots[j])
+      var gMs32 = 0.0'f32
+      if isGreedy(samplings[j]):
+        forwardMtpStepTimed(engine, hp, lastTokens[j], nDrafts, maxEmits[j], stopTokenIds,
+                            emittedOut[j], acceptedOut[j], draftedOut[j], gMs32, slot = sl)
+        for tok in emittedOut[j]:
+          seenCounts[j][tok] = seenCounts[j].getOrDefault(tok) + 1
+      else:
+        forwardMtpStepStochasticTimed(engine, hp, lastTokens[j], nDrafts, maxEmits[j], stopTokenIds,
+                                      seenCounts[j], samplings[j], rngs[j],
+                                      emittedOut[j], acceptedOut[j], draftedOut[j], gMs32, slot = sl)
+      totMs += float64(gMs32)
+    gpuMs = totMs
     return
 
   var startPos = newSeq[int](batchSize)

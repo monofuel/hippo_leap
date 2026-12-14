@@ -217,6 +217,7 @@ proc healthHandler*(request: Request) {.gcsafe.} =
     let activeReqs = getActiveRequests()
     let loaded = inferCtx != nil and inferCtx[].loaded
     let modelId = inferBaseModelId
+    let visionReady = loaded and hasVision(inferCtx[])
     var parallelSlots = 1
     var mtpDrafts = 0
     if inferScheduler != nil:
@@ -245,6 +246,7 @@ proc healthHandler*(request: Request) {.gcsafe.} =
       "active_requests": activeReqs,
       "mtp_drafts": mtpDrafts,
       "kv_quant": inferKvQuant,
+      "vision": visionReady,
     })
   request.respond(code, headers, body)
 
@@ -474,6 +476,10 @@ proc chatCompletionsHandler*(request: Request) {.gcsafe.} =
         jsonError(request, 400, e.msg, "invalid_request_error")
         return
 
+    if turnsHaveImages(parsed.turns) and not hasVision(inferCtx[]):
+      jsonError(request, 400, "image input requires starting hippo_leap with --mmproj", "invalid_request_error")
+      return
+
     startedInThink = promptStartsInThink(inferCtx[].vocab, parsed.chatOpts)
     let thinkingEnabled = normalizeReasoningEffort(parsed.chatOpts.reasoningEffort) != "off"
     let effectiveSampling = resolveRequestSampling(parsed.sampling, parsed.samplingOverrides,
@@ -546,6 +552,9 @@ proc chatCompletionsHandler*(request: Request) {.gcsafe.} =
       genResult = runGenerateTurns(parsed.turns, maxTok, parsed.model,
                                    sampling = effectiveSampling,
                                    chatOpts = parsed.chatOpts)
+    except ValueError as e:
+      jsonError(request, 400, e.msg, "invalid_request_error")
+      return
     except CatchableError as e:
       jsonError(request, 500, e.msg, "server_error")
       return
@@ -595,6 +604,10 @@ proc createResponseHandler*(request: Request) {.gcsafe.} =
       except CatchableError as e:
         jsonError(request, 400, e.msg, "invalid_request_error")
         return
+
+    if turnsHaveImages(allTurns) and not hasVision(inferCtx[]):
+      jsonError(request, 400, "image input requires starting hippo_leap with --mmproj", "invalid_request_error")
+      return
 
     let maxTok = if parsed.maxOutputTokens.isSome: parsed.maxOutputTokens.get else: inferDefaultMaxTokens
     let effectiveModel = if parsed.model.len > 0: parsed.model else: inferBaseModelId
@@ -721,6 +734,9 @@ proc createResponseHandler*(request: Request) {.gcsafe.} =
       genResult = runGenerateTurns(allTurns, maxTok, parsed.model,
                                    sampling = effectiveSampling,
                                    chatOpts = parsed.chatOpts)
+    except ValueError as e:
+      jsonError(request, 400, e.msg, "invalid_request_error")
+      return
     except CatchableError as e:
       jsonError(request, 500, e.msg, "server_error")
       return

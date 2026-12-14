@@ -19,6 +19,8 @@ type
     loraOnly: bool
     promptTokens: seq[int32]
     checkpointSplits: seq[int]
+    when UseHippoEngine:
+      vision: VisionPromptInput
     maxTokens: int
     sampling: SamplingParams
     loraReq: BatchLoraReq
@@ -234,7 +236,8 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
             let l = forwardPrefillSlot(ctx[].engine, hp, slot = s, job.promptTokens,
                                        needMtp = useMtp,
                                        checkpointSplits = job.checkpointSplits,
-                                       isCancelled = slotCancel)
+                                       isCancelled = slotCancel,
+                                       vision = job.vision)
             cachedToks = ctx[].engine.lastPrefixReused
             prefillCancelled = ctx[].engine.lastPrefillCancelled
             l
@@ -502,7 +505,21 @@ proc generateTurnsBatched*(sched: BatchScheduler, turns: seq[ChatTurn], maxToken
   ## Submit a chat generation request to the continuous-batching scheduler and stream deltas as they arrive.
   if isCancelled != nil and isCancelled():
     return GenerateResult(text: "", finishReason: "cancelled")
-  let promptTokens = encodeChatTokens(sched[].ctx[].vocab, turns, chatOpts)
+  var promptTokens: seq[int32]
+  when UseHippoEngine:
+    var vision: VisionPromptInput
+    if turnsHaveImages(turns):
+      acquire(sched[].ctx[].lock)
+      try:
+        let prep = prepareMultimodalPrompt(sched[].ctx[], turns, chatOpts)
+        promptTokens = prep.tokens
+        vision = prep.vision
+      finally:
+        release(sched[].ctx[].lock)
+    else:
+      promptTokens = encodeChatTokens(sched[].ctx[].vocab, turns, chatOpts)
+  else:
+    promptTokens = encodeChatTokens(sched[].ctx[].vocab, turns, chatOpts)
   let ckptSplits = findCheckpointSplits(sched[].ctx[].vocab, promptTokens)
   # Stack-owned BatchJobObj avoids cross-thread ORC cycle-collector refcounting
   # (BatchJobObj contains a closure callback); worker only ever sees a raw ptr
@@ -516,6 +533,8 @@ proc generateTurnsBatched*(sched: BatchScheduler, turns: seq[ChatTurn], maxToken
     isCancelled: isCancelled,
     done: false,
   )
+  when UseHippoEngine:
+    jobObj.vision = vision
   initLock(jobObj.lock)
   initCond(jobObj.cond)
   defer:

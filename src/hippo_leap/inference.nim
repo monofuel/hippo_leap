@@ -1,14 +1,14 @@
 ## Compile-time backend dispatch and generation loop.
 
 import
-  std/[locks, options, random, tables, times],
-  ./[config, model, tokenizer, sampling]
+  std/[locks, options, random, strutils, tables, times],
+  ./[config, model, tokenizer, sampling, vision_image]
 
 const UseHippoEngine* = not defined(backendNaive) and not defined(backendMegakernel)
 
 when UseHippoEngine:
-  import ./gpu/engine
-  export engine
+  import ./gpu/[types, engine, vision_encoder]
+  export types, engine, vision_encoder
 elif defined(backendNaive):
   import ./backend_types
   import ./backends/naive
@@ -49,6 +49,7 @@ type
     vocab*: Vocab
     when UseHippoEngine:
       engine*: HippoEngine
+      vision*: VisionModel
     else:
       cache*: KvCache
     maxContextLen*: int
@@ -91,8 +92,11 @@ proc loadInferenceContext*(modelPath: string, maxContextLen: int,
                            kvQuantQ8 = false,
                            hostKv = false,
                            prefixCacheRamGb = -1.0,
-                           streamPriority = spHigh): InferenceContext =
-  ## Load a GGUF model, parse vocab, init KV/SSM caches, and upload weights to GPU.
+                           streamPriority = spHigh,
+                           mmprojPath = "",
+                           hostMmprojMode = hemAuto,
+                           imageMaxTokens = 46 * 46): InferenceContext =
+  ## Load a GGUF model, parse vocab, init KV/SSM caches, upload weights to GPU, and optionally load mmproj.
   result.model = loadModel(modelPath)
   result.vocab = loadVocab(result.model.gguf)
   result.maxContextLen = maxContextLen
@@ -103,6 +107,13 @@ proc loadInferenceContext*(modelPath: string, maxContextLen: int,
                                kvQuantQ8 = kvQuantQ8, hostKv = hostKv,
                                prefixCacheRamGb = prefixCacheRamGb,
                                streamPriority = streamPriority)
+    let resolvedMmproj = if mmprojPath.strip().toLowerAscii() == "auto":
+      autoDiscoverMmproj(modelPath)
+    else:
+      mmprojPath.strip()
+    if resolvedMmproj.len > 0:
+      result.vision = loadVisionModel(resolvedMmproj, hostMode = hostMmprojMode,
+                                      maxImageTokens = imageMaxTokens)
   else:
     discard nSlots
     discard loadMtp
@@ -112,14 +123,27 @@ proc loadInferenceContext*(modelPath: string, maxContextLen: int,
     discard hostKv
     discard prefixCacheRamGb
     discard streamPriority
+    discard mmprojPath
+    discard hostMmprojMode
+    discard imageMaxTokens
     result.cache = initKvCache(result.model.hparams, maxContextLen)
     loadModelBackend(result.model, result.model.hparams)
   result.loaded = true
+
+proc hasVision*(ctx: InferenceContext): bool =
+  ## Return true when a multimodal vision projector (mmproj) is loaded on this context.
+  when UseHippoEngine:
+    ctx.vision.loaded
+  else:
+    discard ctx
+    false
 
 proc unloadInferenceContext*(ctx: var InferenceContext) =
   ## Release GPU resources and close the model file.
   if ctx.loaded:
     when UseHippoEngine:
+      if ctx.vision.loaded:
+        closeVisionModel(ctx.vision)
       destroyEngine(ctx.engine)
     else:
       unloadModelBackend()
@@ -211,11 +235,94 @@ proc activeLoraStatus*(ctx: InferenceContext): LoraStatus =
       maxRank: ctx.engine.lora.maxRank,
     )
 
+proc turnsHaveImages*(turns: openArray[ChatTurn]): bool =
+  ## Return true when any conversation turn carries one or more image attachments.
+  for t in turns:
+    if t.images.len > 0:
+      return true
+  false
+
+when UseHippoEngine:
+  proc prepareMultimodalPrompt*(ctx: var InferenceContext, turns: seq[ChatTurn],
+                                chatOpts: ChatFormatOptions = ChatFormatOptions(),
+                                allowFilePath = false): tuple[tokens: seq[int32], vision: VisionPromptInput] =
+    ## Tokenize chat turns and, when images are present, encode them with mmproj and build 3D M-RoPE positions.
+    var allImages: seq[string]
+    for t in turns:
+      for imgUrl in t.images:
+        allImages.add(imgUrl)
+    let rawTokens = encodeChatTokens(ctx.vocab, turns, chatOpts)
+    if allImages.len == 0:
+      return (rawTokens, VisionPromptInput())
+    if not ctx.vision.loaded:
+      raise newException(ValueError, "image input received but no vision projector (--mmproj) is loaded")
+
+    let nEmb = ctx.model.hparams.nEmb
+    if ctx.vision.cfg.projDim != nEmb:
+      raise newException(ValueError, "mmproj projection_dim (" & $ctx.vision.cfg.projDim &
+        ") does not match model embedding_length (" & $nEmb & ")")
+
+    var encoded = newSeq[EncodedImage](allImages.len)
+    var hashParts = newSeq[string](allImages.len)
+    var totalImgTokens = 0
+    for i, url in allImages:
+      let (rgb, imgHash) = decodeImageDataUrl(url, allowFilePath = allowFilePath)
+      encoded[i] = encodeImage(ctx.vision, rgb, imgHash, ctx.engine.ws.stream)
+      hashParts[i] = toHex(imgHash) & ":" & $encoded[i].nx & "x" & $encoded[i].ny
+      totalImgTokens += encoded[i].nTokens
+
+    let imgPadId = if ctx.vocab.tokenToId.hasKey("<|image_pad|>"):
+      int32(ctx.vocab.tokenToId["<|image_pad|>"])
+    elif ctx.model.hparams.pleImageTokenId > 0'i32:
+      ctx.model.hparams.pleImageTokenId
+    else:
+      raise newException(ValueError, "model vocabulary is missing <|image_pad|> token")
+
+    let finalLen = rawTokens.len - allImages.len + totalImgTokens
+    result.tokens = newSeqOfCap[int32](finalLen)
+    result.vision.embMap = newSeqOfCap[int32](finalLen)
+    result.vision.mropeT = newSeqOfCap[int32](finalLen)
+    result.vision.mropeH = newSeqOfCap[int32](finalLen)
+    result.vision.mropeW = newSeqOfCap[int32](finalLen)
+    result.vision.embeddings = newSeqOfCap[float32](totalImgTokens * nEmb)
+    result.vision.visionKey = hashParts.join(",")
+
+    var curPos = 0
+    var imgIdx = 0
+    var embCursor = 0
+    for tok in rawTokens:
+      if tok == imgPadId and imgIdx < encoded.len:
+        let enc = encoded[imgIdx]
+        for v in enc.embeddings:
+          result.vision.embeddings.add(v)
+        for k in 0 ..< enc.nTokens:
+          result.tokens.add(imgPadId)
+          result.vision.embMap.add(int32(embCursor + k))
+          result.vision.mropeT.add(int32(curPos))
+          result.vision.mropeH.add(int32(curPos + (k div enc.nx)))
+          result.vision.mropeW.add(int32(curPos + (k mod enc.nx)))
+        curPos += max(enc.nx, enc.ny)
+        embCursor += enc.nTokens
+        inc imgIdx
+      else:
+        result.tokens.add(tok)
+        result.vision.embMap.add(-1'i32)
+        result.vision.mropeT.add(int32(curPos))
+        result.vision.mropeH.add(int32(curPos))
+        result.vision.mropeW.add(int32(curPos))
+        inc curPos
+
+    if imgIdx != encoded.len:
+      raise newException(ValueError, "image placeholder mismatch: expected " & $encoded.len &
+        " <|image_pad|> tokens, expanded " & $imgIdx)
+    result.vision.ropePosOffset = curPos - result.tokens.len
+
 proc generateFromTokens(ctx: var InferenceContext, promptTokens: seq[int32],
                         maxTokens: int, mtpDrafts = 0,
                         sampling: SamplingParams = defaultSamplingParams(),
                         onToken: TokenCallback = nil,
-                        isCancelled: CancelCallback = nil): GenerateResult =
+                        isCancelled: CancelCallback = nil,
+                        vision: VisionPromptInput = VisionPromptInput()): GenerateResult =
   ## Run prefill + decode loop from pre-tokenized prompt IDs and emit optional text deltas.
   let t0 = epochTime()
   if promptTokens.len == 0:
@@ -248,7 +355,8 @@ proc generateFromTokens(ctx: var InferenceContext, promptTokens: seq[int32],
     var logits = forwardPrefillLastLogits(ctx.engine, hp, promptTokens,
                                           needMtp = useMtp,
                                           checkpointSplits = splits,
-                                          isCancelled = isCancelled)
+                                          isCancelled = isCancelled,
+                                          vision = vision)
     cachedPromptTokens = ctx.engine.lastPrefixReused
     if ctx.engine.lastPrefillCancelled or (isCancelled != nil and isCancelled()):
       let elapsedMs = (epochTime() - t0) * 1000.0
@@ -258,7 +366,7 @@ proc generateFromTokens(ctx: var InferenceContext, promptTokens: seq[int32],
                             prefillMs: elapsedMs, elapsedMs: elapsedMs,
                             finishReason: "cancelled")
     if useMtp:
-      initMtpAfterPrefill(ctx.engine, hp, promptTokens)
+      initMtpAfterPrefill(ctx.engine, hp, promptTokens, vision = vision)
   else:
     discard mtpDrafts
     ctx.cache.curLen = 0
@@ -396,15 +504,23 @@ proc generateTurns*(ctx: var InferenceContext, turns: seq[ChatTurn], maxTokens: 
                     sampling: SamplingParams = defaultSamplingParams(),
                     chatOpts: ChatFormatOptions = ChatFormatOptions(),
                     onToken: TokenCallback = nil,
-                    isCancelled: CancelCallback = nil): GenerateResult =
-  ## Run multi-turn chat generation under the context lock.
+                    isCancelled: CancelCallback = nil,
+                    allowFilePath = false): GenerateResult =
+  ## Run multi-turn chat generation (including multimodal images when present) under the context lock.
   if isCancelled != nil and isCancelled():
     return GenerateResult(text: "", finishReason: "cancelled")
   acquire(ctx.lock)
   defer: release(ctx.lock)
-  let promptTokens = encodeChatTokens(ctx.vocab, turns, chatOpts)
-  generateFromTokens(ctx, promptTokens, maxTokens, mtpDrafts = mtpDrafts,
-                     sampling = sampling, onToken = onToken, isCancelled = isCancelled)
+  when UseHippoEngine:
+    let (promptTokens, vision) = prepareMultimodalPrompt(ctx, turns, chatOpts, allowFilePath = allowFilePath)
+    generateFromTokens(ctx, promptTokens, maxTokens, mtpDrafts = mtpDrafts,
+                       sampling = sampling, onToken = onToken, isCancelled = isCancelled,
+                       vision = vision)
+  else:
+    discard allowFilePath
+    let promptTokens = encodeChatTokens(ctx.vocab, turns, chatOpts)
+    generateFromTokens(ctx, promptTokens, maxTokens, mtpDrafts = mtpDrafts,
+                       sampling = sampling, onToken = onToken, isCancelled = isCancelled)
 
 proc generate*(ctx: var InferenceContext, text: string, maxTokens: int,
                rawPrompt = false, mtpDrafts = 0,

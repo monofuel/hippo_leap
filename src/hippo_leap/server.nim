@@ -83,7 +83,10 @@ proc runServer*(cfg: ServerConfig) =
                                kvQuantQ8 = cfg.kvQuantQ8,
                                hostKv = cfg.hostKv,
                                prefixCacheRamGb = cfg.prefixCacheRamGb,
-                               streamPriority = cfg.streamPriority)
+                               streamPriority = cfg.streamPriority,
+                               mmprojPath = cfg.mmprojPath,
+                               hostMmprojMode = cfg.hostMmprojMode,
+                               imageMaxTokens = cfg.imageMaxTokens)
     inferCtx = addr ctx
     inferBaseModelId = extractFilename(cfg.modelPath)
     echo &"Model loaded in {epochTime() - t0:.1f}s: {inferBaseModelId} ({ctx.model.hparams.arch}, {ctx.model.hparams.nLayer} layers, {ctx.model.hparams.nVocab} vocab)"
@@ -114,6 +117,9 @@ proc runServer*(cfg: ServerConfig) =
         echo &"Pinned Host-RAM LRU prefix-state cache enabled (budget: {budgetGiB:.1f} GiB)"
       else:
         echo "Pinned Host-RAM LRU prefix-state cache disabled (budget: 0 GiB)"
+      if ctx.vision.loaded:
+        let vMode = if ctx.vision.hostResident: "host-streamed (~0 persistent VRAM)" else: "GPU-resident"
+        echo &"Vision projector loaded: {extractFilename(ctx.vision.path)} ({ctx.vision.cfg.projectorType}, {ctx.vision.cfg.nLayer} layers, {ctx.vision.cfg.nEmb}->{ctx.vision.cfg.projDim}, {vMode})"
     if cfg.mtpDrafts > 0:
       echo &"MTP speculative decoding enabled: {cfg.mtpDrafts} draft tokens/step"
     when UseHippoEngine:

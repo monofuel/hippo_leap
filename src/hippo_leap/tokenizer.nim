@@ -40,6 +40,7 @@ type
     reasoning*: string
     toolCalls*: seq[ChatToolCall]
     toolCallId*: string
+    images*: seq[string]
 
   ChatFormatOptions* = object
     reasoningEffort*: string
@@ -96,6 +97,7 @@ const
     "<|end_header_id|>", "<|eot_id|>", "<|im_start|>", "<|im_end|>",
     "<think>", "</think>", "<tool_call>", "</tool_call>",
     "<tool_response>", "</tool_response>",
+    "<|vision_start|>", "<|vision_end|>", "<|image_pad|>", "<|video_pad|>",
   ]
 
   Qwen4TemplateMarker = "Reasoning effort is set to "

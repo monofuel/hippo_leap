@@ -27,6 +27,11 @@ Options:
   --kv-quant <f16|q8_0>      KV cache storage quantization (default: f16)
   --prefix-cache-ram-gb <gb> Pinned host RAM budget in GiB for LRU prefix-state cache (default: auto, 0=off)
   --stream-priority <high|normal|low> GPU stream priority (default: high)
+  --mmproj <path|auto>       Vision projector GGUF path (or 'auto')
+  --host-mmproj              Stream vision projector layers from host RAM (~0 persistent VRAM)
+  --no-host-mmproj           Keep vision projector resident in GPU VRAM
+  --image-max-tokens <int>   Max merged vision tokens per image (default: 2116)
+  --image <path>             Optional input image file to attach to prompt (repeatable)
   --no-vram-check            Skip preflight discrete-GPU VRAM budget check
   --raw                      Send prompt verbatim without chat template"""
 
@@ -52,6 +57,10 @@ proc cmdBench*(args: seq[string]) =
   var prefixCacheRamGb = envCfg.prefixCacheRamGb
   var streamPriority = envCfg.streamPriority
   var skipVramCheck = envCfg.skipVramCheck
+  var mmprojPath = envCfg.mmprojPath
+  var hostMmprojMode = envCfg.hostMmprojMode
+  var imageMaxTokens = envCfg.imageMaxTokens
+  var imagePaths: seq[string]
 
   var i = 0
   while i < args.len:
@@ -154,6 +163,28 @@ proc cmdBench*(args: seq[string]) =
         echo "Error: --stream-priority requires high, normal, or low"
         quit(1)
       streamPriority = parseStreamPriority(args[i])
+    of "--mmproj":
+      inc i
+      if i >= args.len:
+        echo "Error: --mmproj requires a path or 'auto'"
+        quit(1)
+      mmprojPath = args[i]
+    of "--host-mmproj":
+      hostMmprojMode = hemOn
+    of "--no-host-mmproj":
+      hostMmprojMode = hemOff
+    of "--image-max-tokens":
+      inc i
+      if i >= args.len:
+        echo "Error: --image-max-tokens requires a number"
+        quit(1)
+      imageMaxTokens = parseInt(args[i])
+    of "--image":
+      inc i
+      if i >= args.len:
+        echo "Error: --image requires a file path"
+        quit(1)
+      imagePaths.add(args[i])
     of "--no-vram-check":
       skipVramCheck = true
     of "--raw":
@@ -181,7 +212,10 @@ proc cmdBench*(args: seq[string]) =
                                  hostEmbMode = hostEmbMode, skipVramCheck = skipVramCheck,
                                  kvQuantQ8 = kvQuantQ8, hostKv = hostKv,
                                  prefixCacheRamGb = prefixCacheRamGb,
-                                 streamPriority = streamPriority)
+                                 streamPriority = streamPriority,
+                                 mmprojPath = mmprojPath,
+                                 hostMmprojMode = hostMmprojMode,
+                                 imageMaxTokens = imageMaxTokens)
   defer: unloadInferenceContext(ctx)
   setPrefixCacheEnabled(ctx, prefixCache)
   let loadSec = epochTime() - tLoad0
@@ -206,6 +240,9 @@ proc cmdBench*(args: seq[string]) =
       echo "Host-mapped KV/indexer cache: enabled (pinned zero-copy host RAM)"
     if ctx.engine.kv.kvQuantQ8:
       echo "KV cache quant: q8_0"
+    if ctx.vision.loaded:
+      let vMode = if ctx.vision.hostResident: "host-streamed" else: "GPU-resident"
+      echo &"Vision projector: {extractFilename(ctx.vision.path)} ({vMode})"
   echo &"Prompt: \"{prompt}\""
   echo &"Max tokens: {maxTokens}"
   echo &"Context: {maxContext}"
@@ -252,10 +289,21 @@ proc cmdBench*(args: seq[string]) =
     stdout.flushFile()
 
     let chatOpts = ChatFormatOptions(reasoningEffort: reasoningEffort)
+    var imageTurns: seq[ChatTurn]
+    if imagePaths.len > 0:
+      var imgContent = ""
+      for _ in imagePaths:
+        imgContent.add("<|vision_start|><|image_pad|><|vision_end|>")
+      imgContent.add(prompt)
+      imageTurns = @[ChatTurn(role: "user", content: imgContent, images: imagePaths)]
 
     for w in 0 ..< warmup:
       echo &"Warmup {w + 1}/{warmup}..."
       stdout.flushFile()
+      if imageTurns.len > 0:
+        discard generateTurns(ctx, imageTurns, maxTokens, mtpDrafts = mtpDrafts,
+                              sampling = sampling, chatOpts = chatOpts, allowFilePath = true)
+        continue
       when UseHippoEngine:
         if batchSize > 1:
           discard generateBatchBench(ctx, prompt, maxTokens, batchSize, rawPrompt = rawPrompt,
@@ -278,16 +326,20 @@ proc cmdBench*(args: seq[string]) =
 
     for r in 0 ..< runs:
       let res = block:
-        when UseHippoEngine:
-          if batchSize > 1:
-            generateBatchBench(ctx, prompt, maxTokens, batchSize, rawPrompt = rawPrompt,
-                               mtpDrafts = mtpDrafts, sampling = sampling, chatOpts = chatOpts)
+        if imageTurns.len > 0:
+          generateTurns(ctx, imageTurns, maxTokens, mtpDrafts = mtpDrafts,
+                        sampling = sampling, chatOpts = chatOpts, allowFilePath = true)
+        else:
+          when UseHippoEngine:
+            if batchSize > 1:
+              generateBatchBench(ctx, prompt, maxTokens, batchSize, rawPrompt = rawPrompt,
+                                 mtpDrafts = mtpDrafts, sampling = sampling, chatOpts = chatOpts)
+            else:
+              generate(ctx, prompt, maxTokens, rawPrompt = rawPrompt,
+                       mtpDrafts = mtpDrafts, sampling = sampling, chatOpts = chatOpts)
           else:
             generate(ctx, prompt, maxTokens, rawPrompt = rawPrompt,
                      mtpDrafts = mtpDrafts, sampling = sampling, chatOpts = chatOpts)
-        else:
-          generate(ctx, prompt, maxTokens, rawPrompt = rawPrompt,
-                   mtpDrafts = mtpDrafts, sampling = sampling, chatOpts = chatOpts)
       lastText = res.text
       lastMtpSteps = res.mtpSteps
       lastMtpDrafts = res.mtpDrafts

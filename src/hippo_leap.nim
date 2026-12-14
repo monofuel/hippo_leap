@@ -29,6 +29,10 @@ Serve Options (override environment):
       --kv-quant <f16|q8_0>  KV cache storage quantization (default: f16)
       --prefix-cache-ram-gb <gb>  Pinned host RAM budget in GiB for LRU prefix-state cache (default: auto, 0=off)
       --stream-priority <high|normal|low>  GPU stream scheduling priority (default: high)
+      --mmproj <path|auto>   Vision projector GGUF path (or 'auto' for sibling mmproj*.gguf)
+      --host-mmproj          Keep vision projector in host RAM and stream layers on demand (~0 persistent VRAM)
+      --no-host-mmproj       Keep vision projector resident in GPU VRAM
+      --image-max-tokens <n> Max merged vision tokens per image (default: 2116)
       --no-vram-check        Skip preflight discrete-GPU VRAM budget check
 
 Environment:
@@ -44,6 +48,9 @@ Environment:
   HIPPO_LEAP_KV_QUANT        KV cache quantization: f16|q8_0 (default: f16)
   HIPPO_LEAP_PREFIX_CACHE_RAM_GB  Host RAM budget in GiB for LRU prefix-state cache (default: auto)
   HIPPO_LEAP_STREAM_PRIORITY      GPU stream priority: high|normal|low (default: high)
+  HIPPO_LEAP_MMPROJ          Vision projector GGUF path (or 'auto')
+  HIPPO_LEAP_HOST_MMPROJ     Host-stream vision projector: auto|on|off (default: auto)
+  HIPPO_LEAP_IMAGE_MAX_TOKENS Max merged vision tokens per image (default: 2116)
   HIPPO_LEAP_NO_VRAM_CHECK   Set to 1 to skip preflight discrete-GPU VRAM check"""
 
 proc cmdServe(args: seq[string]) =
@@ -94,6 +101,16 @@ proc cmdServe(args: seq[string]) =
     of "--stream-priority":
       inc i
       if i < args.len: cfg.streamPriority = parseStreamPriority(args[i])
+    of "--mmproj":
+      inc i
+      if i < args.len: cfg.mmprojPath = args[i]
+    of "--host-mmproj":
+      cfg.hostMmprojMode = hemOn
+    of "--no-host-mmproj":
+      cfg.hostMmprojMode = hemOff
+    of "--image-max-tokens":
+      inc i
+      if i < args.len: cfg.imageMaxTokens = parseInt(args[i])
     of "--no-vram-check":
       cfg.skipVramCheck = true
     of "-h", "--help":

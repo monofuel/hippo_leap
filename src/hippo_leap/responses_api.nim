@@ -160,24 +160,67 @@ proc deleteStoredResponse*(store: var ResponseStore, id: string): bool =
       break
   true
 
-proc extractContentText(node: JsonNode): string =
-  ## Extract plain text from either a JSON string or an array of OpenAI content parts.
-  if node.isNil:
+proc extractImageUrl(item: JsonNode): string =
+  ## Extract an image URL or data URI from an OpenAI Chat Completions or Responses API image content part.
+  if item.kind != JObject:
     return ""
+  if item.hasKey("image_url"):
+    let imgNode = item["image_url"]
+    if imgNode.kind == JString:
+      return imgNode.getStr()
+    if imgNode.kind == JObject and imgNode.hasKey("url") and imgNode["url"].kind == JString:
+      return imgNode["url"].getStr()
+  if item.hasKey("url") and item["url"].kind == JString:
+    return item["url"].getStr()
+  if item.hasKey("image") and item["image"].kind == JString:
+    return item["image"].getStr()
+  ""
+
+proc extractContentAndImages(node: JsonNode): tuple[text: string, images: seq[string]] =
+  ## Extract text and ordered image URLs from an OpenAI string or multipart content array,
+  ## inserting Qwen4 <|vision_start|><|image_pad|><|vision_end|> markers at each image position.
+  if node.isNil:
+    return ("", @[])
   case node.kind
   of JString:
-    return node.getStr()
+    return (node.getStr(), @[])
   of JArray:
-    var parts: seq[string]
+    var hasImages = false
+    for item in node:
+      if item.kind == JObject and item.hasKey("type") and item["type"].kind == JString:
+        let t = item["type"].getStr().toLowerAscii()
+        if t in ["image_url", "image", "input_image"]:
+          hasImages = true
+          break
+    if not hasImages:
+      var parts: seq[string]
+      for item in node:
+        if item.kind == JString:
+          parts.add(item.getStr())
+        elif item.kind == JObject:
+          if item.hasKey("text") and item["text"].kind == JString:
+            parts.add(item["text"].getStr())
+      return (parts.join("\n"), @[])
+    var buf = ""
     for item in node:
       if item.kind == JString:
-        parts.add(item.getStr())
+        buf.add(item.getStr())
       elif item.kind == JObject:
-        if item.hasKey("text") and item["text"].kind == JString:
-          parts.add(item["text"].getStr())
-    return parts.join("\n")
+        let itemType = if item.hasKey("type") and item["type"].kind == JString:
+          item["type"].getStr().toLowerAscii()
+        else:
+          ""
+        if itemType in ["image_url", "image", "input_image"]:
+          let url = extractImageUrl(item)
+          if url.len == 0:
+            raise newException(ValueError, "image content part is missing image_url")
+          result.images.add(url)
+          buf.add("<|vision_start|><|image_pad|><|vision_end|>")
+        elif item.hasKey("text") and item["text"].kind == JString:
+          buf.add(item["text"].getStr())
+    result.text = buf
   else:
-    return ""
+    return ("", @[])
 
 proc parseSamplingParams(root: JsonNode): tuple[params: SamplingParams, overrides: SamplingOverrides] =
   ## Parse OpenAI, llama.cpp, and HF/vLLM sampling fields and track which fields were explicitly provided.
@@ -373,9 +416,9 @@ proc parseResponseRequest*(body: string): ParsedResponseReq =
               item["role"].getStr()
             else:
               "user"
-            let text = if item.hasKey("content"): extractContentText(item["content"]) else: ""
-            if text.len > 0:
-              result.turns.add(ChatTurn(role: role, content: text))
+            let (text, imgs) = if item.hasKey("content"): extractContentAndImages(item["content"]) else: ("", @[])
+            if text.len > 0 or imgs.len > 0:
+              result.turns.add(ChatTurn(role: role, content: text, images: imgs))
     else:
       discard
 
@@ -411,7 +454,7 @@ proc parseChatCompletionRequest*(body: string): ParsedChatReq =
         msg["role"].getStr()
       else:
         "user"
-      let text = if msg.hasKey("content"): extractContentText(msg["content"]) else: ""
+      let (text, imgs) = if msg.hasKey("content"): extractContentAndImages(msg["content"]) else: ("", @[])
       var reasoning = ""
       if msg.hasKey("reasoning_content") and msg["reasoning_content"].kind == JString:
         reasoning = msg["reasoning_content"].getStr()
@@ -422,13 +465,14 @@ proc parseChatCompletionRequest*(body: string): ParsedChatReq =
         msg["tool_call_id"].getStr()
       else:
         ""
-      if text.len > 0 or reasoning.len > 0 or toolCalls.len > 0 or role == "tool":
+      if text.len > 0 or imgs.len > 0 or reasoning.len > 0 or toolCalls.len > 0 or role == "tool":
         result.turns.add(ChatTurn(
           role: role,
           content: text,
           reasoning: reasoning,
           toolCalls: toolCalls,
           toolCallId: toolCallId,
+          images: imgs,
         ))
 
 proc parseChatCompletionTurns*(body: string): tuple[
