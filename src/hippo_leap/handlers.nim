@@ -4,7 +4,7 @@ import
   std/[algorithm, json, locks, options, os, strformat, strutils, tables, times],
   jsony, mummy,
   openai_leap/common as oai_common,
-  ./[common, inference, responses_api, sampling, scheduler, tokenizer]
+  ./[common, config, inference, responses_api, sampling, scheduler, tokenizer]
 
 type
   ServerState* = enum
@@ -25,6 +25,10 @@ var
   inferMaxContext*: int = 0
   inferKvQuant*: string = "f16"
   inferBaseModelId*: string = ""
+  inferServedModelName*: string = ""
+  inferStartupLoraActive*: bool = false
+  inferStartupLoraName*: string = ""
+  inferStartupLoraPath*: string = ""
   responseStore*: ResponseStore
   loraRegLock*: Lock
   loraRegInitialized*: bool = false
@@ -124,7 +128,7 @@ proc listRegisteredLoras*(): seq[RegisteredLora] =
     result.add(v)
   result.sort(proc(a, b: RegisteredLora): int = cmp(a.name, b.name))
 
-proc lookupRegisteredLora(modelName: string): tuple[found: bool, clearToBase: bool, entry: RegisteredLora] =
+proc lookupRegisteredLora*(modelName: string): tuple[found: bool, clearToBase: bool, entry: RegisteredLora] =
   ## Resolve a requested model name to either a registered LoRA, an explicit base-model reset, or no change.
   let trimmed = modelName.strip()
   if trimmed.len == 0:
@@ -146,11 +150,32 @@ proc lookupRegisteredLora(modelName: string): tuple[found: bool, clearToBase: bo
       return (false, true, RegisteredLora())
     if loraRegistry.hasKey(suffix):
       return (true, false, loraRegistry[suffix])
-  if inferBaseModelId.len > 0 and trimmed == inferBaseModelId and loraRegistry.len > 0:
+  if inferBaseModelId.len > 0 and trimmed.startsWith(inferBaseModelId & "+"):
+    let suffix = trimmed[inferBaseModelId.len + 1 .. ^1]
+    if loraRegistry.hasKey(suffix):
+      return (true, false, loraRegistry[suffix])
+  if inferBaseModelId.len > 0 and trimmed == inferBaseModelId and
+     trimmed != inferServedModelName and loraRegistry.len > 0:
     return (false, true, RegisteredLora())
   (false, false, RegisteredLora())
 
-proc resolveBatchLoraReq(modelName: string): BatchLoraReq =
+proc currentServedModelId*(): string =
+  ## Return the currently active served model identifier based on server config and loaded LoRA state.
+  var activeLora = false
+  var activeName = ""
+  var activePath = ""
+  if inferCtx != nil and inferCtx[].loaded:
+    let st = activeLoraStatus(inferCtx[])
+    activeLora = st.active
+    activeName = st.name
+    activePath = st.path
+  resolveServedModelId(
+    inferBaseModelId, inferServedModelName,
+    inferStartupLoraActive, inferStartupLoraName, inferStartupLoraPath,
+    activeLora, activeName, activePath,
+  )
+
+proc resolveBatchLoraReq*(modelName: string): BatchLoraReq =
   ## Resolve a requested model name into a deferred LoRA swap specification for the batch scheduler.
   let resolved = lookupRegisteredLora(modelName)
   if resolved.clearToBase:
@@ -164,6 +189,24 @@ proc resolveBatchLoraReq(modelName: string): BatchLoraReq =
       scale: resolved.entry.scale,
     )
   BatchLoraReq(change: false)
+
+proc resolveRequestServedModel*(requestedModel: string): string =
+  ## Return the served model ID that will execute for requestedModel, including deferred scheduler LoRA swaps.
+  if inferScheduler != nil:
+    let loraReq = resolveBatchLoraReq(requestedModel)
+    if loraReq.change:
+      if loraReq.clearToBase:
+        return resolveServedModelId(
+          inferBaseModelId, inferServedModelName,
+          inferStartupLoraActive, inferStartupLoraName, inferStartupLoraPath,
+          activeLora = false, activeLoraName = "", activeLoraPath = "",
+        )
+      return resolveServedModelId(
+        inferBaseModelId, inferServedModelName,
+        inferStartupLoraActive, inferStartupLoraName, inferStartupLoraPath,
+        activeLora = true, activeLoraName = loraReq.name, activeLoraPath = loraReq.path,
+      )
+  currentServedModelId()
 
 proc applyModelLoraSelection(modelName: string) =
   ## Hot-swap or unload the active GPU LoRA adapter when modelName explicitly selects one.
@@ -217,6 +260,7 @@ proc healthHandler*(request: Request) {.gcsafe.} =
     let activeReqs = getActiveRequests()
     let loaded = inferCtx != nil and inferCtx[].loaded
     let modelId = inferBaseModelId
+    let servedModelId = currentServedModelId()
     let visionReady = loaded and hasVision(inferCtx[])
     var parallelSlots = 1
     var mtpDrafts = 0
@@ -240,6 +284,7 @@ proc healthHandler*(request: Request) {.gcsafe.} =
       "version": Version,
       "loaded": loaded,
       "model": modelId,
+      "served_model": servedModelId,
       "max_context": inferMaxContext,
       "max_slots": parallelSlots,
       "parallel_slots": parallelSlots,
@@ -266,8 +311,9 @@ proc drainHandler*(request: Request) {.gcsafe.} =
   request.respond(200, headers, body)
 
 proc listModelsHandler*(request: Request) {.gcsafe.} =
-  ## Handle GET /v1/models, listing the base model and any registered LoRA adapters.
+  ## Handle GET /v1/models, listing the served model, base model, and any registered LoRA adapters.
   var models: seq[OpenAiModel]
+  var seenIds: seq[string]
   let nowTs = epochTime().int
   {.cast(gcsafe).}:
     let baseId = if inferBaseModelId.len > 0:
@@ -276,19 +322,32 @@ proc listModelsHandler*(request: Request) {.gcsafe.} =
       inferCtx[].model.hparams.arch & " (" & $inferCtx[].model.hparams.nVocab & " vocab)"
     else:
       DefaultModel
+    let servedId = currentServedModelId()
+    let primaryId = if servedId.len > 0: servedId else: baseId
     models.add(OpenAiModel(
-      id: baseId,
+      id: primaryId,
       created: nowTs,
       `object`: "model",
       owned_by: "hippo_leap",
     ))
-    for entry in listRegisteredLoras():
+    seenIds.add(primaryId)
+    if baseId.len > 0 and baseId notin seenIds:
       models.add(OpenAiModel(
-        id: entry.name,
+        id: baseId,
         created: nowTs,
         `object`: "model",
-        owned_by: "hippo_leap:lora",
+        owned_by: "hippo_leap:base",
       ))
+      seenIds.add(baseId)
+    for entry in listRegisteredLoras():
+      if entry.name notin seenIds:
+        models.add(OpenAiModel(
+          id: entry.name,
+          created: nowTs,
+          `object`: "model",
+          owned_by: "hippo_leap:lora",
+        ))
+        seenIds.add(entry.name)
   let resp = ListModelResponse(
     data: models,
     `object`: "list",
@@ -466,8 +525,6 @@ proc chatCompletionsHandler*(request: Request) {.gcsafe.} =
     defer: endActiveRequest()
 
     let maxTok = if parsed.maxTokens.isSome: parsed.maxTokens.get else: inferDefaultMaxTokens
-    if effectiveModel.len == 0:
-      effectiveModel = inferBaseModelId
 
     if inferScheduler == nil:
       try:
@@ -475,6 +532,10 @@ proc chatCompletionsHandler*(request: Request) {.gcsafe.} =
       except CatchableError as e:
         jsonError(request, 400, e.msg, "invalid_request_error")
         return
+
+    effectiveModel = resolveRequestServedModel(parsed.model)
+    if effectiveModel.len == 0:
+      effectiveModel = if parsed.model.len > 0: parsed.model else: inferBaseModelId
 
     if turnsHaveImages(parsed.turns) and not hasVision(inferCtx[]):
       jsonError(request, 400, "image input requires starting hippo_leap with --mmproj", "invalid_request_error")
@@ -485,7 +546,7 @@ proc chatCompletionsHandler*(request: Request) {.gcsafe.} =
     let effectiveSampling = resolveRequestSampling(parsed.sampling, parsed.samplingOverrides,
                                                    inferCtx[].model.hparams.arch, parsed.chatOpts)
     let effortTag = if parsed.chatOpts.reasoningEffort.len > 0: parsed.chatOpts.reasoningEffort else: "default"
-    stderr.writeLine(&"[hippo_leap] req /v1/chat/completions model={effectiveModel} stream={parsed.stream} effort={effortTag} " &
+    stderr.writeLine(&"[hippo_leap] req /v1/chat/completions model={effectiveModel} req_model={parsed.model} stream={parsed.stream} effort={effortTag} " &
                      formatSamplingLog(effectiveSampling, parsed.samplingOverrides,
                                        inferCtx[].model.hparams.arch, thinkingEnabled))
     stderr.flushFile()
@@ -612,7 +673,9 @@ proc createResponseHandler*(request: Request) {.gcsafe.} =
       return
 
     let maxTok = if parsed.maxOutputTokens.isSome: parsed.maxOutputTokens.get else: inferDefaultMaxTokens
-    let effectiveModel = if parsed.model.len > 0: parsed.model else: inferBaseModelId
+    var effectiveModel = resolveRequestServedModel(parsed.model)
+    if effectiveModel.len == 0:
+      effectiveModel = if parsed.model.len > 0: parsed.model else: inferBaseModelId
     let (respId, msgId) = nextResponseIds(responseStore)
     let callIdPrefix = "call_" & respId
     let createdAt = epochTime().int
@@ -621,7 +684,7 @@ proc createResponseHandler*(request: Request) {.gcsafe.} =
     let effectiveSampling = resolveRequestSampling(parsed.sampling, parsed.samplingOverrides,
                                                    inferCtx[].model.hparams.arch, parsed.chatOpts)
     let effortTag = if parsed.chatOpts.reasoningEffort.len > 0: parsed.chatOpts.reasoningEffort else: "default"
-    stderr.writeLine(&"[hippo_leap] req /v1/responses model={effectiveModel} stream={parsed.stream} effort={effortTag} " &
+    stderr.writeLine(&"[hippo_leap] req /v1/responses model={effectiveModel} req_model={parsed.model} stream={parsed.stream} effort={effortTag} " &
                      formatSamplingLog(effectiveSampling, parsed.samplingOverrides,
                                        inferCtx[].model.hparams.arch, thinkingEnabled))
     stderr.flushFile()

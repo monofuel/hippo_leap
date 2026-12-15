@@ -19,6 +19,7 @@ proc testDefaultConfig() =
   doAssert cfg.prefixCacheRamGb < 0.0
   doAssert cfg.streamPriority == spHigh
   doAssert cfg.skipVramCheck == false
+  doAssert cfg.servedModelName == ""
   echo "[OK] defaultConfig returns expected defaults"
 
 proc testEnvOverride() =
@@ -37,6 +38,7 @@ proc testEnvOverride() =
   putEnv("HIPPO_LEAP_PREFIX_CACHE_RAM_GB", "48")
   putEnv("HIPPO_LEAP_STREAM_PRIORITY", "low")
   putEnv("HIPPO_LEAP_NO_VRAM_CHECK", "1")
+  putEnv("HIPPO_LEAP_SERVED_MODEL_NAME", "racha-qwen4-35b-a3b-v12")
   let cfg = loadConfig()
   doAssert cfg.port == 9090
   doAssert cfg.address == "127.0.0.1"
@@ -52,6 +54,7 @@ proc testEnvOverride() =
   doAssert cfg.prefixCacheRamGb == 48.0
   doAssert cfg.streamPriority == spLow
   doAssert cfg.skipVramCheck == true
+  doAssert cfg.servedModelName == "racha-qwen4-35b-a3b-v12"
   delEnv("HIPPO_LEAP_PORT")
   delEnv("HIPPO_LEAP_ADDRESS")
   delEnv("HIPPO_LEAP_MODEL")
@@ -66,6 +69,7 @@ proc testEnvOverride() =
   delEnv("HIPPO_LEAP_PREFIX_CACHE_RAM_GB")
   delEnv("HIPPO_LEAP_STREAM_PRIORITY")
   delEnv("HIPPO_LEAP_NO_VRAM_CHECK")
+  delEnv("HIPPO_LEAP_SERVED_MODEL_NAME")
   doAssert parseHostEmbMode("auto") == hemAuto
   doAssert parseHostEmbMode("1") == hemOn
   doAssert parseHostEmbMode("off") == hemOff
@@ -85,6 +89,29 @@ proc testEnvOverride() =
   doAssert badRaised
   echo "[OK] loadConfig reads environment variables"
 
+proc testResolveServedModelId() =
+  ## Verify resolveServedModelId covers default base/LoRA naming, --served-model-name, and dynamic swaps.
+  const
+    Base = "racha-qwen4-35b-a3b-v12-base-Q4_K_XL.gguf"
+    Served = "racha-qwen4-35b-a3b-v12"
+    LoraA = "lora-r20-085"
+    LoraAPath = "/models/r20/lora-r20-085"
+    LoraB = "lora-r21-100"
+    LoraBPath = "/models/r21/lora-r21-100"
+
+  doAssert resolveServedModelId(Base, "", false, "", "", false, "", "") == Base
+  doAssert resolveServedModelId(Base, "", true, LoraA, LoraAPath, true, LoraA, LoraAPath) == Base & "+" & LoraA
+  doAssert resolveServedModelId(Base, "", false, "", "", true, LoraB, LoraBPath) == Base & "+" & LoraB
+  doAssert resolveServedModelId(Base, Served, false, "", "", false, "", "") == Served
+  doAssert resolveServedModelId(Base, Served, true, LoraA, LoraAPath, true, LoraA, LoraAPath) == Served
+  doAssert resolveServedModelId(Base, Served, true, LoraA, LoraAPath, true, LoraB, LoraBPath) == Base & "+" & LoraB
+  doAssert resolveServedModelId(Base, Served, true, LoraA, LoraAPath, false, "", "") == Base
+  doAssert resolveServedModelId(Base, Served, false, "", "", true, LoraA, LoraAPath) == Base & "+" & LoraA
+  doAssert resolveServedModelId(Base, Served, true, "final-adapter", "/r20/final-adapter",
+                                true, "final-adapter", "/r21/final-adapter") == Base & "+final-adapter"
+  echo "[OK] resolveServedModelId handles defaults, overrides, and dynamic LoRA swaps"
+
 when isMainModule:
   testDefaultConfig()
   testEnvOverride()
+  testResolveServedModelId()

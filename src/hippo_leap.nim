@@ -15,6 +15,7 @@ Usage:
 
 Serve Options (override environment):
   -m, --model <path>         Path to GGUF model file
+      --served-model-name <id>  Canonical model ID stamped in responses, /health, and /v1/models
   -p, --port <port>          Server port (default: 8080)
       --address <addr>       Bind address (default: 0.0.0.0)
   -c, --context <len>        Max context length per slot (default: 2048)
@@ -37,6 +38,7 @@ Serve Options (override environment):
 
 Environment:
   HIPPO_LEAP_MODEL           Path to GGUF model file (required for inference)
+  HIPPO_LEAP_SERVED_MODEL_NAME  Canonical model ID stamped in responses, /health, and /v1/models
   HIPPO_LEAP_PORT            Server port (default: 8080)
   HIPPO_LEAP_ADDRESS         Bind address (default: 0.0.0.0)
   HIPPO_LEAP_MAX_TOKENS      Default max tokens per response (default: 256)
@@ -62,6 +64,9 @@ proc cmdServe(args: seq[string]) =
     of "-m", "--model":
       inc i
       if i < args.len: cfg.modelPath = args[i]
+    of "--served-model-name":
+      inc i
+      if i < args.len: cfg.servedModelName = args[i].strip()
     of "-p", "--port":
       inc i
       if i < args.len: cfg.port = parseInt(args[i])

@@ -32,6 +32,7 @@ type
     mmprojPath*: string
     hostMmprojMode*: HostEmbMode
     imageMaxTokens*: int
+    servedModelName*: string
 
 proc parseHostEmbMode*(s: string): HostEmbMode =
   ## Parse host-mapped token embedding mode from CLI/env ("auto", "on"/"1"/"true", "off"/"0"/"false").
@@ -66,6 +67,29 @@ proc streamPriorityLabel*(p: StreamPriority): string =
   of spNormal: "normal"
   of spLow: "low"
 
+proc resolveServedModelId*(baseModelId, servedModelName: string,
+                           startupLoraActive: bool, startupLoraName, startupLoraPath: string,
+                           activeLora: bool, activeLoraName, activeLoraPath: string): string =
+  ## Compute the canonical served model ID for response stamping, /health, and /v1/models.
+  let matchesStartup =
+    if startupLoraActive:
+      activeLora and activeLoraName == startupLoraName and
+        (startupLoraPath.len == 0 or activeLoraPath.len == 0 or activeLoraPath == startupLoraPath)
+    else:
+      not activeLora
+
+  if servedModelName.len > 0 and matchesStartup:
+    return servedModelName
+
+  if activeLora and activeLoraName.len > 0:
+    if baseModelId.len > 0:
+      return baseModelId & "+" & activeLoraName
+    return activeLoraName
+
+  if baseModelId.len > 0:
+    return baseModelId
+  servedModelName
+
 proc defaultConfig*(): ServerConfig =
   ## Return the default server configuration.
   result = ServerConfig(
@@ -87,6 +111,7 @@ proc defaultConfig*(): ServerConfig =
     mmprojPath: "",
     hostMmprojMode: hemAuto,
     imageMaxTokens: 46 * 46,
+    servedModelName: "",
   )
 
 proc loadConfig*(): ServerConfig =
@@ -146,3 +171,6 @@ proc loadConfig*(): ServerConfig =
   let imgMaxTokEnv = getEnv("HIPPO_LEAP_IMAGE_MAX_TOKENS", "").strip()
   if imgMaxTokEnv.len > 0:
     result.imageMaxTokens = parseInt(imgMaxTokEnv)
+  let servedModelEnv = getEnv("HIPPO_LEAP_SERVED_MODEL_NAME", "").strip()
+  if servedModelEnv.len > 0:
+    result.servedModelName = servedModelEnv

@@ -66,6 +66,10 @@ proc runServer*(cfg: ServerConfig) =
   inferMtpDrafts = cfg.mtpDrafts
   inferMaxContext = cfg.maxContextLen
   inferKvQuant = if cfg.kvQuantQ8: "q8_0" else: "f16"
+  inferServedModelName = cfg.servedModelName.strip()
+  inferStartupLoraActive = false
+  inferStartupLoraName = ""
+  inferStartupLoraPath = ""
 
   echo &"Starting hippo_leap {Version} (bind {cfg.address}:{cfg.port})"
   stdout.flushFile()
@@ -144,7 +148,11 @@ proc runServer*(cfg: ServerConfig) =
         setLora(ctx, loraPath, loraScale, adapterName = loraName)
         registerLora(loraName, loraPath, loraScale)
         let st = activeLoraStatus(ctx)
+        inferStartupLoraActive = st.active
+        inferStartupLoraName = st.name
+        inferStartupLoraPath = st.path
         echo &"LoRA active: {st.name} ({st.pairs} pairs, r={st.maxRank}, scale={st.scale:.2f}) loaded in {epochTime() - tLora:.2f}s"
+    echo &"Served model ID: {currentServedModelId()}"
   else:
     echo "WARNING: No model path set. Inference will be unavailable."
     echo "Set HIPPO_LEAP_MODEL=/path/to/model.gguf to enable inference."
