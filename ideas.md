@@ -2138,3 +2138,23 @@ For each completed experiment record:
   - **Tests:** `make test`, `make test-moe-lora-grouped` (SIMPLE + HIP `gfx1103`), `make test-scheduler`, `make build-hippo` (`gfx1100` & `gfx1103`) — all PASS.
 - **Verdict:** **PROMOTE**
 - **Next candidate:** Check `gpuMoePrefillGrouped` `canFuseSh` with `hasShLora` for long-prompt prefill (`seqLen >= 64`) on `lora-r20-085`, plus coalesced host-RAM prefix-checkpoint DMA and `B=1` / `MTP=3` attention/DeltaNet trunk LoRA fusion (`gpuLinearTriple` / `gpuLinearDual` with LoRA).
+
+---
+
+### 2026-12-16 — Opt #137: Fused Multi-Target Trunk LoRA (`gpuLoraAddDual`/`Triple`, FP16-X) + Full Attention/DeltaNet Fast-Path Unlock Under LoRA (`Racha Flywheel #46` — `B=4 MTP=3` V12 LoRA -> **`118.67 tok/s` (`1.93×` cumulative)**, `B=1` -> **`+5.5%` / `+7.7%` cumulative**)
+
+- **Hypothesis:** Even after Opt #136 fused MoE+Sh LoRA, `hasLora` still disabled every major Attention & DeltaNet base fusion on all 40 layers of live production V12 (`lora-r20-085`): `gpuLinearTriplePlusIdx` / `gpuLinearTriple` / `PipeWTripleFp16X` on 10 FullAttn layers, `gpuLinearDual` / `PipeWDualFp16X` (`wqkv`+`ssmGate`) and `PipeWFp16X` (`ssmOut`) on 30 DeltaNet layers, and `batchSkipAttnF32` on 40 HC-Attn layers — plus trunk LoRA ran 4–6 separate 2-launch `gpuLoraAdd` calls per layer reading `x` repeatedly. Because LoRA deltas are strictly additive (`(W @ x) + LoRA(x)`), all fused base projections can run unchanged followed by a single 2-launch shared-input `gpuLoraAddDual` / `gpuLoraAddTriple` supporting direct FP16 `x` (`-200+` kernel launches/step + full `PipeW FP16X` WMMA across all 70 attention/DeltaNet projections).
+- **Baseline / Machine:** `fedc2c2` (Opt #136) and `18b4c65` (pre-#136) on `cieldalaes` (`gfx1103`, native, `v11.gguf` local NVMe + live V12 `lora-r20-085:0.85`, `--context 2048 -n 64 --kv-quant q8_0`).
+- **Exact change (`src/hippo_leap/gpu/{kernels_lora,engine}.nim`, `tests/simple_moe_lora_grouped.nim`):**
+  - Added `xIsFp16 = false` support to `loraProjectAF16Kernel` / `gpuLoraAdd`, and added 2-launch shared-input `gpuLoraAddDual` (reusing `loraProjectDualAF16Kernel` + `loraProjectDualBAddF16Kernel`) and `gpuLoraAddTriple` (`loraProjectTripleAF16Kernel` + `loraProjectTripleBAddF16Kernel`), all supporting F32 & FP16 `x`.
+  - Unlocked `gpuLinearTriplePlusIdx`, `gpuLinearTriple`, and `PipeWTripleFp16X` in `runGatedAttention` (`isBatch` & `useDevPos`) followed by `maybeLoraAddTriple(wq, wk, wv)`.
+  - Unlocked `canDualQkvZ` (`gpuLinearDual` / `PipeWDualFp16X`) and `dnWantF16` (`ssmOut` `PipeWFp16X`) in `runDeltaNet` followed by `maybeLoraAddDual(wqkv, ssmGate)`, `maybeLoraAddDual(ssmAlpha, ssmBeta)` (with FP16-X `ssmBetaAlpha`/`ssmAlpha`/`ssmBeta` when supported), and `maybeLoraAdd(ssmOut, xIsFp16 = dnOutIsF16)`.
+  - Unlocked `batchSkipAttnF32` / `batchWantAttnX16` under `hasLayerLora` in `forwardGpuBody`.
+  - Added `testMultiTargetLoraEquivalence` (`tests/simple_moe_lora_grouped.nim`) verifying single/dual/triple LoRA (`xIsFp16 = false/true`) against sequential `gpuLoraAdd` (`maxDiff < 1e-5`).
+- **Measured evidence (`cieldalaes` `gfx1103`, `v11.gguf` + `lora-r20-085:0.85`, `--kv-quant q8_0`, exact greedy output parity across all 3 modes):**
+  - **`B=1, MTP=0` + `lora-r20-085`:** `23.69 -> 24.32 tok/s` GPU (`±0.01`, **`+2.7%`**, **`+5.5%`** vs `18b4c65` `23.06`)
+  - **`B=1, MTP=3` + `lora-r20-085`:** `35.95 -> 36.29 tok/s` GPU (peak `36.4`, **`+0.9%`**, **`+7.7%`** vs `18b4c65` `33.68`)
+  - **`B=4, MTP=3` + `lora-r20-085`:** **`114.99 -> 118.67 tok/s` GPU** (peak **`118.8`**, `±0.13`, **`+3.2%`**, **`+92.6%` / `1.93×`** vs `18b4c65` `61.63`!)
+  - **Tests:** `make test`, `make test-moe-lora-grouped` (SIMPLE + HIP `gfx1103`), `make test-scheduler`, `make build-hippo` (`gfx1100` & `gfx1103`) — all PASS.
+- **Verdict:** **PROMOTE**
+- **Next candidate:** Benchmark long-prompt prefill (`pp2048`) on `v11.gguf` base vs `lora-r20-085` on `cieldalaes` to target prefill LoRA bottlenecks (`useWyFp16`, `canFuseSh`, and tiled/batched trunk LoRA GEMM at `seqLen >= 64`).

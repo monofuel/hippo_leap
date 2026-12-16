@@ -729,8 +729,91 @@ proc testFullMoeLayerParity() =
         &"Fused WithSh seqLen=1 MoE+ShLoRA parity failed: maxDiff={maxDiff}, maxAbs={maxAbs}"
       echo &"PASS Fused WithSh seqLen=1 MoE+ShLoRA (Opt #136): maxDiff={maxDiff:.4e} (maxAbs={maxAbs:.4e}, rel={relErr:.2e})"
 
+proc testMultiTargetLoraEquivalence() =
+  ## Verify gpuLoraAdd (FP16 x), gpuLoraAddDual, and gpuLoraAddTriple against sequential gpuLoraAdd.
+  var rng = initRand(4242)
+  const
+    InDim = 256
+    Out0 = 384
+    Out1 = 128
+    Out2 = 192
+    R0 = 16
+    R1 = 8
+    R2 = 24
+    SeqLen = 16
+  let xF32 = randF32(rng, SeqLen * InDim, 0.5'f32)
+  let xF16 = packF16(xF32)
+  var xRef = newSeq[float32](xF32.len)
+  for i in 0 ..< xF32.len:
+    xRef[i] = quant.halfToFloat(xF16[i])
+  let y0Init = randF32(rng, SeqLen * Out0, 1.0'f32)
+  let y1Init = randF32(rng, SeqLen * Out1, 1.0'f32)
+  let y2Init = randF32(rng, SeqLen * Out2, 1.0'f32)
+  let a0 = packF16(randF32(rng, R0 * InDim, 0.3'f32))
+  let bT0 = packF16(randF32(rng, R0 * Out0, 0.3'f32))
+  let a1 = packF16(randF32(rng, R1 * InDim, 0.3'f32))
+  let bT1 = packF16(randF32(rng, R1 * Out1, 0.3'f32))
+  let a2 = packF16(randF32(rng, R2 * InDim, 0.3'f32))
+  let bT2 = packF16(randF32(rng, R2 * Out2, 0.3'f32))
+  let dXRef = uploadGpuBuf(unsafeAddr xRef[0], xRef.len * sizeof(float32))
+  let dXF16 = uploadGpuBuf(unsafeAddr xF16[0], xF16.len * sizeof(uint16))
+  let dA0 = uploadGpuBuf(unsafeAddr a0[0], a0.len * sizeof(uint16))
+  let dBT0 = uploadGpuBuf(unsafeAddr bT0[0], bT0.len * sizeof(uint16))
+  let dA1 = uploadGpuBuf(unsafeAddr a1[0], a1.len * sizeof(uint16))
+  let dBT1 = uploadGpuBuf(unsafeAddr bT1[0], bT1.len * sizeof(uint16))
+  let dA2 = uploadGpuBuf(unsafeAddr a2[0], a2.len * sizeof(uint16))
+  let dBT2 = uploadGpuBuf(unsafeAddr bT2[0], bT2.len * sizeof(uint16))
+  let dTmp = allocGpuBuf(SeqLen * (R0 + R1 + R2) * sizeof(float32))
+
+  for useF16 in [false, true]:
+    let dY0Ref = uploadGpuBuf(unsafeAddr y0Init[0], y0Init.len * sizeof(float32))
+    let dY1Ref = uploadGpuBuf(unsafeAddr y1Init[0], y1Init.len * sizeof(float32))
+    let dY2Ref = uploadGpuBuf(unsafeAddr y2Init[0], y2Init.len * sizeof(float32))
+    gpuLoraAdd(dY0Ref.devPtr, dTmp.devPtr, dXRef.devPtr, dA0.devPtr, dBT0.devPtr, InDim, Out0, R0, SeqLen, 1.25'f32)
+    gpuLoraAdd(dY1Ref.devPtr, dTmp.devPtr, dXRef.devPtr, dA1.devPtr, dBT1.devPtr, InDim, Out1, R1, SeqLen, 0.85'f32)
+    gpuLoraAdd(dY2Ref.devPtr, dTmp.devPtr, dXRef.devPtr, dA2.devPtr, dBT2.devPtr, InDim, Out2, R2, SeqLen, 1.60'f32)
+
+    let xPtr = if useF16: dXF16.devPtr else: dXRef.devPtr
+    # Dual check
+    let dY0Dual = uploadGpuBuf(unsafeAddr y0Init[0], y0Init.len * sizeof(float32))
+    let dY1Dual = uploadGpuBuf(unsafeAddr y1Init[0], y1Init.len * sizeof(float32))
+    gpuLoraAddDual(dY0Dual.devPtr, dY1Dual.devPtr, dTmp.devPtr, xPtr,
+                   dA0.devPtr, dBT0.devPtr, dA1.devPtr, dBT1.devPtr,
+                   InDim, Out0, Out1, R0, R1, SeqLen, 1.25'f32, 0.85'f32, xIsFp16 = useF16)
+    # Triple check
+    let dY0Tri = uploadGpuBuf(unsafeAddr y0Init[0], y0Init.len * sizeof(float32))
+    let dY1Tri = uploadGpuBuf(unsafeAddr y1Init[0], y1Init.len * sizeof(float32))
+    let dY2Tri = uploadGpuBuf(unsafeAddr y2Init[0], y2Init.len * sizeof(float32))
+    gpuLoraAddTriple(dY0Tri.devPtr, dY1Tri.devPtr, dY2Tri.devPtr, dTmp.devPtr, xPtr,
+                     dA0.devPtr, dBT0.devPtr, dA1.devPtr, dBT1.devPtr, dA2.devPtr, dBT2.devPtr,
+                     InDim, Out0, Out1, Out2, R0, R1, R2, SeqLen, 1.25'f32, 0.85'f32, 1.60'f32, xIsFp16 = useF16)
+    # Single FP16-x check
+    let dY0One = uploadGpuBuf(unsafeAddr y0Init[0], y0Init.len * sizeof(float32))
+    gpuLoraAdd(dY0One.devPtr, dTmp.devPtr, xPtr, dA0.devPtr, dBT0.devPtr,
+               InDim, Out0, R0, SeqLen, 1.25'f32, xIsFp16 = useF16)
+    hippoSynchronize()
+
+    proc checkBuf(refBuf, testBuf: GpuBuf, n: int, tag: string) =
+      var rH = newSeq[float32](n); var tH = newSeq[float32](n)
+      hippoMemcpy(addr rH[0], refBuf.devPtr, n * sizeof(float32), HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr tH[0], testBuf.devPtr, n * sizeof(float32), HippoMemcpyDeviceToHost)
+      var md = 0.0'f32
+      for i in 0 ..< n:
+        let d = abs(rH[i] - tH[i])
+        if d > md: md = d
+      doAssert md < 1e-5'f32, &"{tag} (xIsFp16={useF16}) parity failed: maxDiff={md}"
+
+    checkBuf(dY0Ref, dY0Dual, SeqLen * Out0, "gpuLoraAddDual y0")
+    checkBuf(dY1Ref, dY1Dual, SeqLen * Out1, "gpuLoraAddDual y1")
+    checkBuf(dY0Ref, dY0Tri, SeqLen * Out0, "gpuLoraAddTriple y0")
+    checkBuf(dY1Ref, dY1Tri, SeqLen * Out1, "gpuLoraAddTriple y1")
+    checkBuf(dY2Ref, dY2Tri, SeqLen * Out2, "gpuLoraAddTriple y2")
+    checkBuf(dY0Ref, dY0One, SeqLen * Out0, "gpuLoraAdd single")
+    echo &"PASS Multi-target LoRA (single/dual/triple) xIsFp16={useF16}"
+
 proc main() =
   ## Run focused numerical equivalence suite for CSR tile-grouped and grpMeta-grouped routed-MoE LoRA.
+  testMultiTargetLoraEquivalence()
   # CSR tile-grouped prefill (tileBn=32 & 64, F32 & FP16 inputs, rank=8 & rank=20 > LoraRegRankMax).
   testCsrTileEquivalence(tileBn = 32, seqLen = 40, nExperts = 12, topK = 4,
                          inDim = 128, guOutDim = 256, dnInDim = 128, dnOutDim = 128,
