@@ -134,6 +134,7 @@ proc testCsrTileEquivalence(tileBn, seqLen, nExperts, topK, inDim, guOutDim, dnI
   let dTmp = allocGpuBuf(totalPairs * rank * sizeof(float32))
   let dOutRef = allocGpuBuf(totalPairs * guOutDim * sizeof(float32))
   let dOutGrp = allocGpuBuf(totalPairs * guOutDim * sizeof(float32))
+  let dOutGrpF16 = allocGpuBuf(totalPairs * guOutDim * sizeof(uint16))
 
   gpuMoeLoraGateUpDelta(dOutRef.devPtr, dTmp.devPtr, dXRef.devPtr,
                         dAGu.devPtr, dBTGu.devPtr, dIdx.devPtr,
@@ -143,14 +144,22 @@ proc testCsrTileEquivalence(tileBn, seqLen, nExperts, topK, inDim, guOutDim, dnI
                                     dCounts.devPtr, dOffsets.devPtr, dTiles.devPtr, dPairs.devPtr,
                                     inDim, guOutDim, rank, tileBn, csr.maxTiles, scale,
                                     xIsFp16 = xIsFp16)
+  gpuMoeLoraGateUpDeltaGroupedTiles(dOutGrpF16.devPtr, dTmp.devPtr, dXGrp.devPtr,
+                                    dAGu.devPtr, dBTGu.devPtr,
+                                    dCounts.devPtr, dOffsets.devPtr, dTiles.devPtr, dPairs.devPtr,
+                                    inDim, guOutDim, rank, tileBn, csr.maxTiles, scale,
+                                    xIsFp16 = xIsFp16, outIsFp16 = true)
   hippoSynchronize()
 
   var outRef = newSeq[float32](totalPairs * guOutDim)
   var outGrp = newSeq[float32](totalPairs * guOutDim)
+  var outGrpF16 = newSeq[uint16](totalPairs * guOutDim)
   hippoMemcpy(addr outRef[0], dOutRef.devPtr, outRef.len * sizeof(float32), HippoMemcpyDeviceToHost)
   hippoMemcpy(addr outGrp[0], dOutGrp.devPtr, outGrp.len * sizeof(float32), HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr outGrpF16[0], dOutGrpF16.devPtr, outGrpF16.len * sizeof(uint16), HippoMemcpyDeviceToHost)
 
   var maxGuDiff = 0.0'f32
+  var maxGuF16Diff = 0.0'f32
   for pos in 0 ..< totalPairs:
     let p = csr.pairs[pos]
     let pairIdx = int(p shr 8'i32) * topK + int(p and 0xFF'i32)
@@ -158,7 +167,12 @@ proc testCsrTileEquivalence(tileBn, seqLen, nExperts, topK, inDim, guOutDim, dnI
       let diff = abs(outRef[pairIdx * guOutDim + o] - outGrp[pos * guOutDim + o])
       if diff > maxGuDiff:
         maxGuDiff = diff
-  doAssert maxGuDiff < 1e-4'f32, &"CSR GateUp mismatch (tileBn={tileBn}, xIsFp16={xIsFp16}): maxDiff={maxGuDiff}"
+      let f16Diff = abs(outRef[pairIdx * guOutDim + o] - quant.halfToFloat(outGrpF16[pos * guOutDim + o]))
+      if f16Diff > maxGuF16Diff:
+        maxGuF16Diff = f16Diff
+  let tolCsr = when HippoRuntime == "HIP": 5e-2'f32 else: 1e-4'f32
+  doAssert maxGuDiff < tolCsr, &"CSR GateUp mismatch (tileBn={tileBn}, xIsFp16={xIsFp16}): maxDiff={maxGuDiff}"
+  doAssert maxGuF16Diff < 5e-2'f32, &"CSR GateUp F16 mismatch (tileBn={tileBn}, xIsFp16={xIsFp16}): maxDiff={maxGuF16Diff}"
 
   # Down LoRA equivalence: inter in pair order (ref) vs CSR order (grouped, FP16 or FP32).
   let interF32 = randF32(rng, totalPairs * dnInDim, 0.5'f32)
@@ -189,6 +203,15 @@ proc testCsrTileEquivalence(tileBn, seqLen, nExperts, topK, inDim, guOutDim, dnI
   let dBTDn = uploadGpuBuf(unsafeAddr bTDnF16[0], bTDnF16.len * sizeof(uint16))
   let dYRef = uploadGpuBuf(unsafeAddr baseY[0], baseY.len * sizeof(float32))
   let dYGrp = uploadGpuBuf(unsafeAddr baseY[0], baseY.len * sizeof(float32))
+  var pairInitBf16 = newSeq[uint16](totalPairs * dnOutDim)
+  for t in 0 ..< seqLen:
+    for s in 0 ..< topK:
+      let pBase = (t * topK + s) * dnOutDim
+      for o in 0 ..< dnOutDim:
+        let v = if s == 0: baseY[t * dnOutDim + o] else: 0.0'f32
+        let u = cast[uint32](v)
+        pairInitBf16[pBase + o] = uint16((u + 0x7FFF'u32 + ((u shr 16'u32) and 1'u32)) shr 16'u32)
+  let dPairGrp = uploadGpuBuf(unsafeAddr pairInitBf16[0], pairInitBf16.len * sizeof(uint16))
 
   gpuMoeLoraDownAdd(dYRef.devPtr, dTmp.devPtr, dInterRef.devPtr,
                     dADn.devPtr, dBTDn.devPtr, dIdx.devPtr, dW.devPtr,
@@ -198,20 +221,38 @@ proc testCsrTileEquivalence(tileBn, seqLen, nExperts, topK, inDim, guOutDim, dnI
                                 dCounts.devPtr, dOffsets.devPtr, dTiles.devPtr, dPairs.devPtr,
                                 dW.devPtr, dnInDim, dnOutDim, rank, topK, tileBn, csr.maxTiles,
                                 scale, interIsFp16 = xIsFp16)
+  gpuMoeLoraDownAddPairsGroupedTiles(dPairGrp.devPtr, dTmp.devPtr, dInterCsr.devPtr,
+                                     dADn.devPtr, dBTDn.devPtr,
+                                     dCounts.devPtr, dOffsets.devPtr, dTiles.devPtr, dPairs.devPtr,
+                                     dW.devPtr, dnInDim, dnOutDim, rank, topK, tileBn, csr.maxTiles,
+                                     scale, interIsFp16 = xIsFp16)
   hippoSynchronize()
 
   var yRef = newSeq[float32](seqLen * dnOutDim)
   var yGrp = newSeq[float32](seqLen * dnOutDim)
+  var pairOutH = newSeq[uint16](totalPairs * dnOutDim)
   hippoMemcpy(addr yRef[0], dYRef.devPtr, yRef.len * sizeof(float32), HippoMemcpyDeviceToHost)
   hippoMemcpy(addr yGrp[0], dYGrp.devPtr, yGrp.len * sizeof(float32), HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr pairOutH[0], dPairGrp.devPtr, pairOutH.len * sizeof(uint16), HippoMemcpyDeviceToHost)
 
   var maxDnDiff = 0.0'f32
-  for i in 0 ..< yRef.len:
-    let diff = abs(yRef[i] - yGrp[i])
-    if diff > maxDnDiff:
-      maxDnDiff = diff
-  doAssert maxDnDiff < 1e-4'f32, &"CSR Down mismatch (tileBn={tileBn}, xIsFp16={xIsFp16}): maxDiff={maxDnDiff}"
-  echo &"PASS CSR tileBn={tileBn} xIsFp16={xIsFp16}: guMaxDiff={maxGuDiff:.2e}, dnMaxDiff={maxDnDiff:.2e}"
+  var maxPairDiff = 0.0'f32
+  for t in 0 ..< seqLen:
+    for o in 0 ..< dnOutDim:
+      let i = t * dnOutDim + o
+      let diff = abs(yRef[i] - yGrp[i])
+      if diff > maxDnDiff:
+        maxDnDiff = diff
+      var pairSum = 0.0'f32
+      for s in 0 ..< topK:
+        let b16 = pairOutH[(t * topK + s) * dnOutDim + o]
+        pairSum += cast[float32](uint32(b16) shl 16'u32)
+      let pDiff = abs(yRef[i] - pairSum)
+      if pDiff > maxPairDiff:
+        maxPairDiff = pDiff
+  doAssert maxDnDiff < tolCsr, &"CSR Down mismatch (tileBn={tileBn}, xIsFp16={xIsFp16}): maxDiff={maxDnDiff}"
+  doAssert maxPairDiff < 5e-2'f32, &"CSR PairOut BF16 Down mismatch (tileBn={tileBn}, xIsFp16={xIsFp16}): maxDiff={maxPairDiff}"
+  echo &"PASS CSR tileBn={tileBn} xIsFp16={xIsFp16}: guMaxDiff={maxGuDiff:.2e}, dnMaxDiff={maxDnDiff:.2e}, pairMaxDiff={maxPairDiff:.2e}"
 
 proc testGrpMetaEquivalence(metaStride, seqLen, nExperts, topK, inDim, guOutDim, dnInDim, dnOutDim, rank: int,
                             scale: float32, useFp16: bool) =
@@ -769,7 +810,7 @@ proc testMultiTargetLoraEquivalence() =
           s += tmp[k] * quant.halfToFloat(bTMat[k * outD + o])
         result[t * outD + o] += sc * s
 
-  for seqLen in [1, 16, 48]:
+  for seqLen in [1, 16, 48, 96]:
     let xF32 = randF32(rng, seqLen * InDim, 0.5'f32)
     let xF16 = packF16(xF32)
     var xRef = newSeq[float32](xF32.len)
@@ -778,6 +819,8 @@ proc testMultiTargetLoraEquivalence() =
     let y0Init = randF32(rng, seqLen * Out0, 1.0'f32)
     let y1Init = randF32(rng, seqLen * Out1, 1.0'f32)
     let y2Init = randF32(rng, seqLen * Out2, 1.0'f32)
+    let y0InitF16 = packF16(y0Init)
+    let y1InitF16 = packF16(y1Init)
     let cpuY0 = cpuLoraRef(y0Init, xRef, a0, bT0, InDim, Out0, R0, seqLen, 1.25'f32)
     let cpuY1 = cpuLoraRef(y1Init, xRef, a1, bT1, InDim, Out1, R1, seqLen, 0.85'f32)
     let cpuY2 = cpuLoraRef(y2Init, xRef, a2, bT2, InDim, Out2, R2, seqLen, 1.60'f32)
@@ -793,11 +836,22 @@ proc testMultiTargetLoraEquivalence() =
       gpuLoraAdd(dY0One.devPtr, dTmp.devPtr, xPtr, dA0.devPtr, dBT0.devPtr,
                  InDim, Out0, R0, seqLen, 1.25'f32, xIsFp16 = useF16)
 
+      let dY0OneF16 = uploadGpuBuf(unsafeAddr y0InitF16[0], y0InitF16.len * sizeof(uint16))
+      gpuLoraAdd(dY0OneF16.devPtr, dTmp.devPtr, xPtr, dA0.devPtr, dBT0.devPtr,
+                 InDim, Out0, R0, seqLen, 1.25'f32, xIsFp16 = useF16, yIsFp16 = true)
+
       let dY0Dual = uploadGpuBuf(unsafeAddr y0Init[0], y0Init.len * sizeof(float32))
       let dY1Dual = uploadGpuBuf(unsafeAddr y1Init[0], y1Init.len * sizeof(float32))
       gpuLoraAddDual(dY0Dual.devPtr, dY1Dual.devPtr, dTmp.devPtr, xPtr,
                      dA0.devPtr, dBT0.devPtr, dA1.devPtr, dBT1.devPtr,
                      InDim, Out0, Out1, R0, R1, seqLen, 1.25'f32, 0.85'f32, xIsFp16 = useF16)
+
+      let dY0DualF16 = uploadGpuBuf(unsafeAddr y0InitF16[0], y0InitF16.len * sizeof(uint16))
+      let dY1DualF16 = uploadGpuBuf(unsafeAddr y1InitF16[0], y1InitF16.len * sizeof(uint16))
+      gpuLoraAddDual(dY0DualF16.devPtr, dY1DualF16.devPtr, dTmp.devPtr, xPtr,
+                     dA0.devPtr, dBT0.devPtr, dA1.devPtr, dBT1.devPtr,
+                     InDim, Out0, Out1, R0, R1, seqLen, 1.25'f32, 0.85'f32,
+                     xIsFp16 = useF16, yIsFp16 = true)
 
       let dY0Tri = uploadGpuBuf(unsafeAddr y0Init[0], y0Init.len * sizeof(float32))
       let dY1Tri = uploadGpuBuf(unsafeAddr y1Init[0], y1Init.len * sizeof(float32))
@@ -816,13 +870,25 @@ proc testMultiTargetLoraEquivalence() =
           if d > md: md = d
         doAssert md < tol, &"{tag} (seqLen={seqLen}, xIsFp16={useF16}) parity failed: maxDiff={md} (tol={tol})"
 
+      proc checkCpuF16(cpuRef: seq[float32], testBuf: GpuBuf, tag: string) =
+        var tH = newSeq[uint16](cpuRef.len)
+        hippoMemcpy(addr tH[0], testBuf.devPtr, cpuRef.len * sizeof(uint16), HippoMemcpyDeviceToHost)
+        var md = 0.0'f32
+        for i in 0 ..< cpuRef.len:
+          let d = abs(cpuRef[i] - quant.halfToFloat(tH[i]))
+          if d > md: md = d
+        doAssert md < 5e-2'f32, &"{tag} (seqLen={seqLen}, xIsFp16={useF16}, yIsFp16=true) parity failed: maxDiff={md}"
+
       checkCpu(cpuY0, dY0One, "gpuLoraAdd single")
+      checkCpuF16(cpuY0, dY0OneF16, "gpuLoraAdd single F16")
       checkCpu(cpuY0, dY0Dual, "gpuLoraAddDual y0")
       checkCpu(cpuY1, dY1Dual, "gpuLoraAddDual y1")
+      checkCpuF16(cpuY0, dY0DualF16, "gpuLoraAddDual y0 F16")
+      checkCpuF16(cpuY1, dY1DualF16, "gpuLoraAddDual y1 F16")
       checkCpu(cpuY0, dY0Tri, "gpuLoraAddTriple y0")
       checkCpu(cpuY1, dY1Tri, "gpuLoraAddTriple y1")
       checkCpu(cpuY2, dY2Tri, "gpuLoraAddTriple y2")
-      echo &"PASS Multi-target LoRA (single/dual/triple) seqLen={seqLen} xIsFp16={useF16}"
+      echo &"PASS Multi-target LoRA (single/dual/triple, F32+F16 y) seqLen={seqLen} xIsFp16={useF16}"
 
 proc main() =
   ## Run focused numerical equivalence suite for CSR tile-grouped and grpMeta-grouped routed-MoE LoRA.

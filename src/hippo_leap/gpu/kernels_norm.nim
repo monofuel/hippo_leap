@@ -669,13 +669,25 @@ proc siluMulKernel(dst, gate, up: ptr cfloat, n: cint) {.hippoGlobal.} =
     let u = cast[ptr UncheckedArray[cfloat]](up)[idx]
     cast[ptr UncheckedArray[cfloat]](dst)[idx] = (g / (1.0'f32 + hippoExpf(-g))) * u
 
-proc gpuSiluMul*(dst, gate, up: pointer, nElems: int, stream: HippoStream) =
-  ## Compute dst[i] = silu(gate[i]) * up[i].
+proc siluMulF16Kernel(dst, gate, up: pointer, n: cint) {.hippoGlobal.} =
+  let idx = cint(blockIdx.x * blockDim.x + threadIdx.x)
+  if idx < n:
+    let g = hippoHalfToFloat(cast[ptr UncheckedArray[uint16]](gate)[idx])
+    let u = hippoHalfToFloat(cast[ptr UncheckedArray[uint16]](up)[idx])
+    cast[ptr UncheckedArray[uint16]](dst)[idx] = hippoFloatToHalf((g / (1.0'f32 + hippoExpf(-g))) * u)
+
+proc gpuSiluMul*(dst, gate, up: pointer, nElems: int, stream: HippoStream,
+                 inIsFp16 = false, outIsFp16 = false) =
+  ## Compute dst[i] = silu(gate[i]) * up[i] (FP32, or FP16 when inIsFp16 and outIsFp16).
   let grid = newDim3(((nElems + GpuBlockSize - 1) div GpuBlockSize).uint32)
   let blk = newDim3(GpuBlockSize.uint32)
   var dPtr = dst; var gPtr = gate; var uPtr = up; var n = nElems.cint
-  hippoLaunchKernel(siluMulKernel, gridDim = grid, blockDim = blk,
-                    stream = stream, args = hippoArgs(dPtr, gPtr, uPtr, n))
+  if inIsFp16 and outIsFp16:
+    hippoLaunchKernel(siluMulF16Kernel, gridDim = grid, blockDim = blk,
+                      stream = stream, args = hippoArgs(dPtr, gPtr, uPtr, n))
+  else:
+    hippoLaunchKernel(siluMulKernel, gridDim = grid, blockDim = blk,
+                      stream = stream, args = hippoArgs(dPtr, gPtr, uPtr, n))
 
 proc attnGateKernel(dst, gate: ptr cfloat, n: cint) {.hippoGlobal.} =
   let idx = cint(blockIdx.x * blockDim.x + threadIdx.x)

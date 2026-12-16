@@ -4827,7 +4827,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
 
       let r = rowBase + warpM * 16'i32 + lane16
       if r < expertRows and activeWarp:
-        let dArr = cast[ptr UncheckedArray[cfloat]](dGateUp)
+        let dArr = cast[ptr UncheckedArray[uint16]](dGateUp)
         let tokBase = warpN * 16'i32 + laneHi
         for i in 0 ..< 8:
           let lt = tokBase + cint(i * 2)
@@ -4838,8 +4838,8 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
             var uv = hippoWmmaGetF32(cu, i)
             if dGateUp != nil:
               let dBase = int64(pos) * int64(2'i32 * expertRows)
-              gv = gv + dArr[dBase + int64(r)]
-              uv = uv + dArr[dBase + int64(expertRows + r)]
+              gv = gv + hippoHalfToFloat(dArr[dBase + int64(r)])
+              uv = uv + hippoHalfToFloat(dArr[dBase + int64(expertRows + r)])
             dst[outBase + r] = hippoFloatToHalf(wmmaFastSiluDev(gv) * uv)
         when tileBn == WmmaBn64:
           if activeWarp1:
@@ -4853,8 +4853,8 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
                 var uv = hippoWmmaGetF32(cu1, i)
                 if dGateUp != nil:
                   let dBase = int64(pos) * int64(2'i32 * expertRows)
-                  gv = gv + dArr[dBase + int64(r)]
-                  uv = uv + dArr[dBase + int64(expertRows + r)]
+                  gv = gv + hippoHalfToFloat(dArr[dBase + int64(r)])
+                  uv = uv + hippoHalfToFloat(dArr[dBase + int64(expertRows + r)])
                 dst[outBase + r] = hippoFloatToHalf(wmmaFastSiluDev(gv) * uv)
 
   template defineMoeGateUpFlatQ5K(procName: untyped, tileBn: static int,
@@ -5054,7 +5054,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
 
       let r = rowBase + warpM * 16'i32 + lane16
       if r < expertRows and activeWarp:
-        let dArr = cast[ptr UncheckedArray[cfloat]](dGateUp)
+        let dArr = cast[ptr UncheckedArray[uint16]](dGateUp)
         let tokBase = warpN * 16'i32 + laneHi
         for i in 0 ..< 8:
           let lt = tokBase + cint(i * 2)
@@ -5065,8 +5065,8 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
             var uv = hippoWmmaGetF32(cu, i)
             if dGateUp != nil:
               let dBase = int64(pos) * int64(2'i32 * expertRows)
-              gv = gv + dArr[dBase + int64(r)]
-              uv = uv + dArr[dBase + int64(expertRows + r)]
+              gv = gv + hippoHalfToFloat(dArr[dBase + int64(r)])
+              uv = uv + hippoHalfToFloat(dArr[dBase + int64(expertRows + r)])
             dst[outBase + r] = hippoFloatToHalf(wmmaFastSiluDev(gv) * uv)
         when tileBn == WmmaBn64:
           if activeWarp1:
@@ -5080,8 +5080,8 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
                 var uv = hippoWmmaGetF32(cu1, i)
                 if dGateUp != nil:
                   let dBase = int64(pos) * int64(2'i32 * expertRows)
-                  gv = gv + dArr[dBase + int64(r)]
-                  uv = uv + dArr[dBase + int64(expertRows + r)]
+                  gv = gv + hippoHalfToFloat(dArr[dBase + int64(r)])
+                  uv = uv + hippoHalfToFloat(dArr[dBase + int64(expertRows + r)])
                 dst[outBase + r] = hippoFloatToHalf(wmmaFastSiluDev(gv) * uv)
 
   template defineMoeGateUpFlatQ6K(procName: untyped, tileBn: static int,
@@ -5308,7 +5308,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
 
       let r = rowBase + warpM * 16'i32 + lane16
       if r < expertRows and activeWarp:
-        let dArr = cast[ptr UncheckedArray[cfloat]](dGateUp)
+        let dArr = cast[ptr UncheckedArray[uint16]](dGateUp)
         let tokBase = warpN * 16'i32 + laneHi
         for i in 0 ..< 8:
           let lt = tokBase + cint(i * 2)
@@ -5319,8 +5319,8 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
             var uv = hippoWmmaGetF32(cu, i)
             if dGateUp != nil:
               let dBase = int64(pos) * int64(2'i32 * expertRows)
-              gv = gv + dArr[dBase + int64(r)]
-              uv = uv + dArr[dBase + int64(expertRows + r)]
+              gv = gv + hippoHalfToFloat(dArr[dBase + int64(r)])
+              uv = uv + hippoHalfToFloat(dArr[dBase + int64(expertRows + r)])
             dst[outBase + r] = hippoFloatToHalf(wmmaFastSiluDev(gv) * uv)
         when tileBn == WmmaBn64:
           if activeWarp1:
@@ -5334,8 +5334,8 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
                 var uv = hippoWmmaGetF32(cu1, i)
                 if dGateUp != nil:
                   let dBase = int64(pos) * int64(2'i32 * expertRows)
-                  gv = gv + dArr[dBase + int64(r)]
-                  uv = uv + dArr[dBase + int64(expertRows + r)]
+                  gv = gv + hippoHalfToFloat(dArr[dBase + int64(r)])
+                  uv = uv + hippoHalfToFloat(dArr[dBase + int64(expertRows + r)])
                 dst[outBase + r] = hippoFloatToHalf(wmmaFastSiluDev(gv) * uv)
 
   defineMoeGateUpFlatQ4K(moeGateUpFlat32ParSkipQ4KKernel, WmmaBn32)
@@ -5524,7 +5524,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
 
       let r = rowBase + warpM * 16'i32 + lane16
       if r < expertRows and activeWarp:
-        let dArr = cast[ptr UncheckedArray[cfloat]](dGateUp)
+        let dArr = cast[ptr UncheckedArray[uint16]](dGateUp)
         let tokBase = warpN * 16'i32 + laneHi
         for i in 0 ..< 8:
           let lt = tokBase + cint(i * 2)
@@ -5535,8 +5535,8 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
             var uv = hippoWmmaGetF32(cu, i)
             if dGateUp != nil:
               let dBase = int64(pos) * int64(2'i32 * expertRows)
-              gv = gv + dArr[dBase + int64(r)]
-              uv = uv + dArr[dBase + int64(expertRows + r)]
+              gv = gv + hippoHalfToFloat(dArr[dBase + int64(r)])
+              uv = uv + hippoHalfToFloat(dArr[dBase + int64(expertRows + r)])
             dst[outBase + r] = hippoFloatToHalf(wmmaFastSiluDev(gv) * uv)
         when tileBn == WmmaBn64:
           if activeWarp1:
@@ -5550,8 +5550,8 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
                 var uv = hippoWmmaGetF32(cu1, i)
                 if dGateUp != nil:
                   let dBase = int64(pos) * int64(2'i32 * expertRows)
-                  gv = gv + dArr[dBase + int64(r)]
-                  uv = uv + dArr[dBase + int64(expertRows + r)]
+                  gv = gv + hippoHalfToFloat(dArr[dBase + int64(r)])
+                  uv = uv + hippoHalfToFloat(dArr[dBase + int64(expertRows + r)])
                 dst[outBase + r] = hippoFloatToHalf(wmmaFastSiluDev(gv) * uv)
 
   defineMoeGateUpFlatIQ4XS(moeGateUpFlat32ParSkipIQ4XSKernel, WmmaBn32)
@@ -6772,9 +6772,9 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
   defineMoeDownFlatIQ4XS(moeDownFlat32PairIQ4XSKernel, WmmaBn32)
   defineMoeDownFlatIQ4XS(moeDownFlat64PairIQ4XSKernel, WmmaBn64)
 
-  proc moeReduceTopKBF16Vec4Kernel(dstOut, pairOut: ptr cfloat,
+  proc moeReduceTopKBF16Vec4Kernel(dstOut, pairOut, loraDown: ptr cfloat,
                                     outRows, topK: cint) {.hippoGlobal.} =
-    ## Zero-div block-per-token vectorized BF16 reduction of [seqLen, topK, outRows] -> FP32 [seqLen, outRows].
+    ## Zero-div block-per-token vectorized BF16 reduction of [seqLen, topK, outRows] (+ optional FP32 loraDown) -> FP32 [seqLen, outRows].
     let tok = cint(blockIdx.y)
     let r = (cint(blockIdx.x) * 256'i32 + cint(threadIdx.x)) * 4'i32
     if r >= outRows:
@@ -6804,12 +6804,15 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         k = k + 1'i32
     let d = cast[ptr UncheckedArray[cfloat]](dstOut)
     let ob = tok * outRows + r
+    if loraDown != nil:
+      let ld = cast[ptr UncheckedArray[cfloat]](loraDown)
+      s0 = s0 + ld[ob + 0]; s1 = s1 + ld[ob + 1]; s2 = s2 + ld[ob + 2]; s3 = s3 + ld[ob + 3]
     d[ob + 0] = s0; d[ob + 1] = s1; d[ob + 2] = s2; d[ob + 3] = s3
 
   proc moeReduceTopKWithShGate2048Kernel(
-      dstOut, pairOut, shOutFp16, inpFp16, gateW: ptr cfloat,
+      dstOut, pairOut, shOutFp16, inpFp16, gateW, loraDown: ptr cfloat,
       topK, outFp16Flag: cint) {.hippoGlobal.} =
-    ## Fused TopK BF16 pair reduction + Shared Expert sigmoid(dot(xF16, gateW)) * shOutF16 for nEmb == 2048 (FP32 or FP16 out).
+    ## Fused TopK BF16 pair reduction + Shared Expert sigmoid(dot(xF16, gateW)) * shOutF16 (+ optional FP32 loraDown) for nEmb == 2048.
     var sWarp {.hippoShared.}: array[8, cfloat]
     let tok = cint(blockIdx.x)
     let tid = cint(threadIdx.x)
@@ -6886,6 +6889,18 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         s7 = s7 + cast[cfloat](uint32(pU16[pb + i1 + 3'i32]) shl 16'u32)
         k = k + 1'i32
 
+    if loraDown != nil:
+      let ld = cast[ptr UncheckedArray[cfloat]](loraDown)
+      var l0, l1, l2, l3, l4, l5, l6, l7: cfloat
+      when declared(hippoLoadF32x4):
+        hippoLoadF32x4(addr ld[base + i0], l0, l1, l2, l3)
+        hippoLoadF32x4(addr ld[base + i1], l4, l5, l6, l7)
+      else:
+        l0 = ld[base + i0]; l1 = ld[base + i0 + 1'i32]; l2 = ld[base + i0 + 2'i32]; l3 = ld[base + i0 + 3'i32]
+        l4 = ld[base + i1]; l5 = ld[base + i1 + 1'i32]; l6 = ld[base + i1 + 2'i32]; l7 = ld[base + i1 + 3'i32]
+      s0 = s0 + l0; s1 = s1 + l1; s2 = s2 + l2; s3 = s3 + l3
+      s4 = s4 + l4; s5 = s5 + l5; s6 = s6 + l6; s7 = s7 + l7
+
     if outFp16Flag != 0'i32:
       let d16 = cast[ptr UncheckedArray[uint16]](dstOut)
       cast[ptr uint64](addr d16[base + i0])[] = wmmaPackHalf4Dev(s0, s1, s2, s3)
@@ -6896,9 +6911,9 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       wmmaStoreF32x4Dev(addr d[base + i1], s4, s5, s6, s7)
 
   proc moeReduceShGateHcCombineNorm2048Bf16Kernel(
-      xnOut, resHcOut, resHcIn, pairOut, shOutFp16, inpFp16, gateW, inject, normW: ptr cfloat,
+      xnOut, resHcOut, resHcIn, pairOut, shOutFp16, inpFp16, gateW, inject, normW, loraDown: ptr cfloat,
       hc, topK: cint, eps: cfloat) {.hippoGlobal.} =
-    ## Opt #103: Coalesced 128-bit NT fused TopK BF16 pair reduction + Shared Expert sigmoid gate + BF16 HC combine + grouped RMSNorm2048 (37 VGPRs, 0 spill, Occ 16).
+    ## Opt #103: Coalesced 128-bit NT fused TopK BF16 pair reduction + Shared Expert sigmoid gate (+ optional FP32 loraDown) + BF16 HC combine + grouped RMSNorm2048.
     var sWarp {.hippoShared.}: array[8, cfloat]
     let tok = cint(blockIdx.x)
     let tid = cint(threadIdx.x)
@@ -6958,6 +6973,18 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       s4 = s4 + wmmaBf16ToF32Dev(pp[4]); s5 = s5 + wmmaBf16ToF32Dev(pp[5])
       s6 = s6 + wmmaBf16ToF32Dev(pp[6]); s7 = s7 + wmmaBf16ToF32Dev(pp[7])
       k = k + 1'i32
+
+    if loraDown != nil:
+      let ld = cast[ptr UncheckedArray[cfloat]](loraDown)
+      var l0, l1, l2, l3, l4, l5, l6, l7: cfloat
+      when declared(hippoLoadF32x4):
+        hippoLoadF32x4(addr ld[base], l0, l1, l2, l3)
+        hippoLoadF32x4(addr ld[base + 4'i32], l4, l5, l6, l7)
+      else:
+        l0 = ld[base]; l1 = ld[base + 1'i32]; l2 = ld[base + 2'i32]; l3 = ld[base + 3'i32]
+        l4 = ld[base + 4'i32]; l5 = ld[base + 5'i32]; l6 = ld[base + 6'i32]; l7 = ld[base + 7'i32]
+      s0 = s0 + l0; s1 = s1 + l1; s2 = s2 + l2; s3 = s3 + l3
+      s4 = s4 + l4; s5 = s5 + l5; s6 = s6 + l6; s7 = s7 + l7
 
     let injArr = cast[ptr UncheckedArray[cfloat]](inject)
     let wArr = cast[ptr UncheckedArray[cfloat]](normW)
@@ -7118,7 +7145,8 @@ proc gpuMoePrefillGrouped*(dstOut, interBuf, x, indices, weights: pointer,
                                             cPtr, oPtr, aPtr, pPtr,
                                             moeGu.inDim, moeGu.outDim, moeGu.rank,
                                             tileBn, maxTilesF, moeGu.scale,
-                                            xIsFp16 = (xFp16 != nil), stream = stream)
+                                            xIsFp16 = (xFp16 != nil),
+                                            outIsFp16 = true, stream = stream)
           dGuPtr = loraGuDelta
         let guGridF = newDim3(((gateExps.nRows + WmmaBm - 1) div WmmaBm).uint32, maxTilesF.uint32)
         let dnGridF = newDim3(((downExps.nRows + WmmaBm - 1) div WmmaBm).uint32, maxTilesF.uint32)
@@ -7258,35 +7286,46 @@ proc gpuMoePrefillGrouped*(dstOut, interBuf, x, indices, weights: pointer,
                                                dnc, dnr, tk, dsb))
           else:
             return false
+        var loraDownPtr: pointer = nil
+        if hasMoeDown:
+          if loraGuDelta != nil:
+            loraDownPtr = loraGuDelta
+            hippoMemsetAsync(loraDownPtr, 0, seqLen * downExps.nRows * sizeof(float32), stream)
+            gpuMoeLoraDownAddGroupedTiles(loraDownPtr, loraTmp, interPtr,
+                                          moeDown.a.devPtr, moeDown.bT.devPtr,
+                                          cPtr, oPtr, aPtr, pPtr, wPtr,
+                                          moeDown.inDim, moeDown.outDim, moeDown.rank,
+                                          topK, tileBn, maxTilesF, moeDown.scale,
+                                          interIsFp16 = true, stream = stream)
+          else:
+            gpuMoeLoraDownAddPairsGroupedTiles(pairPtr, loraTmp, interPtr,
+                                               moeDown.a.devPtr, moeDown.bT.devPtr,
+                                               cPtr, oPtr, aPtr, pPtr, wPtr,
+                                               moeDown.inDim, moeDown.outDim, moeDown.rank,
+                                               topK, tileBn, maxTilesF, moeDown.scale,
+                                               interIsFp16 = true, stream = stream)
         if shOutFp16 != nil and shInpFp16 != nil and shGateW != nil and downExps.nRows == 2048:
           var shO = shOutFp16; var shI = shInpFp16; var shG = shGateW
-          if (not hasMoeDown) and hcXnOut != nil and hcResOut != nil and hcResIn != nil and
+          if hcXnOut != nil and hcResOut != nil and hcResIn != nil and
              hcInject != nil and hcNormW != nil and hcMult > 0:
             var xnP = hcXnOut; var roP = hcResOut; var riP = hcResIn
             var injP = hcInject; var nwP = hcNormW
             var hcv = hcMult.cint; var epv = hcEps.cfloat
             hippoLaunchKernel(moeReduceShGateHcCombineNorm2048Bf16Kernel, gridDim = newDim3(seqLen.uint32),
                               blockDim = blk256, stream = stream,
-                              args = hippoArgs(xnP, roP, riP, pairPtr, shO, shI, shG, injP, nwP, hcv, tk, epv))
+                              args = hippoArgs(xnP, roP, riP, pairPtr, shO, shI, shG, injP, nwP, loraDownPtr, hcv, tk, epv))
             if hcCombinedOut != nil:
               hcCombinedOut[] = true
           else:
-            var f16Out = if outIsFp16 and (not hasMoeDown): 1'i32 else: 0'i32
+            var f16Out = if outIsFp16: 1'i32 else: 0'i32
             hippoLaunchKernel(moeReduceTopKWithShGate2048Kernel, gridDim = newDim3(seqLen.uint32),
                               blockDim = blk256, stream = stream,
-                              args = hippoArgs(dOutPtr, pairPtr, shO, shI, shG, tk, f16Out))
+                              args = hippoArgs(dOutPtr, pairPtr, shO, shI, shG, loraDownPtr, tk, f16Out))
         else:
           let redBlksX = (((downExps.nRows div 4) + 255) div 256).uint32
           hippoLaunchKernel(moeReduceTopKBF16Vec4Kernel, gridDim = newDim3(redBlksX, seqLen.uint32),
                             blockDim = blk256, stream = stream,
-                            args = hippoArgs(dOutPtr, pairPtr, dnr, tk))
-        if hasMoeDown:
-          gpuMoeLoraDownAddGroupedTiles(dOutPtr, loraTmp, interPtr,
-                                        moeDown.a.devPtr, moeDown.bT.devPtr,
-                                        cPtr, oPtr, aPtr, pPtr, wPtr,
-                                        moeDown.inDim, moeDown.outDim, moeDown.rank,
-                                        topK, tileBn, maxTilesF, moeDown.scale,
-                                        interIsFp16 = true, stream = stream)
+                            args = hippoArgs(dOutPtr, pairPtr, loraDownPtr, dnr, tk))
         return true
 
     if hasMoeGu or hasMoeDown:
