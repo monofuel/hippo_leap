@@ -2158,3 +2158,23 @@ For each completed experiment record:
   - **Tests:** `make test`, `make test-moe-lora-grouped` (SIMPLE + HIP `gfx1103`), `make test-scheduler`, `make build-hippo` (`gfx1100` & `gfx1103`) — all PASS.
 - **Verdict:** **PROMOTE**
 - **Next candidate:** Benchmark long-prompt prefill (`pp2048`) on `v11.gguf` base vs `lora-r20-085` on `cieldalaes` to target prefill LoRA bottlenecks (`useWyFp16`, `canFuseSh`, and tiled/batched trunk LoRA GEMM at `seqLen >= 64`).
+
+---
+
+### 2026-12-16 — Opt #138: RDNA3 FP16 WMMA Tiled Trunk LoRA GEMM + DeltaNet WY FP16 / FullAttn Direct-FP16 / MoE Shared-Expert Prefill Fusion Under LoRA (`Racha Flywheel #46` — **`pp2323` LoRA `+16.4%` (`597 -> 695 tok/s`)**, **`B=4 MTP=3` -> `120.23 tok/s` (`1.95×` vs `18b4c65`)**)
+
+- **Hypothesis:** Benchmarking `pp2323` on `v11.gguf` vs `v11.gguf + lora-r20-085` revealed a `+1,355.6 ms` (`916.5 -> 597.2 tok/s`) prefill penalty under live V12 LoRA caused by four bottlenecks: (1) `loraProjectAF16Kernel` and `loraProjectBAddF16Kernel` ran per-token GEMV (`grid.y = seqLen`), re-reading `A` and `B_T` up to `1,024×` per prefill chunk; (2) `hasLora` disabled DeltaNet WY FP16 prefill (`useWyFp16`) and direct FP16 `ssmOut` (`dnDirectF16Ptr`) across all 30 DeltaNet layers; (3) `hasLora` disabled `qsaDirectF16` / `attnDirectF16` across all 10 FullAttn layers; and (4) `hasShLora` disabled `canFuseSh` (`shOutFp16` fusion inside `gpuMoePrefillGrouped`) across all 40 MoE layers.
+- **Baseline / Machine:** `9e8a920` (Opt #137) on `cieldalaes` (`gfx1103`, native, `v11.gguf` local NVMe + live V12 `lora-r20-085:0.85`, `--kv-quant q8_0`).
+- **Exact change (`src/hippo_leap/gpu/{kernels_lora,engine}.nim`, `tests/simple_moe_lora_grouped.nim`):**
+  - Added RDNA3 FP16 WMMA `loraProjectAWmmaF16Kernel` (`32×32`, `Bk=64`, `seqLen >= 32`, F32 & FP16 `x`) and `loraProjectBAddWmmaF16Kernel` (`64×16`, `Bk=32`, `seqLen >= 16`, coalesced `uint64` `B_T` loads + LDS transpose) in `kernels_lora.nim`, dispatched automatically across `gpuLoraAdd`, `gpuLoraAddDual`, and `gpuLoraAddTriple`.
+  - Unlocked `useWyFp16` + `dnDirectF16Ptr` (`ssmOut` direct FP16 WMMA + FP16-X LoRA) + FP16-X `wqkv`/`ssmGate`/`ssmAlpha`/`ssmBeta` LoRA in `runDeltaNet` (30 layers).
+  - Unlocked `qsaDirectF16` / `attnDirectF16` (`wo` direct FP16 WMMA + FP16-X LoRA) + FP16-X `wq`/`wk`/`wv` LoRA in `runGatedAttention` (10 layers).
+  - Unlocked `canFuseSh` (`shOutFp16` fused into `gpuMoePrefillGrouped`) under `hasShLora` in `runMoeFfn` (40 layers).
+  - Expanded `testMultiTargetLoraEquivalence` (`tests/simple_moe_lora_grouped.nim`) to verify single/dual/triple LoRA (`seqLen = 1, 16, 48`, odd ranks `20/8/36`, F32 & FP16 `x`) against exact CPU FP32 ground truth.
+- **Measured evidence (`cieldalaes` `gfx1103`, `v11.gguf` + `lora-r20-085:0.85`, `--kv-quant q8_0`, exact greedy output parity across all 3 modes):**
+  - **`pp2323` Cold Prefill + `lora-r20-085`:** `597.15 -> 694.84 tok/s` (peak **`696.0`**, `3,890.1 -> 3,337.6 ms`, **`+16.4%` / `-552.5 ms`**!)
+  - **`B=4, MTP=3` + `lora-r20-085`:** `118.67 -> 120.23 tok/s` GPU (peak **`120.3`**, **`+1.3%`**, **`1.95×`** vs `18b4c65` `61.63`!)
+  - **`B=1, MTP=3` + `lora-r20-085`:** `36.29 -> 36.40 tok/s` GPU (**`+8.1%`** vs `18b4c65` `33.68`)
+  - **Tests:** `make test`, `make test-moe-lora-grouped` (SIMPLE + HIP `gfx1103`), `make test-scheduler`, `make build-hippo` (`gfx1100` & `gfx1103`) — all PASS.
+- **Verdict:** **PROMOTE**
+- **Next candidate:** Profile `pp2323` with `-d:profileHippo -d:profilePrefill` on `cieldalaes` to quantify remaining `803 ms` LoRA prefill gap (`moeGu`/`moeDown` CSR kernels vs WMMA), plus coalesced host-RAM prefix-checkpoint DMA.
