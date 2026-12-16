@@ -424,9 +424,11 @@ proc testReasoningTokenCountingAndTelemetry() =
 
   # 3. /v1/chat/completions non-streaming and trailing SSE usage chunk.
   let outParsed = ParsedAssistantOutput(reasoning: "Let me think.", content: "Answer is 4")
-  let chatJson = formatChatCompletionResp("chatcmpl-rt", "qwen4", 100, outParsed, "stop", 35, 8, reasoningTokens = 4)
+  let chatJson = formatChatCompletionResp("chatcmpl-rt", "qwen4", 100, outParsed, "stop", 35, 8,
+                                          reasoningTokens = 4, cachedPromptTokens = 28)
   let chatNode = parseJson(chatJson)
   doAssert chatNode["usage"]["completion_tokens"].getInt() == 8
+  doAssert chatNode["usage"]["prompt_tokens_details"]["cached_tokens"].getInt() == 28
   doAssert chatNode["usage"]["completion_tokens_details"]["reasoning_tokens"].getInt() == 4
   let chatDecoded = fromJson(chatJson, CreateChatCompletionResp)
   doAssert chatDecoded.usage.prompt_tokens == 35 and chatDecoded.usage.total_tokens == 43
@@ -434,11 +436,14 @@ proc testReasoningTokenCountingAndTelemetry() =
   let chatNoThinkNode = parseJson(
     formatChatCompletionResp("chatcmpl-nt", "qwen4", 100, ParsedAssistantOutput(content: "4"), "stop", 35, 1)
   )
+  doAssert chatNoThinkNode["usage"]["prompt_tokens_details"]["cached_tokens"].getInt() == 0
   doAssert chatNoThinkNode["usage"]["completion_tokens_details"]["reasoning_tokens"].getInt() == 0
 
-  let usageChunk = formatChatChunkUsage("chatcmpl-rt", "qwen4", 100, 35, 8, reasoningTokens = 4)
+  let usageChunk = formatChatChunkUsage("chatcmpl-rt", "qwen4", 100, 35, 8,
+                                        reasoningTokens = 4, cachedPromptTokens = 28)
   doAssert usageChunk.startsWith("data: ")
   let usageChunkNode = parseJson(usageChunk[6 .. ^1].strip())
+  doAssert usageChunkNode["usage"]["prompt_tokens_details"]["cached_tokens"].getInt() == 28
   doAssert usageChunkNode["usage"]["completion_tokens_details"]["reasoning_tokens"].getInt() == 4
 
   # 4. /v1/responses non-streaming, ResponseStore persistence, and response.completed SSE.
@@ -451,31 +456,38 @@ proc testReasoningTokenCountingAndTelemetry() =
     outputTokens = 8,
     reasoningText = "Let me think.",
   )
-  let respJson = toOpenAiResponseJson(resp, reasoningTokens = 4)
+  let respJson = toOpenAiResponseJson(resp, reasoningTokens = 4, cachedPromptTokens = 28)
   let respNode = parseJson(respJson)
   doAssert respNode["usage"]["output_tokens"].getInt() == 8
+  doAssert respNode["usage"]["input_tokens_details"]["cached_tokens"].getInt() == 28
   doAssert respNode["usage"]["output_tokens_details"]["reasoning_tokens"].getInt() == 4
   let respDecoded = fromJson(respJson, OpenAiResponse)
   doAssert respDecoded.usage.isSome and respDecoded.usage.get.output_tokens == 8
 
   let respZeroNode = parseJson(toOpenAiResponseJson(resp))
+  doAssert respZeroNode["usage"]["input_tokens_details"]["cached_tokens"].getInt() == 0
   doAssert respZeroNode["usage"]["output_tokens_details"]["reasoning_tokens"].getInt() == 0
 
   var store: ResponseStore
   initResponseStore(store)
-  putResponse(store, resp, @[ChatTurn(role: "user", content: "hi")], reasoningTokens = 4)
+  putResponse(store, resp, @[ChatTurn(role: "user", content: "hi")],
+              reasoningTokens = 4, cachedPromptTokens = 28)
   let stored = getStoredResponse(store, "resp_rt")
-  doAssert stored.isSome and stored.get.reasoningTokens == 4
+  doAssert stored.isSome and stored.get.reasoningTokens == 4 and stored.get.cachedPromptTokens == 28
 
-  let sse = formatResponseSse(resp, "msg_rt", @["Answer", " is 4"], reasoningTokens = 4)
+  let sse = formatResponseSse(resp, "msg_rt", @["Answer", " is 4"],
+                              reasoningTokens = 4, cachedPromptTokens = 28)
   var sawReasoningTokens = -1
+  var sawCachedTokens = -1
   for blockStr in sse.split("\n\n"):
     for line in blockStr.splitLines():
       if line.startsWith("data: "):
         let j = parseJson(line[6 .. ^1])
         if j["type"].getStr() == "response.completed":
           sawReasoningTokens = j["response"]["usage"]["output_tokens_details"]["reasoning_tokens"].getInt()
+          sawCachedTokens = j["response"]["usage"]["input_tokens_details"]["cached_tokens"].getInt()
   doAssert sawReasoningTokens == 4
+  doAssert sawCachedTokens == 28
 
 when isMainModule:
   testMultiTurnTemplates()

@@ -30,6 +30,18 @@ type
     pairs*: int
     maxRank*: int
 
+  PrefixCacheStats* = object
+    enabled*: bool
+    entries*: int
+    usedBytes*: int64
+    maxBytes*: int64
+    hits*: int64
+    liveHits*: int64
+    kvSkipHits*: int64
+    saves*: int64
+    replaced*: int64
+    evictions*: int64
+
   GenerateResult* = object
     text*: string
     promptTokens*: int
@@ -234,6 +246,22 @@ proc activeLoraStatus*(ctx: InferenceContext): LoraStatus =
       scale: ctx.engine.lora.userScale,
       pairs: ctx.engine.lora.pairCount,
       maxRank: ctx.engine.lora.maxRank,
+    )
+
+proc prefixCacheStats*(ctx: InferenceContext): PrefixCacheStats =
+  ## Return current prefix-cache usage and hit/save/replacement/eviction counters.
+  when UseHippoEngine:
+    result = PrefixCacheStats(
+      enabled: ctx.engine.prefixCacheEnabled,
+      entries: ctx.engine.prefixCheckpoints.len,
+      usedBytes: ctx.engine.prefixCacheBytes,
+      maxBytes: ctx.engine.prefixCacheMaxBytes,
+      hits: ctx.engine.prefixCacheHits,
+      liveHits: ctx.engine.prefixLiveHits,
+      kvSkipHits: ctx.engine.prefixKvSkipHits,
+      saves: ctx.engine.prefixCacheSaves,
+      replaced: ctx.engine.prefixCacheReplaced,
+      evictions: ctx.engine.prefixCacheEvictions,
     )
 
 proc turnsHaveImages*(turns: openArray[ChatTurn]): bool =

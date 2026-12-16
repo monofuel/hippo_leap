@@ -140,6 +140,8 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
     let mtpDrafts = sched[].mtpDrafts
     let useMtp = mtpDrafts > 0 and hasMtp(ctx[].engine)
     var slots = newSeq[ActiveSlot](maxSlots)
+    var slotLastUsedTick = newSeq[int64](maxSlots)
+    var slotUseTick: int64 = 0
 
     while true:
       var activeCount = 0
@@ -156,7 +158,12 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
         break
 
       # Admit pending jobs into free slots (draining first if a LoRA swap is requested).
-      var admitted: seq[(int, BatchJob)]
+      var freeSlots: seq[int]
+      for s in 0 ..< maxSlots:
+        if not slots[s].inUse:
+          freeSlots.add(s)
+
+      var poppedJobs: seq[BatchJob]
       while sched[].pending.len > 0:
         let nextJob = sched[].pending[0]
         if (not nextJob.loraOnly) and jobCancelled(nextJob):
@@ -166,7 +173,7 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
                                             finishReason: "cancelled"))
           continue
         if nextJob.loraOnly:
-          if activeCount > 0 or admitted.len > 0:
+          if activeCount > 0 or poppedJobs.len > 0:
             break
           sched[].pending.delete(0)
           release(sched[].queueLock)
@@ -178,7 +185,7 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
           acquire(sched[].queueLock)
           continue
         if loraDiffers(ctx[], nextJob.loraReq):
-          if activeCount > 0 or admitted.len > 0:
+          if activeCount > 0 or poppedJobs.len > 0:
             break
           sched[].pending.delete(0)
           release(sched[].queueLock)
@@ -191,23 +198,36 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
           acquire(sched[].queueLock)
           sched[].pending.insert(nextJob, 0)
           continue
-
-        var freeIdx = -1
-        for s in 0 ..< maxSlots:
-          if not slots[s].inUse:
-            var taken = false
-            for pair in admitted:
-              if pair[0] == s:
-                taken = true
-                break
-            if not taken:
-              freeIdx = s
-              break
-        if freeIdx < 0:
+        if poppedJobs.len >= freeSlots.len:
           break
+
         sched[].pending.delete(0)
-        admitted.add((freeIdx, nextJob))
+        poppedJobs.add(nextJob)
       release(sched[].queueLock)
+
+      # Assign each admitted job to the best free slot using 4-tier prefix affinity + LRU.
+      var admitted: seq[(int, BatchJob)]
+      if poppedJobs.len > 0:
+        var remainingFree = freeSlots
+        acquire(ctx[].lock)
+        try:
+          for job in poppedJobs:
+            let bestSlot = selectBestFreeSlot(
+              ctx[].engine, remainingFree, job.promptTokens,
+              needMtp = useMtp,
+              slotLastUsedTick = slotLastUsedTick,
+              visionKey = job.vision.visionKey,
+            )
+            let chosen = if bestSlot >= 0: bestSlot else: remainingFree[0]
+            inc slotUseTick
+            slotLastUsedTick[chosen] = slotUseTick
+            admitted.add((chosen, job))
+            for idx in 0 ..< remainingFree.len:
+              if remainingFree[idx] == chosen:
+                remainingFree.delete(idx)
+                break
+        finally:
+          release(ctx[].lock)
 
       # Prefill each newly admitted job into its assigned KV/SSM/PLE slot and emit token 0.
       for pair in admitted:
@@ -296,6 +316,8 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
             )
             slots[s].inUse = false
             slots[s].job = nil
+            inc slotUseTick
+            slotLastUsedTick[s] = slotUseTick
             finishJob(job, res)
           else:
             emitSlotDelta(ctx[].vocab, slots[s], flushAll = false)
@@ -460,6 +482,8 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
             )
             slots[s].inUse = false
             slots[s].job = nil
+            inc slotUseTick
+            slotLastUsedTick[s] = slotUseTick
             finishJob(job, res)
           else:
             emitSlotDelta(ctx[].vocab, slots[s], flushAll = false)

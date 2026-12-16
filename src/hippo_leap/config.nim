@@ -90,6 +90,50 @@ proc resolveServedModelId*(baseModelId, servedModelName: string,
     return baseModelId
   servedModelName
 
+type
+  SlotAffinityCandidate* = object
+    slotIdx*: int
+    liveUsable*: int
+    kvMatchLen*: int
+    cachedLen*: int
+    lastUsedTick*: int64
+
+proc selectFreeSlotByAffinity*(cands: openArray[SlotAffinityCandidate]): int =
+  ## Choose the best free KV slot using 4-tier affinity: live prefix reuse, warm KV match, empty slot, then LRU.
+  if cands.len == 0:
+    return -1
+
+  # Tier 1: exact live-slot prefix reuse (zero-copy, 0ms restore).
+  var bestIdx = -1
+  for i in 0 ..< cands.len:
+    if cands[i].liveUsable > 0:
+      if bestIdx < 0 or cands[i].liveUsable > cands[bestIdx].liveUsable or
+         (cands[i].liveUsable == cands[bestIdx].liveUsable and cands[i].lastUsedTick > cands[bestIdx].lastUsedTick):
+        bestIdx = i
+  if bestIdx >= 0:
+    return cands[bestIdx].slotIdx
+
+  # Tier 2: live slot already holds matching KV/idxKPool for a checkpoint rewind (skips ~85% restore DMA).
+  for i in 0 ..< cands.len:
+    if cands[i].kvMatchLen > 0:
+      if bestIdx < 0 or cands[i].kvMatchLen > cands[bestIdx].kvMatchLen or
+         (cands[i].kvMatchLen == cands[bestIdx].kvMatchLen and cands[i].lastUsedTick > cands[bestIdx].lastUsedTick):
+        bestIdx = i
+  if bestIdx >= 0:
+    return cands[bestIdx].slotIdx
+
+  # Tier 3: preserve other agents' warm slots by picking an unused empty slot first.
+  for i in 0 ..< cands.len:
+    if cands[i].cachedLen == 0:
+      return cands[i].slotIdx
+
+  # Tier 4: evict the least-recently-used warm slot.
+  bestIdx = 0
+  for i in 1 ..< cands.len:
+    if cands[i].lastUsedTick < cands[bestIdx].lastUsedTick:
+      bestIdx = i
+  cands[bestIdx].slotIdx
+
 proc defaultConfig*(): ServerConfig =
   ## Return the default server configuration.
   result = ServerConfig(

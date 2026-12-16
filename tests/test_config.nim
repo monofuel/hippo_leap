@@ -111,7 +111,42 @@ proc testResolveServedModelId() =
                                 true, "final-adapter", "/r21/final-adapter") == Base & "+final-adapter"
   echo "[OK] resolveServedModelId handles defaults, overrides, and dynamic LoRA swaps"
 
+proc testSelectFreeSlotByAffinity() =
+  ## Verify 4-tier slot affinity: live reuse -> warm KV rewind -> empty slot -> LRU warm eviction.
+  # Tier 1: liveUsable beats kvMatchLen, empty, and LRU.
+  doAssert selectFreeSlotByAffinity([
+    SlotAffinityCandidate(slotIdx: 0, liveUsable: 0, kvMatchLen: 8000, cachedLen: 8100, lastUsedTick: 10),
+    SlotAffinityCandidate(slotIdx: 1, liveUsable: 0, kvMatchLen: 0, cachedLen: 0, lastUsedTick: 0),
+    SlotAffinityCandidate(slotIdx: 2, liveUsable: 6000, kvMatchLen: 0, cachedLen: 6000, lastUsedTick: 9),
+    SlotAffinityCandidate(slotIdx: 3, liveUsable: 12000, kvMatchLen: 0, cachedLen: 12000, lastUsedTick: 8),
+  ]) == 3
+
+  # Tier 2: warm KV match (kvAlreadyValid rewind) beats empty and LRU.
+  doAssert selectFreeSlotByAffinity([
+    SlotAffinityCandidate(slotIdx: 0, liveUsable: 0, kvMatchLen: 0, cachedLen: 5000, lastUsedTick: 1),
+    SlotAffinityCandidate(slotIdx: 1, liveUsable: 0, kvMatchLen: 0, cachedLen: 0, lastUsedTick: 0),
+    SlotAffinityCandidate(slotIdx: 2, liveUsable: 0, kvMatchLen: 15000, cachedLen: 15400, lastUsedTick: 5),
+    SlotAffinityCandidate(slotIdx: 3, liveUsable: 0, kvMatchLen: 12000, cachedLen: 12200, lastUsedTick: 6),
+  ]) == 2
+
+  # Tier 3: empty slot preserves another agent's warm slot instead of clobbering slot 0.
+  doAssert selectFreeSlotByAffinity([
+    SlotAffinityCandidate(slotIdx: 0, liveUsable: 0, kvMatchLen: 0, cachedLen: 20000, lastUsedTick: 10),
+    SlotAffinityCandidate(slotIdx: 1, liveUsable: 0, kvMatchLen: 0, cachedLen: 0, lastUsedTick: 0),
+    SlotAffinityCandidate(slotIdx: 2, liveUsable: 0, kvMatchLen: 0, cachedLen: 0, lastUsedTick: 0),
+  ]) == 1
+
+  # Tier 4: all slots warm with different prefixes -> evict least-recently-used slot.
+  doAssert selectFreeSlotByAffinity([
+    SlotAffinityCandidate(slotIdx: 0, liveUsable: 0, kvMatchLen: 0, cachedLen: 20000, lastUsedTick: 15),
+    SlotAffinityCandidate(slotIdx: 1, liveUsable: 0, kvMatchLen: 0, cachedLen: 18000, lastUsedTick: 9),
+    SlotAffinityCandidate(slotIdx: 2, liveUsable: 0, kvMatchLen: 0, cachedLen: 22000, lastUsedTick: 12),
+    SlotAffinityCandidate(slotIdx: 3, liveUsable: 0, kvMatchLen: 0, cachedLen: 16000, lastUsedTick: 14),
+  ]) == 1
+  echo "[OK] selectFreeSlotByAffinity handles all 4 affinity tiers"
+
 when isMainModule:
   testDefaultConfig()
   testEnvOverride()
   testResolveServedModelId()
+  testSelectFreeSlotByAffinity()

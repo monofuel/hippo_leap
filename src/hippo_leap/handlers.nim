@@ -278,7 +278,7 @@ proc healthHandler*(request: Request) {.gcsafe.} =
                     of ssLoading: "loading"
                     of ssDraining: "draining"
     code = if effectiveState == ssReady: 200 else: 503
-    body = $(%*{
+    var healthObj = %*{
       "status": statusStr,
       "state": $effectiveState,
       "version": Version,
@@ -292,7 +292,22 @@ proc healthHandler*(request: Request) {.gcsafe.} =
       "mtp_drafts": mtpDrafts,
       "kv_quant": inferKvQuant,
       "vision": visionReady,
-    })
+    }
+    if loaded:
+      let pc = prefixCacheStats(inferCtx[])
+      healthObj["prefix_cache"] = %*{
+        "enabled": pc.enabled,
+        "entries": pc.entries,
+        "used_mb": pc.usedBytes div (1024'i64 * 1024'i64),
+        "max_mb": pc.maxBytes div (1024'i64 * 1024'i64),
+        "hits": pc.hits,
+        "live_hits": pc.liveHits,
+        "kv_skip_hits": pc.kvSkipHits,
+        "saves": pc.saves,
+        "replaced": pc.replaced,
+        "evictions": pc.evictions,
+      }
+    body = $healthObj
   request.respond(code, headers, body)
 
 proc drainHandler*(request: Request) {.gcsafe.} =
@@ -604,7 +619,8 @@ proc chatCompletionsHandler*(request: Request) {.gcsafe.} =
           if parsed.includeUsage:
             discard request.sendChunk(formatChatChunkUsage(chatId, effectiveModel, createdTs,
                                                            genResult.promptTokens, genResult.completionTokens,
-                                                           genResult.reasoningTokens))
+                                                           genResult.reasoningTokens,
+                                                           genResult.cachedPromptTokens))
           discard request.sendChunk(formatChatStreamDone())
       finally:
         request.finishStream()
@@ -626,7 +642,8 @@ proc chatCompletionsHandler*(request: Request) {.gcsafe.} =
   let body = formatChatCompletionResp(chatId, effectiveModel, createdTs, parsedOut,
                                       genResult.finishReason,
                                       genResult.promptTokens, genResult.completionTokens,
-                                      genResult.reasoningTokens)
+                                      genResult.reasoningTokens,
+                                      genResult.cachedPromptTokens)
   request.respond(200, headers, body)
 
 proc createResponseHandler*(request: Request) {.gcsafe.} =
@@ -786,11 +803,13 @@ proc createResponseHandler*(request: Request) {.gcsafe.} =
             reasoning: parsedOut.reasoning,
             toolCalls: parsedOut.toolCalls,
           ))
-          putResponse(responseStore, resp, fullHistory, genResult.reasoningTokens)
+          putResponse(responseStore, resp, fullHistory, genResult.reasoningTokens,
+                      genResult.cachedPromptTokens)
           discard request.sendChunk(formatResponseStreamEnd(resp, msgId,
                                                             closeMessage = msgOpened,
                                                             msgOutputIndex = msgOutIdx,
-                                                            reasoningTokens = genResult.reasoningTokens))
+                                                            reasoningTokens = genResult.reasoningTokens,
+                                                            cachedPromptTokens = genResult.cachedPromptTokens))
       finally:
         request.finishStream()
       return
@@ -838,11 +857,13 @@ proc createResponseHandler*(request: Request) {.gcsafe.} =
       reasoning: parsedOut.reasoning,
       toolCalls: parsedOut.toolCalls,
     ))
-    putResponse(responseStore, resp, fullHistory, genResult.reasoningTokens)
+    putResponse(responseStore, resp, fullHistory, genResult.reasoningTokens,
+                genResult.cachedPromptTokens)
 
     var headers: HttpHeaders
     headers["Content-Type"] = "application/json"
-    request.respond(200, headers, toOpenAiResponseJson(resp, genResult.reasoningTokens))
+    request.respond(200, headers, toOpenAiResponseJson(resp, genResult.reasoningTokens,
+                                                       genResult.cachedPromptTokens))
 
 proc getResponseHandler*(request: Request) {.gcsafe.} =
   ## Handle GET /v1/responses/@id.
@@ -855,7 +876,8 @@ proc getResponseHandler*(request: Request) {.gcsafe.} =
       return
     var headers: HttpHeaders
     headers["Content-Type"] = "application/json"
-    request.respond(200, headers, toOpenAiResponseJson(found.get.response, found.get.reasoningTokens))
+    request.respond(200, headers, toOpenAiResponseJson(found.get.response, found.get.reasoningTokens,
+                                                       found.get.cachedPromptTokens))
 
 proc deleteResponseHandler*(request: Request) {.gcsafe.} =
   ## Handle DELETE /v1/responses/@id.

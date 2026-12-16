@@ -290,6 +290,7 @@ type
     pleConvState*: seq[SlabSlice]
     lastHc*: SlabSlice
     lastUsedTick*: int64
+    isSessionTip*: bool
 
   HippoEngine* = object
     weights*: GpuModelWeights
@@ -318,7 +319,10 @@ type
     prefixCacheMaxBytes*: int64
     prefixCacheBytes*: int64
     prefixCacheHits*: int64
+    prefixLiveHits*: int64
+    prefixKvSkipHits*: int64
     prefixCacheSaves*: int64
+    prefixCacheReplaced*: int64
     prefixCacheEvictions*: int64
     lastPrefixRestoreMs*: float64
     lastPrefixReused*: int
@@ -1477,9 +1481,10 @@ proc copySlabToBuf(dstBuf: GpuBuf, slot, slotBytes, extraOffBytes: int,
     hippoMemcpyAsync(dstD, srcHost, nBytes, HippoMemcpyHostToDevice, stream)
 
 proc savePrefixCheckpoint(engine: var HippoEngine, hp: HParams, slot = 0,
-                          protectedTick: int64 = -1'i64) =
+                          protectedTick: int64 = -1'i64,
+                          isSessionTip = false) =
   ## Snapshot full slot state (KV, compact QSA idxKPool + tail, SSM, Conv1D, PLE, and optional MTP)
-  ## into one contiguous pinned host-RAM slab with byte-budgeted LRU eviction.
+  ## into one contiguous pinned host-RAM slab with session-tip replacement and byte-budgeted LRU eviction.
   if not engine.prefixCacheEnabled or engine.prefixCacheMaxBytes <= 0'i64:
     return
   flushPendingDeltaNetReplay(engine, hp, slot = slot)
@@ -1508,6 +1513,8 @@ proc savePrefixCheckpoint(engine: var HippoEngine, hp: HParams, slot = 0,
     if engine.prefixCheckpoints[idx].loraKey == loraKey and
        engine.prefixCheckpoints[idx].tokens == slotToks:
       engine.prefixCheckpoints[idx].lastUsedTick = engine.prefixTick
+      if not isSessionTip:
+        engine.prefixCheckpoints[idx].isSessionTip = false
       if (not wantMtp) or engine.prefixCheckpoints[idx].hasMtp:
         return
       existingIdx = idx
@@ -1542,6 +1549,7 @@ proc savePrefixCheckpoint(engine: var HippoEngine, hp: HParams, slot = 0,
     recState: newSeq[SlabSlice](engine.ssm.recState.len),
     pleConvState: newSeq[SlabSlice](engine.ssm.pleConvState.len),
     lastUsedTick: engine.prefixTick,
+    isSessionTip: isSessionTip,
   )
 
   var cursor = 0
@@ -1593,8 +1601,27 @@ proc savePrefixCheckpoint(engine: var HippoEngine, hp: HParams, slot = 0,
 
   # If upgrading an existing checkpoint with MTP state, drop its old slab first.
   if existingIdx >= 0:
+    if not engine.prefixCheckpoints[existingIdx].isSessionTip:
+      ckpt.isSessionTip = false
     engine.prefixCacheBytes -= engine.prefixCheckpoints[existingIdx].totalBytes
     engine.prefixCheckpoints.delete(existingIdx)
+
+  # Replace superseded earlier session-tip checkpoints from this same conversation in-place
+  # while leaving shared system/tools splits (isSessionTip == false) intact for new sessions.
+  if ckpt.isSessionTip:
+    var i = engine.prefixCheckpoints.len - 1
+    while i >= 0:
+      let old = engine.prefixCheckpoints[i]
+      if old.isSessionTip and
+         (protectedTick < 0'i64 or old.lastUsedTick != protectedTick) and
+         old.loraKey == loraKey and
+         old.tokens.len < tokCount and
+         ((not old.hasMtp) or wantMtp) and
+         matchPrefixLen(old.tokens, slotToks, old.tokens.len) == old.tokens.len:
+        engine.prefixCacheBytes -= old.totalBytes
+        engine.prefixCheckpoints.delete(i)
+        inc engine.prefixCacheReplaced
+      dec i
 
   # Evict least-recently-used unprotected checkpoints until byte and entry budgets fit.
   while engine.prefixCheckpoints.len > 0 and
@@ -1684,7 +1711,9 @@ proc restorePrefixCheckpoint(engine: var HippoEngine, hp: HParams, ckptIdx: int,
     ((not engine.prefixCheckpoints[ckptIdx].hasMtp) or curMtpLen >= tokCount)
 
   let slab = engine.prefixCheckpoints[ckptIdx].slab
-  if not kvAlreadyValid:
+  if kvAlreadyValid:
+    inc engine.prefixKvSkipHits
+  else:
     if engine.kv.hostKv:
       # Ensure prior GPU work on this slot completes before CPU copyMem overwrites host-mapped KV.
       hippoStreamSynchronize(stream)
@@ -5921,6 +5950,7 @@ proc forwardPrefillLastLogits*(engine: var HippoEngine, hp: HParams,
         engine.kv.curLen = liveUsable
         engine.cachedTokens.setLen(liveUsable)
         engine.mtpValidLen = min(engine.mtpValidLen, liveUsable)
+      inc engine.prefixLiveHits
       startPos = liveUsable
     elif bestCkptIdx >= 0:
       # Protect the matched checkpoint from LRU eviction before snapshotting live state.
@@ -5930,9 +5960,10 @@ proc forwardPrefillLastLogits*(engine: var HippoEngine, hp: HParams,
       let liveMin = min(engine.cachedTokens.len, bestCkptLen)
       let liveDiverged = engine.cachedLoraKey != engine.prefixCheckpoints[bestCkptIdx].loraKey or
                          matchPrefixLen(engine.cachedTokens, engine.prefixCheckpoints[bestCkptIdx].tokens, liveMin) < liveMin
-      if engine.cachedTokens.len >= MinCheckpointTokens and
-         (liveDiverged or engine.cachedTokens.len >= bestCkptLen + MinCheckpointStepTokens):
-        savePrefixCheckpoint(engine, hp, slot = 0, protectedTick = protectedTick)
+      # Only snapshot live slot state when it belongs to a different conversation; do not pollute
+      # the LRU cache with the discarded post-decode <think> tail of the same conversation.
+      if liveDiverged and engine.cachedTokens.len >= MinCheckpointTokens:
+        savePrefixCheckpoint(engine, hp, slot = 0, protectedTick = protectedTick, isSessionTip = true)
       var resolvedIdx = -1
       for i in 0 ..< engine.prefixCheckpoints.len:
         if engine.prefixCheckpoints[i].lastUsedTick == protectedTick:
@@ -5947,7 +5978,7 @@ proc forwardPrefillLastLogits*(engine: var HippoEngine, hp: HParams,
         startPos = 0
     else:
       if engine.cachedTokens.len >= MinCheckpointTokens:
-        savePrefixCheckpoint(engine, hp)
+        savePrefixCheckpoint(engine, hp, slot = 0, isSessionTip = true)
       engine.resetCaches()
       engine.cachedLoraKey = loraKey
       startPos = 0
@@ -5958,9 +5989,9 @@ proc forwardPrefillLastLogits*(engine: var HippoEngine, hp: HParams,
 
   engine.lastPrefixReused = startPos
 
-  # Auto-checkpoint requested boundaries (system+tools end and major turn boundaries).
+  # Auto-checkpoint requested boundaries (system+tools end as shared splits; final user turn as session tip).
   if engine.prefixCacheEnabled and engine.prefixCacheMaxBytes > 0'i64:
-    for splitPos in checkpointSplits:
+    for splitIdx, splitPos in checkpointSplits:
       if splitPos > startPos and splitPos <= maxReuse and
          splitPos >= MinCheckpointTokens and
          (startPos == 0 or splitPos - startPos >= MinCheckpointStepTokens):
@@ -5969,7 +6000,8 @@ proc forwardPrefillLastLogits*(engine: var HippoEngine, hp: HParams,
                                           isCancelled = isCancelled, vision = vision):
           hippoStreamSynchronize(engine.ws.stream)
           return newTensor(@[1, hp.nVocab])
-        savePrefixCheckpoint(engine, hp)
+        let isTip = checkpointSplits.len >= 2 and splitIdx == checkpointSplits.len - 1
+        savePrefixCheckpoint(engine, hp, slot = 0, isSessionTip = isTip)
         startPos = splitPos
 
   engine.lastPrefillStartPos = startPos
@@ -6945,6 +6977,60 @@ proc forwardPrefillSlotRangeChunked(engine: var HippoEngine, hp: HParams, slot: 
     pos = cEnd
   true
 
+proc selectBestFreeSlot*(engine: HippoEngine, freeSlots: openArray[int],
+                         tokens: openArray[int32], needMtp: bool,
+                         slotLastUsedTick: openArray[int64],
+                         visionKey = ""): int =
+  ## Pick the highest-affinity free slot for `tokens` (live reuse -> warm KV rewind -> empty -> LRU).
+  if freeSlots.len == 0:
+    return -1
+  if freeSlots.len == 1:
+    return freeSlots[0]
+
+  let maxReuse = max(0, tokens.len - 1)
+  let baseLoraKey = currentLoraKey(engine)
+  let loraKey = if visionKey.len > 0: baseLoraKey & "|v:" & visionKey else: baseLoraKey
+  let hasRecurrent = engine.ssm.convState.len > 0 or engine.ssm.recState.len > 0 or
+                     engine.ssm.pleConvState.len > 0
+
+  var bestCkptLen = 0
+  if engine.prefixCacheEnabled and maxReuse > 0:
+    for i in 0 ..< engine.prefixCheckpoints.len:
+      let ck = engine.prefixCheckpoints[i]
+      if ck.loraKey != loraKey or ck.tokens.len > maxReuse or ck.tokens.len <= bestCkptLen:
+        continue
+      if needMtp and not ck.hasMtp:
+        continue
+      if matchPrefixLen(ck.tokens, tokens, ck.tokens.len) == ck.tokens.len:
+        bestCkptLen = ck.tokens.len
+
+  var cands = newSeqOfCap[SlotAffinityCandidate](freeSlots.len)
+  for s in freeSlots:
+    var liveUsable = 0
+    var kvMatchLen = 0
+    let cachedLen = if s < engine.slotCachedTokens.len: engine.slotCachedTokens[s].len else: 0
+    if engine.prefixCacheEnabled and maxReuse > 0 and s < engine.slotCachedTokens.len and
+       s < engine.slotCachedLoraKey.len and engine.slotCachedLoraKey[s] == loraKey and cachedLen > 0:
+      let lcp = matchPrefixLen(engine.slotCachedTokens[s], tokens, maxReuse)
+      let curMtpLen = if s < engine.slotMtpValidLen.len: engine.slotMtpValidLen[s] else: 0
+      if not hasRecurrent:
+        liveUsable = if needMtp: min(lcp, curMtpLen) else: lcp
+      elif lcp == cachedLen:
+        if (not needMtp) or curMtpLen >= lcp:
+          liveUsable = lcp
+      if liveUsable == 0 and bestCkptLen > 0 and cachedLen >= bestCkptLen and lcp >= bestCkptLen:
+        if (not needMtp) or curMtpLen >= bestCkptLen:
+          kvMatchLen = bestCkptLen
+    let tick = if s < slotLastUsedTick.len: slotLastUsedTick[s] else: 0'i64
+    cands.add(SlotAffinityCandidate(
+      slotIdx: s,
+      liveUsable: liveUsable,
+      kvMatchLen: kvMatchLen,
+      cachedLen: cachedLen,
+      lastUsedTick: tick,
+    ))
+  selectFreeSlotByAffinity(cands)
+
 proc forwardPrefillSlot*(engine: var HippoEngine, hp: HParams, slot: int,
                          tokens: openArray[int32],
                          needMtp = false,
@@ -7004,6 +7090,7 @@ proc forwardPrefillSlot*(engine: var HippoEngine, hp: HParams, slot: int,
           engine.kv.curLen = liveUsable
           engine.cachedTokens.setLen(liveUsable)
           engine.mtpValidLen = min(engine.mtpValidLen, liveUsable)
+      inc engine.prefixLiveHits
       startPos = liveUsable
     elif bestCkptIdx >= 0:
       inc engine.prefixTick
@@ -7012,9 +7099,10 @@ proc forwardPrefillSlot*(engine: var HippoEngine, hp: HParams, slot: int,
       let liveMin = min(engine.slotCachedTokens[slot].len, bestCkptLen)
       let liveDiverged = engine.slotCachedLoraKey[slot] != engine.prefixCheckpoints[bestCkptIdx].loraKey or
                          matchPrefixLen(engine.slotCachedTokens[slot], engine.prefixCheckpoints[bestCkptIdx].tokens, liveMin) < liveMin
-      if engine.slotCachedTokens[slot].len >= MinCheckpointTokens and
-         (liveDiverged or engine.slotCachedTokens[slot].len >= bestCkptLen + MinCheckpointStepTokens):
-        savePrefixCheckpoint(engine, hp, slot = slot, protectedTick = protectedTick)
+      # Only snapshot live slot state when it belongs to a different conversation; skip saving
+      # discarded post-decode <think> tails of the same conversation.
+      if liveDiverged and engine.slotCachedTokens[slot].len >= MinCheckpointTokens:
+        savePrefixCheckpoint(engine, hp, slot = slot, protectedTick = protectedTick, isSessionTip = true)
       var resolvedIdx = -1
       for i in 0 ..< engine.prefixCheckpoints.len:
         if engine.prefixCheckpoints[i].lastUsedTick == protectedTick:
@@ -7031,7 +7119,7 @@ proc forwardPrefillSlot*(engine: var HippoEngine, hp: HParams, slot: int,
         startPos = 0
     else:
       if engine.slotCachedTokens[slot].len >= MinCheckpointTokens:
-        savePrefixCheckpoint(engine, hp, slot = slot)
+        savePrefixCheckpoint(engine, hp, slot = slot, isSessionTip = true)
       engine.resetSlot(slot)
       engine.slotCachedLoraKey[slot] = loraKey
       if slot == 0:
@@ -7047,7 +7135,7 @@ proc forwardPrefillSlot*(engine: var HippoEngine, hp: HParams, slot: int,
   engine.lastPrefixReused = startPos
 
   if engine.prefixCacheEnabled and engine.prefixCacheMaxBytes > 0'i64:
-    for splitPos in checkpointSplits:
+    for splitIdx, splitPos in checkpointSplits:
       if splitPos > startPos and splitPos <= maxReuse and
          splitPos >= MinCheckpointTokens and
          (startPos == 0 or splitPos - startPos >= MinCheckpointStepTokens):
@@ -7056,7 +7144,8 @@ proc forwardPrefillSlot*(engine: var HippoEngine, hp: HParams, slot: int,
                                               isCancelled = isCancelled, vision = vision):
           hippoStreamSynchronize(engine.ws.stream)
           return newTensor(@[1, hp.nVocab])
-        savePrefixCheckpoint(engine, hp, slot = slot)
+        let isTip = checkpointSplits.len >= 2 and splitIdx == checkpointSplits.len - 1
+        savePrefixCheckpoint(engine, hp, slot = slot, isSessionTip = isTip)
         startPos = splitPos
 
   engine.lastPrefillStartPos = startPos

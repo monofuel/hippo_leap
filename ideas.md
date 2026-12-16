@@ -6,14 +6,14 @@ verdicts below. Failed experiments remain here as negative evidence.
 
 ## Candidate queue
 
-*Primary Qwen4 benchmark targets going forward: `monofuel/racha-qwen4-35b-a3b-v9/racha-qwen4-35b-a3b-v9-Q6_K.gguf`, `monofuel/racha-qwen4-35b-a3b-v9/racha-qwen4-35b-a3b-v9-Q4_K_XL.gguf`, and `unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` (do not benchmark `OpenUncensored`).*
+*Active long-term optimization tracking: **Racha Flywheel #46** (`racha-qwen4-35b-a3b-v12-base-Q4_K_XL.gguf` + `lora-r20-085` on Azem `gfx1151` & High Steel Turbo `gfx1100`; `cieldalaes` `gfx1103` for isolated testing when Azem is training).*
 
-1. **Incremental Cached `idxKPool` + Qwen4 Decode Kernel Fusion (`AttnSplitCombine+Gate`, Dual `wk+wv` / `wqkv+ssmGate`, Fast `seqLen=1` HC `Q4_K`/`Q6_K`, Vectorized `F32` Router+TopK):**
-   - Cache pooled indexer keys per layer so decode/batched-decode only pools 1 new block every `kpool=4` tokens instead of recomputing all `nPools`; fuse high-frequency adjacent decode kernels to cut the ~700 kernel-drain latency floor (~2.45 ms on High Steel).
-2. **Long-Context Prefill & `WmmaBk64` Fused `Gate+Up+SiLU`:**
-   - Test `WmmaBk64` for fused WMMA `Gate+Up+SiLU` (`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`), and GQA-grouped WMMA QSA sparse prefill (`ctx > 2048`).
-3. **Matched Azem & High Steel 35B Re-Benchmark (Azem training PID `3008860` still active):**
-   - Once Azem `v10-qwen4` training (`PID 3008860`) finishes, pull `master` on Azem and run full matched benchmarks on `racha-v9` (`Q4_K_XL`, `Q6_K`) and `UD-Q4_K_XL` vs `llama.cpp`.
+1. **Azem & High Steel Decode/Prefill Kernel Bottlenecks (`gfx1151` / `gfx1100`):**
+   - Once Azem V13 R5 training completes, run `-d:profileHippo` decode/prefill profiles on V12 (`Q4_K_XL` + `lora-r20-085`, `q8_0` KV, `MTP=3`, `B=1` & `B=4`) to target top remaining buckets (MTP-3 acceptance/overhead, `q8_0` KV GQA-8 attention, grouped MoE LoRA decode overhead, vision `mmproj` latency).
+2. **Prefix-Cache Checkpoint DMA & Compression (`Azem` / `High Steel`):**
+   - Profile pinned host-RAM checkpoint save/restore latency at `20k–30k` context (`~380 MiB` slabs); investigate coalesced GPU pack/unpack kernel (replacing ~110 small `hippoMemcpyAsync` calls with 1 pack kernel + 1 contiguous transfer) to cut cross-slot restore latency further.
+3. **High Steel Turbo NVMe Startup Caching & VRAM Headroom (`#27`):**
+   - Measure cold-vs-warm startup latency and runtime LoRA VRAM/speed overhead on `7900 XTX` (`262k --host-kv --host-emb --kv-quant q8_0`).
 
 ## Experiment log
 
@@ -2094,3 +2094,26 @@ For each completed experiment record:
   - **`PROFILE pp2000` (`seqLen=977`, `sum=1033.50 ms`, excl PLE `1000.27 ms` vs Opt #94 `1012.00 ms`):** `HC (81x)` `161.78 ms` + `MoE+Sh (40x)` `409.29 ms` (includes 38× fused HC combine+norm moved from `HC` bucket) = `571.07 ms` (vs Opt #94 `575.52 ms`); `DeltaNet (30x)` `323.37 ms`; `FullAttn (10x)` `103.23 ms`; `PLE (1x)` `33.23 ms`; `LM Head (1x)` `2.60 ms`.
 - **Verification:** `make test`, `make test-kernels` (SIMPLE), HIP `tests/simple_gpu_kernels.nim` (`gfx1103`, including `testOpt95FusedMoeReduceHcCombineBf16`), native `gfx1103` `hippo_leap` + full `-Rpass-analysis=kernel-resource-usage` audit — all PASS, zero spills.
 - **Verdict:** **PROMOTE**
+
+---
+
+### 2026-12-16 — Opt #135: 4-Tier Prefix-Affinity + LRU Multi-Slot Scheduler, Zero-Pollution Session-Tip Prefix Cache, & Live Cache Telemetry (`Racha Flywheel #46` — `2.16×` End-to-End, `3.19×`–`3.50×` Warm Multi-Agent Turns!)
+
+- **Hypothesis:** Auditing multi-agent `parallel=4` serving (Coworld, EVE Frontier Intern, Discord, Hermes on Azem `:1235` with a `4.0 GiB` prefix cache) uncovered three compounding cache-thrashing bottlenecks:
+  1. `scheduler.nim` always assigned incoming requests to the **lowest-indexed free slot (`slot 0` first)**, so 4 interleaved agents fought over `slot 0` while slots `1..3` sat idle, constantly evicting warm GPU states and defeating `kvAlreadyValid` fast restores.
+  2. Before restoring a checkpoint `bestCkptIdx`, `engine.nim` snapshotted the slot's live state even when `not liveDiverged` (i.e. the same conversation's discarded post-decode `<think>` tail when OpenAI/Hermes clients strip `reasoning_content` between turns), wasting ~300–400 MiB/turn of cache budget and ~2× restore latency on unreachable states.
+  3. Every multi-turn `lastEnd` checkpoint accumulated linearly (`O(N_turns)`), so one long conversation filled the entire 4 GiB cache with superseded turn snapshots and evicted other agents' shared system prompts and tips.
+  4. Prefix-cache reuse was invisible in OpenAI `usage` and `/health`.
+- **Baseline / Machine:** `5a28ef5` on `cieldalaes` (`gfx1103`, native, `racha-qwen4-35b-a3b-v11-Q4_K_XL` local NVMe `v11.gguf`, `--parallel 4 --mtp 3 --kv-quant q8_0 --prefix-cache-ram-gb 0.75`, 4 interleaved agents × 4 turns = 16 requests, reasoning stripped between turns, `temp=0.0`).
+- **Exact change (`src/hippo_leap/{config,gpu/engine,inference,scheduler,responses_api,handlers}.nim`, `tests/{test_config,test_responses_api}.nim`):**
+  - Added pure 4-tier `selectFreeSlotByAffinity` (`config.nim`) + `selectBestFreeSlot` (`engine.nim`) wired into `scheduler.nim` with `slotLastUsedTick`: (1) exact live-slot prefix reuse (`0ms`, `0 B` copy), (2) warm KV-match slot reuse (`kvAlreadyValid = true`, skips all 11 layers of KV/idxKPool copy), (3) empty free slot preservation, (4) LRU warm slot eviction.
+  - Stopped saving discarded same-conversation post-decode `<think>` tails when `not liveDiverged` in `forwardPrefillLastLogits` / `forwardPrefillSlot`.
+  - Marked final turn splits (`checkpointSplits.len >= 2` last index) and eviction snapshots with `isSessionTip = true`; `savePrefixCheckpoint` replaces superseded ancestor `isSessionTip` checkpoints from the same conversation in-place while keeping shared system/tools splits (`isSessionTip = false`) intact.
+  - Emitted `usage.prompt_tokens_details.cached_tokens` (`/v1/chat/completions` JSON + streaming `include_usage`), `usage.input_tokens_details.cached_tokens` (`/v1/responses` JSON + `response.completed` + `GET`), and `prefix_cache` counters (`entries`, `used_mb`, `max_mb`, `hits`, `live_hits`, `kv_skip_hits`, `saves`, `replaced`, `evictions`) in `/health`.
+- **Measured evidence (`cieldalaes` `gfx1103`, `v11.gguf`, 4 agents × 4 interleaved turns = 16 requests, `--parallel 4 --mtp 3 --kv-quant q8_0 --prefix-cache-ram-gb 0.75`):**
+  - **Total 16-request wall time:** **`88.94s -> 41.19s` (`2.16×` faster overall!)**
+  - **Warm turns (`T2..T4`, 12 requests):** **`66.78s -> 20.91s` (`3.19×` faster; Turn 4 avg `5,450 ms -> 1,556 ms` = `3.50×`!)**
+  - **Prefix-cache metrics (`OPT135`):** **`12/12` warm-turn hits (`100%`)**, **`12/12` `kv_skip_hits`** (every single agent routed back to its own warm slot, skipping all KV/idxKPool DMA!), **`12` superseded tips replaced**, **`1` eviction** total (`7` entries, `696/768 MiB` used), **`33,144 / 46,381` (`71.5%` total, `90.2%` on warm turns) cached prompt tokens**.
+  - **Tests:** `make test` (new `selectFreeSlotByAffinity` + `cached_tokens` assertions), `simple_served_model`, `make test-scheduler`, `make test-vision`, `make build-hippo` — all PASS.
+- **Verdict:** **PROMOTE**
+- **Next candidate:** Profile V12 decode/prefill on Azem (`gfx1151`) once V13 R5 training completes, and coalesce host-RAM checkpoint DMA (`~110` copies -> single pack/unpack transfer) for cross-slot restores at 25k+ context.
