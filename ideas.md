@@ -2117,3 +2117,24 @@ For each completed experiment record:
   - **Tests:** `make test` (new `selectFreeSlotByAffinity` + `cached_tokens` assertions), `simple_served_model`, `make test-scheduler`, `make test-vision`, `make build-hippo` — all PASS.
 - **Verdict:** **PROMOTE**
 - **Next candidate:** Profile V12 decode/prefill on Azem (`gfx1151`) once V13 R5 training completes, and coalesce host-RAM checkpoint DMA (`~110` copies -> single pack/unpack transfer) for cross-slot restores at 25k+ context.
+
+---
+
+### 2026-12-16 — Opt #136: Full Fused `WithSh` Routed+Shared LoRA Across `seqLen=1` / `Tile4` / `Tile32 PipeW WMMA` + Critical `Tile32Wmma` `lora_down` Bugfix (`Racha Flywheel #46` — **`1.87×`** on `B=4 MTP=3` V12 `lora-r20-085`!)
+
+- **Hypothesis:** Live production V12 (`lora-r20-085`, `r=32` trunk+shared expert + `moe_lora_rank=8` routed MoE) has BOTH `hasSharedLora == true` and `hasMoeLora == true` across all 40 MoE layers. Two major issues were identified in `runMoeFfn`:
+  1. **Critical correctness bug (`engine.nim` `Tile32Wmma` `seqLen 5..32`):** `gpuMoeDownSumGroupedTile32WmmaWithSh` was passed non-nil `hcXnOut` even when `hasMoeDown == true`, causing fused HC combine+norm to consume `scratch0` and set `hcCombinedOut[] = true` *before* `gpuMoeLoraDownAddGroupedMeta` accumulated `lora_down` — silently dropping all 38 middle layers of routed-MoE `lora_down` during `seqLen 5..32` `WithSh` runs!
+  2. **Disabled `WithSh` fast paths (`engine.nim` `canFuseSharedBase` & `batchSkipFfnF32`):** `(not hasShLora)` disabled ALL three fused `WithSh` paths (`seqLen=1` Opt #50/#51/#60, `seqLen 2..4` `GroupedTile4WithSh`, and `seqLen 5..32` Opt #133 `GroupedTile32WmmaWithSh` PipeW WMMA) and `(not hasFfnLora)` disabled FP16-X `batchSkipFfnF32`, forcing live V12 (`lora-r20-085`) onto the slow unfused fallback (5+ extra launches/layer = 200+ extra launches/step) and CSR prefill path even during `B=1` / `B=4` `MTP=3` decode.
+- **Baseline / Machine:** `18b4c65` on `cieldalaes` (`gfx1103`, native, `v11.gguf` local NVMe + live production V12 `lora-r20-085:0.85`, `--context 2048 -n 64 --kv-quant q8_0`).
+- **Exact change (`src/hippo_leap/safetensors.nim`, `src/hippo_leap/gpu/{kernels_lora,kernels_moe,engine}.nim`, `tests/simple_moe_lora_grouped.nim`):**
+  - Added `dGateUp` and `dShGateUp` support to all three `WithSh` Gate+Up+SiLU paths (`gpuMoeGateUpSiluWithSh`, `gpuMoeGateUpSiluGroupedTile4WithSh`, `gpuMoeGateUpSiluGroupedTile32WmmaWithSh`), with zero divergence on uniform `isSh` groups.
+  - Added `gpuLoraWriteGateUpPair` (2-launch fused shared-expert `gate`+`up` LoRA supporting F32 & FP16 `x`) and `gpuLoraAddWeightedSlot` (2-launch strided shared-expert `down` LoRA reading slot `topK` from `moeInter` and `shGateWeight` from `moeWeights`, supporting F32 & FP16 `moeInter`), plus `interSlotStride`/`weightStride` + LDS `sTmp` caching in `gpuMoeLoraDownAdd`.
+  - Fixed `downHcXn = if hasMoeDown or hasShDown: nil else: hcXnOut` across `Tile32WmmaWithSh` and `Tile4WithSh`; enabled `canFuseSharedBase` for all `WithSh` paths (`seqLen 1`, `2..4`, `5..32`) with routed and/or shared LoRA; enabled `batchSkipFfnF32` with FFN LoRA; parsed `moe_lora_rank` alias in `safetensors.nim`.
+  - Expanded `tests/simple_moe_lora_grouped.nim` to verify combined Routed+Shared LoRA numerical parity across `seqLen=1` (`WithSh`, `rel=1.40e-7`), `seqLen=4` (`Tile4WithSh`, `rel=3.7e-7`), and `seqLen=16` (`Tile32WmmaWithSh` FP16-X, `rel=2.8e-4`).
+- **Measured evidence (`cieldalaes` `gfx1103`, `v11.gguf` + `lora-r20-085:0.85`, `--kv-quant q8_0`, exact greedy output parity across all 3 modes):**
+  - **`B=1, MTP=0` + `lora-r20-085`:** `23.06 -> 23.69 tok/s` GPU (**`+2.7%`**, wall `21.39 -> 21.92`)
+  - **`B=1, MTP=3` + `lora-r20-085`:** `33.68 -> 35.95 tok/s` GPU (**`+6.7%`**, wall `30.04 -> 31.78`, `2.62 tok/step`)
+  - **`B=4, MTP=3` + `lora-r20-085`:** **`61.63 -> 114.99 tok/s` GPU** (peak **`115.6`**, wall `61.57 -> 114.88`, **`+86.6%` / `1.87×`!!**)
+  - **Tests:** `make test`, `make test-moe-lora-grouped` (SIMPLE + HIP `gfx1103`), `make test-scheduler`, `make build-hippo` (`gfx1100` & `gfx1103`) — all PASS.
+- **Verdict:** **PROMOTE**
+- **Next candidate:** Check `gpuMoePrefillGrouped` `canFuseSh` with `hasShLora` for long-prompt prefill (`seqLen >= 64`) on `lora-r20-085`, plus coalesced host-RAM prefix-checkpoint DMA and `B=1` / `MTP=3` attention/DeltaNet trunk LoRA fusion (`gpuLinearTriple` / `gpuLinearDual` with LoRA).

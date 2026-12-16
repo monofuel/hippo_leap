@@ -230,6 +230,8 @@ proc loadLoraConfig*(configPath: string): LoraAdapterConfig =
     result.moeR = j["moe_r"].getInt()
   elif j.hasKey("moe_rank") and j["moe_rank"].kind in {JInt, JFloat}:
     result.moeR = j["moe_rank"].getInt()
+  elif j.hasKey("moe_lora_rank") and j["moe_lora_rank"].kind in {JInt, JFloat}:
+    result.moeR = j["moe_lora_rank"].getInt()
   if j.hasKey("moe_lora_alpha") and j["moe_lora_alpha"].kind in {JInt, JFloat}:
     result.moeLoraAlpha = float32(j["moe_lora_alpha"].getFloat())
   elif j.hasKey("moe_alpha") and j["moe_alpha"].kind in {JInt, JFloat}:

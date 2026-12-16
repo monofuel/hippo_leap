@@ -1182,8 +1182,9 @@ template defineMoeGateUpWithShKernel(procName: untyped, blockElems: static int,
                 gateExps, upExps, shGate, shUp: ptr uint8,
                 indicesData: ptr int32,
                 nCols, expertRows, topK: cint,
-                gateSliceBytes, upSliceBytes: int64) {.hippoGlobal.} =
-    ## Fused MoE + shared expert (slot == topK) Gate+Up+SiLU.
+                gateSliceBytes, upSliceBytes: int64,
+                dGateUp, dShGateUp: ptr cfloat) {.hippoGlobal.} =
+    ## Fused MoE + shared expert (slot == topK) Gate+Up+SiLU with optional routed and shared LoRA deltas.
     let tid = cint(threadIdx.x)
     when HippoWarpSize >= 32:
       let warpId = tid shr 5'i32
@@ -1220,6 +1221,16 @@ template defineMoeGateUpWithShKernel(procName: untyped, blockElems: static int,
       gAcc = warpReduceSum(gAcc)
       uAcc = warpReduceSum(uAcc)
     if lane == 0'i32:
+      if dGateUp != nil and slot < topK:
+        let dArr = cast[ptr UncheckedArray[cfloat]](dGateUp)
+        let dBase = int64(tok * topK + slot) * int64(expertRows * 2'i32)
+        gAcc = gAcc + dArr[dBase + int64(row)]
+        uAcc = uAcc + dArr[dBase + int64(expertRows) + int64(row)]
+      elif dShGateUp != nil and slot == topK:
+        let dArr = cast[ptr UncheckedArray[cfloat]](dShGateUp)
+        let dBase = int64(tok) * int64(expertRows * 2'i32)
+        gAcc = gAcc + dArr[dBase + int64(row)]
+        uAcc = uAcc + dArr[dBase + int64(expertRows) + int64(row)]
       let outIdx = (tok * totalSlots + slot) * expertRows + row
       cast[ptr UncheckedArray[cfloat]](interOut)[outIdx] =
         (gAcc / (1.0'f32 + hippoExpf(-gAcc))) * uAcc
@@ -1228,7 +1239,8 @@ proc moeGateUpSiluWithShQ4KKernel(interOut, xData: ptr cfloat,
                                   gateExps, upExps, shGate, shUp: ptr uint8,
                                   indicesData: ptr int32,
                                   nCols, expertRows, topK: cint,
-                                  gateSliceBytes, upSliceBytes: int64) {.hippoGlobal.} =
+                                  gateSliceBytes, upSliceBytes: int64,
+                                  dGateUp, dShGateUp: ptr cfloat) {.hippoGlobal.} =
   ## Fused Q4_K MoE + shared expert (slot == topK) Gate+Up+SiLU reading xRow once.
   let tid = cint(threadIdx.x)
   when HippoWarpSize >= 32:
@@ -1267,6 +1279,16 @@ proc moeGateUpSiluWithShQ4KKernel(interOut, xData: ptr cfloat,
     gAcc = warpReduceSum(gAcc)
     uAcc = warpReduceSum(uAcc)
   if lane == 0'i32:
+    if dGateUp != nil and slot < topK:
+      let dArr = cast[ptr UncheckedArray[cfloat]](dGateUp)
+      let dBase = int64(tok * topK + slot) * int64(expertRows * 2'i32)
+      gAcc = gAcc + dArr[dBase + int64(row)]
+      uAcc = uAcc + dArr[dBase + int64(expertRows) + int64(row)]
+    elif dShGateUp != nil and slot == topK:
+      let dArr = cast[ptr UncheckedArray[cfloat]](dShGateUp)
+      let dBase = int64(tok) * int64(expertRows * 2'i32)
+      gAcc = gAcc + dArr[dBase + int64(row)]
+      uAcc = uAcc + dArr[dBase + int64(expertRows) + int64(row)]
     let outIdx = (tok * totalSlots + slot) * expertRows + row
     cast[ptr UncheckedArray[cfloat]](interOut)[outIdx] =
       (gAcc / (1.0'f32 + hippoExpf(-gAcc))) * uAcc
@@ -1275,7 +1297,8 @@ proc moeGateUpSiluWithShQ5KKernel(interOut, xData: ptr cfloat,
                                   gateExps, upExps, shGate, shUp: ptr uint8,
                                   indicesData: ptr int32,
                                   nCols, expertRows, topK: cint,
-                                  gateSliceBytes, upSliceBytes: int64) {.hippoGlobal.} =
+                                  gateSliceBytes, upSliceBytes: int64,
+                                  dGateUp, dShGateUp: ptr cfloat) {.hippoGlobal.} =
   ## Fused Q5_K MoE + shared expert (slot == topK) Gate+Up+SiLU reading xRow once via q5kDualRowDot.
   let tid = cint(threadIdx.x)
   when HippoWarpSize >= 32:
@@ -1314,6 +1337,16 @@ proc moeGateUpSiluWithShQ5KKernel(interOut, xData: ptr cfloat,
     gAcc = warpReduceSum(gAcc)
     uAcc = warpReduceSum(uAcc)
   if lane == 0'i32:
+    if dGateUp != nil and slot < topK:
+      let dArr = cast[ptr UncheckedArray[cfloat]](dGateUp)
+      let dBase = int64(tok * topK + slot) * int64(expertRows * 2'i32)
+      gAcc = gAcc + dArr[dBase + int64(row)]
+      uAcc = uAcc + dArr[dBase + int64(expertRows) + int64(row)]
+    elif dShGateUp != nil and slot == topK:
+      let dArr = cast[ptr UncheckedArray[cfloat]](dShGateUp)
+      let dBase = int64(tok) * int64(expertRows * 2'i32)
+      gAcc = gAcc + dArr[dBase + int64(row)]
+      uAcc = uAcc + dArr[dBase + int64(expertRows) + int64(row)]
     let outIdx = (tok * totalSlots + slot) * expertRows + row
     cast[ptr UncheckedArray[cfloat]](interOut)[outIdx] =
       (gAcc / (1.0'f32 + hippoExpf(-gAcc))) * uAcc
@@ -1322,7 +1355,8 @@ proc moeGateUpSiluWithShQ6KKernel(interOut, xData: ptr cfloat,
                                   gateExps, upExps, shGate, shUp: ptr uint8,
                                   indicesData: ptr int32,
                                   nCols, expertRows, topK: cint,
-                                  gateSliceBytes, upSliceBytes: int64) {.hippoGlobal.} =
+                                  gateSliceBytes, upSliceBytes: int64,
+                                  dGateUp, dShGateUp: ptr cfloat) {.hippoGlobal.} =
   ## Fused Q6_K MoE + shared expert (slot == topK) Gate+Up+SiLU reading xRow once.
   let tid = cint(threadIdx.x)
   when HippoWarpSize >= 32:
@@ -1361,6 +1395,16 @@ proc moeGateUpSiluWithShQ6KKernel(interOut, xData: ptr cfloat,
     gAcc = warpReduceSum(gAcc)
     uAcc = warpReduceSum(uAcc)
   if lane == 0'i32:
+    if dGateUp != nil and slot < topK:
+      let dArr = cast[ptr UncheckedArray[cfloat]](dGateUp)
+      let dBase = int64(tok * topK + slot) * int64(expertRows * 2'i32)
+      gAcc = gAcc + dArr[dBase + int64(row)]
+      uAcc = uAcc + dArr[dBase + int64(expertRows) + int64(row)]
+    elif dShGateUp != nil and slot == topK:
+      let dArr = cast[ptr UncheckedArray[cfloat]](dShGateUp)
+      let dBase = int64(tok) * int64(expertRows * 2'i32)
+      gAcc = gAcc + dArr[dBase + int64(row)]
+      uAcc = uAcc + dArr[dBase + int64(expertRows) + int64(row)]
     let outIdx = (tok * totalSlots + slot) * expertRows + row
     cast[ptr UncheckedArray[cfloat]](interOut)[outIdx] =
       (gAcc / (1.0'f32 + hippoExpf(-gAcc))) * uAcc
@@ -1375,7 +1419,8 @@ when HippoWarpSize >= 32:
                   gateExps, upExps, shGate, shUp: ptr uint8,
                   indicesData: ptr int32,
                   nCols, expertRows, topK: cint,
-                  gateSliceBytes, upSliceBytes: int64) {.hippoGlobal.} =
+                  gateSliceBytes, upSliceBytes: int64,
+                  dGateUp, dShGateUp: ptr cfloat) {.hippoGlobal.} =
       ## 2-rows-per-warp Q4_K MoE Gate+Up+SiLU (even nBlocks): shares xRow & xLo/xHi across 4 dot products.
       let tid = cint(threadIdx.x)
       let warpId = tid shr 5'i32
@@ -1494,17 +1539,36 @@ when HippoWarpSize >= 32:
       let rg0 = warpReduceSum(g0); let ru0 = warpReduceSum(u0)
       let rg1 = warpReduceSum(g1); let ru1 = warpReduceSum(u1)
       if lane == 0'i32:
+        var g0v = rg0; var u0v = ru0
+        var g1v = rg1; var u1v = ru1
+        if dGateUp != nil and slot < topK:
+          let dArr = cast[ptr UncheckedArray[cfloat]](dGateUp)
+          let dBase = int64(tok * topK + slot) * int64(expertRows * 2'i32)
+          g0v = g0v + dArr[dBase + int64(row0)]
+          u0v = u0v + dArr[dBase + int64(expertRows) + int64(row0)]
+          if hasR1:
+            g1v = g1v + dArr[dBase + int64(row1)]
+            u1v = u1v + dArr[dBase + int64(expertRows) + int64(row1)]
+        elif dShGateUp != nil and slot == topK:
+          let dArr = cast[ptr UncheckedArray[cfloat]](dShGateUp)
+          let dBase = int64(tok) * int64(expertRows * 2'i32)
+          g0v = g0v + dArr[dBase + int64(row0)]
+          u0v = u0v + dArr[dBase + int64(expertRows) + int64(row0)]
+          if hasR1:
+            g1v = g1v + dArr[dBase + int64(row1)]
+            u1v = u1v + dArr[dBase + int64(expertRows) + int64(row1)]
         let dst = cast[ptr UncheckedArray[cfloat]](interOut)
         let ob = (tok * totalSlots + slot) * expertRows
-        dst[ob + row0] = (rg0 / (1.0'f32 + hippoExpf(-rg0))) * ru0
+        dst[ob + row0] = (g0v / (1.0'f32 + hippoExpf(-g0v))) * u0v
         if hasR1:
-          dst[ob + row1] = (rg1 / (1.0'f32 + hippoExpf(-rg1))) * ru1
+          dst[ob + row1] = (g1v / (1.0'f32 + hippoExpf(-g1v))) * u1v
 
   proc moeGateUpSiluWithShQ6K2RowKernel(interOut, xData: ptr cfloat,
                                         gateExps, upExps, shGate, shUp: ptr uint8,
                                         indicesData: ptr int32,
                                         nCols, expertRows, topK: cint,
-                                        gateSliceBytes, upSliceBytes: int64) {.hippoGlobal.} =
+                                        gateSliceBytes, upSliceBytes: int64,
+                                        dGateUp, dShGateUp: ptr cfloat) {.hippoGlobal.} =
     ## 2-rows-per-warp Q6_K MoE Gate+Up+SiLU (even nBlocks, B>=2): halves xRow loads.
     let tid = cint(threadIdx.x)
     let warpId = tid shr 5'i32
@@ -1577,11 +1641,29 @@ when HippoWarpSize >= 32:
     let rg0 = warpReduceSum(g0); let ru0 = warpReduceSum(u0)
     let rg1 = warpReduceSum(g1); let ru1 = warpReduceSum(u1)
     if lane == 0'i32:
+      var g0v = rg0; var u0v = ru0
+      var g1v = rg1; var u1v = ru1
+      if dGateUp != nil and slot < topK:
+        let dArr = cast[ptr UncheckedArray[cfloat]](dGateUp)
+        let dBase = int64(tok * topK + slot) * int64(expertRows * 2'i32)
+        g0v = g0v + dArr[dBase + int64(row0)]
+        u0v = u0v + dArr[dBase + int64(expertRows) + int64(row0)]
+        if hasR1:
+          g1v = g1v + dArr[dBase + int64(row1)]
+          u1v = u1v + dArr[dBase + int64(expertRows) + int64(row1)]
+      elif dShGateUp != nil and slot == topK:
+        let dArr = cast[ptr UncheckedArray[cfloat]](dShGateUp)
+        let dBase = int64(tok) * int64(expertRows * 2'i32)
+        g0v = g0v + dArr[dBase + int64(row0)]
+        u0v = u0v + dArr[dBase + int64(expertRows) + int64(row0)]
+        if hasR1:
+          g1v = g1v + dArr[dBase + int64(row1)]
+          u1v = u1v + dArr[dBase + int64(expertRows) + int64(row1)]
       let dst = cast[ptr UncheckedArray[cfloat]](interOut)
       let ob = (tok * totalSlots + slot) * expertRows
-      dst[ob + row0] = (rg0 / (1.0'f32 + hippoExpf(-rg0))) * ru0
+      dst[ob + row0] = (g0v / (1.0'f32 + hippoExpf(-g0v))) * u0v
       if hasR1:
-        dst[ob + row1] = (rg1 / (1.0'f32 + hippoExpf(-rg1))) * ru1
+        dst[ob + row1] = (g1v / (1.0'f32 + hippoExpf(-g1v))) * u1v
 
   defineMoeGateUpQ4K2RowKernel(moeGateUpSiluWithShQ4K2RowKernel, false)
   defineMoeGateUpQ4K2RowKernel(moeGateUpWithShQ4K_Q8_0_2RowKernel, true)
@@ -1595,7 +1677,8 @@ template defineMoeGateUpWithShMixedKernel(procName: untyped,
                 gateExps, upExps, shGate, shUp: ptr uint8,
                 indicesData: ptr int32,
                 nCols, expertRows, topK: cint,
-                gateSliceBytes, upSliceBytes: int64) {.hippoGlobal.} =
+                gateSliceBytes, upSliceBytes: int64,
+                dGateUp, dShGateUp: ptr cfloat) {.hippoGlobal.} =
     ## Mixed-quant fused MoE routed (rDotExpr) + shared expert (sDotExpr, slot == topK) Gate+Up+SiLU.
     let tid = cint(threadIdx.x)
     when HippoWarpSize >= 32:
@@ -1643,6 +1726,16 @@ template defineMoeGateUpWithShMixedKernel(procName: untyped,
       gAcc = warpReduceSum(gAcc)
       uAcc = warpReduceSum(uAcc)
     if lane == 0'i32:
+      if dGateUp != nil and slot < topK:
+        let dArr = cast[ptr UncheckedArray[cfloat]](dGateUp)
+        let dBase = int64(tok * topK + slot) * int64(expertRows * 2'i32)
+        gAcc = gAcc + dArr[dBase + int64(row)]
+        uAcc = uAcc + dArr[dBase + int64(expertRows) + int64(row)]
+      elif dShGateUp != nil and slot == topK:
+        let dArr = cast[ptr UncheckedArray[cfloat]](dShGateUp)
+        let dBase = int64(tok) * int64(expertRows * 2'i32)
+        gAcc = gAcc + dArr[dBase + int64(row)]
+        uAcc = uAcc + dArr[dBase + int64(expertRows) + int64(row)]
       let outIdx = (tok * totalSlots + slot) * expertRows + row
       cast[ptr UncheckedArray[cfloat]](interOut)[outIdx] =
         (gAcc / (1.0'f32 + hippoExpf(-gAcc))) * uAcc
@@ -2694,7 +2787,8 @@ proc canFuseMoeWithSh*(gateExps, upExps, downExps, shGate, shUp, shDown: GpuQuan
 
 proc gpuMoeGateUpSiluWithSh*(interOut, x, indices: pointer,
                              gateExps, upExps, shGate, shUp: GpuQuantMatrix,
-                             topK, seqLen: int, stream: HippoStream) =
+                             topK, seqLen: int, stream: HippoStream,
+                             dGateUp: pointer = nil, dShGateUp: pointer = nil) =
   ## Launch one fused kernel for routed topK experts plus shared expert (slot topK) Gate+Up+SiLU.
   if gateExps.qType != upExps.qType or shGate.qType != shUp.qType:
     raise newException(ValueError, "MoE+shared gate/up quant mismatch")
@@ -2707,6 +2801,7 @@ proc gpuMoeGateUpSiluWithSh*(interOut, x, indices: pointer,
   var idxPtr = indices
   var nc = gateExps.nCols.cint; var nr = gateExps.nRows.cint; var tk = topK.cint
   var gsb = gateExps.sliceBytes.int64; var usb = upExps.sliceBytes.int64
+  var dPtr = dGateUp; var dShPtr = dShGateUp
   let rType = gateExps.qType
   let sType = shGate.qType
   if rType == sType:
@@ -2717,32 +2812,32 @@ proc gpuMoeGateUpSiluWithSh*(interOut, x, indices: pointer,
           let grid2 = newDim3(((gateExps.nRows + RowsPerBlock * 2 - 1) div (RowsPerBlock * 2)).uint32,
                               ((topK + 1) * seqLen).uint32)
           hippoLaunchKernel(moeGateUpSiluWithShQ4K2RowKernel, gridDim = grid2, blockDim = blk, stream = stream,
-                            args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, idxPtr, nc, nr, tk, gsb, usb))
+                            args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, idxPtr, nc, nr, tk, gsb, usb, dPtr, dShPtr))
           return
       hippoLaunchKernel(moeGateUpSiluWithShQ4KKernel, gridDim = grid, blockDim = blk, stream = stream,
-                        args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, idxPtr, nc, nr, tk, gsb, usb))
+                        args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, idxPtr, nc, nr, tk, gsb, usb, dPtr, dShPtr))
     of GgmlTypeQ5K:
       hippoLaunchKernel(moeGateUpSiluWithShQ5KKernel, gridDim = grid, blockDim = blk, stream = stream,
-                        args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, idxPtr, nc, nr, tk, gsb, usb))
+                        args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, idxPtr, nc, nr, tk, gsb, usb, dPtr, dShPtr))
     of GgmlTypeQ6K:
       when HippoWarpSize >= 32:
         if seqLen >= 2 and ((gateExps.nCols div 256) and 1) == 0:
           let grid2 = newDim3(((gateExps.nRows + RowsPerBlock * 2 - 1) div (RowsPerBlock * 2)).uint32,
                               ((topK + 1) * seqLen).uint32)
           hippoLaunchKernel(moeGateUpSiluWithShQ6K2RowKernel, gridDim = grid2, blockDim = blk, stream = stream,
-                            args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, idxPtr, nc, nr, tk, gsb, usb))
+                            args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, idxPtr, nc, nr, tk, gsb, usb, dPtr, dShPtr))
           return
       hippoLaunchKernel(moeGateUpSiluWithShQ6KKernel, gridDim = grid, blockDim = blk, stream = stream,
-                        args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, idxPtr, nc, nr, tk, gsb, usb))
+                        args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, idxPtr, nc, nr, tk, gsb, usb, dPtr, dShPtr))
     of GgmlTypeQ8_0:
       hippoLaunchKernel(moeGateUpSiluWithShQ8_0Kernel, gridDim = grid, blockDim = blk, stream = stream,
-                        args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, idxPtr, nc, nr, tk, gsb, usb))
+                        args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, idxPtr, nc, nr, tk, gsb, usb, dPtr, dShPtr))
     of GgmlTypeIQ4NL:
       hippoLaunchKernel(moeGateUpSiluWithShIQ4NLKernel, gridDim = grid, blockDim = blk, stream = stream,
-                        args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, idxPtr, nc, nr, tk, gsb, usb))
+                        args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, idxPtr, nc, nr, tk, gsb, usb, dPtr, dShPtr))
     of GgmlTypeIQ4XS:
       hippoLaunchKernel(moeGateUpSiluWithShIQ4XSKernel, gridDim = grid, blockDim = blk, stream = stream,
-                        args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, idxPtr, nc, nr, tk, gsb, usb))
+                        args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, idxPtr, nc, nr, tk, gsb, usb, dPtr, dShPtr))
     else:
       raise newException(ValueError, "unsupported MoE+shared gate/up quant type: " & $rType)
   elif rType == GgmlTypeQ4K and sType == GgmlTypeQ8_0:
@@ -2751,31 +2846,31 @@ proc gpuMoeGateUpSiluWithSh*(interOut, x, indices: pointer,
         let grid2 = newDim3(((gateExps.nRows + RowsPerBlock * 2 - 1) div (RowsPerBlock * 2)).uint32,
                             ((topK + 1) * seqLen).uint32)
         hippoLaunchKernel(moeGateUpWithShQ4K_Q8_0_2RowKernel, gridDim = grid2, blockDim = blk, stream = stream,
-                          args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, idxPtr, nc, nr, tk, gsb, usb))
+                          args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, idxPtr, nc, nr, tk, gsb, usb, dPtr, dShPtr))
         return
     hippoLaunchKernel(moeGateUpWithShQ4K_Q8_0Kernel, gridDim = grid, blockDim = blk, stream = stream,
-                      args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, idxPtr, nc, nr, tk, gsb, usb))
+                      args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, idxPtr, nc, nr, tk, gsb, usb, dPtr, dShPtr))
   elif rType == GgmlTypeQ5K and sType == GgmlTypeQ8_0:
     hippoLaunchKernel(moeGateUpWithShQ5K_Q8_0Kernel, gridDim = grid, blockDim = blk, stream = stream,
-                      args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, idxPtr, nc, nr, tk, gsb, usb))
+                      args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, idxPtr, nc, nr, tk, gsb, usb, dPtr, dShPtr))
   elif rType == GgmlTypeQ4K and sType == GgmlTypeQ6K:
     hippoLaunchKernel(moeGateUpWithShQ4K_Q6KKernel, gridDim = grid, blockDim = blk, stream = stream,
-                      args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, idxPtr, nc, nr, tk, gsb, usb))
+                      args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, idxPtr, nc, nr, tk, gsb, usb, dPtr, dShPtr))
   elif rType == GgmlTypeQ5K and sType == GgmlTypeQ6K:
     hippoLaunchKernel(moeGateUpWithShQ5K_Q6KKernel, gridDim = grid, blockDim = blk, stream = stream,
-                      args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, idxPtr, nc, nr, tk, gsb, usb))
+                      args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, idxPtr, nc, nr, tk, gsb, usb, dPtr, dShPtr))
   elif rType == GgmlTypeQ6K and sType == GgmlTypeQ8_0:
     hippoLaunchKernel(moeGateUpWithShQ6K_Q8_0Kernel, gridDim = grid, blockDim = blk, stream = stream,
-                      args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, idxPtr, nc, nr, tk, gsb, usb))
+                      args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, idxPtr, nc, nr, tk, gsb, usb, dPtr, dShPtr))
   elif rType == GgmlTypeIQ4XS and sType == GgmlTypeQ8_0:
     hippoLaunchKernel(moeGateUpWithShIQ4XS_Q8_0Kernel, gridDim = grid, blockDim = blk, stream = stream,
-                      args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, idxPtr, nc, nr, tk, gsb, usb))
+                      args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, idxPtr, nc, nr, tk, gsb, usb, dPtr, dShPtr))
   elif rType == GgmlTypeIQ4XS and sType == GgmlTypeQ6K:
     hippoLaunchKernel(moeGateUpWithShIQ4XS_Q6KKernel, gridDim = grid, blockDim = blk, stream = stream,
-                      args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, idxPtr, nc, nr, tk, gsb, usb))
+                      args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, idxPtr, nc, nr, tk, gsb, usb, dPtr, dShPtr))
   elif rType == GgmlTypeIQ4XS and sType == GgmlTypeQ4K:
     hippoLaunchKernel(moeGateUpWithShIQ4XS_Q4KKernel, gridDim = grid, blockDim = blk, stream = stream,
-                      args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, idxPtr, nc, nr, tk, gsb, usb))
+                      args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, idxPtr, nc, nr, tk, gsb, usb, dPtr, dShPtr))
   else:
     raise newException(ValueError, "unsupported mixed MoE+shared gate/up quant: " & $rType & " + " & $sType)
 
@@ -7344,9 +7439,12 @@ when HippoWarpSize >= 32:
       let slot = ts and 0xFF'i32
       let tok = ts shr 8'i32
       let routedK = totalSlots - 1'i32
-      if dGateUp != nil and slot < routedK:
+      if dGateUp != nil:
         let dArr = cast[ptr UncheckedArray[cfloat]](dGateUp)
-        let dBase = int64(tok * routedK + slot) * int64(2'i32 * nRows)
+        let dBase = if slot < routedK:
+                      int64(tok * routedK + slot) * int64(2'i32 * nRows)
+                    else:
+                      int64(tok) * int64(2'i32 * nRows)
         sg = sg + dArr[dBase + int64(row)]
         su = su + dArr[dBase + int64(nRows + row)]
       outArr[(tok * totalSlots + slot) * nRows + row] =
@@ -7855,7 +7953,7 @@ when HippoWarpSize >= 32:
                   wGateExps, wUpExps, wShGate, wShUp: ptr uint8,
                   grpMeta: ptr int32,
                   nCols, nRows, topK: cint, gsb, usb: int64,
-                  dGateUp: ptr cfloat) {.hippoGlobal.} =
+                  dGateUp, dShGateUp: ptr cfloat) {.hippoGlobal.} =
       ## Grouped Tile4 same-quant MoE+Sh Gate+Up+SiLU (loads each unique/shared expert weight once for <= 4 tokens).
       let meta = cast[ptr UncheckedArray[int32]](grpMeta)
       let g = cint(blockIdx.y)
@@ -7875,15 +7973,16 @@ when HippoWarpSize >= 32:
       let wU = cast[ptr UncheckedArray[uint8]](if isSh: wShUp else: wUpExps)
       let rbG = (if isSh: 0'i64 else: int64(expId) * gsb) + int64(row) * rowStride
       let rbU = (if isSh: 0'i64 else: int64(expId) * usb) + int64(row) * rowStride
+      let dUse = if isSh: dShGateUp else: dGateUp
       bodyTmpl(cast[ptr UncheckedArray[cfloat]](interOut), cast[ptr UncheckedArray[cfloat]](xData),
-               wG, wU, rbG, rbU, nCols, nRows, topK + 1'i32, row, lane, cnt, ts0, ts1, ts2, ts3, dGateUp)
+               wG, wU, rbG, rbU, nCols, nRows, topK + 1'i32, row, lane, cnt, ts0, ts1, ts2, ts3, dUse)
 
   template defineMoeGateUpGroupedTile4MixedQ8ShKernel(procName: untyped, rBlkBytes: static int, rBodyTmpl: untyped) =
     proc procName(interOut, xData: ptr cfloat,
                   wGateExps, wUpExps, wShGate, wShUp: ptr uint8,
                   grpMeta: ptr int32,
                   nCols, nRows, topK: cint, gsb, usb: int64,
-                  dGateUp: ptr cfloat) {.hippoGlobal.} =
+                  dGateUp, dShGateUp: ptr cfloat) {.hippoGlobal.} =
       ## Grouped Tile4 mixed-quant (routed Q4_K/Q5_K + Q8_0 shared) MoE+Sh Gate+Up+SiLU.
       let meta = cast[ptr UncheckedArray[int32]](grpMeta)
       let g = cint(blockIdx.y)
@@ -7905,7 +8004,7 @@ when HippoWarpSize >= 32:
         moeGroupedGateUpQ8_0Body(outArr, xArr,
                                  cast[ptr UncheckedArray[uint8]](wShGate),
                                  cast[ptr UncheckedArray[uint8]](wShUp),
-                                 rb, rb, nCols, nRows, topK + 1'i32, row, lane, cnt, ts0, ts1, ts2, ts3, cast[ptr cfloat](nil))
+                                 rb, rb, nCols, nRows, topK + 1'i32, row, lane, cnt, ts0, ts1, ts2, ts3, dShGateUp)
       else:
         let rStride = int64(nCols div 256'i32) * int64(rBlkBytes)
         let rbG = int64(expId) * gsb + int64(row) * rStride
@@ -7921,7 +8020,7 @@ when HippoWarpSize >= 32:
                   wGateExps, wUpExps, wShGate, wShUp: ptr uint8,
                   grpMeta: ptr int32,
                   nCols, nRows, topK: cint, gsb, usb: int64,
-                  dGateUp: ptr cfloat) {.hippoGlobal.} =
+                  dGateUp, dShGateUp: ptr cfloat) {.hippoGlobal.} =
       ## Grouped Tile4 mixed-quant (256-elem routed + 256-elem shared) MoE+Sh Gate+Up+SiLU.
       let meta = cast[ptr UncheckedArray[int32]](grpMeta)
       let g = cint(blockIdx.y)
@@ -7943,7 +8042,7 @@ when HippoWarpSize >= 32:
         sBodyTmpl(outArr, xArr,
                   cast[ptr UncheckedArray[uint8]](wShGate),
                   cast[ptr UncheckedArray[uint8]](wShUp),
-                  rb, rb, nCols, nRows, topK + 1'i32, row, lane, cnt, ts0, ts1, ts2, ts3, cast[ptr cfloat](nil))
+                  rb, rb, nCols, nRows, topK + 1'i32, row, lane, cnt, ts0, ts1, ts2, ts3, dShGateUp)
       else:
         let rStride = int64(nCols div 256'i32) * int64(rBlkBytes)
         let rbG = int64(expId) * gsb + int64(row) * rStride
@@ -7984,14 +8083,14 @@ proc canMoeGateUpGroupedTile4WithSh*(gateExps, upExps, shGate, shUp: GpuQuantMat
 proc gpuMoeGateUpSiluGroupedTile4WithSh*(interOut, x, grpMeta: pointer,
                                          gateExps, upExps, shGate, shUp: GpuQuantMatrix,
                                          topK, seqLen: int, stream: HippoStream,
-                                         dGateUp: pointer = nil) =
+                                         dGateUp: pointer = nil, dShGateUp: pointer = nil) =
   ## Launch grouped Tile4 MoE+Sh Gate+Up+SiLU reading each unique/shared expert weight once per Tile4 chunk.
   when HippoWarpSize >= 32:
     let maxGroups = ((seqLen + 3) div 4) + seqLen * topK
     let grid = newDim3(((gateExps.nRows + RowsPerBlock - 1) div RowsPerBlock).uint32,
                        maxGroups.uint32)
     let blk = newDim3(GpuBlockSize.uint32)
-    var oPtr = interOut; var xPtr = x; var mPtr = grpMeta; var dPtr = dGateUp
+    var oPtr = interOut; var xPtr = x; var mPtr = grpMeta; var dPtr = dGateUp; var dShPtr = dShGateUp
     var gPtr = gateExps.buf.devPtr; var uPtr = upExps.buf.devPtr
     var sgPtr = shGate.buf.devPtr; var suPtr = shUp.buf.devPtr
     var nc = gateExps.nCols.cint; var nr = gateExps.nRows.cint; var tk = topK.cint
@@ -7999,33 +8098,33 @@ proc gpuMoeGateUpSiluGroupedTile4WithSh*(interOut, x, grpMeta: pointer,
     let rType = gateExps.qType; let sType = shGate.qType
     if rType == GgmlTypeQ4K and sType == GgmlTypeQ4K:
       hippoLaunchKernel(moeGateUpSiluGroupedTile4Q4KKernel, gridDim = grid, blockDim = blk, stream = stream,
-                        args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, mPtr, nc, nr, tk, gsb, usb, dPtr))
+                        args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, mPtr, nc, nr, tk, gsb, usb, dPtr, dShPtr))
     elif rType == GgmlTypeQ6K and sType == GgmlTypeQ6K:
       hippoLaunchKernel(moeGateUpSiluGroupedTile4Q6KKernel, gridDim = grid, blockDim = blk, stream = stream,
-                        args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, mPtr, nc, nr, tk, gsb, usb, dPtr))
+                        args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, mPtr, nc, nr, tk, gsb, usb, dPtr, dShPtr))
     elif rType == GgmlTypeIQ4XS and sType == GgmlTypeIQ4XS:
       hippoLaunchKernel(moeGateUpSiluGroupedTile4IQ4XSKernel, gridDim = grid, blockDim = blk, stream = stream,
-                        args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, mPtr, nc, nr, tk, gsb, usb, dPtr))
+                        args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, mPtr, nc, nr, tk, gsb, usb, dPtr, dShPtr))
     elif rType == GgmlTypeIQ4XS and sType == GgmlTypeQ8_0:
       hippoLaunchKernel(moeGateUpSiluGroupedTile4IQ4XS_Q8_0Kernel, gridDim = grid, blockDim = blk, stream = stream,
-                        args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, mPtr, nc, nr, tk, gsb, usb, dPtr))
+                        args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, mPtr, nc, nr, tk, gsb, usb, dPtr, dShPtr))
     elif rType == GgmlTypeIQ4XS and sType == GgmlTypeQ6K:
       hippoLaunchKernel(moeGateUpSiluGroupedTile4IQ4XS_Q6KKernel, gridDim = grid, blockDim = blk, stream = stream,
-                        args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, mPtr, nc, nr, tk, gsb, usb, dPtr))
+                        args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, mPtr, nc, nr, tk, gsb, usb, dPtr, dShPtr))
     elif rType == GgmlTypeIQ4XS and sType == GgmlTypeQ4K:
       hippoLaunchKernel(moeGateUpSiluGroupedTile4IQ4XS_Q4KKernel, gridDim = grid, blockDim = blk, stream = stream,
-                        args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, mPtr, nc, nr, tk, gsb, usb, dPtr))
+                        args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, mPtr, nc, nr, tk, gsb, usb, dPtr, dShPtr))
     elif rType == GgmlTypeQ4K and sType == GgmlTypeQ8_0:
       hippoLaunchKernel(moeGateUpSiluGroupedTile4Q4K_Q8_0Kernel, gridDim = grid, blockDim = blk, stream = stream,
-                        args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, mPtr, nc, nr, tk, gsb, usb, dPtr))
+                        args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, mPtr, nc, nr, tk, gsb, usb, dPtr, dShPtr))
     elif rType == GgmlTypeQ5K and sType == GgmlTypeQ8_0:
       hippoLaunchKernel(moeGateUpSiluGroupedTile4Q5K_Q8_0Kernel, gridDim = grid, blockDim = blk, stream = stream,
-                        args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, mPtr, nc, nr, tk, gsb, usb, dPtr))
+                        args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, mPtr, nc, nr, tk, gsb, usb, dPtr, dShPtr))
     else:
       hippoLaunchKernel(moeGateUpSiluGroupedTile4Q6K_Q8_0Kernel, gridDim = grid, blockDim = blk, stream = stream,
-                        args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, mPtr, nc, nr, tk, gsb, usb, dPtr))
+                        args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, mPtr, nc, nr, tk, gsb, usb, dPtr, dShPtr))
   else:
-    discard dGateUp
+    discard dGateUp; discard dShGateUp
 
 # ---------------------------------------------------------------------------
 # Opt #81: Small-batch (seqLen in 2..4) Grouped Tile4 MoE+Sh Down + Reduce.
@@ -9407,7 +9506,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       wGateExps, wUpExps, wShGate, wShUp: ptr uint8,
       grpMeta: ptr int32,
       nCols, nRows, topK: cint, gsb, usb: int64,
-      dGateUp: ptr cfloat
+      dGateUp, dShGateUp: ptr cfloat
     ) {.hippoGlobal.} =
       ## Opt #125/#132: 256T (4x2 warp grid, zero sRed) PipeW Q4_K WMMA 64x32 grouped MoE+Sh Gate+Up+SiLU (F32 or FP16 x).
       var sW {.hippoShared.}: array[WmmaBm * WmmaStride64, uint16]
@@ -9573,7 +9672,8 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
 
       let lrOut = warpM * 16'i32 + lane16
       let totalSlots = topK + 1'i32
-      let dArr = cast[ptr UncheckedArray[cfloat]](dGateUp)
+      let dUse = if isSh: dShGateUp else: dGateUp
+      let dArr = cast[ptr UncheckedArray[cfloat]](dUse)
       if useKSplit:
         let sRed = cast[ptr UncheckedArray[cfloat]](addr sW[0])
         if warpN == 1'i32:
@@ -9595,8 +9695,11 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
                 let ts = sTs[lt]
                 let tok = ts shr 8'i32
                 let slot = ts and 0xFF'i32
-                if dGateUp != nil and slot < topK:
-                  let dBase = int64(tok * topK + slot) * int64(2'i32 * nRows)
+                if dUse != nil:
+                  let dBase = if slot < topK:
+                                int64(tok * topK + slot) * int64(2'i32 * nRows)
+                              else:
+                                int64(tok) * int64(2'i32 * nRows)
                   gv = gv + dArr[dBase + int64(r)]
                   uv = uv + dArr[dBase + int64(nRows + r)]
                 let outIdx = (tok * totalSlots + slot) * nRows + r
@@ -9613,8 +9716,11 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
               let ts = sTs[lt]
               let tok = ts shr 8'i32
               let slot = ts and 0xFF'i32
-              if dGateUp != nil and slot < topK:
-                let dBase = int64(tok * topK + slot) * int64(2'i32 * nRows)
+              if dUse != nil:
+                let dBase = if slot < topK:
+                              int64(tok * topK + slot) * int64(2'i32 * nRows)
+                            else:
+                              int64(tok) * int64(2'i32 * nRows)
                 gv = gv + dArr[dBase + int64(r)]
                 uv = uv + dArr[dBase + int64(nRows + r)]
               let outIdx = (tok * totalSlots + slot) * nRows + r
@@ -9953,13 +10059,14 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
 proc gpuMoeGateUpSiluGroupedTile32WmmaWithSh*(interOut, x, grpMeta: pointer,
                                               gateExps, upExps, shGate, shUp: GpuQuantMatrix,
                                               nExperts, topK, seqLen: int, stream: HippoStream,
-                                              xIsFp16 = false, dGateUp: pointer = nil) =
-  ## Launch single-pass PipeW WMMA 64x32 grouped MoE+Sh Gate+Up+SiLU (1 weight read per active/shared expert, seqLen 5..32, optional FP16 x and routed-MoE LoRA delta).
+                                              xIsFp16 = false, dGateUp: pointer = nil,
+                                              dShGateUp: pointer = nil) =
+  ## Launch single-pass PipeW WMMA 64x32 grouped MoE+Sh Gate+Up+SiLU (1 weight read per active/shared expert, seqLen 5..32, optional FP16 x and routed/shared LoRA deltas).
   when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
     let maxGroups = 1 + min(nExperts, seqLen * topK)
     let grid = newDim3(((gateExps.nRows + 63) div 64).uint32, maxGroups.uint32)
     let blk = newDim3(256'u32)
-    var oPtr = interOut; var xPtr = x; var mPtr = grpMeta; var dPtr = dGateUp
+    var oPtr = interOut; var xPtr = x; var mPtr = grpMeta; var dPtr = dGateUp; var dShPtr = dShGateUp
     var gPtr = gateExps.buf.devPtr; var uPtr = upExps.buf.devPtr
     var sgPtr = shGate.buf.devPtr; var suPtr = shUp.buf.devPtr
     var nc = gateExps.nCols.cint; var nr = gateExps.nRows.cint; var tk = topK.cint
@@ -9967,15 +10074,15 @@ proc gpuMoeGateUpSiluGroupedTile32WmmaWithSh*(interOut, x, grpMeta: pointer,
     if xIsFp16:
       hippoLaunchKernel(moeGateUpSiluGroupedTile32Q4KWmma64x32PipeWF16XKernel,
                         gridDim = grid, blockDim = blk, stream = stream,
-                        args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, mPtr, nc, nr, tk, gsb, usb, dPtr))
+                        args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, mPtr, nc, nr, tk, gsb, usb, dPtr, dShPtr))
     else:
       hippoLaunchKernel(moeGateUpSiluGroupedTile32Q4KWmma64x32PipeWKernel,
                         gridDim = grid, blockDim = blk, stream = stream,
-                        args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, mPtr, nc, nr, tk, gsb, usb, dPtr))
+                        args = hippoArgs(oPtr, xPtr, gPtr, uPtr, sgPtr, suPtr, mPtr, nc, nr, tk, gsb, usb, dPtr, dShPtr))
   else:
     discard interOut; discard x; discard grpMeta; discard gateExps; discard upExps
     discard shGate; discard shUp; discard nExperts; discard topK; discard seqLen; discard stream
-    discard xIsFp16; discard dGateUp
+    discard xIsFp16; discard dGateUp; discard dShGateUp
 
 proc gpuMoeDownSumGroupedTile32WmmaWithSh*(dstOut, pairOut, interBuf, weights, grpMeta: pointer,
                                            downExps, shDown: GpuQuantMatrix,
