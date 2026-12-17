@@ -3,7 +3,7 @@
 import
   std/[math, os, random],
   hippo,
-  hippo_leap/config,
+  hippo_leap/[config, quant],
   hippo_leap/gpu/[types, kernels_vision, vision_encoder]
 
 proc testLayerNormAndGelu() =
@@ -197,9 +197,140 @@ proc testMmprojMetadataLoad() =
   doAssert vm.cfg.nHead == 16 and vm.cfg.headDim == 72 and vm.cfg.projDim == 2048
   doAssert vm.cfg.posGridSide == 48
 
+proc testVisionWmmaAndFusedOps() =
+  ## Verify Opt #140 direct-FP16 LayerNorm, fused Bias+GELU+F16-pad, fused Bias+Residual,
+  ## and WMMA 64x32 bidirectional vision attention parity against scalar FP32 reference.
+  let stream = hippoStreamCreate()
+  defer: hippoStreamDestroy(stream)
+  var rng = initRand(140)
+
+  # 1. LayerNorm direct-FP16 output parity.
+  block:
+    const NTok = 5
+    const Dim = 72
+    const Eps = 1e-6'f32
+    var x = newSeq[float32](NTok * Dim)
+    var w = newSeq[float32](Dim)
+    var b = newSeq[float32](Dim)
+    for i in 0 ..< x.len: x[i] = float32(rng.rand(2.0) - 1.0)
+    for i in 0 ..< Dim:
+      w[i] = float32(rng.rand(1.0) + 0.5)
+      b[i] = float32(rng.rand(0.4) - 0.2)
+    var xBuf = allocGpuBuf(x.len * 4)
+    var wBuf = allocGpuBuf(Dim * 4)
+    var bBuf = allocGpuBuf(Dim * 4)
+    var refBuf = allocGpuBuf(x.len * 4)
+    var f16Buf = allocGpuBuf(x.len * 2)
+    hippoMemcpy(xBuf.devPtr, addr x[0], x.len * 4, HippoMemcpyHostToDevice)
+    hippoMemcpy(wBuf.devPtr, addr w[0], Dim * 4, HippoMemcpyHostToDevice)
+    hippoMemcpy(bBuf.devPtr, addr b[0], Dim * 4, HippoMemcpyHostToDevice)
+    gpuLayerNorm(refBuf.devPtr, xBuf.devPtr, wBuf.devPtr, bBuf.devPtr, NTok, Dim, Eps, stream, outIsFp16 = false)
+    gpuLayerNorm(f16Buf.devPtr, xBuf.devPtr, wBuf.devPtr, bBuf.devPtr, NTok, Dim, Eps, stream, outIsFp16 = true)
+    hippoStreamSynchronize(stream)
+    var refOut = newSeq[float32](x.len)
+    var f16Out = newSeq[uint16](x.len)
+    hippoMemcpy(addr refOut[0], refBuf.devPtr, x.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr f16Out[0], f16Buf.devPtr, x.len * 2, HippoMemcpyDeviceToHost)
+    for i in 0 ..< x.len:
+      doAssert abs(quant.halfToFloat(f16Out[i]) - refOut[i]) < 5e-3'f32
+
+  # 2. Fused Bias + GELU + FP16 + zero-padding parity.
+  block:
+    const NTok = 4
+    const SrcDim = 72
+    const PadDim = 128
+    var x = newSeq[float32](NTok * SrcDim)
+    var b = newSeq[float32](SrcDim)
+    for i in 0 ..< x.len: x[i] = float32(rng.rand(3.0) - 1.5)
+    for i in 0 ..< SrcDim: b[i] = float32(rng.rand(0.5) - 0.25)
+    var xBuf = allocGpuBuf(x.len * 4)
+    var refBuf = allocGpuBuf(x.len * 4)
+    var bBuf = allocGpuBuf(SrcDim * 4)
+    var padF16Buf = allocGpuBuf(NTok * PadDim * 2)
+    hippoMemcpy(xBuf.devPtr, addr x[0], x.len * 4, HippoMemcpyHostToDevice)
+    hippoMemcpy(refBuf.devPtr, addr x[0], x.len * 4, HippoMemcpyHostToDevice)
+    hippoMemcpy(bBuf.devPtr, addr b[0], SrcDim * 4, HippoMemcpyHostToDevice)
+    gpuAddBiasGelu(refBuf.devPtr, bBuf.devPtr, NTok, SrcDim, stream)
+    gpuAddBiasGeluToF16Padded(padF16Buf.devPtr, xBuf.devPtr, bBuf.devPtr, NTok, SrcDim, PadDim, stream)
+    hippoStreamSynchronize(stream)
+    var refOut = newSeq[float32](x.len)
+    var padOut = newSeq[uint16](NTok * PadDim)
+    hippoMemcpy(addr refOut[0], refBuf.devPtr, x.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr padOut[0], padF16Buf.devPtr, padOut.len * 2, HippoMemcpyDeviceToHost)
+    for t in 0 ..< NTok:
+      for c in 0 ..< PadDim:
+        let v = padOut[t * PadDim + c]
+        if c < SrcDim:
+          doAssert abs(quant.halfToFloat(v) - refOut[t * SrcDim + c]) < 5e-3'f32
+        else:
+          doAssert v == 0'u16
+
+  # 3. Fused Bias + Residual parity.
+  block:
+    const NTok = 6
+    const Dim = 64
+    var dst = newSeq[float32](NTok * Dim)
+    var delta = newSeq[float32](NTok * Dim)
+    var bias = newSeq[float32](Dim)
+    for i in 0 ..< dst.len:
+      dst[i] = float32(rng.rand(2.0) - 1.0)
+      delta[i] = float32(rng.rand(2.0) - 1.0)
+    for i in 0 ..< Dim: bias[i] = float32(rng.rand(1.0) - 0.5)
+    var dBuf = allocGpuBuf(dst.len * 4)
+    var delBuf = allocGpuBuf(delta.len * 4)
+    var bBuf = allocGpuBuf(Dim * 4)
+    hippoMemcpy(dBuf.devPtr, addr dst[0], dst.len * 4, HippoMemcpyHostToDevice)
+    hippoMemcpy(delBuf.devPtr, addr delta[0], delta.len * 4, HippoMemcpyHostToDevice)
+    hippoMemcpy(bBuf.devPtr, addr bias[0], Dim * 4, HippoMemcpyHostToDevice)
+    gpuAddBiasResidual(dBuf.devPtr, delBuf.devPtr, bBuf.devPtr, NTok, Dim, stream)
+    hippoStreamSynchronize(stream)
+    var got = newSeq[float32](dst.len)
+    hippoMemcpy(addr got[0], dBuf.devPtr, dst.len * 4, HippoMemcpyDeviceToHost)
+    for t in 0 ..< NTok:
+      for d in 0 ..< Dim:
+        let idx = t * Dim + d
+        doAssert abs(got[idx] - (dst[idx] + delta[idx] + bias[d])) < 1e-5'f32
+
+  # 4. WMMA 64x32 Bidirectional Attention parity vs scalar reference for headDim=72 (Wmma80) and 96 (Wmma128),
+  #    non-multiple token count (75), both FP32 and direct-FP16 output.
+  for headDim in [72, 96]:
+    const NTok = 75
+    const NHeads = 4
+    let nEmb = NHeads * headDim
+    var qkv = newSeq[float32](NTok * 3 * nEmb)
+    for i in 0 ..< qkv.len: qkv[i] = float32(rng.rand(1.6) - 0.8)
+    var qkvBuf = allocGpuBuf(qkv.len * 4)
+    var refBuf = allocGpuBuf(NTok * nEmb * 4)
+    var wmmaF32Buf = allocGpuBuf(NTok * nEmb * 4)
+    var wmmaF16Buf = allocGpuBuf(NTok * nEmb * 2)
+    hippoMemcpy(qkvBuf.devPtr, addr qkv[0], qkv.len * 4, HippoMemcpyHostToDevice)
+    gpuVisionBidirectionalAttn(refBuf.devPtr, qkvBuf.devPtr, NTok, NHeads, headDim, stream,
+                               outIsFp16 = false, forceScalar = true)
+    gpuVisionBidirectionalAttn(wmmaF32Buf.devPtr, qkvBuf.devPtr, NTok, NHeads, headDim, stream,
+                               outIsFp16 = false, forceScalar = false)
+    gpuVisionBidirectionalAttn(wmmaF16Buf.devPtr, qkvBuf.devPtr, NTok, NHeads, headDim, stream,
+                               outIsFp16 = true, forceScalar = false)
+    hippoStreamSynchronize(stream)
+    var refOut = newSeq[float32](NTok * nEmb)
+    var gotF32 = newSeq[float32](NTok * nEmb)
+    var gotF16 = newSeq[uint16](NTok * nEmb)
+    hippoMemcpy(addr refOut[0], refBuf.devPtr, refOut.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr gotF32[0], wmmaF32Buf.devPtr, gotF32.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr gotF16[0], wmmaF16Buf.devPtr, gotF16.len * 2, HippoMemcpyDeviceToHost)
+    var maxDiffF32 = 0.0'f32
+    var maxDiffF16 = 0.0'f32
+    for i in 0 ..< refOut.len:
+      let d32 = abs(gotF32[i] - refOut[i])
+      let d16 = abs(quant.halfToFloat(gotF16[i]) - refOut[i])
+      if d32 > maxDiffF32: maxDiffF32 = d32
+      if d16 > maxDiffF16: maxDiffF16 = d16
+    doAssert maxDiffF32 < 3e-3'f32, "WMMA F32 vision attn drift headDim=" & $headDim & " maxDiff=" & $maxDiffF32
+    doAssert maxDiffF16 < 5e-3'f32, "WMMA F16 vision attn drift headDim=" & $headDim & " maxDiff=" & $maxDiffF16
+
 when isMainModule:
   testLayerNormAndGelu()
   testVisionRopeAndBidirectionalAttn()
+  testVisionWmmaAndFusedOps()
   testImRope3D()
   testMmprojMetadataLoad()
   echo "[OK] simple_vision_kernels passed"

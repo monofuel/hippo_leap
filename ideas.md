@@ -8,11 +8,13 @@ verdicts below. Failed experiments remain here as negative evidence.
 
 *Active long-term optimization tracking: **Racha Flywheel #46** (`racha-qwen4-35b-a3b-v12-base-Q4_K_XL.gguf` + `lora-r20-085` on Azem `gfx1151` & High Steel Turbo `gfx1100`; `cieldalaes` `gfx1103` for isolated testing when Azem is training).*
 
-1. **Azem & High Steel Decode/Prefill Kernel Bottlenecks (`gfx1151` / `gfx1100`):**
-   - Once Azem V13 R5 training completes, run `-d:profileHippo` decode/prefill profiles on V12 (`Q4_K_XL` + `lora-r20-085`, `q8_0` KV, `MTP=3`, `B=1` & `B=4`) to target top remaining buckets (MTP-3 acceptance/overhead, `q8_0` KV GQA-8 attention, grouped MoE LoRA decode overhead, vision `mmproj` latency).
-2. **Prefix-Cache Checkpoint DMA & Compression (`Azem` / `High Steel`):**
-   - Profile pinned host-RAM checkpoint save/restore latency at `20k–30k` context (`~380 MiB` slabs); investigate coalesced GPU pack/unpack kernel (replacing ~110 small `hippoMemcpyAsync` calls with 1 pack kernel + 1 contiguous transfer) to cut cross-slot restore latency further.
-3. **High Steel Turbo NVMe Startup Caching & VRAM Headroom (`#27`):**
+1. **Prefix-Cache Pinned-Slab Reuse & Coalesced DMA (`Azem` / `High Steel` — Opt #141):**
+   - Reuse pinned host-RAM slabs in-place on session-tip replacement/eviction (eliminating synchronous `hipHostMalloc`/`hipHostFree` IOMMU churn) and coalesce `~62–128` separate `hippoMemcpyAsync` calls into a single GPU scatter/gather copy kernel + 1 contiguous transfer.
+2. **Graceful-Drain Shutdown Audit (from Azem `:1235` restart report):**
+   - Check why `Drain grace elapsed with 1 active request(s); shutting down.` hung at 99% CPU until SIGKILL on the Dec 15 binary and ensure clean bounded exit even with an active in-flight request.
+3. **Azem & High Steel Decode/Prefill Kernel Bottlenecks (`gfx1151` / `gfx1100`):**
+   - Once Azem V13 R5 training completes, run `-d:profileHippo` decode/prefill profiles on V12 (`Q4_K_XL` + `lora-r20-085`, `q8_0` KV, `MTP=3`, `B=1` & `B=4`) to target top remaining buckets (MTP-3 acceptance/overhead, `q8_0` KV GQA-8 attention, grouped MoE LoRA decode overhead).
+4. **High Steel Turbo NVMe Startup Caching & VRAM Headroom (`#27`):**
    - Measure cold-vs-warm startup latency and runtime LoRA VRAM/speed overhead on `7900 XTX` (`262k --host-kv --host-emb --kv-quant q8_0`).
 
 ## Experiment log
@@ -2200,3 +2202,23 @@ For each completed experiment record:
   - **Tests:** `make test`, `make test-moe-lora-grouped` (SIMPLE + HIP `gfx1103`), `make test-scheduler`, `make build-hippo` (`gfx1100` & `gfx1103`) — all PASS.
 - **Verdict:** **PROMOTE**
 - **Next candidate:** Coalesced host-RAM prefix-checkpoint DMA (`~110` copies -> single packed GPU/host transfer) for fast 20k–30k cross-slot restores, and vision `mmproj` encode latency profiling on `cieldalaes`.
+
+---
+
+### 2026-12-16 — Opt #140: Zero-Scratch RDNA3 FP16 WMMA `64×32` Bidirectional Vision FlashAttention-2 + Direct-FP16 ViT Fusion + Persistent Vision Workspace (`Racha Flywheel #46` — **`512×512`: `3,693 -> 200.6 ms` (`18.4×`)**, **`768×768`: `19,108 -> 531.5 ms` (`36.0×`)**, **`1280×720`: `>45s -> 1,107 ms` (`>40×`)**, **`cosSim = 0.9999987`**)
+
+- **Hypothesis:** Profiling Qwen4 `mmproj-BF16.gguf` (27-layer 447M ViT + 2×2 spatial merger) on `cieldalaes` (`gfx1103`) showed catastrophic `O(N²)` vision encode latency (`512×512`: `3,692.6 ms`, `768×768`: `19,107.7 ms`, `1280×720`: `>45s`). `visionBidirectionalAttnKernel` launched `(nHeads, nTokens)` blocks with zero Q-tiling, streaming `1.32 TB` of scalar FP32 K/V reads across 27 layers on `768×768`; meanwhile each `encodeImage` allocated/freed 7 GPU buffers and fired `162` redundant FP16-convert/bias/residual launches across 27 layers.
+- **Baseline / Machine:** `f45aeec` (Opt #139) on `cieldalaes` (`gfx1103`, native, `mmproj-BF16.gguf` local NVMe).
+- **Exact change (`src/hippo_leap/gpu/{kernels_vision,vision_encoder}.nim`, `tests/simple_vision_kernels.nim`):**
+  - Added zero-scratch RDNA3 FP16 WMMA `64×32` Bidirectional FlashAttention-2 (`visionBidirectionalAttnWmma80Kernel` for `headDim <= 80` covering Qwen4 ViT `headDim = 72`, and `visionBidirectionalAttnWmma128Kernel` for `headDim <= 128`) with named scalar register fragments (`private_segment_fixed_size: 0`, `122 VGPRs`, zero spills — eliminating a `352 B/thread` scratch spill seen in v1 `array[5, HippoWmmaFloat8]` that limited speedup to `7.6×`), pre-transposed 16B-aligned `sVt` (`ds_read_b128`), `visFastExp2f`, 4-`shflXor` `visPackFragP`, `grid = (nQBlocks, nHeads)` so all concurrent CUs share one head's K/V in L2 cache, and direct FP16 output (`outIsFp16 = true`).
+  - Added direct-FP16 output to `layerNormKernel` / `visionBidirectionalAttnKernel`, fused `gpuAddBiasGeluToF16Padded` (`-27` padded FP16 converts/image), fused `gpuAddBiasResidual` (`-54` bias+residual launches/image), replaced per-thread `hippoPow` in `visionRope2dKernel` with host-precomputed `negTwoLogFreqOverHalf` + `hippoExpf`, and added persistent `VisionWorkRef` activation workspace on `VisionModel` (reused when GPU-resident, transiently allocated under `--host-mmproj` so host-streamed mode keeps `~0` persistent VRAM).
+  - Expanded `tests/simple_vision_kernels.nim` (`testVisionWmmaAndFusedOps`) verifying WMMA vs scalar parity (`headDim = 72, 96`, non-multiple `nTokens = 75`, FP32 & FP16 out) plus direct-FP16 LayerNorm, fused Bias+GELU+F16-pad, and fused Bias+Residual.
+- **Measured evidence (`cieldalaes` `gfx1103`, `mmproj-BF16.gguf`, 3-run best after warmup):**
+  - **`512×512` (`1,024` patches / `256` merged):** `3,692.6 ms` -> **`200.6 ms`** (`18.4×` faster; `--host-mmproj`: `246.7 ms`)
+  - **`768×768` (`2,304` patches / `576` merged):** `19,107.7 ms` -> **`531.5 ms`** (`36.0×` faster; `--host-mmproj`: `577.8 ms`)
+  - **`1280×720` (`3,520` patches / `880` merged):** `>45,000 ms` -> **`1,106.7 ms`** (`>40×` faster; `--host-mmproj`: `1,095.9 ms`)
+  - **`1536×1024` (`6,144` patches / `1,536` merged):** *(~140s)* -> **`2,829.1 ms`** (`~50×` faster; `--host-mmproj`: `2,847.2 ms`)
+  - **Parity:** Full 27-layer + 2×2 merger `512×512` output vs `f45aeec` scalar baseline: **`cosSim = 0.9999987`**, `meanAbs = 0.000040`, `maxDiff = 0.00226`; GPU-resident vs `--host-mmproj` bit-exact (`cosSim = 1.00000000`, `maxDiff = 0.000000`).
+  - **Tests:** `make test-vision` (SIMPLE + HIP `gfx1103`), `make test`, `make test-scheduler`, `make build-hippo` (`gfx1100`, `gfx1103`, `gfx1151`) — all PASS.
+- **Verdict:** **PROMOTE**
+- **Next candidate:** Opt #141 (prefix-cache pinned-slab reuse + coalesced GPU pack/unpack DMA) and auditing the graceful-drain 99%-CPU shutdown note from Azem `:1235`.

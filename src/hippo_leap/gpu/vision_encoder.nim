@@ -52,6 +52,15 @@ type
     ffnDownW: GpuQuantMatrix
     ffnDownB: GpuBuf
 
+  VisionWorkRef = ref object
+    xBuf: GpuBuf
+    curBuf: GpuBuf
+    scratchBuf: GpuBuf
+    auxBuf: GpuBuf
+    xFp16Buf: GpuBuf
+    posYBuf: GpuBuf
+    posXBuf: GpuBuf
+
   VisionModel* = object
     loaded*: bool
     path*: string
@@ -72,6 +81,8 @@ type
     mm2WGpu: GpuQuantMatrix
     mm2BGpu: GpuBuf
     layersGpu: seq[VisionLayerGpu]
+    # Reusable activation buffers (kept persistent only when GPU-resident so --host-mmproj stays ~0 VRAM).
+    work: VisionWorkRef
     # Small host-RAM LRU cache of encoded image embeddings for multi-turn image reuse.
     embedCache: ref seq[EncodedImage]
 
@@ -366,6 +377,7 @@ proc loadVisionModel*(mmprojPath: string,
         ffnDownB: uploadVecF32ToGpu(result.gguf, requireInfo(result.infos, p & "ffn_down.bias")),
       )
 
+  result.work = VisionWorkRef()
   result.embedCache = new(seq[EncodedImage])
   result.loaded = true
 
@@ -374,6 +386,7 @@ proc closeVisionModel*(vm: var VisionModel) =
   vm.layersGpu.setLen(0)
   vm.patchWeightHost.setLen(0)
   vm.posEmbHost.setLen(0)
+  vm.work = nil
   if vm.embedCache != nil:
     vm.embedCache[].setLen(0)
   if vm.gguf.data != nil or vm.gguf.shards.len > 0:
@@ -495,17 +508,31 @@ proc encodeImage*(vm: VisionModel, img: RgbImage, imageHash: uint64,
           posXHost[pIdx] = cint(tx * cfg.mergeSize + dx)
           inc pIdx
 
-  # Allocate transient activation buffers (automatically freed by GpuBuf destructors on return).
+  # Reuse persistent activation workspace when GPU-resident (zero hipMalloc/hipFree per image);
+  # allocate transiently when hostResident so --host-mmproj stays ~0 persistent VRAM.
   let nFfnPad = (cfg.nFfn + 63) and (not 63)
   let canPadDown = when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16): nPos >= 64 else: false
   let maxHiddenElems = max(nPos * cfg.nFfn, max(nPos * cfg.nEmb * 3, nMerged * mergedDim))
-  var xBuf = allocGpuBuf(nPos * cfg.nEmb * sizeof(float32))
-  var curBuf = allocGpuBuf(nPos * cfg.nEmb * sizeof(float32))
-  var scratchBuf = allocGpuBuf(maxHiddenElems * sizeof(float32))
-  var auxBuf = allocGpuBuf(max(nPos * cfg.nEmb, max(nPos * patchDim, nMerged * cfg.projDim)) * sizeof(float32))
-  var xFp16Buf = allocGpuBuf(max(nPos * nFfnPad, max(nPos * cfg.nEmb, nMerged * mergedDim)) * sizeof(uint16))
-  var posYBuf = allocGpuBuf(nPos * sizeof(cint))
-  var posXBuf = allocGpuBuf(nPos * sizeof(cint))
+  let workRef = if (not vm.hostResident) and vm.work != nil: vm.work else: VisionWorkRef()
+  ensureGpuBuf(workRef.xBuf, nPos * cfg.nEmb * sizeof(float32))
+  ensureGpuBuf(workRef.curBuf, nPos * cfg.nEmb * sizeof(float32))
+  ensureGpuBuf(workRef.scratchBuf, maxHiddenElems * sizeof(float32))
+  ensureGpuBuf(workRef.auxBuf, max(nPos * cfg.nEmb, max(nPos * patchDim, nMerged * cfg.projDim)) * sizeof(float32))
+  ensureGpuBuf(workRef.xFp16Buf, max(nPos * nFfnPad, max(nPos * cfg.nEmb, nMerged * mergedDim)) * sizeof(uint16))
+  ensureGpuBuf(workRef.posYBuf, nPos * sizeof(cint))
+  ensureGpuBuf(workRef.posXBuf, nPos * sizeof(cint))
+  let xBuf = workRef.xBuf
+  let curBuf = workRef.curBuf
+  let scratchBuf = workRef.scratchBuf
+  let auxBuf = workRef.auxBuf
+  let xFp16Buf = workRef.xFp16Buf
+  let posYBuf = workRef.posYBuf
+  let posXBuf = workRef.posXBuf
+
+  let canDirectFp16 = when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+    nPos >= 64 and (cfg.nEmb and 63) == 0
+  else:
+    false
 
   # Pre-allocate staging buffers once when hostResident so no mid-stream reallocation occurs.
   var stageMatA, stageMatPad, stageVecA, stageVecB: GpuBuf
@@ -549,66 +576,108 @@ proc encodeImage*(vm: VisionModel, img: RgbImage, imageHash: uint64,
     let p = &"v.blk.{l}."
 
     if vm.hostResident:
+      let qkvInfo = requireInfo(vm.infos, p & "attn_qkv.weight")
       ln1W = loadVecIntoStagingBuf(vm.gguf, requireInfo(vm.infos, p & "ln1.weight"), stageVecA, stream)
       ln1B = loadVecIntoStagingBuf(vm.gguf, requireInfo(vm.infos, p & "ln1.bias"), stageVecB, stream)
-      gpuLayerNorm(curBuf.devPtr, xBuf.devPtr, ln1W.devPtr, ln1B.devPtr, nPos, cfg.nEmb, cfg.eps, stream)
-
-      qkvW = loadTensorIntoStagingMat(vm.gguf, requireInfo(vm.infos, p & "attn_qkv.weight"),
-                                      cfg.nEmb, cfg.nEmb * 3, stageMatA, stream)
-      qkvB = loadVecIntoStagingBuf(vm.gguf, requireInfo(vm.infos, p & "attn_qkv.bias"), stageVecA, stream)
-      runLinearMaybeFp16(scratchBuf.devPtr, curBuf.devPtr, xFp16Buf.devPtr, qkvW, nPos, stream)
+      if canDirectFp16 and qkvInfo.elemType == GgmlTypeBF16:
+        gpuLayerNorm(xFp16Buf.devPtr, xBuf.devPtr, ln1W.devPtr, ln1B.devPtr,
+                     nPos, cfg.nEmb, cfg.eps, stream, outIsFp16 = true)
+        qkvW = loadTensorIntoStagingMat(vm.gguf, qkvInfo, cfg.nEmb, cfg.nEmb * 3, stageMatA, stream)
+        qkvB = loadVecIntoStagingBuf(vm.gguf, requireInfo(vm.infos, p & "attn_qkv.bias"), stageVecA, stream)
+        gpuLinear(scratchBuf.devPtr, xFp16Buf.devPtr, qkvW, nPos, stream, xIsFp16 = true)
+      else:
+        gpuLayerNorm(curBuf.devPtr, xBuf.devPtr, ln1W.devPtr, ln1B.devPtr, nPos, cfg.nEmb, cfg.eps, stream)
+        qkvW = loadTensorIntoStagingMat(vm.gguf, qkvInfo, cfg.nEmb, cfg.nEmb * 3, stageMatA, stream)
+        qkvB = loadVecIntoStagingBuf(vm.gguf, requireInfo(vm.infos, p & "attn_qkv.bias"), stageVecA, stream)
+        runLinearMaybeFp16(scratchBuf.devPtr, curBuf.devPtr, xFp16Buf.devPtr, qkvW, nPos, stream)
       gpuAddBias(scratchBuf.devPtr, qkvB.devPtr, nPos, cfg.nEmb * 3, stream)
 
       gpuVisionRope2d(scratchBuf.devPtr, posYBuf.devPtr, posXBuf.devPtr,
                       nPos, cfg.nHead, cfg.headDim, cfg.ropeTheta, stream)
-      gpuVisionBidirectionalAttn(auxBuf.devPtr, scratchBuf.devPtr, nPos, cfg.nHead, cfg.headDim, stream)
+      let outInfo = requireInfo(vm.infos, p & "attn_out.weight")
+      if canDirectFp16 and outInfo.elemType == GgmlTypeBF16:
+        gpuVisionBidirectionalAttn(xFp16Buf.devPtr, scratchBuf.devPtr, nPos, cfg.nHead, cfg.headDim,
+                                   stream, outIsFp16 = true)
+        outW = loadTensorIntoStagingMat(vm.gguf, outInfo, cfg.nEmb, cfg.nEmb, stageMatA, stream)
+        outB = loadVecIntoStagingBuf(vm.gguf, requireInfo(vm.infos, p & "attn_out.bias"), stageVecA, stream)
+        gpuLinear(curBuf.devPtr, xFp16Buf.devPtr, outW, nPos, stream, xIsFp16 = true)
+      else:
+        gpuVisionBidirectionalAttn(auxBuf.devPtr, scratchBuf.devPtr, nPos, cfg.nHead, cfg.headDim, stream)
+        outW = loadTensorIntoStagingMat(vm.gguf, outInfo, cfg.nEmb, cfg.nEmb, stageMatA, stream)
+        outB = loadVecIntoStagingBuf(vm.gguf, requireInfo(vm.infos, p & "attn_out.bias"), stageVecA, stream)
+        runLinearMaybeFp16(curBuf.devPtr, auxBuf.devPtr, xFp16Buf.devPtr, outW, nPos, stream)
+      gpuAddBiasResidual(xBuf.devPtr, curBuf.devPtr, outB.devPtr, nPos, cfg.nEmb, stream)
 
-      outW = loadTensorIntoStagingMat(vm.gguf, requireInfo(vm.infos, p & "attn_out.weight"),
-                                      cfg.nEmb, cfg.nEmb, stageMatA, stream)
-      outB = loadVecIntoStagingBuf(vm.gguf, requireInfo(vm.infos, p & "attn_out.bias"), stageVecA, stream)
-      runLinearMaybeFp16(curBuf.devPtr, auxBuf.devPtr, xFp16Buf.devPtr, outW, nPos, stream)
-      gpuAddBias(curBuf.devPtr, outB.devPtr, nPos, cfg.nEmb, stream)
-      gpuAddResidualVec(xBuf.devPtr, xBuf.devPtr, curBuf.devPtr, nPos * cfg.nEmb, stream)
-
+      let ffnUpInfo = requireInfo(vm.infos, p & "ffn_up.weight")
+      let ffnDownInfo = requireInfo(vm.infos, p & "ffn_down.weight")
       ln2W = loadVecIntoStagingBuf(vm.gguf, requireInfo(vm.infos, p & "ln2.weight"), stageVecA, stream)
       ln2B = loadVecIntoStagingBuf(vm.gguf, requireInfo(vm.infos, p & "ln2.bias"), stageVecB, stream)
-      gpuLayerNorm(curBuf.devPtr, xBuf.devPtr, ln2W.devPtr, ln2B.devPtr, nPos, cfg.nEmb, cfg.eps, stream)
+      if canDirectFp16 and ffnUpInfo.elemType == GgmlTypeBF16:
+        gpuLayerNorm(xFp16Buf.devPtr, xBuf.devPtr, ln2W.devPtr, ln2B.devPtr,
+                     nPos, cfg.nEmb, cfg.eps, stream, outIsFp16 = true)
+        ffnUpW = loadTensorIntoStagingMat(vm.gguf, ffnUpInfo, cfg.nEmb, cfg.nFfn, stageMatA, stream)
+        ffnUpB = loadVecIntoStagingBuf(vm.gguf, requireInfo(vm.infos, p & "ffn_up.bias"), stageVecA, stream)
+        gpuLinear(scratchBuf.devPtr, xFp16Buf.devPtr, ffnUpW, nPos, stream, xIsFp16 = true)
+      else:
+        gpuLayerNorm(curBuf.devPtr, xBuf.devPtr, ln2W.devPtr, ln2B.devPtr, nPos, cfg.nEmb, cfg.eps, stream)
+        ffnUpW = loadTensorIntoStagingMat(vm.gguf, ffnUpInfo, cfg.nEmb, cfg.nFfn, stageMatA, stream)
+        ffnUpB = loadVecIntoStagingBuf(vm.gguf, requireInfo(vm.infos, p & "ffn_up.bias"), stageVecA, stream)
+        runLinearMaybeFp16(scratchBuf.devPtr, curBuf.devPtr, xFp16Buf.devPtr, ffnUpW, nPos, stream)
 
-      ffnUpW = loadTensorIntoStagingMat(vm.gguf, requireInfo(vm.infos, p & "ffn_up.weight"),
-                                        cfg.nEmb, cfg.nFfn, stageMatA, stream)
-      ffnUpB = loadVecIntoStagingBuf(vm.gguf, requireInfo(vm.infos, p & "ffn_up.bias"), stageVecA, stream)
-      runLinearMaybeFp16(scratchBuf.devPtr, curBuf.devPtr, xFp16Buf.devPtr, ffnUpW, nPos, stream)
-      gpuAddBiasGelu(scratchBuf.devPtr, ffnUpB.devPtr, nPos, cfg.nFfn, stream)
-
-      ffnDownW = loadTensorIntoStagingMat(vm.gguf, requireInfo(vm.infos, p & "ffn_down.weight"),
-                                          cfg.nFfn, cfg.nEmb, stageMatA, stream,
-                                          padStageBuf = (if canPadDown: addr stageMatPad else: nil))
-      ffnDownB = loadVecIntoStagingBuf(vm.gguf, requireInfo(vm.infos, p & "ffn_down.bias"), stageVecA, stream)
-      runLinearMaybeFp16(curBuf.devPtr, scratchBuf.devPtr,
-                         (if canPadDown: xFp16Buf.devPtr else: nil),
-                         ffnDownW, nPos, stream, srcCols = cfg.nFfn)
-      gpuAddBias(curBuf.devPtr, ffnDownB.devPtr, nPos, cfg.nEmb, stream)
-      gpuAddResidualVec(xBuf.devPtr, xBuf.devPtr, curBuf.devPtr, nPos * cfg.nEmb, stream)
+      if canDirectFp16 and ffnDownInfo.elemType == GgmlTypeBF16 and canPadDown:
+        gpuAddBiasGeluToF16Padded(xFp16Buf.devPtr, scratchBuf.devPtr, ffnUpB.devPtr,
+                                  nPos, cfg.nFfn, nFfnPad, stream)
+        ffnDownW = loadTensorIntoStagingMat(vm.gguf, ffnDownInfo, cfg.nFfn, cfg.nEmb, stageMatA, stream,
+                                            padStageBuf = addr stageMatPad)
+        ffnDownB = loadVecIntoStagingBuf(vm.gguf, requireInfo(vm.infos, p & "ffn_down.bias"), stageVecA, stream)
+        gpuLinear(curBuf.devPtr, xFp16Buf.devPtr, ffnDownW, nPos, stream, xIsFp16 = true)
+      else:
+        gpuAddBiasGelu(scratchBuf.devPtr, ffnUpB.devPtr, nPos, cfg.nFfn, stream)
+        ffnDownW = loadTensorIntoStagingMat(vm.gguf, ffnDownInfo, cfg.nFfn, cfg.nEmb, stageMatA, stream,
+                                            padStageBuf = (if canPadDown: addr stageMatPad else: nil))
+        ffnDownB = loadVecIntoStagingBuf(vm.gguf, requireInfo(vm.infos, p & "ffn_down.bias"), stageVecA, stream)
+        runLinearMaybeFp16(curBuf.devPtr, scratchBuf.devPtr,
+                           (if canPadDown: xFp16Buf.devPtr else: nil),
+                           ffnDownW, nPos, stream, srcCols = cfg.nFfn)
+      gpuAddBiasResidual(xBuf.devPtr, curBuf.devPtr, ffnDownB.devPtr, nPos, cfg.nEmb, stream)
     else:
       let lw = vm.layersGpu[l]
-      gpuLayerNorm(curBuf.devPtr, xBuf.devPtr, lw.ln1W.devPtr, lw.ln1B.devPtr, nPos, cfg.nEmb, cfg.eps, stream)
-      runLinearMaybeFp16(scratchBuf.devPtr, curBuf.devPtr, xFp16Buf.devPtr, lw.qkvW, nPos, stream)
+      if canDirectFp16 and lw.qkvW.qType == GgmlTypeBF16:
+        gpuLayerNorm(xFp16Buf.devPtr, xBuf.devPtr, lw.ln1W.devPtr, lw.ln1B.devPtr,
+                     nPos, cfg.nEmb, cfg.eps, stream, outIsFp16 = true)
+        gpuLinear(scratchBuf.devPtr, xFp16Buf.devPtr, lw.qkvW, nPos, stream, xIsFp16 = true)
+      else:
+        gpuLayerNorm(curBuf.devPtr, xBuf.devPtr, lw.ln1W.devPtr, lw.ln1B.devPtr, nPos, cfg.nEmb, cfg.eps, stream)
+        runLinearMaybeFp16(scratchBuf.devPtr, curBuf.devPtr, xFp16Buf.devPtr, lw.qkvW, nPos, stream)
       gpuAddBias(scratchBuf.devPtr, lw.qkvB.devPtr, nPos, cfg.nEmb * 3, stream)
       gpuVisionRope2d(scratchBuf.devPtr, posYBuf.devPtr, posXBuf.devPtr,
                       nPos, cfg.nHead, cfg.headDim, cfg.ropeTheta, stream)
-      gpuVisionBidirectionalAttn(auxBuf.devPtr, scratchBuf.devPtr, nPos, cfg.nHead, cfg.headDim, stream)
-      runLinearMaybeFp16(curBuf.devPtr, auxBuf.devPtr, xFp16Buf.devPtr, lw.outW, nPos, stream)
-      gpuAddBias(curBuf.devPtr, lw.outB.devPtr, nPos, cfg.nEmb, stream)
-      gpuAddResidualVec(xBuf.devPtr, xBuf.devPtr, curBuf.devPtr, nPos * cfg.nEmb, stream)
+      if canDirectFp16 and lw.outW.qType == GgmlTypeBF16:
+        gpuVisionBidirectionalAttn(xFp16Buf.devPtr, scratchBuf.devPtr, nPos, cfg.nHead, cfg.headDim,
+                                   stream, outIsFp16 = true)
+        gpuLinear(curBuf.devPtr, xFp16Buf.devPtr, lw.outW, nPos, stream, xIsFp16 = true)
+      else:
+        gpuVisionBidirectionalAttn(auxBuf.devPtr, scratchBuf.devPtr, nPos, cfg.nHead, cfg.headDim, stream)
+        runLinearMaybeFp16(curBuf.devPtr, auxBuf.devPtr, xFp16Buf.devPtr, lw.outW, nPos, stream)
+      gpuAddBiasResidual(xBuf.devPtr, curBuf.devPtr, lw.outB.devPtr, nPos, cfg.nEmb, stream)
 
-      gpuLayerNorm(curBuf.devPtr, xBuf.devPtr, lw.ln2W.devPtr, lw.ln2B.devPtr, nPos, cfg.nEmb, cfg.eps, stream)
-      runLinearMaybeFp16(scratchBuf.devPtr, curBuf.devPtr, xFp16Buf.devPtr, lw.ffnUpW, nPos, stream)
-      gpuAddBiasGelu(scratchBuf.devPtr, lw.ffnUpB.devPtr, nPos, cfg.nFfn, stream)
-      runLinearMaybeFp16(curBuf.devPtr, scratchBuf.devPtr,
-                         (if lw.ffnDownW.nCols > cfg.nFfn: xFp16Buf.devPtr else: nil),
-                         lw.ffnDownW, nPos, stream, srcCols = cfg.nFfn)
-      gpuAddBias(curBuf.devPtr, lw.ffnDownB.devPtr, nPos, cfg.nEmb, stream)
-      gpuAddResidualVec(xBuf.devPtr, xBuf.devPtr, curBuf.devPtr, nPos * cfg.nEmb, stream)
+      if canDirectFp16 and lw.ffnUpW.qType == GgmlTypeBF16:
+        gpuLayerNorm(xFp16Buf.devPtr, xBuf.devPtr, lw.ln2W.devPtr, lw.ln2B.devPtr,
+                     nPos, cfg.nEmb, cfg.eps, stream, outIsFp16 = true)
+        gpuLinear(scratchBuf.devPtr, xFp16Buf.devPtr, lw.ffnUpW, nPos, stream, xIsFp16 = true)
+      else:
+        gpuLayerNorm(curBuf.devPtr, xBuf.devPtr, lw.ln2W.devPtr, lw.ln2B.devPtr, nPos, cfg.nEmb, cfg.eps, stream)
+        runLinearMaybeFp16(scratchBuf.devPtr, curBuf.devPtr, xFp16Buf.devPtr, lw.ffnUpW, nPos, stream)
+      if canDirectFp16 and lw.ffnDownW.qType == GgmlTypeBF16 and (lw.ffnDownW.nCols and 63) == 0:
+        gpuAddBiasGeluToF16Padded(xFp16Buf.devPtr, scratchBuf.devPtr, lw.ffnUpB.devPtr,
+                                  nPos, cfg.nFfn, lw.ffnDownW.nCols, stream)
+        gpuLinear(curBuf.devPtr, xFp16Buf.devPtr, lw.ffnDownW, nPos, stream, xIsFp16 = true)
+      else:
+        gpuAddBiasGelu(scratchBuf.devPtr, lw.ffnUpB.devPtr, nPos, cfg.nFfn, stream)
+        runLinearMaybeFp16(curBuf.devPtr, scratchBuf.devPtr,
+                           (if lw.ffnDownW.nCols > cfg.nFfn: xFp16Buf.devPtr else: nil),
+                           lw.ffnDownW, nPos, stream, srcCols = cfg.nFfn)
+      gpuAddBiasResidual(xBuf.devPtr, curBuf.devPtr, lw.ffnDownB.devPtr, nPos, cfg.nEmb, stream)
 
   # 3. Post-LayerNorm + 2x2 spatial merger MLP ([nMerged, 4608] -> GELU -> [nMerged, 2048]).
   if vm.hostResident:
