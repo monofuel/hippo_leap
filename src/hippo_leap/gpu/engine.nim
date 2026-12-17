@@ -4942,17 +4942,34 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
     if useGroupedTile4 and
        canMoeDownGroupedTile4WithSh(lw.moeDownExps, lw.moeShDown, hp.nExpertsUsed, seqLen,
                                     engine.ws.scratch1.sizeBytes):
-      let downHcXn = if hasMoeDown or hasShDown: nil else: hcXnOut
-      gpuMoeDownSumGroupedTile4WithSh(engine.ws.scratch0.devPtr, engine.ws.scratch1.devPtr,
-                                      engine.ws.moeInter.devPtr, engine.ws.moeWeights.devPtr,
-                                      grpMetaPtr, lw.moeDownExps, lw.moeShDown,
-                                      hp.nExpertsUsed, seqLen, stream,
-                                      hcXnOut = downHcXn, hcResHc = hcResOut,
-                                      hcInject = hcInject, hcNormW = hcNormW,
-                                      hcMult = (if downHcXn != nil: hp.hcMult else: 0),
-                                      hcEps = hp.rmsEps,
-                                      hcCombinedOut = hcCombinedOut)
-      if hasMoeDown:
+      # Opt #142: When routed moeDown LoRA is active, add weighted deltas non-atomically directly into
+      # Tile4 pairOut before reduction so fused HC combine+norm stays enabled across all 38 middle layers.
+      let usePairOutMoeDown = hasMoeDown and (moeDownBank.outDim and 3) == 0
+      let downHcXn = if hasShDown or (hasMoeDown and not usePairOutMoeDown): nil else: hcXnOut
+      gpuMoeDownGroupedTile4PairsWithSh(engine.ws.scratch1.devPtr, engine.ws.moeInter.devPtr,
+                                        engine.ws.moeWeights.devPtr, grpMetaPtr,
+                                        lw.moeDownExps, lw.moeShDown, hp.nExpertsUsed, seqLen, stream)
+      if usePairOutMoeDown:
+        ensureGpuBuf(engine.ws.loraTmp, seqLen * hp.nExpertsUsed * moeDownBank.rank * sizeof(float32))
+        gpuMoeLoraDownAddGroupedMeta(engine.ws.scratch1.devPtr, engine.ws.loraTmp.devPtr,
+                                     engine.ws.moeInter.devPtr,
+                                     moeDownBank.a.devPtr, moeDownBank.bT.devPtr,
+                                     grpMetaPtr, engine.ws.moeWeights.devPtr,
+                                     moeDownBank.inDim, moeDownBank.outDim, moeDownBank.rank,
+                                     hp.nExpertsUsed,
+                                     weightStride = hp.nExpertsUsed + 1,
+                                     interSlotStride = hp.nExpertsUsed + 1,
+                                     metaStride = 6, maxGroups = tile4MaxGroups,
+                                     moeDownBank.scale, interIsFp16 = false,
+                                     dstIsPairOut = true, stream = stream)
+      gpuMoeReduceTile4WithSh(engine.ws.scratch0.devPtr, engine.ws.scratch1.devPtr,
+                              lw.moeDownExps.nRows, hp.nExpertsUsed, seqLen, stream,
+                              hcXnOut = downHcXn, hcResHc = hcResOut,
+                              hcInject = hcInject, hcNormW = hcNormW,
+                              hcMult = (if downHcXn != nil: hp.hcMult else: 0),
+                              hcEps = hp.rmsEps,
+                              hcCombinedOut = hcCombinedOut)
+      if hasMoeDown and not usePairOutMoeDown:
         ensureGpuBuf(engine.ws.loraTmp, seqLen * hp.nExpertsUsed * moeDownBank.rank * sizeof(float32))
         gpuMoeLoraDownAddGroupedMeta(engine.ws.scratch0.devPtr, engine.ws.loraTmp.devPtr,
                                      engine.ws.moeInter.devPtr,
@@ -5136,17 +5153,32 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                                        lw.moeGateExps, lw.moeUpExps, lw.moeShGate, lw.moeShUp,
                                        hp.nExpertsUsed, seqLen, stream,
                                        dGateUp = guDeltaPtr, dShGateUp = shGuDeltaPtr)
-    let downHcXn = if hasMoeDown or hasShDown: nil else: hcXnOut
-    gpuMoeDownSumGroupedTile4WithSh(engine.ws.scratch0.devPtr, engine.ws.scratch1.devPtr,
-                                    engine.ws.moeInter.devPtr, engine.ws.moeWeights.devPtr,
-                                    engine.ws.moeGrpMeta.devPtr, lw.moeDownExps, lw.moeShDown,
-                                    hp.nExpertsUsed, seqLen, stream,
-                                    hcXnOut = downHcXn, hcResHc = hcResOut,
-                                    hcInject = hcInject, hcNormW = hcNormW,
-                                    hcMult = (if downHcXn != nil: hp.hcMult else: 0),
-                                    hcEps = hp.rmsEps,
-                                    hcCombinedOut = hcCombinedOut)
-    if hasMoeDown:
+    let usePairOutMoeDown = hasMoeDown and (moeDownBank.outDim and 3) == 0
+    let downHcXn = if hasShDown or (hasMoeDown and not usePairOutMoeDown): nil else: hcXnOut
+    gpuMoeDownGroupedTile4PairsWithSh(engine.ws.scratch1.devPtr, engine.ws.moeInter.devPtr,
+                                      engine.ws.moeWeights.devPtr, engine.ws.moeGrpMeta.devPtr,
+                                      lw.moeDownExps, lw.moeShDown, hp.nExpertsUsed, seqLen, stream)
+    if usePairOutMoeDown:
+      ensureGpuBuf(engine.ws.loraTmp, seqLen * hp.nExpertsUsed * moeDownBank.rank * sizeof(float32))
+      gpuMoeLoraDownAddGroupedMeta(engine.ws.scratch1.devPtr, engine.ws.loraTmp.devPtr,
+                                   engine.ws.moeInter.devPtr,
+                                   moeDownBank.a.devPtr, moeDownBank.bT.devPtr,
+                                   engine.ws.moeGrpMeta.devPtr, engine.ws.moeWeights.devPtr,
+                                   moeDownBank.inDim, moeDownBank.outDim, moeDownBank.rank,
+                                   hp.nExpertsUsed,
+                                   weightStride = hp.nExpertsUsed + 1,
+                                   interSlotStride = hp.nExpertsUsed + 1,
+                                   metaStride = 6, maxGroups = tile4MaxGroups,
+                                   moeDownBank.scale, interIsFp16 = false,
+                                   dstIsPairOut = true, stream = stream)
+    gpuMoeReduceTile4WithSh(engine.ws.scratch0.devPtr, engine.ws.scratch1.devPtr,
+                            lw.moeDownExps.nRows, hp.nExpertsUsed, seqLen, stream,
+                            hcXnOut = downHcXn, hcResHc = hcResOut,
+                            hcInject = hcInject, hcNormW = hcNormW,
+                            hcMult = (if downHcXn != nil: hp.hcMult else: 0),
+                            hcEps = hp.rmsEps,
+                            hcCombinedOut = hcCombinedOut)
+    if hasMoeDown and not usePairOutMoeDown:
       ensureGpuBuf(engine.ws.loraTmp, seqLen * hp.nExpertsUsed * moeDownBank.rank * sizeof(float32))
       gpuMoeLoraDownAddGroupedMeta(engine.ws.scratch0.devPtr, engine.ws.loraTmp.devPtr,
                                    engine.ws.moeInter.devPtr,

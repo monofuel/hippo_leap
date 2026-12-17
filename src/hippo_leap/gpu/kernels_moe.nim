@@ -8883,16 +8883,10 @@ proc canMoeDownGroupedTile4WithSh*(downExps, shDown: GpuQuantMatrix,
     discard downExps; discard shDown; discard topK; discard seqLen; discard pairOutBytes
     false
 
-proc gpuMoeDownSumGroupedTile4WithSh*(dstOut, pairOut, interBuf, weights, grpMeta: pointer,
-                                      downExps, shDown: GpuQuantMatrix,
-                                      topK, seqLen: int, stream: HippoStream,
-                                      hcXnOut: pointer = nil, hcResHc: pointer = nil,
-                                      hcInject: pointer = nil, hcNormW: pointer = nil,
-                                      hcMult = 0, hcEps = 1e-6'f32,
-                                      hcCombinedOut: ptr bool = nil) =
-  ## Launch grouped Tile4 MoE+Sh Down reading each unique/shared expert once per Tile4 chunk, then deterministic slot reduce (or fused HC combine+norm).
-  if hcCombinedOut != nil:
-    hcCombinedOut[] = false
+proc gpuMoeDownGroupedTile4PairsWithSh*(pairOut, interBuf, weights, grpMeta: pointer,
+                                        downExps, shDown: GpuQuantMatrix,
+                                        topK, seqLen: int, stream: HippoStream) =
+  ## Launch grouped Tile4 MoE+Sh Down writing weighted per-slot outputs into pairOut[seqLen, topK+1, nRows].
   when HippoWarpSize >= 32:
     let maxGroups = ((seqLen + 3) div 4) + seqLen * topK
     let rpb = RowsPerBlock * 2
@@ -8930,9 +8924,24 @@ proc gpuMoeDownSumGroupedTile4WithSh*(dstOut, pairOut, interBuf, weights, grpMet
     else:
       hippoLaunchKernel(moeDownGroupedTile4Q6K_Q8_0Kernel, gridDim = gridDown, blockDim = blk, stream = stream,
                         args = hippoArgs(pPtr, iPtr, wPtr, dPtr, sdPtr, mPtr, nc, nr, tk, dsb))
+  else:
+    discard pairOut; discard interBuf; discard weights; discard grpMeta
+    discard downExps; discard shDown; discard topK; discard seqLen; discard stream
 
+proc gpuMoeReduceTile4WithSh*(dstOut, pairOut: pointer, nRows, topK, seqLen: int, stream: HippoStream,
+                              hcXnOut: pointer = nil, hcResHc: pointer = nil,
+                              hcInject: pointer = nil, hcNormW: pointer = nil,
+                              hcMult = 0, hcEps = 1e-6'f32,
+                              hcCombinedOut: ptr bool = nil) =
+  ## Deterministically reduce Tile4 weighted pairOut[seqLen, topK+1, nRows] into dstOut or fused HC combine+norm.
+  if hcCombinedOut != nil:
+    hcCombinedOut[] = false
+  when HippoWarpSize >= 32:
+    let blk = newDim3(GpuBlockSize.uint32)
+    var pPtr = pairOut
+    var nr = nRows.cint
     var ts = (topK + 1).cint
-    if downExps.nRows == 2048 and hcXnOut != nil and hcResHc != nil and
+    if nRows == 2048 and hcXnOut != nil and hcResHc != nil and
        hcInject != nil and hcNormW != nil and hcMult > 0:
       var xnp = hcXnOut; var rhp = hcResHc; var injp = hcInject; var nwp = hcNormW
       var hcm = hcMult.cint; var eps = hcEps.cfloat
@@ -8945,19 +8954,31 @@ proc gpuMoeDownSumGroupedTile4WithSh*(dstOut, pairOut, interBuf, weights, grpMet
       return
 
     var oPtr = dstOut
-    if (downExps.nRows and 3) == 0:
-      let nVec = downExps.nRows div 4
+    if (nRows and 3) == 0:
+      let nVec = nRows div 4
       let gridRed = newDim3(((nVec + GpuBlockSize - 1) div GpuBlockSize).uint32, seqLen.uint32)
       hippoLaunchKernel(moeReduceTile4SlotsVec4Kernel, gridDim = gridRed, blockDim = blk, stream = stream,
                         args = hippoArgs(oPtr, pPtr, nr, ts))
     else:
-      let gridRed = newDim3(((downExps.nRows + GpuBlockSize - 1) div GpuBlockSize).uint32, seqLen.uint32)
+      let gridRed = newDim3(((nRows + GpuBlockSize - 1) div GpuBlockSize).uint32, seqLen.uint32)
       hippoLaunchKernel(moeReduceTile4SlotsScalarKernel, gridDim = gridRed, blockDim = blk, stream = stream,
                         args = hippoArgs(oPtr, pPtr, nr, ts))
   else:
-    discard dstOut; discard pairOut; discard interBuf; discard weights; discard grpMeta
-    discard downExps; discard shDown; discard topK; discard seqLen; discard stream
+    discard dstOut; discard pairOut; discard nRows; discard topK; discard seqLen; discard stream
     discard hcXnOut; discard hcResHc; discard hcInject; discard hcNormW; discard hcMult; discard hcEps
+
+proc gpuMoeDownSumGroupedTile4WithSh*(dstOut, pairOut, interBuf, weights, grpMeta: pointer,
+                                      downExps, shDown: GpuQuantMatrix,
+                                      topK, seqLen: int, stream: HippoStream,
+                                      hcXnOut: pointer = nil, hcResHc: pointer = nil,
+                                      hcInject: pointer = nil, hcNormW: pointer = nil,
+                                      hcMult = 0, hcEps = 1e-6'f32,
+                                      hcCombinedOut: ptr bool = nil) =
+  ## Launch grouped Tile4 MoE+Sh Down reading each unique/shared expert once per Tile4 chunk, then deterministic slot reduce (or fused HC combine+norm).
+  gpuMoeDownGroupedTile4PairsWithSh(pairOut, interBuf, weights, grpMeta, downExps, shDown, topK, seqLen, stream)
+  gpuMoeReduceTile4WithSh(dstOut, pairOut, downExps.nRows, topK, seqLen, stream,
+                          hcXnOut = hcXnOut, hcResHc = hcResHc, hcInject = hcInject, hcNormW = hcNormW,
+                          hcMult = hcMult, hcEps = hcEps, hcCombinedOut = hcCombinedOut)
 
 # ---------------------------------------------------------------------------
 # Opt #116: Single-Pass Grouped Tile16 PipeW WMMA 64x16 MoE+Sh (seqLen 5..16).

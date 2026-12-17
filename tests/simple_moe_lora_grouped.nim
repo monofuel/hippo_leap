@@ -640,20 +640,27 @@ proc testFullMoeLayerParity() =
         gpuMoeDownSumGroupedTile32WmmaWithSh(dOutGrp.devPtr, dPairOut.devPtr, dInterGrp.devPtr,
                                              dWSh.devPtr, dMeta.devPtr, matDn, matShDn,
                                              NExperts, TopK, seqLen, nil)
+        gpuMoeLoraDownAddGroupedMeta(dOutGrp.devPtr, dTmp.devPtr, dInterGrp.devPtr,
+                                     bankDn.a.devPtr, bankDn.bT.devPtr, dMeta.devPtr, dWSh.devPtr,
+                                     bankDn.inDim, bankDn.outDim, bankDn.rank, TopK,
+                                     weightStride = TopK + 1, interSlotStride = TopK + 1,
+                                     metaStride = metaStride, maxGroups = gm.maxGroups,
+                                     scale = bankDn.scale, interIsFp16 = true)
       else:
         gpuMoeGateUpSiluGroupedTile4WithSh(dInterGrp.devPtr, dXRef.devPtr, dMeta.devPtr,
                                            matGate, matUp, matShGate, matShUp,
                                            TopK, seqLen, nil, dGateUp = dGuDelta.devPtr,
                                            dShGateUp = dShGuDelta.devPtr)
-        gpuMoeDownSumGroupedTile4WithSh(dOutGrp.devPtr, dPairOut.devPtr, dInterGrp.devPtr,
-                                        dWSh.devPtr, dMeta.devPtr, matDn, matShDn,
-                                        TopK, seqLen, nil)
-      gpuMoeLoraDownAddGroupedMeta(dOutGrp.devPtr, dTmp.devPtr, dInterGrp.devPtr,
-                                   bankDn.a.devPtr, bankDn.bT.devPtr, dMeta.devPtr, dWSh.devPtr,
-                                   bankDn.inDim, bankDn.outDim, bankDn.rank, TopK,
-                                   weightStride = TopK + 1, interSlotStride = TopK + 1,
-                                   metaStride = metaStride, maxGroups = gm.maxGroups,
-                                   scale = bankDn.scale, interIsFp16 = useTile32)
+        gpuMoeDownGroupedTile4PairsWithSh(dPairOut.devPtr, dInterGrp.devPtr, dWSh.devPtr,
+                                          dMeta.devPtr, matDn, matShDn, TopK, seqLen, nil)
+        gpuMoeLoraDownAddGroupedMeta(dPairOut.devPtr, dTmp.devPtr, dInterGrp.devPtr,
+                                     bankDn.a.devPtr, bankDn.bT.devPtr, dMeta.devPtr, dWSh.devPtr,
+                                     bankDn.inDim, bankDn.outDim, bankDn.rank, TopK,
+                                     weightStride = TopK + 1, interSlotStride = TopK + 1,
+                                     metaStride = metaStride, maxGroups = gm.maxGroups,
+                                     scale = bankDn.scale, interIsFp16 = false,
+                                     dstIsPairOut = true)
+        gpuMoeReduceTile4WithSh(dOutGrp.devPtr, dPairOut.devPtr, matDn.nRows, TopK, seqLen, nil)
       gpuLoraAddWeightedSlot(dOutGrp.devPtr, dTmp.devPtr, dInterGrp.devPtr,
                              dShDA.devPtr, dShDBT.devPtr, dWSh.devPtr,
                              ExpFfn, NEmb, ShRank, slotIdx = TopK,

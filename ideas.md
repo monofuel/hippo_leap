@@ -2242,3 +2242,23 @@ For each completed experiment record:
   - **Tests:** `make test`, `make test-scheduler` (including forced-abort shutdown in `<1 ms`), `make test-vision`, `make test-moe-lora-grouped`, `make build-hippo` (`gfx1100`, `gfx1103`, `gfx1151`) — all PASS.
 - **Verdict:** **PROMOTE**
 - **Next candidate:** Profile `v11.gguf` + `lora-r20-085:0.85` `B=1` & `B=4` `MTP=3` decode (`-d:profileHippo`) on `cieldalaes` to target top remaining decode kernel bottlenecks while Azem finishes V13 R5.
+
+---
+
+### 2026-12-16 — Opt #142: 4-Wide Vectorized Single-Load GroupedMeta MoE LoRA + Zero-Atomic `pairOut` Down LoRA + Fused `HC Combine+Norm` Unlock (`Racha Flywheel #46` — **40-layer MoE LoRA Stage-B `1.42×–2.85×` faster, `0` scratch spills**)
+
+- **Hypothesis:** Profiling `2b8d890` (`v11.gguf` + live V12 `lora-r20-085:0.85`, `q8_0` KV) with `-d:profileHippo` on `cieldalaes` showed `+5.05 ms/step` (`B=1 MTP=3`, `seqLen=4`) and `+6.54 ms/step` (`B=4 MTP=3`, `seqLen=16`) LoRA overhead dominated by `MoE+Sh (40x)` (`+3.56 ms` / `+5.93 ms`) and `HC (81x)` (`+0.77 ms` on `Tile4` because running `moeDown` LoRA after `gpuMoeDownSumGroupedTile4WithSh` disabled fused `HC combine+norm` on all 38 middle MoE layers).
+- **Baseline / Machine:** `2b8d890` (Opt #141) on `cieldalaes` (`gfx1103`, native) and `high-steel` (`gfx1100` build & CPU SIMPLE tests).
+- **Exact change (`src/hippo_leap/gpu/{kernels_lora,kernels_moe,engine}.nim`, `tests/simple_moe_lora_grouped.nim`):**
+  - Upgraded `moeLoraGroupedMetaProjectAF16Kernel` to 64-bit `hippoLoadU64` loads for `A` and FP16 `x`.
+  - Added 4-wide vectorized `moeLoraGroupedMetaProjectBWriteVec4F16Kernel` and `moeLoraGroupedMetaDownBAddVec4F16Kernel` (`4` outputs/thread, `4×` fewer blocks, 64-bit `bT` loads, 128-bit coalesced stores) with a single-load `bp0..bp7` fast path for `r <= 8` (`private_segment_fixed_size: 0`, `43` & `47` VGPRs, `0` spills) plus optional zero-atomic `dstIsPairOut` RMW into `pairOut`.
+  - Split `gpuMoeDownSumGroupedTile4WithSh` into `gpuMoeDownGroupedTile4PairsWithSh` + `gpuMoeReduceTile4WithSh`, and ran `gpuMoeLoraDownAddGroupedMeta(..., dstIsPairOut = true)` into `pairOut` before reduction in `engine.nim` so fused `HC combine+norm` stays enabled across all 38 middle MoE layers under live routed-MoE LoRA.
+  - Updated `tests/simple_moe_lora_grouped.nim` `seqLen=4` full-layer parity test to exercise `gpuMoeDownGroupedTile4PairsWithSh` + `dstIsPairOut = true` + `gpuMoeReduceTile4WithSh`.
+- **Measured evidence (`cieldalaes` `gfx1103`):**
+  - **40-layer isolated kernel microbenchmark (40 distinct banks, scalar -> `Vec4 bp0..bp7`):**
+    - `B=1 MTP=3` (`G=20, c=2`): GU `1.08 -> 0.64 ms` (**`1.68×`**); DN `1.88 -> 0.66 ms` (**`2.85×`**, zero-atomic `pairOut`)
+    - `B=4 same` (`G=16, c=8`): GU `0.97 -> 0.58 ms` (**`1.66×`**); DN `1.71 -> 1.19 ms` (**`1.44×`**; `pairOut` `1.01 ms`, `1.69×`)
+    - `B=4 div` (`G=56, c=2`): GU `1.32 -> 0.93 ms` (**`1.42×`**); DN `2.61 -> 1.46 ms` (**`1.80×`**)
+  - **Parity & tests:** `tests/simple_moe_lora_grouped.nim` PASS on CPU SIMPLE and real `gfx1103` HIP (`grpMeta` `guMaxDiff=2.38e-7`, `dnMaxDiff=1.19e-7`, `Full GroupedTile seqLen=4 maxDiff=1.83e-3`); `tests/test_*.nim`, `make test-scheduler`, `make test-vision`, and `gfx1100`/`gfx1103` HIP builds all PASS. (End-to-end Azem `gfx1151` / High Steel binary install deferred while paused to conserve token budget.)
+- **Verdict:** **PROMOTE**
+- **Next candidate (when unpaused):** Install `Opt #142` binaries to High Steel + Azem (when safe), then target `seqLen=1` MoE LoRA (`gpuMoeLoraGateUpDelta`/`gpuMoeLoraDownAdd`) vectorization and `DeltaNet (30x)` decode profiling.
