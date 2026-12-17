@@ -8,13 +8,11 @@ verdicts below. Failed experiments remain here as negative evidence.
 
 *Active long-term optimization tracking: **Racha Flywheel #46** (`racha-qwen4-35b-a3b-v12-base-Q4_K_XL.gguf` + `lora-r20-085` on Azem `gfx1151` & High Steel Turbo `gfx1100`; `cieldalaes` `gfx1103` for isolated testing when Azem is training).*
 
-1. **Prefix-Cache Pinned-Slab Reuse & Coalesced DMA (`Azem` / `High Steel` — Opt #141):**
-   - Reuse pinned host-RAM slabs in-place on session-tip replacement/eviction (eliminating synchronous `hipHostMalloc`/`hipHostFree` IOMMU churn) and coalesce `~62–128` separate `hippoMemcpyAsync` calls into a single GPU scatter/gather copy kernel + 1 contiguous transfer.
-2. **Graceful-Drain Shutdown Audit (from Azem `:1235` restart report):**
-   - Check why `Drain grace elapsed with 1 active request(s); shutting down.` hung at 99% CPU until SIGKILL on the Dec 15 binary and ensure clean bounded exit even with an active in-flight request.
-3. **Azem & High Steel Decode/Prefill Kernel Bottlenecks (`gfx1151` / `gfx1100`):**
+1. **Azem & High Steel Decode/Prefill Kernel Bottlenecks (`gfx1151` / `gfx1100`):**
    - Once Azem V13 R5 training completes, run `-d:profileHippo` decode/prefill profiles on V12 (`Q4_K_XL` + `lora-r20-085`, `q8_0` KV, `MTP=3`, `B=1` & `B=4`) to target top remaining buckets (MTP-3 acceptance/overhead, `q8_0` KV GQA-8 attention, grouped MoE LoRA decode overhead).
-4. **High Steel Turbo NVMe Startup Caching & VRAM Headroom (`#27`):**
+2. **Decode Kernel Optimizations on `cieldalaes` (`gfx1103`) while Azem Trains:**
+   - Profile `B=1` / `B=4` `MTP=3` decode (`v11.gguf` + `lora-r20-085:0.85`, `q8_0` KV) with `-d:profileHippo` on `cieldalaes` to target top decode buckets (HC, DeltaNet, MoE+LoRA, `q8_0` GQA-8 attention, LM head / MTP draft).
+3. **High Steel Turbo NVMe Startup Caching & VRAM Headroom (`#27`):**
    - Measure cold-vs-warm startup latency and runtime LoRA VRAM/speed overhead on `7900 XTX` (`262k --host-kv --host-emb --kv-quant q8_0`).
 
 ## Experiment log
@@ -2222,3 +2220,25 @@ For each completed experiment record:
   - **Tests:** `make test-vision` (SIMPLE + HIP `gfx1103`), `make test`, `make test-scheduler`, `make build-hippo` (`gfx1100`, `gfx1103`, `gfx1151`) — all PASS.
 - **Verdict:** **PROMOTE**
 - **Next candidate:** Opt #141 (prefix-cache pinned-slab reuse + coalesced GPU pack/unpack DMA) and auditing the graceful-drain 99%-CPU shutdown note from Azem `:1235`.
+
+---
+
+### 2026-12-16 — Opt #141: Prefix-Cache Pinned-Slab Reuse Pool (`+25%` Session-Tip Headroom) + Redundant-Tip Skip + Graceful-Drain Forced-Abort Fix (`Racha Flywheel #46` — **12k Growing Turn 2–4 `-187 ms / -84 ms / -41 ms` (`0` `hipHostMalloc`/`hipHostFree`), `0.00e+00` logit diff**)
+
+- **Hypothesis:** Profiling prefix-cache save/restore at `4k` and `12k` tokens on `cieldalaes` (`gfx1103`, `v11.gguf`, `q8_0` KV, `MTP=3`) revealed two key findings:
+  1. Hardware SDMA (`hippoMemcpyAsync`) already restores a `12k` (`~220 MiB`) checkpoint in `6.7–7.1 ms` (`~32 GB/s`, `1.96 ms` warm KV-skip); a prototype `mapped=true` GPU multi-region copy kernel (`gpuMultiRegionCopy`) matched restore (`6.81 ms`) but regressed save by `~230 ms` because GPU CU stores to coherent `hipHostAllocMapped` memory serialize at `~0.9 GB/s` and trigger HMM page faults — so keeping `mapped=false` hardware SDMA is strictly faster and simpler (and avoids GPU page-table overhead on 24 GiB discrete cards).
+  2. The REAL latency spike on multi-turn sessions was synchronous `hipHostFree` + `hipHostMalloc` on EVERY session-tip replacement (`+40..187 ms/turn` at 12k) PLUS saving near-duplicate `<64`-token session tips (`+290 ms` stall and `+220–600 MiB` wasted LRU cache).
+  3. Separately, Azem `:1235`'s restart report (`Drain grace elapsed with 1 active request(s); shutting down.` hanging at 99% CPU until SIGKILL) traced to `stopBatchScheduler` never aborting active/pending jobs on shutdown (`joinThread` blocked while `hipStreamSynchronize` spun waiting for up to `maxTokens` tokens) plus `quit(0)` running C++/ROCm `atexit` destructors while Mummy HTTP threads were still alive.
+- **Baseline / Machine:** `bcc1237` (Opt #140) on `cieldalaes` (`gfx1103`, `v11.gguf`, `q8_0` KV, `MTP=3`, `nSlots=2`).
+- **Exact change (`src/hippo_leap/gpu/engine.nim`, `src/hippo_leap/{scheduler,server}.nim`, `tests/simple_scheduler_lora.nim`):**
+  - Added `prefixFreeSlabs` reuse pool (`recyclePrefixSlab` / `popReusablePrefixSlab` / `trimFreePrefixSlabs`) with `+25%` (`min 16 MiB`) growth headroom on `isSessionTip` slabs (strictly bounded by `prefixCacheMaxBytes`), so growing multi-turn conversations reuse the exact same pinned slab in-place across consecutive turns with zero `hipHostMalloc`/`hipHostFree` IOMMU churn.
+  - Added `< MinCheckpointStepTokens` (`64`) redundant-tip skip in `savePrefixCheckpoint` when an existing checkpoint already covers the prefix + LoRA + MTP state.
+  - Added `abortActive` flag (`aborting: Atomic[bool]`) to `stopBatchScheduler` so pending jobs, mid-prefill chunked slots, and active decode slots cancel cleanly on the next step when drain grace elapses, followed by `posix._exit(0)` in `server.nim` after GPU worker join. Added forced-abort regression test in `tests/simple_scheduler_lora.nim`.
+- **Measured evidence (`cieldalaes` `gfx1103`, `v11.gguf`, `12,288`-tok session growing `+128` tok/turn, `q8_0` KV, `MTP=3`):**
+  - **Growing Turn 2 (`12,544` tok):** `740.7 -> 554.1 ms` (**`-186.6 ms`**, `slabReuses = 1`, `0` `hipHostMalloc`)
+  - **Growing Turn 3 (`12,672` tok):** `528.4 -> 444.3 ms` (**`-84.1 ms`**, `slabReuses = 2`)
+  - **Growing Turn 4 (`12,800` tok):** `485.7 -> 445.2 ms` (**`-40.5 ms`**, `slabReuses = 3`)
+  - **Cross-slot restore (`12k`):** `6.71–6.85 ms` (`logitMaxDiff = 0.00e+00`, bit-exact parity); **Warm restore:** `2.07 ms`; **Cache RAM:** `666.2 -> 496.8 MB` (`-169 MB`, no `<64`-tok duplicate tip).
+  - **Tests:** `make test`, `make test-scheduler` (including forced-abort shutdown in `<1 ms`), `make test-vision`, `make test-moe-lora-grouped`, `make build-hippo` (`gfx1100`, `gfx1103`, `gfx1151`) — all PASS.
+- **Verdict:** **PROMOTE**
+- **Next candidate:** Profile `v11.gguf` + `lora-r20-085:0.85` `B=1` & `B=4` `MTP=3` decode (`-d:profileHippo`) on `cieldalaes` to target top remaining decode kernel bottlenecks while Azem finishes V13 R5.

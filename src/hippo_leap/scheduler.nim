@@ -61,6 +61,7 @@ type
     queueCond: Cond
     pending: seq[BatchJob]
     running: bool
+    aborting: Atomic[bool]
     worker: Thread[ptr BatchSchedulerObj]
 
   BatchScheduler* = ptr BatchSchedulerObj
@@ -164,8 +165,18 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
           freeSlots.add(s)
 
       var poppedJobs: seq[BatchJob]
+      let abortPending = sched[].aborting.load(moAcquire)
       while sched[].pending.len > 0:
         let nextJob = sched[].pending[0]
+        if abortPending:
+          sched[].pending.delete(0)
+          if nextJob.loraOnly:
+            finishJob(nextJob, GenerateResult(), errMsg = "server shutting down")
+          else:
+            finishJob(nextJob, GenerateResult(text: "", promptTokens: nextJob.promptTokens.len,
+                                              totalTokens: nextJob.promptTokens.len,
+                                              finishReason: "cancelled"))
+          continue
         if (not nextJob.loraOnly) and jobCancelled(nextJob):
           sched[].pending.delete(0)
           finishJob(nextJob, GenerateResult(text: "", promptTokens: nextJob.promptTokens.len,
@@ -249,7 +260,8 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
           continue
 
         try:
-          let slotCancel: CancelCallback = proc(): bool {.gcsafe.} = jobCancelled(job)
+          let slotCancel: CancelCallback = proc(): bool {.gcsafe.} =
+            sched[].aborting.load(moAcquire) or jobCancelled(job)
           acquire(ctx[].lock)
           var cachedToks = 0
           var prefillCancelled = false
@@ -326,9 +338,10 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
           slots[s].job = nil
           finishJob(job, GenerateResult(), errMsg = e.msg)
 
-      # Evict any disconnected/cancelled active slots immediately before launching the next GPU step.
+      # Evict any disconnected/cancelled active slots (or all slots during forced shutdown) immediately.
+      let abortSlots = sched[].aborting.load(moAcquire)
       for s in 0 ..< maxSlots:
-        if slots[s].inUse and jobCancelled(slots[s].job):
+        if slots[s].inUse and (abortSlots or jobCancelled(slots[s].job)):
           let job = slots[s].job
           let res = GenerateResult(
             text: ctx[].vocab.detokenize(slots[s].generated),
@@ -509,12 +522,15 @@ proc startBatchScheduler*(ctx: ptr InferenceContext, maxSlots: int, mtpDrafts = 
   initLock(result[].queueLock)
   initCond(result[].queueCond)
   result[].running = true
+  result[].aborting.store(false, moRelaxed)
   createThread(result[].worker, schedulerWorker, result)
 
-proc stopBatchScheduler*(sched: BatchScheduler) =
-  ## Gracefully drain and stop the continuous-batching GPU worker thread.
+proc stopBatchScheduler*(sched: BatchScheduler, abortActive = false) =
+  ## Stop the continuous-batching GPU worker thread (draining by default, or aborting in-flight jobs immediately when abortActive=true).
   if sched == nil:
     return
+  if abortActive:
+    sched[].aborting.store(true, moRelease)
   acquire(sched[].queueLock)
   sched[].running = false
   signal(sched[].queueCond)
@@ -572,6 +588,10 @@ proc generateTurnsBatched*(sched: BatchScheduler, turns: seq[ChatTurn], maxToken
 
   let job: BatchJob = addr jobObj
   acquire(sched[].queueLock)
+  if not sched[].running:
+    release(sched[].queueLock)
+    return GenerateResult(text: "", promptTokens: promptTokens.len,
+                          totalTokens: promptTokens.len, finishReason: "cancelled")
   sched[].pending.add(job)
   signal(sched[].queueCond)
   release(sched[].queueLock)
@@ -623,6 +643,9 @@ proc swapLoraBatched*(sched: BatchScheduler, loraReq: BatchLoraReq) =
 
   let job: BatchJob = addr jobObj
   acquire(sched[].queueLock)
+  if not sched[].running:
+    release(sched[].queueLock)
+    raise newException(ValueError, "server shutting down")
   sched[].pending.add(job)
   signal(sched[].queueCond)
   release(sched[].queueLock)

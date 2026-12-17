@@ -9,6 +9,9 @@ const
   DrainPollMs = 50
   DrainGraceSeconds = 15.0
 
+when defined(posix):
+  proc posixExitNow(code: cint) {.importc: "_exit", header: "<unistd.h>", noreturn.}
+
 var
   ctx: InferenceContext
   sigStopFlag {.volatile.}: cint = 0
@@ -42,9 +45,14 @@ proc drainWatcherBody() {.gcsafe.} =
     stdout.flushFile()
 
     if inferScheduler != nil:
-      stopBatchScheduler(inferScheduler)
+      stopBatchScheduler(inferScheduler, abortActive = remaining > 0)
       inferScheduler = nil
-    quit(0)
+    stdout.flushFile()
+    stderr.flushFile()
+    when defined(posix):
+      posixExitNow(0)
+    else:
+      quit(0)
 
 proc drainWatcherThread() {.thread.} =
   ## Thread trampoline for graceful drain supervision.

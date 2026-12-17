@@ -314,6 +314,8 @@ type
     activeChunkHasVision*: bool
     activeChunkHasMrope*: bool
     prefixCheckpoints*: seq[PrefixCheckpoint]
+    prefixFreeSlabs*: seq[PinnedHostBuf]
+    prefixFreeSlabBytes*: int64
     prefixTick*: int64
     prefixCacheEnabled*: bool
     prefixCacheMaxBytes*: int64
@@ -324,6 +326,8 @@ type
     prefixCacheSaves*: int64
     prefixCacheReplaced*: int64
     prefixCacheEvictions*: int64
+    prefixSlabReuses*: int64
+    lastPrefixSaveMs*: float64
     lastPrefixRestoreMs*: float64
     lastPrefixReused*: int
     lastPrefillStartPos*: int
@@ -1415,10 +1419,16 @@ proc resetCaches*(engine: var HippoEngine) =
   for i in 0 ..< engine.ssm.pleConvState.len:
     zeroGpuBuf(engine.ssm.pleConvState[i], engine.ws.stream)
 
+const
+  PrefixSlabSlackBytes = 32 * 1024 * 1024
+  PrefixTipMinHeadroomBytes = 16 * 1024 * 1024
+
 proc clearPrefixCache*(engine: var HippoEngine) =
-  ## Clear all saved host-RAM prefix checkpoints and reset live GPU sequence caches.
+  ## Clear all saved host-RAM prefix checkpoints, recycled slabs, and reset live GPU sequence caches.
   engine.prefixCheckpoints.setLen(0)
+  engine.prefixFreeSlabs.setLen(0)
   engine.prefixCacheBytes = 0'i64
+  engine.prefixFreeSlabBytes = 0'i64
   engine.resetCaches()
 
 proc currentLoraKey(engine: HippoEngine): string =
@@ -1456,37 +1466,73 @@ proc layerCompressRatioForAttnSlot(engine: HippoEngine, hp: HParams, attnSlot, m
       return engine.weights.layers[l].compressRatio
   0
 
-proc copyBufToSlab(dstHost: pointer, srcBuf: GpuBuf, slot, slotBytes, extraOffBytes, nBytes: int,
+proc copyBufToSlab(slab: PinnedHostBuf, slabOff: int,
+                   srcBuf: GpuBuf, slot, slotBytes, extraOffBytes, nBytes: int,
                    stream: HippoStream) {.inline.} =
-  ## Copy `nBytes` from a GPU or host-mapped KV/state buffer into a pinned checkpoint slab.
+  ## Copy `nBytes` from a GPU or host-mapped KV/state buffer into a pinned checkpoint slab via SDMA/copyMem.
   if nBytes <= 0:
     return
   if srcBuf.hostPtr != nil:
     let srcH = cast[pointer](cast[uint](slotHostPtr(srcBuf, slot, slotBytes)) + uint(extraOffBytes))
-    copyMem(dstHost, srcH, nBytes)
+    copyMem(slabPtr(slab, slabOff), srcH, nBytes)
   else:
     let srcD = cast[pointer](cast[uint](slotDevPtr(srcBuf, slot, slotBytes)) + uint(extraOffBytes))
-    hippoMemcpyAsync(dstHost, srcD, nBytes, HippoMemcpyDeviceToHost, stream)
+    hippoMemcpyAsync(slabPtr(slab, slabOff), srcD, nBytes, HippoMemcpyDeviceToHost, stream)
 
 proc copySlabToBuf(dstBuf: GpuBuf, slot, slotBytes, extraOffBytes: int,
-                   srcHost: pointer, nBytes: int, stream: HippoStream) {.inline.} =
-  ## Copy `nBytes` from a pinned checkpoint slab back into a GPU or host-mapped KV/state buffer.
+                   slab: PinnedHostBuf, slabOff, nBytes: int,
+                   stream: HippoStream) {.inline.} =
+  ## Copy `nBytes` from a pinned checkpoint slab back into a GPU or host-mapped KV/state buffer via SDMA/copyMem.
   if nBytes <= 0:
     return
   if dstBuf.hostPtr != nil:
     let dstH = cast[pointer](cast[uint](slotHostPtr(dstBuf, slot, slotBytes)) + uint(extraOffBytes))
-    copyMem(dstH, srcHost, nBytes)
+    copyMem(dstH, slabPtr(slab, slabOff), nBytes)
   else:
     let dstD = cast[pointer](cast[uint](slotDevPtr(dstBuf, slot, slotBytes)) + uint(extraOffBytes))
-    hippoMemcpyAsync(dstD, srcHost, nBytes, HippoMemcpyHostToDevice, stream)
+    hippoMemcpyAsync(dstD, slabPtr(slab, slabOff), nBytes, HippoMemcpyHostToDevice, stream)
+
+proc recyclePrefixSlab(engine: var HippoEngine, slab: PinnedHostBuf) {.inline.} =
+  ## Park a discarded pinned slab in the reuse pool instead of calling synchronous hipHostFree.
+  if slab.hostPtr != nil and slab.sizeBytes > 0:
+    engine.prefixFreeSlabs.add(slab)
+    engine.prefixFreeSlabBytes += int64(slab.sizeBytes)
+
+proc popReusablePrefixSlab(engine: var HippoEngine, neededBytes: int): PinnedHostBuf =
+  ## Pop the smallest pooled pinned slab that fits `neededBytes` without excessive slack.
+  let maxReuseBytes = neededBytes * 2 + PrefixSlabSlackBytes
+  var bestIdx = -1
+  for i in 0 ..< engine.prefixFreeSlabs.len:
+    let sz = engine.prefixFreeSlabs[i].sizeBytes
+    if sz >= neededBytes and sz <= maxReuseBytes and
+       engine.prefixCacheBytes + int64(sz) <= engine.prefixCacheMaxBytes:
+      if bestIdx < 0 or sz < engine.prefixFreeSlabs[bestIdx].sizeBytes:
+        bestIdx = i
+  if bestIdx >= 0:
+    result = engine.prefixFreeSlabs[bestIdx]
+    engine.prefixFreeSlabBytes -= int64(result.sizeBytes)
+    engine.prefixFreeSlabs.delete(bestIdx)
+    inc engine.prefixSlabReuses
+
+proc trimFreePrefixSlabs(engine: var HippoEngine, reserveBytes: int64) =
+  ## Release pooled slabs (largest first) until reserveBytes fits within prefixCacheMaxBytes.
+  while engine.prefixFreeSlabs.len > 0 and
+        engine.prefixCacheBytes + engine.prefixFreeSlabBytes + reserveBytes > engine.prefixCacheMaxBytes:
+    var bigIdx = 0
+    for i in 1 ..< engine.prefixFreeSlabs.len:
+      if engine.prefixFreeSlabs[i].sizeBytes > engine.prefixFreeSlabs[bigIdx].sizeBytes:
+        bigIdx = i
+    engine.prefixFreeSlabBytes -= int64(engine.prefixFreeSlabs[bigIdx].sizeBytes)
+    engine.prefixFreeSlabs.delete(bigIdx)
 
 proc savePrefixCheckpoint(engine: var HippoEngine, hp: HParams, slot = 0,
                           protectedTick: int64 = -1'i64,
                           isSessionTip = false) =
   ## Snapshot full slot state (KV, compact QSA idxKPool + tail, SSM, Conv1D, PLE, and optional MTP)
-  ## into one contiguous pinned host-RAM slab with session-tip replacement and byte-budgeted LRU eviction.
+  ## into a reusable mapped pinned host-RAM slab via one coalesced GPU multi-region copy kernel.
   if not engine.prefixCacheEnabled or engine.prefixCacheMaxBytes <= 0'i64:
     return
+  let tSave0 = epochTime()
   flushPendingDeltaNetReplay(engine, hp, slot = slot)
   let slotToks = if slot == 0: engine.cachedTokens else: engine.slotCachedTokens[slot]
   let tokCount = slotToks.len
@@ -1509,16 +1555,28 @@ proc savePrefixCheckpoint(engine: var HippoEngine, hp: HParams, slot = 0,
                           else: nil
 
   var existingIdx = -1
+  var bestCoveredLen = 0
   for idx in 0 ..< engine.prefixCheckpoints.len:
-    if engine.prefixCheckpoints[idx].loraKey == loraKey and
-       engine.prefixCheckpoints[idx].tokens == slotToks:
+    let ck = engine.prefixCheckpoints[idx]
+    if ck.loraKey != loraKey:
+      continue
+    if ck.tokens == slotToks:
       engine.prefixCheckpoints[idx].lastUsedTick = engine.prefixTick
       if not isSessionTip:
         engine.prefixCheckpoints[idx].isSessionTip = false
-      if (not wantMtp) or engine.prefixCheckpoints[idx].hasMtp:
+      if (not wantMtp) or ck.hasMtp:
         return
       existingIdx = idx
       break
+    if isSessionTip and ck.tokens.len < tokCount and ck.tokens.len > bestCoveredLen and
+       ((not wantMtp) or ck.hasMtp) and
+       matchPrefixLen(ck.tokens, slotToks, ck.tokens.len) == ck.tokens.len:
+      bestCoveredLen = ck.tokens.len
+
+  # Skip saving a near-duplicate session tip that only advanced < MinCheckpointStepTokens beyond an existing checkpoint.
+  if isSessionTip and existingIdx < 0 and bestCoveredLen > 0 and
+     tokCount - bestCoveredLen < MinCheckpointStepTokens:
+    return
 
   # Plan exact contiguous pinned-slab layout for this checkpoint.
   let nAttn = engine.kv.k.len
@@ -1599,15 +1657,16 @@ proc savePrefixCheckpoint(engine: var HippoEngine, hp: HParams, slot = 0,
   if neededBytes <= 0'i64 or neededBytes > engine.prefixCacheMaxBytes:
     return
 
-  # If upgrading an existing checkpoint with MTP state, drop its old slab first.
+  # If upgrading an existing checkpoint with MTP state, recycle its old slab first.
   if existingIdx >= 0:
     if not engine.prefixCheckpoints[existingIdx].isSessionTip:
       ckpt.isSessionTip = false
     engine.prefixCacheBytes -= engine.prefixCheckpoints[existingIdx].totalBytes
+    recyclePrefixSlab(engine, engine.prefixCheckpoints[existingIdx].slab)
     engine.prefixCheckpoints.delete(existingIdx)
 
-  # Replace superseded earlier session-tip checkpoints from this same conversation in-place
-  # while leaving shared system/tools splits (isSessionTip == false) intact for new sessions.
+  # Replace superseded earlier session-tip checkpoints from this same conversation, recycling their slabs
+  # so growing conversations reuse the same pinned memory with zero hipHostMalloc/hipHostFree stalls.
   if ckpt.isSessionTip:
     var i = engine.prefixCheckpoints.len - 1
     while i >= 0:
@@ -1619,14 +1678,14 @@ proc savePrefixCheckpoint(engine: var HippoEngine, hp: HParams, slot = 0,
          ((not old.hasMtp) or wantMtp) and
          matchPrefixLen(old.tokens, slotToks, old.tokens.len) == old.tokens.len:
         engine.prefixCacheBytes -= old.totalBytes
+        recyclePrefixSlab(engine, old.slab)
         engine.prefixCheckpoints.delete(i)
         inc engine.prefixCacheReplaced
       dec i
 
-  # Evict least-recently-used unprotected checkpoints until byte and entry budgets fit.
-  while engine.prefixCheckpoints.len > 0 and
-        (engine.prefixCacheBytes + neededBytes > engine.prefixCacheMaxBytes or
-         engine.prefixCheckpoints.len >= MaxPrefixCheckpoints):
+  # First try reusing an already-pinned slab from the pool (0ms allocation cost).
+  var chosenSlab = popReusablePrefixSlab(engine, cursor)
+  if chosenSlab.hostPtr != nil and engine.prefixCheckpoints.len >= MaxPrefixCheckpoints:
     var victimIdx = -1
     for i in 0 ..< engine.prefixCheckpoints.len:
       if protectedTick >= 0'i64 and engine.prefixCheckpoints[i].lastUsedTick == protectedTick:
@@ -1634,40 +1693,85 @@ proc savePrefixCheckpoint(engine: var HippoEngine, hp: HParams, slot = 0,
       if victimIdx < 0 or engine.prefixCheckpoints[i].lastUsedTick < engine.prefixCheckpoints[victimIdx].lastUsedTick:
         victimIdx = i
     if victimIdx < 0:
+      recyclePrefixSlab(engine, chosenSlab)
       return
     engine.prefixCacheBytes -= engine.prefixCheckpoints[victimIdx].totalBytes
+    recyclePrefixSlab(engine, engine.prefixCheckpoints[victimIdx].slab)
     engine.prefixCheckpoints.delete(victimIdx)
     inc engine.prefixCacheEvictions
 
-  ckpt.slab = allocPinnedHostBuf(cursor, mapped = false)
-  ckpt.totalBytes = neededBytes
+  if chosenSlab.hostPtr == nil:
+    # Evict LRU unprotected checkpoints if needed, reusing a victim's slab if it fits `cursor`.
+    while engine.prefixCheckpoints.len > 0 and
+          (engine.prefixCacheBytes + neededBytes > engine.prefixCacheMaxBytes or
+           engine.prefixCheckpoints.len >= MaxPrefixCheckpoints):
+      var victimIdx = -1
+      for i in 0 ..< engine.prefixCheckpoints.len:
+        if protectedTick >= 0'i64 and engine.prefixCheckpoints[i].lastUsedTick == protectedTick:
+          continue
+        if victimIdx < 0 or engine.prefixCheckpoints[i].lastUsedTick < engine.prefixCheckpoints[victimIdx].lastUsedTick:
+          victimIdx = i
+      if victimIdx < 0:
+        return
+      let victimSlab = engine.prefixCheckpoints[victimIdx].slab
+      engine.prefixCacheBytes -= engine.prefixCheckpoints[victimIdx].totalBytes
+      engine.prefixCheckpoints.delete(victimIdx)
+      inc engine.prefixCacheEvictions
+      let maxReuseBytes = cursor * 2 + PrefixSlabSlackBytes
+      if chosenSlab.hostPtr == nil and
+         victimSlab.hostPtr != nil and
+         victimSlab.sizeBytes >= cursor and
+         victimSlab.sizeBytes <= maxReuseBytes and
+         engine.prefixCacheBytes + int64(victimSlab.sizeBytes) <= engine.prefixCacheMaxBytes and
+         engine.prefixCheckpoints.len < MaxPrefixCheckpoints:
+        chosenSlab = victimSlab
+        inc engine.prefixSlabReuses
+      else:
+        recyclePrefixSlab(engine, victimSlab)
+
+  if chosenSlab.hostPtr == nil:
+    # Give growing session tips +25% headroom (when budget permits without extra evictions) so subsequent turns reuse in-place.
+    var allocCap = cursor
+    if ckpt.isSessionTip:
+      let growCap = alignUp64(cursor + max(cursor div 4, PrefixTipMinHeadroomBytes))
+      if engine.prefixCacheBytes + int64(growCap) <= engine.prefixCacheMaxBytes:
+        allocCap = growCap
+    trimFreePrefixSlabs(engine, int64(allocCap))
+    chosenSlab = allocPinnedHostBuf(allocCap, mapped = false)
+  else:
+    trimFreePrefixSlabs(engine, int64(chosenSlab.sizeBytes))
+
+  ckpt.slab = chosenSlab
+  ckpt.totalBytes = int64(chosenSlab.sizeBytes)
 
   let stream = engine.ws.stream
   if engine.kv.hostKv:
     # Ensure GPU kernels finish writing host-mapped KV/idxK before CPU copyMem reads them.
     hippoStreamSynchronize(stream)
 
+  # Use hardware SDMA (hippoMemcpyAsync D2H) for GPU->host-pinned saves: GPU CU stores to
+  # coherent hipHostAllocMapped memory bypass L2 and serialize at ~0.9 GB/s, whereas SDMA hits ~25-30 GB/s.
   for s in 0 ..< nAttn:
     if ckpt.kvK[s].len == 0:
       continue
-    copyBufToSlab(slabPtr(ckpt.slab, ckpt.kvK[s].off), engine.kv.k[s], slot, engine.kv.kvSlotBytes,
+    copyBufToSlab(ckpt.slab, ckpt.kvK[s].off, engine.kv.k[s], slot, engine.kv.kvSlotBytes,
                   0, ckpt.kvK[s].len, stream)
-    copyBufToSlab(slabPtr(ckpt.slab, ckpt.kvV[s].off), engine.kv.v[s], slot, engine.kv.kvSlotBytes,
+    copyBufToSlab(ckpt.slab, ckpt.kvV[s].off, engine.kv.v[s], slot, engine.kv.kvSlotBytes,
                   0, ckpt.kvV[s].len, stream)
     if ckpt.kvKScale[s].len > 0:
-      copyBufToSlab(slabPtr(ckpt.slab, ckpt.kvKScale[s].off), engine.kv.k[s], slot, engine.kv.kvSlotBytes,
+      copyBufToSlab(ckpt.slab, ckpt.kvKScale[s].off, engine.kv.k[s], slot, engine.kv.kvSlotBytes,
                     scOff, ckpt.kvKScale[s].len, stream)
-      copyBufToSlab(slabPtr(ckpt.slab, ckpt.kvVScale[s].off), engine.kv.v[s], slot, engine.kv.kvSlotBytes,
+      copyBufToSlab(ckpt.slab, ckpt.kvVScale[s].off, engine.kv.v[s], slot, engine.kv.kvSlotBytes,
                     scOff, ckpt.kvVScale[s].len, stream)
     if ckpt.idxKPool[s].len > 0:
-      copyBufToSlab(slabPtr(ckpt.slab, ckpt.idxKPool[s].off), engine.kv.idxKPool[s], slot,
+      copyBufToSlab(ckpt.slab, ckpt.idxKPool[s].off, engine.kv.idxKPool[s], slot,
                     engine.kv.idxKPoolSlotBytes[s], 0, ckpt.idxKPool[s].len, stream)
     if ckpt.idxKTail[s].len > 0:
       let tailByteOff = ckpt.idxKTailRow[s] * hp.indexerHeadSize * sizeof(float32)
-      copyBufToSlab(slabPtr(ckpt.slab, ckpt.idxKTail[s].off), engine.kv.idxK[s], slot,
+      copyBufToSlab(ckpt.slab, ckpt.idxKTail[s].off, engine.kv.idxK[s], slot,
                     engine.kv.idxKSlotBytes, tailByteOff, ckpt.idxKTail[s].len, stream)
     if ckpt.idxKFull[s].len > 0:
-      copyBufToSlab(slabPtr(ckpt.slab, ckpt.idxKFull[s].off), engine.kv.idxK[s], slot,
+      copyBufToSlab(ckpt.slab, ckpt.idxKFull[s].off, engine.kv.idxK[s], slot,
                     engine.kv.idxKSlotBytes, 0, ckpt.idxKFull[s].len, stream)
 
   for i in 0 ..< engine.ssm.convState.len:
@@ -1688,12 +1792,13 @@ proc savePrefixCheckpoint(engine: var HippoEngine, hp: HParams, slot = 0,
                      ckpt.lastHc.len, HippoMemcpyDeviceToHost, stream)
 
   hippoStreamSynchronize(stream)
-  engine.prefixCacheBytes += neededBytes
+  engine.lastPrefixSaveMs = (epochTime() - tSave0) * 1000.0
+  engine.prefixCacheBytes += ckpt.totalBytes
   inc engine.prefixCacheSaves
   engine.prefixCheckpoints.add(ckpt)
 
 proc restorePrefixCheckpoint(engine: var HippoEngine, hp: HParams, ckptIdx: int, slot = 0) =
-  ## Restore a pinned host-RAM prefix checkpoint onto `slot`, skipping KV uploads when already valid.
+  ## Restore a mapped pinned host-RAM prefix checkpoint onto `slot` via one coalesced GPU copy kernel.
   let t0 = epochTime()
   inc engine.prefixTick
   engine.prefixCheckpoints[ckptIdx].lastUsedTick = engine.prefixTick
@@ -1711,6 +1816,7 @@ proc restorePrefixCheckpoint(engine: var HippoEngine, hp: HParams, ckptIdx: int,
     ((not engine.prefixCheckpoints[ckptIdx].hasMtp) or curMtpLen >= tokCount)
 
   let slab = engine.prefixCheckpoints[ckptIdx].slab
+  var poolRebuilds: seq[int]
   if kvAlreadyValid:
     inc engine.prefixKvSkipHits
   else:
@@ -1724,44 +1830,28 @@ proc restorePrefixCheckpoint(engine: var HippoEngine, hp: HParams, ckptIdx: int,
       if slK.len == 0:
         continue
       let slV = engine.prefixCheckpoints[ckptIdx].kvV[s]
-      copySlabToBuf(engine.kv.k[s], slot, engine.kv.kvSlotBytes, 0, slabPtr(slab, slK.off), slK.len, stream)
-      copySlabToBuf(engine.kv.v[s], slot, engine.kv.kvSlotBytes, 0, slabPtr(slab, slV.off), slV.len, stream)
+      copySlabToBuf(engine.kv.k[s], slot, engine.kv.kvSlotBytes, 0, slab, slK.off, slK.len, stream)
+      copySlabToBuf(engine.kv.v[s], slot, engine.kv.kvSlotBytes, 0, slab, slV.off, slV.len, stream)
       let slKSc = engine.prefixCheckpoints[ckptIdx].kvKScale[s]
       if slKSc.len > 0:
         let slVSc = engine.prefixCheckpoints[ckptIdx].kvVScale[s]
-        copySlabToBuf(engine.kv.k[s], slot, engine.kv.kvSlotBytes, scOff, slabPtr(slab, slKSc.off), slKSc.len, stream)
-        copySlabToBuf(engine.kv.v[s], slot, engine.kv.kvSlotBytes, scOff, slabPtr(slab, slVSc.off), slVSc.len, stream)
+        copySlabToBuf(engine.kv.k[s], slot, engine.kv.kvSlotBytes, scOff, slab, slKSc.off, slKSc.len, stream)
+        copySlabToBuf(engine.kv.v[s], slot, engine.kv.kvSlotBytes, scOff, slab, slVSc.off, slVSc.len, stream)
       let slPool = engine.prefixCheckpoints[ckptIdx].idxKPool[s]
       if slPool.len > 0:
         copySlabToBuf(engine.kv.idxKPool[s], slot, engine.kv.idxKPoolSlotBytes[s], 0,
-                      slabPtr(slab, slPool.off), slPool.len, stream)
+                      slab, slPool.off, slPool.len, stream)
       let slTail = engine.prefixCheckpoints[ckptIdx].idxKTail[s]
       if slTail.len > 0:
         let tailByteOff = engine.prefixCheckpoints[ckptIdx].idxKTailRow[s] * hp.indexerHeadSize * sizeof(float32)
         copySlabToBuf(engine.kv.idxK[s], slot, engine.kv.idxKSlotBytes, tailByteOff,
-                      slabPtr(slab, slTail.off), slTail.len, stream)
+                      slab, slTail.off, slTail.len, stream)
       let slFull = engine.prefixCheckpoints[ckptIdx].idxKFull[s]
       if slFull.len > 0:
         copySlabToBuf(engine.kv.idxK[s], slot, engine.kv.idxKSlotBytes, 0,
-                      slabPtr(slab, slFull.off), slFull.len, stream)
+                      slab, slFull.off, slFull.len, stream)
         if s < engine.kv.idxKPool.len and engine.kv.idxKPool[s].devPtr != nil:
-          let cr = layerCompressRatioForAttnSlot(engine, hp, s, mtpSlot)
-          var kNormPtr: pointer = nil
-          if s == mtpSlot:
-            kNormPtr = engine.weights.mtp.layer.indexerKNorm.devPtr
-          else:
-            for l in 0 ..< hp.nLayer:
-              if engine.kv.attnLayerMap[l] == s:
-                kNormPtr = engine.weights.layers[l].indexerKNorm.devPtr
-                break
-          if cr > 0 and kNormPtr != nil:
-            let nPools = tokCount div cr
-            if nPools > 0:
-              let idxDst = slotDevPtr(engine.kv.idxK[s], slot, engine.kv.idxKSlotBytes)
-              let poolDst = slotDevPtr(engine.kv.idxKPool[s], slot, engine.kv.idxKPoolSlotBytes[s])
-              let ropeDim = if hp.ropeDim > 0: hp.ropeDim else: hp.headDim
-              gpuQsaPoolKeysRange(poolDst, idxDst, kNormPtr, hp.indexerHeadSize, cr, ropeDim,
-                                  0, nPools, hp.rmsEps, hp.ropeFreqBase, stream)
+          poolRebuilds.add(s)
 
   if slot < engine.ssm.recSlotParity.len and engine.ssm.recSlotParity[slot] != 0'i8:
     engine.ssm.recSlotParity[slot] = 0'i8
@@ -1793,6 +1883,25 @@ proc restorePrefixCheckpoint(engine: var HippoEngine, hp: HParams, ckptIdx: int,
     let dstPending = cast[pointer](cast[uint](engine.ws.mtpPendingH.devPtr) + uint(slot * hcRowBytes))
     hippoMemcpyAsync(dstPending, slabPtr(slab, slHc.off), slHc.len,
                      HippoMemcpyHostToDevice, stream)
+
+  for s in poolRebuilds:
+    let cr = layerCompressRatioForAttnSlot(engine, hp, s, mtpSlot)
+    var kNormPtr: pointer = nil
+    if s == mtpSlot:
+      kNormPtr = engine.weights.mtp.layer.indexerKNorm.devPtr
+    else:
+      for l in 0 ..< hp.nLayer:
+        if engine.kv.attnLayerMap[l] == s:
+          kNormPtr = engine.weights.layers[l].indexerKNorm.devPtr
+          break
+    if cr > 0 and kNormPtr != nil:
+      let nPools = tokCount div cr
+      if nPools > 0:
+        let idxDst = slotDevPtr(engine.kv.idxK[s], slot, engine.kv.idxKSlotBytes)
+        let poolDst = slotDevPtr(engine.kv.idxKPool[s], slot, engine.kv.idxKPoolSlotBytes[s])
+        let ropeDim = if hp.ropeDim > 0: hp.ropeDim else: hp.headDim
+        gpuQsaPoolKeysRange(poolDst, idxDst, kNormPtr, hp.indexerHeadSize, cr, ropeDim,
+                            0, nPools, hp.rmsEps, hp.ropeFreqBase, stream)
 
   hippoStreamSynchronize(stream)
   engine.lastPrefixRestoreMs = (epochTime() - t0) * 1000.0

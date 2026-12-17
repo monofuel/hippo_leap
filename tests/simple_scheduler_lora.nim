@@ -111,9 +111,22 @@ proc main() =
     "expected " & $expected & " ok swaps, got " & $okCount.load(moAcquire)
   doAssert errCount.load(moAcquire) == expected,
     "expected " & $expected & " error swaps, got " & $errCount.load(moAcquire)
+
+  # Verify forced-abort shutdown (abortActive=true) exits immediately without hanging.
+  var ctx2: InferenceContext
+  initLock(ctx2.lock)
+  ctx2.maxContextLen = 128
+  ctx2.loaded = true
+  let sched2 = startBatchScheduler(addr ctx2, maxSlots = 2, mtpDrafts = 0)
+  let tAbort0 = epochTime()
+  stopBatchScheduler(sched2, abortActive = true)
+  let abortMs = (epochTime() - tAbort0) * 1000.0
+  doAssert abortMs < 500.0, "abortActive shutdown took too long: " & $abortMs & " ms"
+  deinitLock(ctx2.lock)
+
   let ms = (epochTime() - t0) * 1000.0
   echo "PASS: simple_scheduler_lora (" & $expected & " ok swaps + " & $expected &
-       " error swaps + " & $expected & " cancelled jobs across " & $NumWorkers &
-       " threads in " & formatFloat(ms, ffDecimal, 1) & " ms)"
+       " error swaps + " & $expected & " cancelled jobs + forced-abort shutdown in " &
+       formatFloat(ms, ffDecimal, 1) & " ms)"
 
 main()
