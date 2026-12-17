@@ -2280,3 +2280,29 @@ For each completed experiment record:
   - `tests/test_*.nim`, `make test-scheduler` (`32 ok swaps + 32 error swaps + 32 cancelled jobs + forced-abort shutdown + affinity scoring in 0.7 ms`), and `make build-hippo` (`gfx1100`) — all PASS.
 - **Verdict:** **PROMOTE**
 - **Next candidate:** Opt #144 — vectorize `seqLen=1` MoE LoRA (`gpuMoeLoraGateUpDelta` / `gpuMoeLoraDownAdd`) and run `-d:profileHippo` on `cieldalaes` (`gfx1103`) to target top remaining Qwen4 decode/prefill kernel bottlenecks (`DeltaNet` 30 layers, `q8_0` GQA-8 attention, MTP-3 overhead).
+
+---
+
+### 2026-12-17 — Opt #144: Fused MTP-Shared QSA Pool Scoring (`4×` Less `pooledK` DRAM) + Active-Pool Grid Trimming for `--context 262k` + Tuned `nSplits=4` + Direct-FP16 Sparse `wo` (`Racha Flywheel #46` — **10-layer QSA `-8.25 to -12.91 ms/step` (`1.54×–1.76×` faster) at `--context 262k`, bit-exact `0.0e+00`**)
+
+- **Hypothesis:** Full `-d:profileHippo` profiling of `1f6b0ec` (`v11.gguf + lora-r20-085:0.85`, `q8_0` KV) on `cieldalaes` exposed a major production QSA bottleneck at `--context 262144` (live Azem `:1235` & High Steel Turbo): `qsaScorePools*` unconditionally launched `maxPools = maxContextLen div 4 = 65,536` blocks per token across all 10 FullAttn layers + 3 MTP draft steps (`1.31M` blocks/step at `B=4 MTP=3`, `90–98%` dead blocks at `6k–32k` context!), AND read `pooledK` `4×` redundantly across the `4` MTP tokens sharing each slot.
+- **Baseline / Machine:** `1f6b0ec` (Opt #143) on `cieldalaes` (`gfx1103`, `v11.gguf + lora-r20-085:0.85`, `q8_0` KV) and `high-steel` (`gfx1100` build & CPU SIMPLE tests).
+- **Exact change (`src/hippo_leap/gpu/{kernels_qwen4,kernels_attn,engine}.nim`):**
+  - Added zero-LDS `qsaScorePoolsDevPosMtpWarpKernel` and `qsaScorePoolsBatchedMtpWarpKernel` (`idxDim == 128`): loads `pooledK` **once** into 4 VGPRs (`k0..k3`) per pool across all `verifyLen` (`4`) MTP tokens sharing a slot (`4×` less `pooledK` DRAM bandwidth + `4×` fewer workgroups, bit-exact `0.0e+00`).
+  - Added `launchPools` active-pool grid trimming to `gpuQsaSparseAttentionDevPos` and `gpuQsaSparseAttentionBatched` (separating launch grid from `maxPools` buffer stride), wired exact `engine.curQsaMaxPos` into `forwardBatchMtpVerify` Phase A & B, and added power-of-2 `ensureSparseQsaGraphBucket` (`16384 -> 32768 -> 65536 -> 131072 -> 262144`) for single-slot & batched sparse HIP Graph capture (`8×–16×` fewer dead blocks on `--context 262144`).
+  - Tuned attention split-K `nSplits = (if batch >= 9: 4 elif batch >= 5: 8 else: 16)` in `kernels_attn.nim` and `kernels_qwen4.nim`, and enabled direct FP16 sparse attention output (`outIsFp16`) feeding `wo` GEMM & `wo` LoRA directly without an extra F32->F16 cast.
+- **Measured evidence (`cieldalaes` `gfx1103`):**
+  - **10-layer QSA parity & microbenchmark (exact `0.0e+00` max diff across all configs):**
+    - `6.3k ctx16k  B=4x4`: Score `4.79 -> 2.42 ms` (`1.97×`), Full 10L QSA `12.69 -> 10.84 ms` (`-1.86 ms`, `1.17×`)
+    - `6.3k ctx262k B=4x4`: Score `9.81 -> 1.19 ms` (**`8.27×`**), Full 10L QSA `19.09 -> 10.84 ms` (**`-8.25 ms`**, **`1.76×`**)
+    - `32k  ctx262k B=4x4`: Score `16.16 -> 5.62 ms` (**`2.88×`**), Full 10L QSA `27.83 -> 16.67 ms` (**`-11.16 ms`**, **`1.67×`**)
+    - `64k  ctx262k B=4x4`: Score `23.93 -> 10.90 ms` (**`2.20×`**), Full 10L QSA `36.90 -> 23.99 ms` (**`-12.91 ms`**, **`1.54×`**)
+    - `32k  ctx262k B=1x4`: Score `4.92 -> 1.77 ms` (**`2.77×`**), Full 10L QSA `7.28 -> 4.49 ms` (**`-2.79 ms`**, **`1.62×`**)
+  - **E2E `6.3k ctx16k` (`v11.gguf + lora-r20-085:0.85`, `-d:profileHippo`):**
+    - `B=1 MTP=3`: exact greedy parity (`34/36` drafts, `3.62 tok/step`), `FullAttn (10x)` `7.23 -> 7.00 ms`.
+    - `B=4 MTP=3`: exact greedy parity (`136/144` drafts, `3.62 tok/step`), `FullAttn (10x)` `18.10 -> 17.11 ms` (`-0.99 ms`), GPU `108.20 -> 109.39 tok/s`.
+  - **Rejected micro-variants (kept clean, not merged):**
+    - *`seqLen=1` Vec4 (`blockDim=64`) MoE LoRA:* regressed DN `0.84 -> 2.05 ms` (`0.41×`) on `gfx1103` due to low wave occupancy (`8` blocks = `16` waves = `1.3 waves/CU`); scalar `seqLen=1` is already `1.19 ms` total across 40 layers and unused under `MTP=3`.
+    - *8 KB LDS `sQ` + 4 pools/warp inside `qsaScorePoolsBatchedMtpWarpKernel`:* regressed `5.62 -> 5.67 ms` (`32k`) and `10.90 -> 11.38 ms` (`64k`) because LDS reduced occupancy while `8 KB` `idxQ` already stayed L1-resident.
+- **Verdict:** **PROMOTE**
+- **Next candidate:** Opt #145 — FP16 `idxKPool` (`-670 MiB` VRAM on Azem `262k x 4`, `-168 MiB` on High Steel `262k x 1`, `~2×` faster QSA pool scoring & `2×` smaller prefix-cache `idxKPool` slabs) + Opt #146 — `DeltaNet (30x)` sub-kernel profiling & optimization (`22.8 ms` at `B=4 MTP=3`).

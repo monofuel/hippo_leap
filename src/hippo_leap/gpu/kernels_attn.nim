@@ -3042,7 +3042,7 @@ proc gpuAttentionDevPos*(dst, q, kCache, vCache, posBuf: pointer,
         var pa = partAcc; var pm = partMax; var ps = partSum; var gp = gate
         when declared(hippoLoadU64):
           if headDim == 256 and nHeadKv > 0 and nHead == nHeadKv * 8:
-            var nsp = 16'i32
+            var nsp = (if seqLen >= 9: 4'i32 elif seqLen >= 5: 8'i32 else: 16'i32)
             if isQ8:
               hippoLaunchKernel(attentionCausalPosGqa8LdsSplitQ8Kernel,
                                 gridDim = newDim3(nHeadKv.uint32, seqLen.uint32, nsp.uint32),
@@ -3749,7 +3749,7 @@ proc gpuAttentionBatched*(dst, q, kCache, vCache, posBuf, slotBuf: pointer,
         var pa = partAcc; var pm = partMax; var ps = partSum; var gp = gate
         when declared(hippoLoadU64):
           if headDim == 256 and nHeadKv > 0 and nHead == nHeadKv * 8:
-            var nsp = 16'i32
+            var nsp = (if batchSize >= 9: 4'i32 elif batchSize >= 5: 8'i32 else: 16'i32)
             if isQ8:
               hippoLaunchKernel(attentionBatchedGqa8LdsSplitQ8Kernel,
                                 gridDim = newDim3(nHeadKv.uint32, batchSize.uint32, nsp.uint32),
