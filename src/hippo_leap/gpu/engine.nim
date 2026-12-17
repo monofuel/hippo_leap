@@ -1525,6 +1525,51 @@ proc trimFreePrefixSlabs(engine: var HippoEngine, reserveBytes: int64) =
     engine.prefixFreeSlabBytes -= int64(engine.prefixFreeSlabs[bigIdx].sizeBytes)
     engine.prefixFreeSlabs.delete(bigIdx)
 
+proc pickPrefixEvictionVictim(engine: HippoEngine, protectedTick: int64,
+                              incomingIsSessionTip: bool): int =
+  ## Select an eviction victim index in engine.prefixCheckpoints protecting shared prefixes.
+  var cands = newSeqOfCap[PrefixEvictionCandidate](engine.prefixCheckpoints.len)
+  for i in 0 ..< engine.prefixCheckpoints.len:
+    let ck = engine.prefixCheckpoints[i]
+    cands.add(PrefixEvictionCandidate(
+      idx: i,
+      lastUsedTick: ck.lastUsedTick,
+      totalBytes: ck.totalBytes,
+      isSessionTip: ck.isSessionTip,
+      protected: protectedTick >= 0'i64 and ck.lastUsedTick == protectedTick,
+    ))
+  selectPrefixEvictionVictim(cands, incomingIsSessionTip, engine.prefixCacheMaxBytes)
+
+proc canEvictEnoughPrefixBytes(engine: HippoEngine, protectedTick: int64,
+                               incomingIsSessionTip: bool, neededBytes: int64): bool =
+  ## Return true when enough evictable checkpoints exist to fit neededBytes without clobbering
+  ## protected shared system-prompt checkpoints.
+  if engine.prefixCacheBytes + neededBytes <= engine.prefixCacheMaxBytes:
+    return true
+  var freeableTipBytes: int64 = 0
+  var totalSharedBytes: int64 = 0
+  var freeableSharedBytes: int64 = 0
+  for i in 0 ..< engine.prefixCheckpoints.len:
+    let ck = engine.prefixCheckpoints[i]
+    let isProt = protectedTick >= 0'i64 and ck.lastUsedTick == protectedTick
+    if ck.isSessionTip:
+      if not isProt:
+        freeableTipBytes += ck.totalBytes
+    else:
+      totalSharedBytes += ck.totalBytes
+      if not isProt:
+        freeableSharedBytes += ck.totalBytes
+  if engine.prefixCacheBytes - freeableTipBytes + neededBytes <= engine.prefixCacheMaxBytes:
+    return true
+  if incomingIsSessionTip and totalSharedBytes <= (engine.prefixCacheMaxBytes div 2'i64):
+    return false
+  let maxSharedEvictable =
+    if incomingIsSessionTip:
+      min(freeableSharedBytes, max(0'i64, totalSharedBytes - (engine.prefixCacheMaxBytes div 2'i64)))
+    else:
+      freeableSharedBytes
+  engine.prefixCacheBytes - freeableTipBytes - maxSharedEvictable + neededBytes <= engine.prefixCacheMaxBytes
+
 proc savePrefixCheckpoint(engine: var HippoEngine, hp: HParams, slot = 0,
                           protectedTick: int64 = -1'i64,
                           isSessionTip = false) =
@@ -1686,12 +1731,7 @@ proc savePrefixCheckpoint(engine: var HippoEngine, hp: HParams, slot = 0,
   # First try reusing an already-pinned slab from the pool (0ms allocation cost).
   var chosenSlab = popReusablePrefixSlab(engine, cursor)
   if chosenSlab.hostPtr != nil and engine.prefixCheckpoints.len >= MaxPrefixCheckpoints:
-    var victimIdx = -1
-    for i in 0 ..< engine.prefixCheckpoints.len:
-      if protectedTick >= 0'i64 and engine.prefixCheckpoints[i].lastUsedTick == protectedTick:
-        continue
-      if victimIdx < 0 or engine.prefixCheckpoints[i].lastUsedTick < engine.prefixCheckpoints[victimIdx].lastUsedTick:
-        victimIdx = i
+    let victimIdx = pickPrefixEvictionVictim(engine, protectedTick, ckpt.isSessionTip)
     if victimIdx < 0:
       recyclePrefixSlab(engine, chosenSlab)
       return
@@ -1701,16 +1741,14 @@ proc savePrefixCheckpoint(engine: var HippoEngine, hp: HParams, slot = 0,
     inc engine.prefixCacheEvictions
 
   if chosenSlab.hostPtr == nil:
-    # Evict LRU unprotected checkpoints if needed, reusing a victim's slab if it fits `cursor`.
+    if not canEvictEnoughPrefixBytes(engine, protectedTick, ckpt.isSessionTip, neededBytes):
+      return
+    # Evict unprotected checkpoints (session tips first, protecting shared system prompts),
+    # reusing a victim's slab if it fits `cursor`.
     while engine.prefixCheckpoints.len > 0 and
           (engine.prefixCacheBytes + neededBytes > engine.prefixCacheMaxBytes or
            engine.prefixCheckpoints.len >= MaxPrefixCheckpoints):
-      var victimIdx = -1
-      for i in 0 ..< engine.prefixCheckpoints.len:
-        if protectedTick >= 0'i64 and engine.prefixCheckpoints[i].lastUsedTick == protectedTick:
-          continue
-        if victimIdx < 0 or engine.prefixCheckpoints[i].lastUsedTick < engine.prefixCheckpoints[victimIdx].lastUsedTick:
-          victimIdx = i
+      let victimIdx = pickPrefixEvictionVictim(engine, protectedTick, ckpt.isSessionTip)
       if victimIdx < 0:
         return
       let victimSlab = engine.prefixCheckpoints[victimIdx].slab
@@ -7405,16 +7443,11 @@ proc forwardPrefillSlotRangeChunked(engine: var HippoEngine, hp: HParams, slot: 
     pos = cEnd
   true
 
-proc selectBestFreeSlot*(engine: HippoEngine, freeSlots: openArray[int],
-                         tokens: openArray[int32], needMtp: bool,
-                         slotLastUsedTick: openArray[int64],
-                         visionKey = ""): int =
-  ## Pick the highest-affinity free slot for `tokens` (live reuse -> warm KV rewind -> empty -> LRU).
-  if freeSlots.len == 0:
-    return -1
-  if freeSlots.len == 1:
-    return freeSlots[0]
-
+proc evaluateSlotAffinityCandidates(engine: HippoEngine, freeSlots: openArray[int],
+                                    tokens: openArray[int32], needMtp: bool,
+                                    slotLastUsedTick: openArray[int64],
+                                    visionKey: string): tuple[cands: seq[SlotAffinityCandidate], bestCkptLen: int] =
+  ## Evaluate live-slot reuse, warm KV-skip, and host-RAM checkpoint match lengths across freeSlots.
   let maxReuse = max(0, tokens.len - 1)
   let baseLoraKey = currentLoraKey(engine)
   let loraKey = if visionKey.len > 0: baseLoraKey & "|v:" & visionKey else: baseLoraKey
@@ -7457,7 +7490,35 @@ proc selectBestFreeSlot*(engine: HippoEngine, freeSlots: openArray[int],
       cachedLen: cachedLen,
       lastUsedTick: tick,
     ))
-  selectFreeSlotByAffinity(cands)
+  (cands: cands, bestCkptLen: bestCkptLen)
+
+proc selectBestFreeSlot*(engine: HippoEngine, freeSlots: openArray[int],
+                         tokens: openArray[int32], needMtp: bool,
+                         slotLastUsedTick: openArray[int64],
+                         visionKey = ""): int =
+  ## Pick the highest-affinity free slot for `tokens` (live reuse -> warm KV rewind -> empty -> LRU).
+  if freeSlots.len == 0:
+    return -1
+  if freeSlots.len == 1:
+    return freeSlots[0]
+  let ev = evaluateSlotAffinityCandidates(engine, freeSlots, tokens, needMtp, slotLastUsedTick, visionKey)
+  selectFreeSlotByAffinity(ev.cands)
+
+proc scorePendingJobAffinity*(engine: HippoEngine, freeSlots: openArray[int],
+                              tokens: openArray[int32], needMtp: bool,
+                              visionKey = ""): tuple[liveUsable, kvMatchLen, ckptLen: int] =
+  ## Score a queued request's best live-slot reuse, warm KV-skip, and host-RAM checkpoint match across freeSlots.
+  if freeSlots.len == 0 or not engine.prefixCacheEnabled or tokens.len <= 1:
+    return (0, 0, 0)
+  let ev = evaluateSlotAffinityCandidates(engine, freeSlots, tokens, needMtp, [], visionKey)
+  var bestLive = 0
+  var bestKv = 0
+  for c in ev.cands:
+    if c.liveUsable > bestLive:
+      bestLive = c.liveUsable
+    if c.kvMatchLen > bestKv:
+      bestKv = c.kvMatchLen
+  (liveUsable: bestLive, kvMatchLen: bestKv, ckptLen: ev.bestCkptLen)
 
 proc forwardPrefillSlot*(engine: var HippoEngine, hp: HParams, slot: int,
                          tokens: openArray[int32],

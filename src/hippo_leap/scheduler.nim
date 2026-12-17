@@ -5,7 +5,7 @@
 
 import
   std/[atomics, locks, options, random, tables, times],
-  ./[inference, model, sampling, tokenizer]
+  ./[config, inference, model, sampling, tokenizer]
 
 type
   BatchLoraReq* = object
@@ -25,6 +25,8 @@ type
     startedInThink: bool
     sampling: SamplingParams
     loraReq: BatchLoraReq
+    enqueuedAt: float64
+    affinitySkips: int
     isCancelled: CancelCallback
     cancelled: Atomic[bool]
     lock: Lock
@@ -159,16 +161,17 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
         break
 
       # Admit pending jobs into free slots (draining first if a LoRA swap is requested).
-      var freeSlots: seq[int]
+      var remainingFree: seq[int]
       for s in 0 ..< maxSlots:
         if not slots[s].inUse:
-          freeSlots.add(s)
+          remainingFree.add(s)
 
       var poppedJobs: seq[BatchJob]
+      var admitted: seq[(int, BatchJob)]
       let abortPending = sched[].aborting.load(moAcquire)
       while sched[].pending.len > 0:
-        let nextJob = sched[].pending[0]
         if abortPending:
+          let nextJob = sched[].pending[0]
           sched[].pending.delete(0)
           if nextJob.loraOnly:
             finishJob(nextJob, GenerateResult(), errMsg = "server shutting down")
@@ -177,49 +180,132 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
                                               totalTokens: nextJob.promptTokens.len,
                                               finishReason: "cancelled"))
           continue
-        if (not nextJob.loraOnly) and jobCancelled(nextJob):
-          sched[].pending.delete(0)
-          finishJob(nextJob, GenerateResult(text: "", promptTokens: nextJob.promptTokens.len,
-                                            totalTokens: nextJob.promptTokens.len,
-                                            finishReason: "cancelled"))
+        # Sweep disconnected clients anywhere in pending so they never consume slots or block affinity scans.
+        var prunedAny = false
+        var pi = 0
+        while pi < sched[].pending.len:
+          let j = sched[].pending[pi]
+          if (not j.loraOnly) and jobCancelled(j):
+            sched[].pending.delete(pi)
+            finishJob(j, GenerateResult(text: "", promptTokens: j.promptTokens.len,
+                                        totalTokens: j.promptTokens.len,
+                                        finishReason: "cancelled"))
+            prunedAny = true
+          else:
+            inc pi
+        if sched[].pending.len == 0:
+          break
+        if prunedAny:
           continue
-        if nextJob.loraOnly:
-          if activeCount > 0 or poppedJobs.len > 0:
+
+        let headJob = sched[].pending[0]
+        if headJob.loraOnly:
+          if activeCount > 0 or poppedJobs.len > 0 or admitted.len > 0:
             break
           sched[].pending.delete(0)
           release(sched[].queueLock)
           try:
-            applyBatchLora(ctx[], nextJob.loraReq)
-            finishJob(nextJob, GenerateResult())
+            applyBatchLora(ctx[], headJob.loraReq)
+            finishJob(headJob, GenerateResult())
           except CatchableError as e:
-            finishJob(nextJob, GenerateResult(), errMsg = e.msg)
+            finishJob(headJob, GenerateResult(), errMsg = e.msg)
           acquire(sched[].queueLock)
           continue
-        if loraDiffers(ctx[], nextJob.loraReq):
-          if activeCount > 0 or poppedJobs.len > 0:
+        if loraDiffers(ctx[], headJob.loraReq):
+          if activeCount > 0 or poppedJobs.len > 0 or admitted.len > 0:
             break
           sched[].pending.delete(0)
           release(sched[].queueLock)
           try:
-            applyBatchLora(ctx[], nextJob.loraReq)
+            applyBatchLora(ctx[], headJob.loraReq)
           except CatchableError as e:
-            finishJob(nextJob, GenerateResult(), errMsg = e.msg)
+            finishJob(headJob, GenerateResult(), errMsg = e.msg)
             acquire(sched[].queueLock)
             continue
           acquire(sched[].queueLock)
-          sched[].pending.insert(nextJob, 0)
+          sched[].pending.insert(headJob, 0)
           continue
-        if poppedJobs.len >= freeSlots.len:
+        if remainingFree.len == 0:
           break
 
-        sched[].pending.delete(0)
-        poppedJobs.add(nextJob)
+        # Count the eligible contiguous prefix before any LoRA-swap barrier.
+        var eligibleLen = 0
+        while eligibleLen < sched[].pending.len:
+          let candJob = sched[].pending[eligibleLen]
+          if candJob.loraOnly or loraDiffers(ctx[], candJob.loraReq):
+            break
+          inc eligibleLen
+        if eligibleLen == 0:
+          break
+
+        if eligibleLen <= remainingFree.len:
+          for _ in 0 ..< eligibleLen:
+            poppedJobs.add(sched[].pending[0])
+            sched[].pending.delete(0)
+          break
+
+        # Queue contention (eligibleLen > remainingFree.len): snapshot eligible jobs, release queueLock
+        # before acquiring ctx[].lock (strict lock ordering), and admit by cache affinity + starvation cap.
+        var snapJobs = newSeqOfCap[BatchJob](eligibleLen)
+        for idx in 0 ..< eligibleLen:
+          snapJobs.add(sched[].pending[idx])
+        let nowTs = epochTime()
+        release(sched[].queueLock)
+
+        var chosenJobs: seq[BatchJob]
+        acquire(ctx[].lock)
+        try:
+          while remainingFree.len > 0 and snapJobs.len > 0:
+            var qCands = newSeqOfCap[QueueAffinityCandidate](snapJobs.len)
+            for idx in 0 ..< snapJobs.len:
+              let j = snapJobs[idx]
+              let sc = scorePendingJobAffinity(
+                ctx[].engine, remainingFree, j.promptTokens,
+                needMtp = useMtp, visionKey = j.vision.visionKey,
+              )
+              qCands.add(QueueAffinityCandidate(
+                queueIdx: idx,
+                bestLiveUsable: sc.liveUsable,
+                bestKvMatchLen: sc.kvMatchLen,
+                bestCheckpointLen: sc.ckptLen,
+                skipCount: j.affinitySkips,
+                waitSec: max(0.0, nowTs - j.enqueuedAt),
+              ))
+            let pickSnapIdx = selectPendingJobByAffinity(qCands)
+            let chosenJob = snapJobs[pickSnapIdx]
+            for sIdx in 0 ..< pickSnapIdx:
+              inc snapJobs[sIdx].affinitySkips
+            snapJobs.delete(pickSnapIdx)
+
+            let bestSlot = selectBestFreeSlot(
+              ctx[].engine, remainingFree, chosenJob.promptTokens,
+              needMtp = useMtp,
+              slotLastUsedTick = slotLastUsedTick,
+              visionKey = chosenJob.vision.visionKey,
+            )
+            let chosenSlot = if bestSlot >= 0: bestSlot else: remainingFree[0]
+            inc slotUseTick
+            slotLastUsedTick[chosenSlot] = slotUseTick
+            admitted.add((chosenSlot, chosenJob))
+            chosenJobs.add(chosenJob)
+            for fIdx in 0 ..< remainingFree.len:
+              if remainingFree[fIdx] == chosenSlot:
+                remainingFree.delete(fIdx)
+                break
+        finally:
+          release(ctx[].lock)
+
+        acquire(sched[].queueLock)
+        for cj in chosenJobs:
+          for pIdx in 0 ..< sched[].pending.len:
+            if sched[].pending[pIdx] == cj:
+              sched[].pending.delete(pIdx)
+              break
+        break
       release(sched[].queueLock)
 
-      # Assign each admitted job to the best free slot using 4-tier prefix affinity + LRU.
-      var admitted: seq[(int, BatchJob)]
+      # Assign any fast-path popped jobs to the best free slot using 4-tier prefix affinity + LRU.
       if poppedJobs.len > 0:
-        var remainingFree = freeSlots
         acquire(ctx[].lock)
         try:
           for job in poppedJobs:
@@ -575,6 +661,8 @@ proc generateTurnsBatched*(sched: BatchScheduler, turns: seq[ChatTurn], maxToken
     startedInThink: promptStartsInThink(sched[].ctx[].vocab, chatOpts),
     sampling: sampling,
     loraReq: loraReq,
+    enqueuedAt: epochTime(),
+    affinitySkips: 0,
     isCancelled: isCancelled,
     done: false,
   )

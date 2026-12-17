@@ -3,7 +3,8 @@
 
 import
   std/[atomics, locks, strutils, times],
-  ../src/hippo_leap/[inference, scheduler, tokenizer]
+  ../src/hippo_leap/[config, inference, scheduler, tokenizer],
+  ../src/hippo_leap/gpu/engine
 
 const
   NumWorkers = 4
@@ -124,9 +125,35 @@ proc main() =
   doAssert abortMs < 500.0, "abortActive shutdown took too long: " & $abortMs & " ms"
   deinitLock(ctx2.lock)
 
+  # Verify engine-level scorePendingJobAffinity + selectBestFreeSlot with live slot + host checkpoint.
+  var eng: HippoEngine
+  eng.prefixCacheEnabled = true
+  eng.nSlots = 2
+  eng.slotCachedTokens = @[
+    @[1'i32, 2, 3, 4, 5, 6],
+    @[9'i32, 9, 9, 9],
+  ]
+  eng.slotCachedLoraKey = @["", ""]
+  eng.slotMtpValidLen = @[6, 4]
+  eng.prefixCheckpoints = @[
+    PrefixCheckpoint(tokens: @[10'i32, 11, 12, 13], loraKey: "", hasMtp: true, isSessionTip: false),
+  ]
+  let scLive = scorePendingJobAffinity(eng, [0, 1], [1'i32, 2, 3, 4, 5, 6, 7], needMtp = true)
+  doAssert scLive.liveUsable == 6 and scLive.ckptLen == 0
+  let scCkpt = scorePendingJobAffinity(eng, [0, 1], [10'i32, 11, 12, 13, 14], needMtp = true)
+  doAssert scCkpt.liveUsable == 0 and scCkpt.ckptLen == 4
+  let scCold = scorePendingJobAffinity(eng, [0, 1], [99'i32, 98, 97], needMtp = true)
+  doAssert scCold.liveUsable == 0 and scCold.kvMatchLen == 0 and scCold.ckptLen == 0
+  doAssert selectPendingJobByAffinity([
+    QueueAffinityCandidate(queueIdx: 0, bestLiveUsable: scCold.liveUsable, bestKvMatchLen: scCold.kvMatchLen, bestCheckpointLen: scCold.ckptLen),
+    QueueAffinityCandidate(queueIdx: 1, bestLiveUsable: scCkpt.liveUsable, bestKvMatchLen: scCkpt.kvMatchLen, bestCheckpointLen: scCkpt.ckptLen),
+    QueueAffinityCandidate(queueIdx: 2, bestLiveUsable: scLive.liveUsable, bestKvMatchLen: scLive.kvMatchLen, bestCheckpointLen: scLive.ckptLen),
+  ]) == 2
+  doAssert selectBestFreeSlot(eng, [0, 1], [1'i32, 2, 3, 4, 5, 6, 7], needMtp = true, [10'i64, 5'i64]) == 0
+
   let ms = (epochTime() - t0) * 1000.0
   echo "PASS: simple_scheduler_lora (" & $expected & " ok swaps + " & $expected &
-       " error swaps + " & $expected & " cancelled jobs + forced-abort shutdown in " &
+       " error swaps + " & $expected & " cancelled jobs + forced-abort shutdown + affinity scoring in " &
        formatFloat(ms, ffDecimal, 1) & " ms)"
 
 main()

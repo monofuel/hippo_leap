@@ -2262,3 +2262,21 @@ For each completed experiment record:
   - **Parity & tests:** `tests/simple_moe_lora_grouped.nim` PASS on CPU SIMPLE and real `gfx1103` HIP (`grpMeta` `guMaxDiff=2.38e-7`, `dnMaxDiff=1.19e-7`, `Full GroupedTile seqLen=4 maxDiff=1.83e-3`); `tests/test_*.nim`, `make test-scheduler`, `make test-vision`, and `gfx1100`/`gfx1103` HIP builds all PASS. (End-to-end Azem `gfx1151` / High Steel binary install deferred while paused to conserve token budget.)
 - **Verdict:** **PROMOTE**
 - **Next candidate (when unpaused):** Install `Opt #142` binaries to High Steel + Azem (when safe), then target `seqLen=1` MoE LoRA (`gpuMoeLoraGateUpDelta`/`gpuMoeLoraDownAdd`) vectorization and `DeltaNet (30x)` decode profiling.
+
+---
+
+### 2026-12-17 — Opt #143: Multi-Worker Cache-Affinity Queue Admission + Shared System-Prompt Checkpoint Eviction Protection (`Racha Flywheel #46`)
+
+- **Hypothesis:** Under multi-agent concurrency (`parallel=4`, e.g., Coworld + Hermes + EVE Frontier + Discord queued behind 4 active slots), two cache-thrashing modes remained:
+  1. `scheduler.nim` popped `pending[0]` strictly FIFO whenever a slot freed up, so a cold request at `pending[0]` could evict a just-finished slot's 20k–30k live VRAM prefix even when that same conversation's next turn sat right behind it at `pending[1]`.
+  2. `savePrefixCheckpoint` evicted checkpoints strictly by global LRU across both shared system-prompt checkpoints (`isSessionTip == false`) and disposable one-off session tips (`isSessionTip == true`), letting a burst of one-off session tips evict shared system-prompt checkpoints.
+- **Baseline / Machine:** `47b95b8` (Opt #142) on `high-steel` (CPU-capped unit/SIMPLE tests + `gfx1100` build).
+- **Exact change (`src/hippo_leap/{config,scheduler}.nim`, `src/hippo_leap/gpu/engine.nim`, `tests/{test_config,simple_scheduler_lora}.nim`):**
+  - Added pure 4-tier `selectPendingJobByAffinity` (`liveUsable -> kvMatchLen -> checkpointLen -> FIFO`) in `config.nim` with starvation aging (`DefaultQueueAffinityMaxSkips = 4`, `DefaultQueueAffinityMaxWaitSec = 15.0` so the oldest eligible job is guaranteed bounded admission).
+  - Added pure `selectPrefixEvictionVictim` in `config.nim` + `pickPrefixEvictionVictim`/`canEvictEnoughPrefixBytes` in `engine.nim` so unprotected `isSessionTip == true` checkpoints are always evicted before shared (`isSessionTip == false`) checkpoints, and one-off session tips never clobber shared checkpoints occupying `<= 50%` of `prefixCacheMaxBytes` (while still allowing shared-to-shared rotation or rotation when shared checkpoints exceed 50% of budget).
+  - Factored `evaluateSlotAffinityCandidates` + exported `scorePendingJobAffinity` in `engine.nim` and wired contention-only (`eligibleLen > freeSlots.len`) cache-affinity admission into `scheduler.nim` while preserving strict lock ordering (`queueLock` released before `ctx[].lock`), LoRA-swap barrier ordering, and pruning disconnected clients anywhere in `pending`.
+  - Added focused unit + engine-level tests in `tests/test_config.nim` and `tests/simple_scheduler_lora.nim` covering all 4 queue-affinity tiers, `maxSkips`/`maxWaitSec` starvation caps, shared-prefix eviction protection, and `scorePendingJobAffinity`.
+- **Measured evidence:**
+  - `tests/test_*.nim`, `make test-scheduler` (`32 ok swaps + 32 error swaps + 32 cancelled jobs + forced-abort shutdown + affinity scoring in 0.7 ms`), and `make build-hippo` (`gfx1100`) — all PASS.
+- **Verdict:** **PROMOTE**
+- **Next candidate:** Opt #144 — vectorize `seqLen=1` MoE LoRA (`gpuMoeLoraGateUpDelta` / `gpuMoeLoraDownAdd`) and run `-d:profileHippo` on `cieldalaes` (`gfx1103`) to target top remaining Qwen4 decode/prefill kernel bottlenecks (`DeltaNet` 30 layers, `q8_0` GQA-8 attention, MTP-3 overhead).

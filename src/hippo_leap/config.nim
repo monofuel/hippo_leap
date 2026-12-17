@@ -134,6 +134,102 @@ proc selectFreeSlotByAffinity*(cands: openArray[SlotAffinityCandidate]): int =
       bestIdx = i
   cands[bestIdx].slotIdx
 
+const
+  DefaultQueueAffinityMaxSkips* = 4
+  DefaultQueueAffinityMaxWaitSec* = 15.0
+
+type
+  QueueAffinityCandidate* = object
+    queueIdx*: int
+    bestLiveUsable*: int
+    bestKvMatchLen*: int
+    bestCheckpointLen*: int
+    skipCount*: int
+    waitSec*: float64
+
+  PrefixEvictionCandidate* = object
+    idx*: int
+    lastUsedTick*: int64
+    totalBytes*: int64
+    isSessionTip*: bool
+    protected*: bool
+
+proc selectPendingJobByAffinity*(cands: openArray[QueueAffinityCandidate],
+                                 maxSkips = DefaultQueueAffinityMaxSkips,
+                                 maxWaitSec = DefaultQueueAffinityMaxWaitSec): int =
+  ## Choose which eligible queued request to admit next into a free slot, preferring live/warm
+  ## cache matches while guaranteeing bounded wait for the oldest queued request.
+  if cands.len == 0:
+    return -1
+  if cands.len == 1:
+    return cands[0].queueIdx
+
+  # Starvation cap: always admit the oldest eligible job once it hits maxSkips or maxWaitSec.
+  if cands[0].skipCount >= maxSkips or cands[0].waitSec >= maxWaitSec:
+    return cands[0].queueIdx
+
+  # Tier 1: longest exact live-slot prefix match on a currently free slot (0ms zero-copy reuse).
+  var bestIdx = -1
+  for i in 0 ..< cands.len:
+    if cands[i].bestLiveUsable > 0:
+      if bestIdx < 0 or cands[i].bestLiveUsable > cands[bestIdx].bestLiveUsable:
+        bestIdx = i
+  if bestIdx >= 0:
+    return cands[bestIdx].queueIdx
+
+  # Tier 2: longest warm KV-skip match on a currently free slot (~85% restore DMA skipped).
+  for i in 0 ..< cands.len:
+    if cands[i].bestKvMatchLen > 0:
+      if bestIdx < 0 or cands[i].bestKvMatchLen > cands[bestIdx].bestKvMatchLen:
+        bestIdx = i
+  if bestIdx >= 0:
+    return cands[bestIdx].queueIdx
+
+  # Tier 3: longest host-RAM prefix checkpoint match (fast SDMA restore vs cold prefill).
+  for i in 0 ..< cands.len:
+    if cands[i].bestCheckpointLen > 0:
+      if bestIdx < 0 or cands[i].bestCheckpointLen > cands[bestIdx].bestCheckpointLen:
+        bestIdx = i
+  if bestIdx >= 0:
+    return cands[bestIdx].queueIdx
+
+  # Tier 4: FIFO when no candidate has a cache hit.
+  cands[0].queueIdx
+
+proc selectPrefixEvictionVictim*(cands: openArray[PrefixEvictionCandidate],
+                                 incomingIsSessionTip: bool,
+                                 maxCacheBytes: int64): int =
+  ## Choose the LRU prefix checkpoint to evict while protecting shared (non-session-tip)
+  ## system-prompt checkpoints from eviction by one-off session tips.
+  if cands.len == 0:
+    return -1
+
+  # Tier 1: always evict the oldest unprotected session tip before touching shared checkpoints.
+  var tipVictim = -1
+  var sharedBytes: int64 = 0
+  var sharedVictim = -1
+  for i in 0 ..< cands.len:
+    if not cands[i].isSessionTip:
+      sharedBytes += cands[i].totalBytes
+    if cands[i].protected:
+      continue
+    if cands[i].isSessionTip:
+      if tipVictim < 0 or cands[i].lastUsedTick < cands[tipVictim].lastUsedTick:
+        tipVictim = i
+    else:
+      if sharedVictim < 0 or cands[i].lastUsedTick < cands[sharedVictim].lastUsedTick:
+        sharedVictim = i
+  if tipVictim >= 0:
+    return cands[tipVictim].idx
+
+  # Tier 2: if no session tips remain, protect shared checkpoints from one-off session tips
+  # as long as shared checkpoints stay within half the total prefix-cache budget.
+  if sharedVictim < 0:
+    return -1
+  if incomingIsSessionTip and maxCacheBytes > 0'i64 and sharedBytes <= (maxCacheBytes div 2'i64):
+    return -1
+  cands[sharedVictim].idx
+
 proc defaultConfig*(): ServerConfig =
   ## Return the default server configuration.
   result = ServerConfig(
