@@ -177,24 +177,69 @@ proc computeLogitDeltaCutoff*(params: SamplingParams): float32 =
   delta
 
 proc buildSampleDistributionFromCands*(cands: var seq[LogitCandidate],
-                                       params: SamplingParams): seq[LogitCandidate] =
+                                       params: SamplingParams,
+                                       overrideSumProb = 0.0'f64): seq[LogitCandidate] =
   ## Sort, apply top-k, temperature softmax, and top-p filtering to pre-filtered candidates,
   ## returning normalized probabilities summing to 1.0.
   if cands.len == 0:
     return @[]
-  cands.sort(proc(a, b: LogitCandidate): int =
-    if a.logit > b.logit: -1
-    elif a.logit < b.logit: 1
-    else: cmp(a.id, b.id)
-  )
   if params.temperature <= 0.0'f32 or cands.len == 1:
-    cands[0].prob = 1.0'f32
-    return @[cands[0]]
+    var best = cands[0]
+    for i in 1 ..< cands.len:
+      let c = cands[i]
+      if c.logit > best.logit or (c.logit == best.logit and c.id < best.id):
+        best = c
+    best.prob = 1.0'f32
+    return @[best]
 
-  if params.topK > 0 and cands.len > params.topK:
-    cands.setLen(params.topK)
+  let needSort = params.topK > 0 or (params.topP > 0.0'f32 and params.topP < 1.0'f32)
+  if needSort:
+    # When a CPU fallback produces thousands of candidates for a small top-k, keep only the exact top-k
+    # in O(N log K) via a min-heap before sorting instead of O(N log N) over the full vocabulary.
+    if params.topK > 0 and cands.len > max(256, params.topK * 4):
+      let k = params.topK
+      var heap = newSeqOfCap[LogitCandidate](k)
+      template worse(a, b: LogitCandidate): bool =
+        a.logit < b.logit or (a.logit == b.logit and a.id > b.id)
+      template siftDown(pos0: int) =
+        var p = pos0
+        while true:
+          let l = 2 * p + 1
+          if l >= heap.len:
+            break
+          var s = l
+          let r = l + 1
+          if r < heap.len and worse(heap[r], heap[l]):
+            s = r
+          if worse(heap[s], heap[p]):
+            swap(heap[p], heap[s])
+            p = s
+          else:
+            break
+      for i in 0 ..< k:
+        heap.add(cands[i])
+      for i in countdown((k div 2) - 1, 0):
+        siftDown(i)
+      for i in k ..< cands.len:
+        let c = cands[i]
+        if worse(heap[0], c):
+          heap[0] = c
+          siftDown(0)
+      cands = heap
 
-  let maxVal = cands[0].logit
+    cands.sort(proc(a, b: LogitCandidate): int =
+      if a.logit > b.logit: -1
+      elif a.logit < b.logit: 1
+      else: cmp(a.id, b.id)
+    )
+    if params.topK > 0 and cands.len > params.topK:
+      cands.setLen(params.topK)
+
+  var maxVal = cands[0].logit
+  if not needSort:
+    for i in 1 ..< cands.len:
+      if cands[i].logit > maxVal:
+        maxVal = cands[i].logit
   let invTemp = 1.0'f32 / params.temperature
   var sumProb = 0.0'f64
   for i in 0 ..< cands.len:
@@ -206,7 +251,8 @@ proc buildSampleDistributionFromCands*(cands: var seq[LogitCandidate],
     cands[0].prob = 1.0'f32
     return @[cands[0]]
 
-  let invSum = 1.0 / sumProb
+  let denomProb = if overrideSumProb > sumProb: overrideSumProb else: sumProb
+  let invSum = 1.0 / denomProb
   if params.topP > 0.0'f32 and params.topP < 1.0'f32:
     var cumProb = 0.0
     var keepCount = cands.len
@@ -306,11 +352,21 @@ proc speculativeSampleStep*(draftTok: int32, draftDist, targetDist: openArray[Lo
   # Rejected: build residual distribution r(v) = max(0, p(v) - q(v)) over target support.
   var resSum = 0.0'f64
   var residual = newSeqOfCap[LogitCandidate](targetDist.len)
-  for tc in targetDist:
-    let diff = float64(tc.prob) - lookupDistProb(draftDist, tc.id)
-    if diff > 0.0'f64:
-      residual.add(LogitCandidate(id: tc.id, logit: tc.logit, prob: float32(diff)))
-      resSum += diff
+  if draftDist.len > 32 and targetDist.len > 32:
+    var draftProbMap = initTable[int32, float64](nextPowerOfTwo(draftDist.len * 2))
+    for dc in draftDist:
+      draftProbMap[dc.id] = float64(dc.prob)
+    for tc in targetDist:
+      let diff = float64(tc.prob) - draftProbMap.getOrDefault(tc.id)
+      if diff > 0.0'f64:
+        residual.add(LogitCandidate(id: tc.id, logit: tc.logit, prob: float32(diff)))
+        resSum += diff
+  else:
+    for tc in targetDist:
+      let diff = float64(tc.prob) - lookupDistProb(draftDist, tc.id)
+      if diff > 0.0'f64:
+        residual.add(LogitCandidate(id: tc.id, logit: tc.logit, prob: float32(diff)))
+        resSum += diff
 
   if resSum > 0.0'f64 and residual.len > 0:
     return (false, sampleFromDistribution(residual, rng))

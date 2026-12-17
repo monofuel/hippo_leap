@@ -15153,6 +15153,157 @@ proc testOpt150PrefillLoraAcceleration(stream: HippoStream) =
     freeGpuBuf(dnBBuf); freeGpuBuf(dstOvBuf); freeGpuBuf(dstAddBuf)
   echo "PASS: testOpt150PrefillLoraAcceleration"
 
+proc testOpt151AdaptiveCandidatesAndDraftLogits(stream: HippoStream) =
+  ## Verify Opt #151: single-shot adaptive GPU logit histogram+compaction and fused Q2/Q3 draft LM head logits+argmax.
+  const
+    NVocab = 16384
+    SeqLen = 4
+    MaxOut = 1024
+  var logitsH = newSeq[float32](SeqLen * NVocab)
+  for r in 0 ..< SeqLen:
+    for v in 0 ..< NVocab:
+      logitsH[r * NVocab + v] = -12.0'f32 + float32((r * 131 + v * 17) mod 1000) * 0.004'f32
+    for k in 0 ..< 40:
+      let vid = (r * 313 + k * 97 + 11) mod NVocab
+      logitsH[r * NVocab + vid] = 10.0'f32 - float32(k) * 0.22'f32
+
+  var logitsB = uploadGpuBuf(addr logitsH[0], logitsH.len * sizeof(float32), stream)
+  var argmaxB = allocGpuBuf(SeqLen * sizeof(cint))
+  var countsB = allocGpuBuf(SeqLen * sizeof(int32))
+  var idsB = allocGpuBuf(SeqLen * MaxOut * sizeof(int32))
+  var valsB = allocGpuBuf(SeqLen * MaxOut * sizeof(float32))
+  var chosenB = allocGpuBuf(SeqLen * sizeof(float32))
+  var totalZB = allocGpuBuf(SeqLen * sizeof(float32))
+  var histB = allocGpuBuf(SeqLen * LogitHistBins * sizeof(int32))
+  var blockZB = allocGpuBuf(SeqLen * LogitFilterBlocks * sizeof(float32))
+  defer:
+    freeGpuBuf(logitsB); freeGpuBuf(argmaxB); freeGpuBuf(countsB)
+    freeGpuBuf(idsB); freeGpuBuf(valsB); freeGpuBuf(chosenB); freeGpuBuf(totalZB)
+    freeGpuBuf(histB); freeGpuBuf(blockZB)
+
+  gpuArgmaxBatch(argmaxB.devPtr, logitsB.devPtr, NVocab, SeqLen, stream)
+
+  var wantMinH = @[20'i32, 20'i32, 0'i32, 0'i32]
+  var extraDeltaH = @[0.0'f32, 1.5'f32, 0.0'f32, 0.0'f32]
+  var maxDeltaH = @[20.0'f32, 15.5'f32, 20.0'f32, -1.0'f32]
+  var invTempH = @[0.0'f32, 0.0'f32, 1.0'f32, 0.0'f32]
+  var wmB = uploadGpuBuf(addr wantMinH[0], SeqLen * sizeof(int32), stream)
+  var edB = uploadGpuBuf(addr extraDeltaH[0], SeqLen * sizeof(float32), stream)
+  var mdB = uploadGpuBuf(addr maxDeltaH[0], SeqLen * sizeof(float32), stream)
+  var itB = uploadGpuBuf(addr invTempH[0], SeqLen * sizeof(float32), stream)
+  defer:
+    freeGpuBuf(wmB); freeGpuBuf(edB); freeGpuBuf(mdB); freeGpuBuf(itB)
+
+  gpuExtractAdaptiveCandidatesBatch(
+    countsB.devPtr, idsB.devPtr, valsB.devPtr, chosenB.devPtr, totalZB.devPtr,
+    histB.devPtr, blockZB.devPtr, wmB.devPtr, edB.devPtr, mdB.devPtr, itB.devPtr,
+    logitsB.devPtr, argmaxB.devPtr, NVocab, SeqLen, MaxOut, stream)
+  hippoStreamSynchronize(stream)
+
+  var countsH = newSeq[int32](SeqLen)
+  var chosenH = newSeq[float32](SeqLen)
+  var totalZH = newSeq[float32](SeqLen)
+  var idsH = newSeq[int32](SeqLen * MaxOut)
+  var valsH = newSeq[float32](SeqLen * MaxOut)
+  hippoMemcpy(addr countsH[0], countsB.devPtr, SeqLen * sizeof(int32), HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr chosenH[0], chosenB.devPtr, SeqLen * sizeof(float32), HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr totalZH[0], totalZB.devPtr, SeqLen * sizeof(float32), HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr idsH[0], idsB.devPtr, SeqLen * MaxOut * sizeof(int32), HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr valsH[0], valsB.devPtr, SeqLen * MaxOut * sizeof(float32), HippoMemcpyDeviceToHost)
+
+  doAssert countsH[0] >= 20 and countsH[0] <= MaxOut, "row0 count=" & $countsH[0]
+  doAssert countsH[1] >= 20 and countsH[1] <= MaxOut, "row1 count=" & $countsH[1]
+  var seenIdsRow1: array[10, int32]
+  for k in 0 ..< 10:
+    seenIdsRow1[k] = int32((1 * 313 + k * 97 + 11) mod NVocab)
+  var rawMax1 = -1e30'f32
+  for i in 0 ..< int(countsH[1]):
+    if valsH[MaxOut + i] > rawMax1: rawMax1 = valsH[MaxOut + i]
+  let floor1 = rawMax1 - chosenH[1]
+  var above1 = 0
+  for i in 0 ..< int(countsH[1]):
+    var v = valsH[MaxOut + i]
+    if idsH[MaxOut + i] in seenIdsRow1: v -= 1.5'f32
+    if v >= floor1: inc above1
+  doAssert above1 >= 20, "row1 aboveFloor=" & $above1
+
+  var refMax2 = -1e30'f32
+  for v in 0 ..< NVocab:
+    if logitsH[2 * NVocab + v] > refMax2: refMax2 = logitsH[2 * NVocab + v]
+  var refZ2 = 0.0'f64
+  for v in 0 ..< NVocab:
+    let d = refMax2 - logitsH[2 * NVocab + v]
+    if d <= 30.0'f32:
+      refZ2 += math.exp(-float64(d))
+  doAssert abs(float64(totalZH[2]) - refZ2) / refZ2 < 1e-4, "row2 Z mismatch"
+  doAssert countsH[2] > 0 and countsH[2] <= MaxOut, "row2 count=" & $countsH[2]
+  doAssert countsH[3] == 0 and chosenH[3] < 0.0'f32
+
+  if canDraftLmHeadLogits():
+    const
+      NCols = 2048
+      NRows = 355
+    var q6Bytes = newSeq[uint8](NRows * (NCols div 256) * 210)
+    for r in 0 ..< NRows:
+      for b in 0 ..< (NCols div 256):
+        let off = (r * (NCols div 256) + b) * 210
+        for i in 0 ..< 192:
+          q6Bytes[off + i] = uint8((r * 41 + b * 23 + i * 7) and 0xFF)
+        for i in 0 ..< 16:
+          q6Bytes[off + 192 + i] = cast[uint8](int8(((r * 3 + b * 5 + i) mod 15) - 7))
+        let d16 = quant.floatToHalf(0.025'f32 + float32((r + b) mod 5) * 0.003'f32)
+        q6Bytes[off + 208] = uint8(d16 and 0xFF'u16)
+        q6Bytes[off + 209] = uint8(d16 shr 8)
+    var wMat = GpuQuantMatrix(
+      buf: uploadGpuBuf(addr q6Bytes[0], q6Bytes.len, stream),
+      qType: GgmlTypeQ6K,
+      nRows: NRows,
+      nCols: NCols,
+    )
+    defer: freeGpuBuf(wMat.buf)
+
+    for bits in [2, 3]:
+      var draftB = allocGpuBuf(int(draftLmHeadBytes(NRows, NCols, bits)))
+      defer: freeGpuBuf(draftB)
+      gpuQuantizeDraftLmHead(draftB.devPtr, wMat, bits, stream)
+      for sl in [1, 4, 6]:
+        var xH = newSeq[float32](sl * NCols)
+        for t in 0 ..< sl:
+          for c in 0 ..< NCols:
+            xH[t * NCols + c] = float32(((t * 19 + c * 13 + 3) mod 29) - 14) * 0.04'f32
+        var xB = uploadGpuBuf(addr xH[0], xH.len * sizeof(float32), stream)
+        var outLogitsB = allocGpuBuf(sl * NRows * sizeof(float32))
+        var scratchB = allocGpuBuf(max(draftLmHeadBatchScratchBytes(NRows, sl), 65536))
+        var resLogB = allocGpuBuf(sl * sizeof(cint))
+        var resRefB = allocGpuBuf(sl * sizeof(cint))
+        defer:
+          freeGpuBuf(xB); freeGpuBuf(outLogitsB); freeGpuBuf(scratchB)
+          freeGpuBuf(resLogB); freeGpuBuf(resRefB)
+
+        gpuDraftLmHeadLogitsAndArgmaxBatch(outLogitsB.devPtr, resLogB.devPtr, scratchB.devPtr,
+                                           xB.devPtr, draftB.devPtr, NCols, NRows, sl, bits, stream)
+        gpuDraftLmHeadArgmaxBatch(resRefB.devPtr, scratchB.devPtr, xB.devPtr, draftB.devPtr,
+                                  NCols, NRows, sl, bits, stream)
+        hippoStreamSynchronize(stream)
+
+        var outLogitsH = newSeq[float32](sl * NRows)
+        var resLogH = newSeq[cint](sl)
+        var resRefH = newSeq[cint](sl)
+        hippoMemcpy(addr outLogitsH[0], outLogitsB.devPtr, outLogitsH.len * sizeof(float32), HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr resLogH[0], resLogB.devPtr, sl * sizeof(cint), HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr resRefH[0], resRefB.devPtr, sl * sizeof(cint), HippoMemcpyDeviceToHost)
+
+        for t in 0 ..< sl:
+          doAssert resLogH[t] == resRefH[t], "draft logits argmax mismatch"
+          var bestIdx = 0
+          var bestVal = outLogitsH[t * NRows]
+          for r in 1 ..< NRows:
+            if outLogitsH[t * NRows + r] > bestVal:
+              bestVal = outLogitsH[t * NRows + r]
+              bestIdx = r
+          doAssert bestIdx == int(resLogH[t]), "materialized logits argmax mismatch"
+  echo "PASS: testOpt151AdaptiveCandidatesAndDraftLogits"
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -15264,6 +15415,7 @@ proc main() =
   testRoutedMoeLoraKernels(stream)
   testOpt149TokenTiledTrunkLoraAndQ8SmallRowF16X(stream)
   testOpt150PrefillLoraAcceleration(stream)
+  testOpt151AdaptiveCandidatesAndDraftLogits(stream)
 
 when isMainModule:
   main()

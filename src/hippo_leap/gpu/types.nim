@@ -297,6 +297,14 @@ type
     candCounts*: GpuBuf
     candIds*: GpuBuf
     candVals*: GpuBuf
+    candHist*: GpuBuf
+    candBlockZ*: GpuBuf
+    candWantMin*: GpuBuf
+    candExtraDelta*: GpuBuf
+    candMaxDelta*: GpuBuf
+    candInvTemp*: GpuBuf
+    candChosenDelta*: GpuBuf
+    candTotalZ*: GpuBuf
     visionEmbsBuf*: GpuBuf
     visionEmbMapBuf*: GpuBuf
     mropePosBuf*: GpuBuf

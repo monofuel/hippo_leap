@@ -366,6 +366,18 @@ type
       batchDecodeGreedyGraphReady*: array[GpuMaxBatchSlots + 1, bool]
       sparseBatchDecodeGreedyGraphExec*: array[GpuMaxBatchSlots + 1, hipGraphExec_t]
       sparseBatchDecodeGreedyGraphReady*: array[GpuMaxBatchSlots + 1, bool]
+      batchMtpDraftGraphExec*: array[GpuMaxBatchSlots + 1, hipGraphExec_t]
+      batchMtpDraftGraphReady*: array[GpuMaxBatchSlots + 1, bool]
+      batchMtpDraftGraphGreedy*: array[GpuMaxBatchSlots + 1, bool]
+      sparseBatchMtpDraftGraphExec*: array[GpuMaxBatchSlots + 1, hipGraphExec_t]
+      sparseBatchMtpDraftGraphReady*: array[GpuMaxBatchSlots + 1, bool]
+      sparseBatchMtpDraftGraphGreedy*: array[GpuMaxBatchSlots + 1, bool]
+      batchMtpVerifyGraphExec*: array[GpuMaxBatchSlots + 1, array[MaxMtpVerifyGraphLen + 1, hipGraphExec_t]]
+      batchMtpVerifyGraphReady*: array[GpuMaxBatchSlots + 1, array[MaxMtpVerifyGraphLen + 1, bool]]
+      batchMtpVerifyGraphGreedy*: array[GpuMaxBatchSlots + 1, array[MaxMtpVerifyGraphLen + 1, bool]]
+      sparseBatchMtpVerifyGraphExec*: array[GpuMaxBatchSlots + 1, array[MaxMtpVerifyGraphLen + 1, hipGraphExec_t]]
+      sparseBatchMtpVerifyGraphReady*: array[GpuMaxBatchSlots + 1, array[MaxMtpVerifyGraphLen + 1, bool]]
+      sparseBatchMtpVerifyGraphGreedy*: array[GpuMaxBatchSlots + 1, array[MaxMtpVerifyGraphLen + 1, bool]]
 
 proc initZeroCopyRegions(engine: var HippoEngine, m: Model): tuple[fullZeroCopy, dropMmapCache: bool] =
   ## Register GPU-used GGUF mmap ranges on unified-memory APUs for zero-copy weight access.
@@ -868,6 +880,14 @@ proc initWorkspace(ws: var GpuWorkspace, hp: HParams, maxSeqLen, maxContextLen: 
   ensureGpuBuf(ws.candCounts, GpuCandMaxBatch * sizeof(int32))
   ensureGpuBuf(ws.candIds, GpuCandMaxBatch * GpuCandMaxOut * sizeof(int32))
   ensureGpuBuf(ws.candVals, GpuCandMaxBatch * GpuCandMaxOut * sizeof(float32))
+  ensureGpuBuf(ws.candHist, GpuCandMaxBatch * LogitHistBins * sizeof(int32))
+  ensureGpuBuf(ws.candBlockZ, GpuCandMaxBatch * LogitFilterBlocks * sizeof(float32))
+  ensureGpuBuf(ws.candWantMin, GpuCandMaxBatch * sizeof(int32))
+  ensureGpuBuf(ws.candExtraDelta, GpuCandMaxBatch * sizeof(float32))
+  ensureGpuBuf(ws.candMaxDelta, GpuCandMaxBatch * sizeof(float32))
+  ensureGpuBuf(ws.candInvTemp, GpuCandMaxBatch * sizeof(float32))
+  ensureGpuBuf(ws.candChosenDelta, GpuCandMaxBatch * sizeof(float32))
+  ensureGpuBuf(ws.candTotalZ, GpuCandMaxBatch * sizeof(float32))
   if hp.headDim > 0 and hp.headDim <= AttnFlashMaxHeadDim and (hp.headDim and 3) == 0:
     let splitSlots = AttnSplitMaxSeq * hp.nHead * AttnSplitMaxK
     ensureGpuBuf(ws.attnSplitAcc, splitSlots * hp.headDim * sizeof(float32))
@@ -1139,6 +1159,13 @@ proc ensureMtpSnapshots(engine: var HippoEngine, hp: HParams, maxDrafts: int) =
       if engine.sparseBatchDecodeGreedyGraphReady[b]:
         hippoGraphExecDestroy(engine.sparseBatchDecodeGreedyGraphExec[b])
         engine.sparseBatchDecodeGreedyGraphReady[b] = false
+      for l in 0 .. MaxMtpVerifyGraphLen:
+        if engine.batchMtpVerifyGraphReady[b][l]:
+          hippoGraphExecDestroy(engine.batchMtpVerifyGraphExec[b][l])
+          engine.batchMtpVerifyGraphReady[b][l] = false
+        if engine.sparseBatchMtpVerifyGraphReady[b][l]:
+          hippoGraphExecDestroy(engine.sparseBatchMtpVerifyGraphExec[b][l])
+          engine.sparseBatchMtpVerifyGraphReady[b][l] = false
 
 proc ensureDraftLmHead(engine: var HippoEngine, hp: HParams) =
   ## Lazily quantize outputWeight on GPU into a compact Q2_S32/Q3_S32 draft LM head for lossless MTP drafting.
@@ -2309,6 +2336,13 @@ proc invalidateSparseSlot0Graphs(engine: var HippoEngine) =
       if engine.sparseBatchDecodeGreedyGraphReady[b]:
         hippoGraphExecDestroy(engine.sparseBatchDecodeGreedyGraphExec[b])
         engine.sparseBatchDecodeGreedyGraphReady[b] = false
+      if engine.sparseBatchMtpDraftGraphReady[b]:
+        hippoGraphExecDestroy(engine.sparseBatchMtpDraftGraphExec[b])
+        engine.sparseBatchMtpDraftGraphReady[b] = false
+      for l in 0 .. MaxMtpVerifyGraphLen:
+        if engine.sparseBatchMtpVerifyGraphReady[b][l]:
+          hippoGraphExecDestroy(engine.sparseBatchMtpVerifyGraphExec[b][l])
+          engine.sparseBatchMtpVerifyGraphReady[b][l] = false
     engine.sparseQsaGraphBucketPos = 0
 
 proc ensureSparseQsaGraphBucket(engine: var HippoEngine, neededTotalCtx: int): int =
@@ -2366,6 +2400,19 @@ proc invalidateDecodeGraph(engine: var HippoEngine) =
       if engine.sparseBatchDecodeGreedyGraphReady[b]:
         hippoGraphExecDestroy(engine.sparseBatchDecodeGreedyGraphExec[b])
         engine.sparseBatchDecodeGreedyGraphReady[b] = false
+      if engine.batchMtpDraftGraphReady[b]:
+        hippoGraphExecDestroy(engine.batchMtpDraftGraphExec[b])
+        engine.batchMtpDraftGraphReady[b] = false
+      if engine.sparseBatchMtpDraftGraphReady[b]:
+        hippoGraphExecDestroy(engine.sparseBatchMtpDraftGraphExec[b])
+        engine.sparseBatchMtpDraftGraphReady[b] = false
+      for l in 0 .. MaxMtpVerifyGraphLen:
+        if engine.batchMtpVerifyGraphReady[b][l]:
+          hippoGraphExecDestroy(engine.batchMtpVerifyGraphExec[b][l])
+          engine.batchMtpVerifyGraphReady[b][l] = false
+        if engine.sparseBatchMtpVerifyGraphReady[b][l]:
+          hippoGraphExecDestroy(engine.sparseBatchMtpVerifyGraphExec[b][l])
+          engine.sparseBatchMtpVerifyGraphReady[b][l] = false
 
 proc destroyEngine*(engine: var HippoEngine) =
   ## Release Hippo stream, events, graph, zero-copy registrations, and GPU allocations owned by engine.
@@ -6480,6 +6527,11 @@ proc runMtpForwardBody(engine: var HippoEngine, hp: HParams, hInPtr: pointer,
     runHcMix(engine, engine.ws.hcState.devPtr, mtp.hcHeadNorm, emptyMat,
              mtp.hcHeadDown, emptyMat, mtp.hcHeadUp,
              hp, seqLen, wantInject = false, xnPrecomputed = true, xnIsFp16 = mtpHeadXnFp16)
+    let stochDraftEnv = getEnv("HIPPO_LEAP_STOCHASTIC_DRAFT_Q3", "").strip().toLowerAscii()
+    let allowQ3Logits = stochDraftEnv in ["1", "true", "on", "yes"]
+    let useQ3DraftLogits = (not useDraftArgmax) and allowQ3Logits and canDraftLmHeadLogits() and
+                           engine.weights.draftOutputBuf.devPtr != nil and
+                           engine.ws.scratch0.sizeBytes >= draftLmHeadBatchScratchBytes(hp.nVocab, seqLen)
     if seqLen == 1:
       let marginPtr = cast[pointer](cast[uint](engine.ws.argmaxResult.devPtr) + uint(sizeof(cint)))
       if useDraftArgmax and engine.weights.draftOutputBuf.devPtr != nil:
@@ -6487,6 +6539,12 @@ proc runMtpForwardBody(engine: var HippoEngine, hp: HParams, hInPtr: pointer,
                              engine.ws.act1.devPtr, engine.weights.draftOutputBuf.devPtr,
                              hp.nEmb, hp.nVocab, engine.weights.draftOutputBits, stream,
                              marginOut = marginPtr)
+      elif useQ3DraftLogits:
+        gpuDraftLmHeadLogitsAndArgmaxBatch(engine.ws.act0.devPtr, engine.ws.argmaxResult.devPtr,
+                                           engine.ws.scratch0.devPtr, engine.ws.act1.devPtr,
+                                           engine.weights.draftOutputBuf.devPtr,
+                                           hp.nEmb, hp.nVocab, 1, engine.weights.draftOutputBits,
+                                           stream, marginOut = marginPtr)
       else:
         gpuLinear(engine.ws.act0.devPtr, engine.ws.act1.devPtr, engine.weights.outputWeight, 1, stream)
         gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream,
@@ -6499,10 +6557,15 @@ proc runMtpForwardBody(engine: var HippoEngine, hp: HParams, hInPtr: pointer,
                                   engine.ws.act1.devPtr, engine.weights.draftOutputBuf.devPtr,
                                   hp.nEmb, hp.nVocab, seqLen, engine.weights.draftOutputBits,
                                   stream, marginOut = marginPtr)
+      elif useQ3DraftLogits:
+        gpuDraftLmHeadLogitsAndArgmaxBatch(engine.ws.act0.devPtr, engine.ws.argmaxResult.devPtr,
+                                           engine.ws.scratch0.devPtr, engine.ws.act1.devPtr,
+                                           engine.weights.draftOutputBuf.devPtr,
+                                           hp.nEmb, hp.nVocab, seqLen, engine.weights.draftOutputBits,
+                                           stream)
       else:
         gpuLinear(engine.ws.act0.devPtr, engine.ws.act1.devPtr, engine.weights.outputWeight, seqLen, stream)
-        if useDraftArgmax:
-          gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, seqLen, stream)
+        gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, seqLen, stream)
   else:
     gpuHcCombine(engine.ws.hcState.devPtr, engine.ws.scratch0.devPtr,
                  engine.ws.hcInject.devPtr, hc, hp.nEmb, seqLen, stream)
@@ -6840,6 +6903,7 @@ proc forwardMtpStepTimed*(engine: var HippoEngine, hp: HParams,
     invalidateDecodeGraph(engine)
   ensureMtpSnapshots(engine, hp, kDraft)
   ensureDraftLmHead(engine, hp)
+  ensureDraftLmHead(engine, hp)
 
   let stream = engine.ws.stream
   let hcDim = hp.hcMult * hp.nEmb
@@ -7158,89 +7222,135 @@ proc forwardMtpStepTimed*(engine: var HippoEngine, hp: HParams,
     hippoEventDestroy(evVerifyEnd)
     hippoEventDestroy(evRollbackEnd)
 
-proc extractBatchDistributionsFromGpu(engine: var HippoEngine, hp: HParams,
-                                      seqLen: int, seenCounts: Table[int32, int],
-                                      sampling: SamplingParams): seq[seq[LogitCandidate]] =
-  ## Extract normalized candidate distributions for seqLen logit rows in act0 using adaptive GPU filtering.
-  ## Avoids full-vocab 1 MB/row D2H copies and CPU sorts when top_k or presence_penalty is active.
+type
+  AdaptiveCandBatch = object
+    totalRows: int
+    canGpu: bool
+    counts: seq[int32]
+    chosenDeltas: seq[float32]
+    totalZ: seq[float32]
+    maxDeltas: seq[float32]
+    invTemps: seq[float32]
+    ids: seq[int32]
+    vals: seq[float32]
+
+proc extractAdaptiveCandidatesRaw(engine: var HippoEngine, hp: HParams,
+                                  totalRows: int,
+                                  rowNeedDist: openArray[bool],
+                                  rowSamplings: openArray[SamplingParams]): AdaptiveCandBatch =
+  ## Run single-shot adaptive per-row GPU logit histogram + candidate compaction in one sync.
   let stream = engine.ws.stream
-  let hasRepeatPenalty = sampling.repeatPenalty != 1.0'f32
+  result.totalRows = totalRows
+  result.maxDeltas = newSeq[float32](totalRows)
+  result.invTemps = newSeq[float32](totalRows)
+  var wantMins = newSeq[int32](totalRows)
+  var extraDeltas = newSeq[float32](totalRows)
+  var anyGpu = false
+  for r in 0 ..< totalRows:
+    result.maxDeltas[r] = -1.0'f32
+    if not rowNeedDist[r]:
+      continue
+    let sp = rowSamplings[r]
+    if sp.temperature > 0.0'f32 and sp.repeatPenalty == 1.0'f32 and sp.presencePenalty >= 0.0'f32:
+      anyGpu = true
+      let baseCutoff = computeLogitDeltaCutoff(sp)
+      let presPen = sp.presencePenalty
+      wantMins[r] = if sp.topK > 0: int32(sp.topK) else: 0'i32
+      extraDeltas[r] = presPen
+      result.maxDeltas[r] = baseCutoff + presPen
+      result.invTemps[r] = if sp.topK <= 0 and presPen == 0.0'f32 and
+                              sp.topP > 0.0'f32 and sp.topP < 1.0'f32:
+                             1.0'f32 / sp.temperature
+                           else:
+                             0.0'f32
+
+  result.canGpu = anyGpu and totalRows <= GpuCandMaxBatch
+  if result.canGpu:
+    hippoMemcpyAsync(engine.ws.candWantMin.devPtr, addr wantMins[0],
+                     totalRows * sizeof(int32), HippoMemcpyHostToDevice, stream)
+    hippoMemcpyAsync(engine.ws.candExtraDelta.devPtr, addr extraDeltas[0],
+                     totalRows * sizeof(float32), HippoMemcpyHostToDevice, stream)
+    hippoMemcpyAsync(engine.ws.candMaxDelta.devPtr, addr result.maxDeltas[0],
+                     totalRows * sizeof(float32), HippoMemcpyHostToDevice, stream)
+    hippoMemcpyAsync(engine.ws.candInvTemp.devPtr, addr result.invTemps[0],
+                     totalRows * sizeof(float32), HippoMemcpyHostToDevice, stream)
+    gpuExtractAdaptiveCandidatesBatch(
+      engine.ws.candCounts.devPtr, engine.ws.candIds.devPtr, engine.ws.candVals.devPtr,
+      engine.ws.candChosenDelta.devPtr, engine.ws.candTotalZ.devPtr,
+      engine.ws.candHist.devPtr, engine.ws.candBlockZ.devPtr,
+      engine.ws.candWantMin.devPtr, engine.ws.candExtraDelta.devPtr,
+      engine.ws.candMaxDelta.devPtr, engine.ws.candInvTemp.devPtr,
+      engine.ws.act0.devPtr, engine.ws.argmaxResult.devPtr,
+      hp.nVocab, totalRows, GpuCandMaxOut, stream)
+    result.counts = newSeq[int32](totalRows)
+    result.chosenDeltas = newSeq[float32](totalRows)
+    result.totalZ = newSeq[float32](totalRows)
+    result.ids = newSeq[int32](totalRows * GpuCandMaxOut)
+    result.vals = newSeq[float32](totalRows * GpuCandMaxOut)
+    hippoMemcpyAsync(addr result.counts[0], engine.ws.candCounts.devPtr,
+                     totalRows * sizeof(int32), HippoMemcpyDeviceToHost, stream)
+    hippoMemcpyAsync(addr result.chosenDeltas[0], engine.ws.candChosenDelta.devPtr,
+                     totalRows * sizeof(float32), HippoMemcpyDeviceToHost, stream)
+    hippoMemcpyAsync(addr result.totalZ[0], engine.ws.candTotalZ.devPtr,
+                     totalRows * sizeof(float32), HippoMemcpyDeviceToHost, stream)
+    hippoMemcpyAsync(addr result.ids[0], engine.ws.candIds.devPtr,
+                     totalRows * GpuCandMaxOut * sizeof(int32), HippoMemcpyDeviceToHost, stream)
+    hippoMemcpyAsync(addr result.vals[0], engine.ws.candVals.devPtr,
+                     totalRows * GpuCandMaxOut * sizeof(float32), HippoMemcpyDeviceToHost, stream)
+  hippoStreamSynchronize(stream)
+
+proc tokInExtraSeen(id: int32, extraSeen: openArray[int32]): bool {.inline.} =
+  ## Return true if token id appears in the tiny per-step extraSeen list.
+  for t in extraSeen:
+    if t == id:
+      return true
+  false
+
+proc buildDistFromAdaptiveRow(engine: HippoEngine, hp: HParams,
+                              batch: AdaptiveCandBatch, r: int,
+                              seenCounts: Table[int32, int],
+                              sampling: SamplingParams,
+                              rowBuf: var seq[float32],
+                              extraSeen: openArray[int32] = []): seq[LogitCandidate] =
+  ## Build an exact normalized distribution for row `r` from pre-extracted GPU candidates,
+  ## falling back to a lossless full-row D2H copy only on rare overflow/underflow or repeat_penalty.
   let presPen = sampling.presencePenalty
-  let canGpuFilter = (not hasRepeatPenalty) and presPen >= 0.0'f32 and
-                     sampling.temperature > 0.0'f32 and seqLen <= GpuCandMaxBatch
-  result = newSeq[seq[LogitCandidate]](seqLen)
-  var done = newSeq[bool](seqLen)
+  if batch.canGpu and batch.maxDeltas[r] >= 0.0'f32:
+    let cnt = int(batch.counts[r])
+    if cnt > 0 and cnt <= GpuCandMaxOut:
+      let off = r * GpuCandMaxOut
+      var rawMax = batch.vals[off]
+      for i in 1 ..< cnt:
+        let v = batch.vals[off + i]
+        if v > rawMax:
+          rawMax = v
+      let chosenD = batch.chosenDeltas[r]
+      let rawFloor = rawMax - chosenD
+      let invT = batch.invTemps[r]
+      var cands = newSeq[LogitCandidate](cnt)
+      var aboveFloor = 0
+      var penMax = -1e30'f32
+      var keptZ = 0.0'f64
+      for i in 0 ..< cnt:
+        let id = batch.ids[off + i]
+        var v = batch.vals[off + i]
+        if presPen > 0.0'f32 and (seenCounts.getOrDefault(id) > 0 or tokInExtraSeen(id, extraSeen)):
+          v -= presPen
+        if v > penMax:
+          penMax = v
+        if v >= rawFloor:
+          inc aboveFloor
+        if invT > 0.0'f32:
+          keptZ += math.exp(float64((v - rawMax) * invT))
+        cands[i] = LogitCandidate(id: id, logit: v, prob: 0.0'f32)
 
-  if canGpuFilter:
-    let baseCutoff = computeLogitDeltaCutoff(sampling)
-    let maxDelta = baseCutoff + presPen
-    var tryDelta = if sampling.topK > 0: min(maxDelta, 6.0'f32 + presPen) else: maxDelta
-    var loDelta = 0.0'f32
-    var hiDelta = maxDelta
-    var idsHost = newSeq[int32](GpuCandMaxOut)
-    var valsHost = newSeq[float32](GpuCandMaxOut)
-    var counts = newSeq[int32](seqLen)
-
-    for attempt in 0 ..< 6:
-      gpuExtractLogitCandidatesBatch(engine.ws.candCounts.devPtr, engine.ws.candIds.devPtr,
-                                     engine.ws.candVals.devPtr, engine.ws.act0.devPtr,
-                                     engine.ws.argmaxResult.devPtr, hp.nVocab, seqLen,
-                                     GpuCandMaxOut, tryDelta, stream)
-      hippoStreamSynchronize(stream)
-      hippoMemcpy(addr counts[0], engine.ws.candCounts.devPtr, seqLen * sizeof(int32), HippoMemcpyDeviceToHost)
-
-      var anyOverflow = false
-      var anyUnderflow = false
-      var allDone = true
-      for t in 0 ..< seqLen:
-        if done[t]:
-          continue
-        let cnt = int(counts[t])
-        if cnt <= 0 or cnt > GpuCandMaxOut:
-          anyOverflow = true
-          allDone = false
-          continue
-        let reachedMax = tryDelta >= maxDelta - 1e-4'f32
-        if not reachedMax and (sampling.topK <= 0 or cnt < sampling.topK):
-          anyUnderflow = true
-          allDone = false
-          continue
-
-        let offBytes = uint(t * GpuCandMaxOut * sizeof(int32))
-        hippoMemcpy(addr idsHost[0],
-                    cast[pointer](cast[uint](engine.ws.candIds.devPtr) + offBytes),
-                    cnt * sizeof(int32), HippoMemcpyDeviceToHost)
-        hippoMemcpy(addr valsHost[0],
-                    cast[pointer](cast[uint](engine.ws.candVals.devPtr) + offBytes),
-                    cnt * sizeof(float32), HippoMemcpyDeviceToHost)
-
-        var rawMax = valsHost[0]
-        for i in 1 ..< cnt:
-          if valsHost[i] > rawMax:
-            rawMax = valsHost[i]
-        let rawFloor = rawMax - tryDelta
-
-        var cands = newSeq[LogitCandidate](cnt)
-        var aboveFloor = 0
-        var penMax = -1e30'f32
-        for i in 0 ..< cnt:
-          let id = idsHost[i]
-          var v = valsHost[i]
-          if presPen > 0.0'f32 and seenCounts.getOrDefault(id) > 0:
-            v -= presPen
-          if v > penMax:
-            penMax = v
-          if v >= rawFloor:
-            inc aboveFloor
-          cands[i] = LogitCandidate(id: id, logit: v, prob: 0.0'f32)
-
-        # Every omitted token has raw logit < rawFloor and penalized logit <= raw logit < rawFloor.
-        # Thus if >= topK penalized candidates remain >= rawFloor (or we reached maxDelta), exact parity holds.
-        if not reachedMax and aboveFloor < sampling.topK:
-          anyUnderflow = true
-          allDone = false
-          continue
-
+      let reachedMax = chosenD >= batch.maxDeltas[r] - 1e-4'f32
+      let exactTopK = sampling.topK > 0 and aboveFloor >= sampling.topK
+      let exactTopP = sampling.topK <= 0 and presPen == 0.0'f32 and
+                      sampling.topP > 0.0'f32 and sampling.topP < 1.0'f32 and
+                      batch.totalZ[r] > 0.0'f32 and
+                      keptZ >= float64(batch.totalZ[r]) * float64(sampling.topP) + 1e-5
+      if reachedMax or exactTopK or exactTopP:
         if presPen > 0.0'f32 and sampling.minP > 0.0'f32 and sampling.minP < 1.0'f32:
           let minPFloor = penMax + sampling.temperature * ln(sampling.minP)
           var kept = newSeqOfCap[LogitCandidate](cands.len)
@@ -7249,36 +7359,51 @@ proc extractBatchDistributionsFromGpu(engine: var HippoEngine, hp: HParams,
               kept.add(c)
           if kept.len > 0:
             cands = kept
+        let ovSum = if exactTopP and (not reachedMax): float64(batch.totalZ[r]) else: 0.0'f64
+        return buildSampleDistributionFromCands(cands, sampling, overrideSumProb = ovSum)
 
-        result[t] = buildSampleDistributionFromCands(cands, sampling)
-        done[t] = true
-
-      if allDone:
-        return
-      if anyOverflow:
-        hiDelta = tryDelta
-        tryDelta = (loDelta + hiDelta) * 0.5'f32
-        if hiDelta - loDelta < 0.05'f32:
+  if rowBuf.len != hp.nVocab:
+    rowBuf = newSeq[float32](hp.nVocab)
+  let rowPtr = cast[pointer](cast[uint](engine.ws.act0.devPtr) + uint(r * hp.nVocab * sizeof(float32)))
+  hippoMemcpy(addr rowBuf[0], rowPtr, hp.nVocab * sizeof(float32), HippoMemcpyDeviceToHost)
+  if extraSeen.len > 0 and (presPen != 0.0'f32 or sampling.repeatPenalty != 1.0'f32):
+    for ei in 0 ..< extraSeen.len:
+      let tokId = extraSeen[ei]
+      if seenCounts.getOrDefault(tokId) > 0:
+        continue
+      var dup = false
+      for prev in 0 ..< ei:
+        if extraSeen[prev] == tokId:
+          dup = true
           break
-      elif anyUnderflow:
-        loDelta = tryDelta
-        if hiDelta < maxDelta:
-          tryDelta = (loDelta + hiDelta) * 0.5'f32
-        else:
-          tryDelta = min(maxDelta, max(tryDelta * 2.0'f32, tryDelta + 2.0'f32))
-      else:
-        break
+      if dup:
+        continue
+      let idx = int(tokId)
+      if idx >= 0 and idx < hp.nVocab:
+        var val = rowBuf[idx]
+        if sampling.repeatPenalty != 1.0'f32 and sampling.repeatPenalty > 0.0'f32:
+          if val > 0.0'f32: val = val / sampling.repeatPenalty
+          else: val = val * sampling.repeatPenalty
+        if presPen != 0.0'f32:
+          val -= presPen
+        rowBuf[idx] = val
+  buildSampleDistribution(rowBuf, seenCounts, sampling)
 
-  # Fallback: download full logits rows only for rows not completed by GPU filtering.
+proc extractBatchDistributionsFromGpu(engine: var HippoEngine, hp: HParams,
+                                      seqLen: int, seenCounts: Table[int32, int],
+                                      sampling: SamplingParams,
+                                      extraSeen: openArray[int32] = []): seq[seq[LogitCandidate]] =
+  ## Extract normalized candidate distributions for seqLen logit rows in act0 using single-shot adaptive GPU filtering.
+  var needDist = newSeq[bool](seqLen)
+  var samps = newSeq[SamplingParams](seqLen)
+  for t in 0 ..< seqLen:
+    needDist[t] = true
+    samps[t] = sampling
+  let batch = extractAdaptiveCandidatesRaw(engine, hp, seqLen, needDist, samps)
+  result = newSeq[seq[LogitCandidate]](seqLen)
   var rowBuf: seq[float32]
   for t in 0 ..< seqLen:
-    if done[t]:
-      continue
-    if rowBuf.len == 0:
-      rowBuf = newSeq[float32](hp.nVocab)
-    let rowPtr = cast[pointer](cast[uint](engine.ws.act0.devPtr) + uint(t * hp.nVocab * sizeof(float32)))
-    hippoMemcpy(addr rowBuf[0], rowPtr, hp.nVocab * sizeof(float32), HippoMemcpyDeviceToHost)
-    result[t] = buildSampleDistribution(rowBuf, seenCounts, sampling)
+    result[t] = buildDistFromAdaptiveRow(engine, hp, batch, t, seenCounts, sampling, rowBuf, extraSeen)
 
 proc forwardDecodeTokenSampledTimed*(engine: var HippoEngine, hp: HParams,
                                      token: int32, seenCounts: Table[int32, int],
@@ -7409,6 +7534,7 @@ proc forwardMtpStepStochasticTimed*(engine: var HippoEngine, hp: HParams,
   if engine.ws.scratch0.devPtr != oldScratchPtr:
     invalidateDecodeGraph(engine)
   ensureMtpSnapshots(engine, hp, kDraft)
+  ensureDraftLmHead(engine, hp)
 
   let stream = engine.ws.stream
   let hcDim = hp.hcMult * hp.nEmb
@@ -7471,7 +7597,8 @@ proc forwardMtpStepStochasticTimed*(engine: var HippoEngine, hp: HParams,
   var draftDists = newSeq[seq[LogitCandidate]](kDraft)
   var actualDrafts = 0
   var curTok = lastToken
-  var draftSeen = seenCounts
+  var draftAdded: array[16, int32]
+  var draftAddedLen = 0
 
   let useDraftGraph = when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
     (mtpGraphMode == 0 and engine.mtpDraftGraphReady) or
@@ -7510,11 +7637,15 @@ proc forwardMtpStepStochasticTimed*(engine: var HippoEngine, hp: HParams,
         hippoMemcpyAsync(engine.ws.mtpDraftH.devPtr, engine.ws.hcState.devPtr, rowBytes,
                          HippoMemcpyDeviceToDevice, stream)
 
-    let qDist = extractBatchDistributionsFromGpu(engine, hp, 1, draftSeen, sampling)[0]
+    let qDist = extractBatchDistributionsFromGpu(
+      engine, hp, 1, seenCounts, sampling,
+      draftAdded.toOpenArray(0, draftAddedLen - 1))[0]
     let dTok = sampleFromDistribution(qDist, rng)
     draftDists[d] = qDist
     drafts[d] = dTok
-    draftSeen[dTok] = draftSeen.getOrDefault(dTok) + 1
+    if draftAddedLen < draftAdded.len:
+      draftAdded[draftAddedLen] = dTok
+      inc draftAddedLen
     curTok = dTok
     actualDrafts = d + 1
     if curTok in stopTokenIds:
@@ -7557,25 +7688,18 @@ proc forwardMtpStepStochasticTimed*(engine: var HippoEngine, hp: HParams,
     gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, verifyLen, stream)
 
   # Phase C: Lossless speculative rejection sampling and exact state commit/rollback.
-  let hasPenalties = sampling.presencePenalty != 0.0'f32 or sampling.repeatPenalty != 1.0'f32
-  var targetDists: seq[seq[LogitCandidate]]
+  var verifyNeed = newSeq[bool](verifyLen)
+  var verifySamps = newSeq[SamplingParams](verifyLen)
+  for j in 0 ..< verifyLen:
+    verifyNeed[j] = true
+    verifySamps[j] = sampling
+  let candBatch = extractAdaptiveCandidatesRaw(engine, hp, verifyLen, verifyNeed, verifySamps)
   var rawVerifyRow: seq[float32]
-  if not hasPenalties:
-    targetDists = extractBatchDistributionsFromGpu(engine, hp, verifyLen, seenCounts, sampling)
-  else:
-    hippoStreamSynchronize(stream)
-    rawVerifyRow = newSeq[float32](hp.nVocab)
 
   var nAcc = 0
   var rejected = false
   for j in 0 ..< kDraft:
-    let pDist = if not hasPenalties:
-      targetDists[j]
-    else:
-      let rowPtr = cast[pointer](cast[uint](engine.ws.act0.devPtr) + uint(j * hp.nVocab * sizeof(float32)))
-      hippoMemcpy(addr rawVerifyRow[0], rowPtr, hp.nVocab * sizeof(float32), HippoMemcpyDeviceToHost)
-      buildSampleDistribution(rawVerifyRow, seenCounts, sampling)
-
+    let pDist = buildDistFromAdaptiveRow(engine, hp, candBatch, j, seenCounts, sampling, rawVerifyRow)
     let (acc, tok) = speculativeSampleStep(drafts[j], draftDists[j], pDist, rng)
     emittedOut.add(tok)
     seenCounts[tok] = seenCounts.getOrDefault(tok) + 1
@@ -7586,12 +7710,7 @@ proc forwardMtpStepStochasticTimed*(engine: var HippoEngine, hp: HParams,
       break
 
   if not rejected:
-    let bonusDist = if not hasPenalties:
-      targetDists[kDraft]
-    else:
-      let rowPtr = cast[pointer](cast[uint](engine.ws.act0.devPtr) + uint(kDraft * hp.nVocab * sizeof(float32)))
-      hippoMemcpy(addr rawVerifyRow[0], rowPtr, hp.nVocab * sizeof(float32), HippoMemcpyDeviceToHost)
-      buildSampleDistribution(rawVerifyRow, seenCounts, sampling)
+    let bonusDist = buildDistFromAdaptiveRow(engine, hp, candBatch, kDraft, seenCounts, sampling, rawVerifyRow)
     let bonusTok = sampleFromDistribution(bonusDist, rng)
     emittedOut.add(bonusTok)
     seenCounts[bonusTok] = seenCounts.getOrDefault(bonusTok) + 1
@@ -8317,68 +8436,110 @@ proc forwardDecodeBatchCandidatesTimed*(engine: var HippoEngine, hp: HParams,
       engine.cachedTokens.add(tokens[i])
   result.gpuMs = hippoEventElapsedTime(engine.ws.benchStartEvt, engine.ws.benchEndEvt)
 
-proc extractMixedDistributionsFromGpu(engine: var HippoEngine, hp: HParams,
-                                      totalRows: int,
-                                      rowNeedDist: openArray[bool],
-                                      rowSamplings: openArray[SamplingParams],
-                                      rowSeenCounts: openArray[Table[int32, int]]): seq[seq[LogitCandidate]] =
-  ## Extract normalized candidate distributions for selected rows in act0 using GPU filtering with lossless row fallback.
-  let stream = engine.ws.stream
-  result = newSeq[seq[LogitCandidate]](totalRows)
-  var anyNeedGpuCands = false
-  var maxDeltaCutoff = 0.0'f32
-  for r in 0 ..< totalRows:
-    if not rowNeedDist[r]:
-      continue
-    let sp = rowSamplings[r]
-    let hasPen = sp.presencePenalty != 0.0'f32 or sp.repeatPenalty != 1.0'f32
-    if not hasPen and sp.temperature > 0.0'f32:
-      anyNeedGpuCands = true
-      let dc = computeLogitDeltaCutoff(sp)
-      if dc > maxDeltaCutoff:
-        maxDeltaCutoff = dc
-
-  var counts: seq[int32]
-  var ids: seq[int32]
-  var vals: seq[float32]
-  let canGpuCands = anyNeedGpuCands and totalRows <= GpuCandMaxBatch
-  if canGpuCands:
-    let deltaCutoff = max(6.0'f32, maxDeltaCutoff)
-    gpuExtractLogitCandidatesBatch(engine.ws.candCounts.devPtr, engine.ws.candIds.devPtr,
-                                   engine.ws.candVals.devPtr, engine.ws.act0.devPtr,
-                                   engine.ws.argmaxResult.devPtr, hp.nVocab, totalRows,
-                                   GpuCandMaxOut, deltaCutoff, stream)
-    counts = newSeq[int32](totalRows)
-    ids = newSeq[int32](totalRows * GpuCandMaxOut)
-    vals = newSeq[float32](totalRows * GpuCandMaxOut)
-    hippoMemcpyAsync(addr counts[0], engine.ws.candCounts.devPtr,
-                     totalRows * sizeof(int32), HippoMemcpyDeviceToHost, stream)
-    hippoMemcpyAsync(addr ids[0], engine.ws.candIds.devPtr,
-                     totalRows * GpuCandMaxOut * sizeof(int32), HippoMemcpyDeviceToHost, stream)
-    hippoMemcpyAsync(addr vals[0], engine.ws.candVals.devPtr,
-                     totalRows * GpuCandMaxOut * sizeof(float32), HippoMemcpyDeviceToHost, stream)
-  hippoStreamSynchronize(stream)
-
-  var rowBuf: seq[float32]
-  for r in 0 ..< totalRows:
-    if not rowNeedDist[r]:
-      continue
-    let sp = rowSamplings[r]
-    let hasPen = sp.presencePenalty != 0.0'f32 or sp.repeatPenalty != 1.0'f32
-    if canGpuCands and (not hasPen) and sp.temperature > 0.0'f32 and
-       counts[r] > 0'i32 and counts[r] <= GpuCandMaxOut.int32:
-      let cnt = int(counts[r])
-      var cands = newSeq[LogitCandidate](cnt)
-      for i in 0 ..< cnt:
-        cands[i] = LogitCandidate(id: ids[r * GpuCandMaxOut + i],
-                                  logit: vals[r * GpuCandMaxOut + i], prob: 0.0'f32)
-      result[r] = buildSampleDistributionFromCands(cands, sp)
+when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
+  proc ensureBatchMtpDraftGraph(engine: var HippoEngine, hp: HParams, batchSize: int,
+                                useSparse, allGreedy: bool, bucketPos = 0) =
+    ## Capture and instantiate a HIP graph for one batched MTP Phase A draft step (+ mtpDraftH advance).
+    if batchSize < 2 or batchSize > GpuMaxBatchSlots:
+      return
+    let hcDim = hp.hcMult * hp.nEmb
+    let rowBytes = hcDim * sizeof(float32)
+    let stream = engine.ws.stream
+    if not useSparse:
+      if engine.batchMtpDraftGraphReady[batchSize] and engine.batchMtpDraftGraphGreedy[batchSize] == allGreedy:
+        return
+      if engine.batchMtpDraftGraphReady[batchSize]:
+        hippoGraphExecDestroy(engine.batchMtpDraftGraphExec[batchSize])
+        engine.batchMtpDraftGraphReady[batchSize] = false
+      hippoStreamSynchronize(stream)
+      hippoStreamBeginCapture(stream)
+      runMtpForwardBody(engine, hp, engine.ws.mtpDraftH.devPtr, seqLen = batchSize, startPos = 0,
+                        wantLogits = true, useDevPos = false, useSparse = false,
+                        useDraftArgmax = allGreedy, isBatch = true)
+      hippoMemcpyAsync(engine.ws.mtpDraftH.devPtr, engine.ws.hcState.devPtr,
+                       batchSize * rowBytes, HippoMemcpyDeviceToDevice, stream)
+      let g = hippoStreamEndCapture(stream)
+      engine.batchMtpDraftGraphExec[batchSize] = hippoGraphInstantiate(g)
+      hippoGraphDestroy(g)
+      engine.batchMtpDraftGraphReady[batchSize] = true
+      engine.batchMtpDraftGraphGreedy[batchSize] = allGreedy
     else:
-      if rowBuf.len != hp.nVocab:
-        rowBuf = newSeq[float32](hp.nVocab)
-      let rowPtr = cast[pointer](cast[uint](engine.ws.act0.devPtr) + uint(r * hp.nVocab * sizeof(float32)))
-      hippoMemcpy(addr rowBuf[0], rowPtr, hp.nVocab * sizeof(float32), HippoMemcpyDeviceToHost)
-      result[r] = buildSampleDistribution(rowBuf, rowSeenCounts[r], sp)
+      if engine.sparseBatchMtpDraftGraphReady[batchSize] and
+         engine.sparseBatchMtpDraftGraphGreedy[batchSize] == allGreedy:
+        return
+      if engine.sparseBatchMtpDraftGraphReady[batchSize]:
+        hippoGraphExecDestroy(engine.sparseBatchMtpDraftGraphExec[batchSize])
+        engine.sparseBatchMtpDraftGraphReady[batchSize] = false
+      hippoStreamSynchronize(stream)
+      engine.curQsaMaxPos = bucketPos
+      hippoStreamBeginCapture(stream)
+      try:
+        runMtpForwardBody(engine, hp, engine.ws.mtpDraftH.devPtr, seqLen = batchSize, startPos = 0,
+                          wantLogits = true, useDevPos = false, useSparse = true,
+                          useDraftArgmax = allGreedy, isBatch = true)
+        hippoMemcpyAsync(engine.ws.mtpDraftH.devPtr, engine.ws.hcState.devPtr,
+                         batchSize * rowBytes, HippoMemcpyDeviceToDevice, stream)
+      finally:
+        engine.curQsaMaxPos = 0
+      let g = hippoStreamEndCapture(stream)
+      engine.sparseBatchMtpDraftGraphExec[batchSize] = hippoGraphInstantiate(g)
+      hippoGraphDestroy(g)
+      engine.sparseBatchMtpDraftGraphReady[batchSize] = true
+      engine.sparseBatchMtpDraftGraphGreedy[batchSize] = allGreedy
+
+  proc ensureBatchMtpVerifyGraph(engine: var HippoEngine, hp: HParams, batchSize, verifyLen: int,
+                                 useSparse, allGreedy: bool, bucketPos = 0) =
+    ## Capture and instantiate a HIP graph for batched MTP Phase B main-trunk verification (+ argmax).
+    if batchSize < 2 or batchSize > GpuMaxBatchSlots or
+       verifyLen < 2 or verifyLen > MaxMtpVerifyGraphLen:
+      return
+    let stream = engine.ws.stream
+    let totalToks = batchSize * verifyLen
+    let ready = if useSparse:
+      engine.sparseBatchMtpVerifyGraphReady[batchSize][verifyLen] and
+      engine.sparseBatchMtpVerifyGraphGreedy[batchSize][verifyLen] == allGreedy
+    else:
+      engine.batchMtpVerifyGraphReady[batchSize][verifyLen] and
+      engine.batchMtpVerifyGraphGreedy[batchSize][verifyLen] == allGreedy
+    if ready:
+      return
+    if useSparse and engine.sparseBatchMtpVerifyGraphReady[batchSize][verifyLen]:
+      hippoGraphExecDestroy(engine.sparseBatchMtpVerifyGraphExec[batchSize][verifyLen])
+      engine.sparseBatchMtpVerifyGraphReady[batchSize][verifyLen] = false
+    elif (not useSparse) and engine.batchMtpVerifyGraphReady[batchSize][verifyLen]:
+      hippoGraphExecDestroy(engine.batchMtpVerifyGraphExec[batchSize][verifyLen])
+      engine.batchMtpVerifyGraphReady[batchSize][verifyLen] = false
+
+    hippoStreamSynchronize(stream)
+    let savedPending = engine.ssm.batchHasPendingReplay
+    engine.ssm.batchHasPendingReplay = useDeltaNetSnap0Replay(hp)
+    engine.curQsaMaxPos = if useSparse: bucketPos else: 0
+    hippoStreamBeginCapture(stream)
+    try:
+      if allGreedy:
+        forwardGpuBody(engine, hp, totalToks, startPos = 0, useDevPos = false,
+                       allTokenLogits = true, saveSsmSnap = true, useSparse = useSparse,
+                       isBatch = true, batchVerifyLen = verifyLen,
+                       greedyArgmaxOut = engine.ws.argmaxResult.devPtr)
+      else:
+        forwardGpuBody(engine, hp, totalToks, startPos = 0, useDevPos = false,
+                       allTokenLogits = true, saveSsmSnap = true, useSparse = useSparse,
+                       isBatch = true, batchVerifyLen = verifyLen)
+        gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr,
+                       hp.nVocab, totalToks, stream)
+    finally:
+      engine.curQsaMaxPos = 0
+      engine.ssm.batchHasPendingReplay = savedPending
+    let g = hippoStreamEndCapture(stream)
+    if useSparse:
+      engine.sparseBatchMtpVerifyGraphExec[batchSize][verifyLen] = hippoGraphInstantiate(g)
+      engine.sparseBatchMtpVerifyGraphReady[batchSize][verifyLen] = true
+      engine.sparseBatchMtpVerifyGraphGreedy[batchSize][verifyLen] = allGreedy
+    else:
+      engine.batchMtpVerifyGraphExec[batchSize][verifyLen] = hippoGraphInstantiate(g)
+      engine.batchMtpVerifyGraphReady[batchSize][verifyLen] = true
+      engine.batchMtpVerifyGraphGreedy[batchSize][verifyLen] = allGreedy
+    hippoGraphDestroy(g)
 
 proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
                                slots: openArray[int32],
@@ -8522,23 +8683,54 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
   let oldScratchPtr = engine.ws.scratch0.devPtr
   let oldAct0Ptr = engine.ws.act0.devPtr
   let oldQsaPoolPtr = engine.ws.qsaPoolK.devPtr
+  let oldHcStatePtr = engine.ws.hcState.devPtr
   initWorkspace(engine.ws, hp, totalMax, engine.maxContextLen, nSlots = engine.nSlots,
                 maxLogitsRows = totalMax)
   if engine.ws.scratch0.devPtr != oldScratchPtr or engine.ws.act0.devPtr != oldAct0Ptr or
-     engine.ws.qsaPoolK.devPtr != oldQsaPoolPtr:
+     engine.ws.qsaPoolK.devPtr != oldQsaPoolPtr or engine.ws.hcState.devPtr != oldHcStatePtr:
     invalidateDecodeGraph(engine)
   ensureMtpSnapshots(engine, hp, kDraft)
-  if allGreedy:
-    ensureDraftLmHead(engine, hp)
+  ensureDraftLmHead(engine, hp)
 
   let minProb = mtpEarlyStopMinProb()
   let hasBatchDraftHead = allGreedy and engine.weights.draftOutputBuf.devPtr != nil and
                           engine.ws.act0.sizeBytes >= draftLmHeadBatchScratchBytes(hp.nVocab, batchSize)
   let useEarlyStop = hasBatchDraftHead and minProb > 0.0'f32 and kDraft >= 2
 
-  hippoEventRecord(engine.ws.benchStartEvt, stream)
+  when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
+    var maxStartPos = 0
+    for j in 0 ..< batchSize:
+      if startPos[j] > maxStartPos:
+        maxStartPos = startPos[j]
+    let draftAnySparseEnd = hp.arch == "qwen4exp" and hp.indexerTopK > 0 and
+                            (maxStartPos + kDraft) > hp.indexerTopK
+    let draftAnySparseStart = hp.arch == "qwen4exp" and hp.indexerTopK > 0 and
+                              (maxStartPos + 1) > hp.indexerTopK
+    let verifyAnySparse = hp.arch == "qwen4exp" and hp.indexerTopK > 0 and
+                          (maxStartPos + verifyMax) > hp.indexerTopK
+    let sparseBucket = if draftAnySparseEnd or verifyAnySparse:
+                         ensureSparseQsaGraphBucket(engine, maxStartPos + verifyMax)
+                       else: 0
+    if not draftAnySparseStart:
+      ensureBatchMtpDraftGraph(engine, hp, batchSize, useSparse = false, allGreedy = allGreedy)
+    if draftAnySparseEnd:
+      ensureBatchMtpDraftGraph(engine, hp, batchSize, useSparse = true, allGreedy = allGreedy,
+                               bucketPos = sparseBucket)
+    if useEarlyStop:
+      for vLen in 2 .. min(verifyMax, MaxMtpVerifyGraphLen):
+        ensureBatchMtpVerifyGraph(engine, hp, batchSize, vLen, useSparse = verifyAnySparse,
+                                  allGreedy = allGreedy, bucketPos = sparseBucket)
+    elif verifyMax <= MaxMtpVerifyGraphLen:
+      ensureBatchMtpVerifyGraph(engine, hp, batchSize, verifyMax, useSparse = verifyAnySparse,
+                                allGreedy = allGreedy, bucketPos = sparseBucket)
 
-  # Phase A: Draft up to kDraft tokens per active slot in batched 1-layer MTP steps.
+  hippoEventRecord(engine.ws.benchStartEvt, stream)
+  when defined(profileMtp):
+    let evBatchDraftEnd = hippoEventCreate()
+    let evBatchVerifyEnd = hippoEventCreate()
+    let evBatchExtractEnd = hippoEventCreate()
+    var profDraftGraphHits = 0
+    var profVerifyGraphHit = false
   for j in 0 ..< batchSize:
     let sl = int(slots[j])
     let srcPtr = cast[pointer](cast[uint](engine.ws.mtpPendingH.devPtr) + uint(sl * rowBytes))
@@ -8547,7 +8739,8 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
 
   var drafts = newSeq[seq[int32]](batchSize)
   var draftDists = newSeq[seq[seq[LogitCandidate]]](batchSize)
-  var draftSeen = newSeq[Table[int32, int]](batchSize)
+  var draftAdded: array[GpuMaxBatchSlots, array[16, int32]]
+  var draftAddedLen: array[GpuMaxBatchSlots, int]
   var curToks = newSeq[int32](batchSize)
   var slotStopDraft = newSeq[bool](batchSize)
   var draftNeedDist = newSeq[bool](batchSize)
@@ -8556,7 +8749,6 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
     drafts[j] = newSeq[int32](kDraft)
     if not isGreedy(samplings[j]):
       draftDists[j] = newSeq[seq[LogitCandidate]](kDraft)
-      draftSeen[j] = seenCounts[j]
       draftNeedDist[j] = true
     curToks[j] = lastTokens[j]
     slotStopDraft[j] = maxEmits[j] <= 1
@@ -8568,6 +8760,7 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
     draftSlotsC[j] = cint(slots[j])
   var argmaxDraftHost = newSeq[cint](batchSize)
   var draftPairHost = newSeq[uint32](2 * batchSize)
+  var draftRowBuf: seq[float32]
   var actualDrafts = 0
 
   for d in 0 ..< kDraft:
@@ -8584,16 +8777,33 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
                      batchSize * sizeof(cint), HippoMemcpyHostToDevice, stream)
     hippoMemcpyAsync(engine.ws.batchSlotBuf.devPtr, addr draftSlotsC[0],
                      batchSize * sizeof(cint), HippoMemcpyHostToDevice, stream)
-    engine.curQsaMaxPos = if anySparseDraft: maxDraftPos + 1 else: 0
-    try:
-      runMtpForwardBody(engine, hp, engine.ws.mtpDraftH.devPtr, seqLen = batchSize, startPos = 0,
-                        wantLogits = true, useDevPos = false, useSparse = anySparseDraft,
-                        useDraftArgmax = allGreedy, isBatch = true)
-    finally:
-      engine.curQsaMaxPos = 0
-    if d + 1 < kDraft:
-      hippoMemcpyAsync(engine.ws.mtpDraftH.devPtr, engine.ws.hcState.devPtr,
-                       batchSize * rowBytes, HippoMemcpyDeviceToDevice, stream)
+
+    var launchedDraftGraph = false
+    when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
+      if anySparseDraft:
+        if engine.sparseBatchMtpDraftGraphReady[batchSize] and
+           engine.sparseBatchMtpDraftGraphGreedy[batchSize] == allGreedy and
+           engine.sparseQsaGraphBucketPos >= maxDraftPos + 1:
+          hippoGraphLaunch(engine.sparseBatchMtpDraftGraphExec[batchSize], stream)
+          launchedDraftGraph = true
+      elif engine.batchMtpDraftGraphReady[batchSize] and
+           engine.batchMtpDraftGraphGreedy[batchSize] == allGreedy:
+        hippoGraphLaunch(engine.batchMtpDraftGraphExec[batchSize], stream)
+        launchedDraftGraph = true
+    when defined(profileMtp):
+      if launchedDraftGraph:
+        inc profDraftGraphHits
+    if not launchedDraftGraph:
+      engine.curQsaMaxPos = if anySparseDraft: maxDraftPos + 1 else: 0
+      try:
+        runMtpForwardBody(engine, hp, engine.ws.mtpDraftH.devPtr, seqLen = batchSize, startPos = 0,
+                          wantLogits = true, useDevPos = false, useSparse = anySparseDraft,
+                          useDraftArgmax = allGreedy, isBatch = true)
+      finally:
+        engine.curQsaMaxPos = 0
+      if d + 1 < kDraft:
+        hippoMemcpyAsync(engine.ws.mtpDraftH.devPtr, engine.ws.hcState.devPtr,
+                         batchSize * rowBytes, HippoMemcpyDeviceToDevice, stream)
     if allGreedy:
       if useEarlyStop:
         hippoMemcpyAsync(addr draftPairHost[0], engine.ws.argmaxResult.devPtr,
@@ -8621,19 +8831,21 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
           if tok in stopTokenIds or (d + 1) >= (maxEmits[j] - 1):
             slotStopDraft[j] = true
     else:
-      gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr,
-                     hp.nVocab, batchSize, stream)
       hippoMemcpyAsync(addr argmaxDraftHost[0], engine.ws.argmaxResult.devPtr,
                        batchSize * sizeof(cint), HippoMemcpyDeviceToHost, stream)
-      let qDists = extractMixedDistributionsFromGpu(engine, hp, batchSize, draftNeedDist,
-                                                    samplings, draftSeen)
+      let candBatch = extractAdaptiveCandidatesRaw(engine, hp, batchSize, draftNeedDist, samplings)
       for j in 0 ..< batchSize:
         let tok = if isGreedy(samplings[j]):
           int32(argmaxDraftHost[j])
         else:
-          draftDists[j][d] = qDists[j]
-          let t = sampleFromDistribution(qDists[j], rngs[j])
-          draftSeen[j][t] = draftSeen[j].getOrDefault(t) + 1
+          let qDist = buildDistFromAdaptiveRow(
+            engine, hp, candBatch, j, seenCounts[j], samplings[j], draftRowBuf,
+            draftAdded[j].toOpenArray(0, draftAddedLen[j] - 1))
+          draftDists[j][d] = qDist
+          let t = sampleFromDistribution(qDist, rngs[j])
+          if draftAddedLen[j] < draftAdded[j].len:
+            draftAdded[j][draftAddedLen[j]] = t
+            inc draftAddedLen[j]
           t
         drafts[j][d] = tok
         curToks[j] = tok
@@ -8647,6 +8859,8 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
         break
     if allStopped:
       break
+  when defined(profileMtp):
+    hippoEventRecord(evBatchDraftEnd, stream)
 
   # Phase B: Verify all B * (actualDrafts + 1) tokens in one batched main-trunk pass.
   let verifyLen = actualDrafts + 1
@@ -8690,58 +8904,68 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
                    batchSize * sizeof(cint), HippoMemcpyHostToDevice, stream)
   hippoMemcpyAsync(engine.ws.batchRecParityBuf.devPtr, addr vRecParity[0],
                    batchSize * sizeof(cint), HippoMemcpyHostToDevice, stream)
-  engine.ssm.batchHasPendingReplay = anyPending
-  if anyPending:
+  if useDeltaNetSnap0Replay(hp) or anyPending:
     hippoMemcpyAsync(engine.ws.batchPendingReplayBuf.devPtr, addr vPendingReplay[0],
                      batchSize * sizeof(cint), HippoMemcpyHostToDevice, stream)
   if hp.arch == "qwen4exp":
     pleLookupAndUploadBatchMtp(engine, hp, slots, verifyToks, verifyLen)
 
-  engine.curQsaMaxPos = if anySparseVerify: maxVerifyPos + 1 else: 0
-  try:
-    if allGreedy:
-      forwardGpuBody(engine, hp, totalToks, startPos = 0, useDevPos = false,
-                     allTokenLogits = true, saveSsmSnap = true, useSparse = anySparseVerify,
-                     isBatch = true, batchVerifyLen = verifyLen,
-                     greedyArgmaxOut = engine.ws.argmaxResult.devPtr)
-    else:
-      forwardGpuBody(engine, hp, totalToks, startPos = 0, useDevPos = false,
-                     allTokenLogits = true, saveSsmSnap = true, useSparse = anySparseVerify,
-                     isBatch = true, batchVerifyLen = verifyLen)
-      gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr,
-                     hp.nVocab, totalToks, stream)
-  finally:
-    engine.curQsaMaxPos = 0
+  var launchedVerifyGraph = false
+  when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
+    if verifyLen >= 2 and verifyLen <= MaxMtpVerifyGraphLen:
+      if anySparseVerify:
+        if engine.sparseBatchMtpVerifyGraphReady[batchSize][verifyLen] and
+           engine.sparseBatchMtpVerifyGraphGreedy[batchSize][verifyLen] == allGreedy and
+           engine.sparseQsaGraphBucketPos >= maxVerifyPos + 1:
+          hippoGraphLaunch(engine.sparseBatchMtpVerifyGraphExec[batchSize][verifyLen], stream)
+          launchedVerifyGraph = true
+      elif engine.batchMtpVerifyGraphReady[batchSize][verifyLen] and
+           engine.batchMtpVerifyGraphGreedy[batchSize][verifyLen] == allGreedy:
+        hippoGraphLaunch(engine.batchMtpVerifyGraphExec[batchSize][verifyLen], stream)
+        launchedVerifyGraph = true
+  when defined(profileMtp):
+    profVerifyGraphHit = launchedVerifyGraph
+  if not launchedVerifyGraph:
+    engine.ssm.batchHasPendingReplay = anyPending
+    engine.curQsaMaxPos = if anySparseVerify: maxVerifyPos + 1 else: 0
+    try:
+      if allGreedy:
+        forwardGpuBody(engine, hp, totalToks, startPos = 0, useDevPos = false,
+                       allTokenLogits = true, saveSsmSnap = true, useSparse = anySparseVerify,
+                       isBatch = true, batchVerifyLen = verifyLen,
+                       greedyArgmaxOut = engine.ws.argmaxResult.devPtr)
+      else:
+        forwardGpuBody(engine, hp, totalToks, startPos = 0, useDevPos = false,
+                       allTokenLogits = true, saveSsmSnap = true, useSparse = anySparseVerify,
+                       isBatch = true, batchVerifyLen = verifyLen)
+        gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr,
+                       hp.nVocab, totalToks, stream)
+    finally:
+      engine.curQsaMaxPos = 0
 
+  when defined(profileMtp):
+    hippoEventRecord(evBatchVerifyEnd, stream)
   var targetPreds = newSeq[cint](totalToks)
   hippoMemcpyAsync(addr targetPreds[0], engine.ws.argmaxResult.devPtr,
                    totalToks * sizeof(cint), HippoMemcpyDeviceToHost, stream)
 
-  var verifyTargetDists: seq[seq[LogitCandidate]]
+  var verifyCandBatch: AdaptiveCandBatch
   var rawVerifyRow: seq[float32]
   if allGreedy:
     hippoStreamSynchronize(stream)
   else:
     var rowNeedDist = newSeq[bool](totalToks)
     var rowSamplings = newSeq[SamplingParams](totalToks)
-    var rowSeen = newSeq[Table[int32, int]](totalToks)
-    var anyNoPenSampled = false
     for j in 0 ..< batchSize:
       if not isGreedy(samplings[j]):
         let sp = samplings[j]
-        let hasPen = sp.presencePenalty != 0.0'f32 or sp.repeatPenalty != 1.0'f32
-        if not hasPen:
-          anyNoPenSampled = true
-          for v in 0 ..< verifyLen:
-            let r = j * verifyLen + v
-            rowNeedDist[r] = true
-            rowSamplings[r] = sp
-            rowSeen[r] = seenCounts[j]
-    if anyNoPenSampled:
-      verifyTargetDists = extractMixedDistributionsFromGpu(engine, hp, totalToks,
-                                                           rowNeedDist, rowSamplings, rowSeen)
-    else:
-      hippoStreamSynchronize(stream)
+        for v in 0 ..< verifyLen:
+          let r = j * verifyLen + v
+          rowNeedDist[r] = true
+          rowSamplings[r] = sp
+    verifyCandBatch = extractAdaptiveCandidatesRaw(engine, hp, totalToks, rowNeedDist, rowSamplings)
+  when defined(profileMtp):
+    hippoEventRecord(evBatchExtractEnd, stream)
 
   # Phase C: Per-slot lossless acceptance and exact state commit/rollback.
   var nAccs = newSeq[int](batchSize)
@@ -8771,19 +8995,11 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
         seenCounts[j][bonusTok] = seenCounts[j].getOrDefault(bonusTok) + 1
     else:
       let sp = samplings[j]
-      let hasPen = sp.presencePenalty != 0.0'f32 or sp.repeatPenalty != 1.0'f32
       var rejected = false
       var hitStop = false
       for v in 0 ..< slotDraftCap:
         let r = base + v
-        let pDist = if not hasPen:
-          verifyTargetDists[r]
-        else:
-          if rawVerifyRow.len != hp.nVocab:
-            rawVerifyRow = newSeq[float32](hp.nVocab)
-          let rowPtr = cast[pointer](cast[uint](engine.ws.act0.devPtr) + uint(r * hp.nVocab * sizeof(float32)))
-          hippoMemcpy(addr rawVerifyRow[0], rowPtr, hp.nVocab * sizeof(float32), HippoMemcpyDeviceToHost)
-          buildSampleDistribution(rawVerifyRow, seenCounts[j], sp)
+        let pDist = buildDistFromAdaptiveRow(engine, hp, verifyCandBatch, r, seenCounts[j], sp, rawVerifyRow)
         let (acc, tok) = speculativeSampleStep(drafts[j][v], draftDists[j][v], pDist, rngs[j])
         emittedOut[j].add(tok)
         seenCounts[j][tok] = seenCounts[j].getOrDefault(tok) + 1
@@ -8797,14 +9013,7 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
           break
       if not rejected and not hitStop:
         let r = base + nAcc
-        let bonusDist = if not hasPen:
-          verifyTargetDists[r]
-        else:
-          if rawVerifyRow.len != hp.nVocab:
-            rawVerifyRow = newSeq[float32](hp.nVocab)
-          let rowPtr = cast[pointer](cast[uint](engine.ws.act0.devPtr) + uint(r * hp.nVocab * sizeof(float32)))
-          hippoMemcpy(addr rawVerifyRow[0], rowPtr, hp.nVocab * sizeof(float32), HippoMemcpyDeviceToHost)
-          buildSampleDistribution(rawVerifyRow, seenCounts[j], sp)
+        let bonusDist = buildDistFromAdaptiveRow(engine, hp, verifyCandBatch, r, seenCounts[j], sp, rawVerifyRow)
         let bonusTok = sampleFromDistribution(bonusDist, rngs[j])
         emittedOut[j].add(bonusTok)
         seenCounts[j][bonusTok] = seenCounts[j].getOrDefault(bonusTok) + 1
@@ -8874,3 +9083,14 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
   hippoEventRecord(engine.ws.benchEndEvt, stream)
   hippoStreamSynchronize(stream)
   gpuMs = hippoEventElapsedTime(engine.ws.benchStartEvt, engine.ws.benchEndEvt)
+  when defined(profileMtp):
+    let dMs = hippoEventElapsedTime(engine.ws.benchStartEvt, evBatchDraftEnd)
+    let vMs = hippoEventElapsedTime(evBatchDraftEnd, evBatchVerifyEnd)
+    let eMs = hippoEventElapsedTime(evBatchVerifyEnd, evBatchExtractEnd)
+    let cMs = hippoEventElapsedTime(evBatchExtractEnd, engine.ws.benchEndEvt)
+    var sumAcc = 0
+    for a in nAccs: sumAcc += a
+    echo &"[MTP batch B={batchSize} k={actualDrafts} greedy={allGreedy} dg={profDraftGraphHits} vg={profVerifyGraphHit} acc={sumAcc}/{batchSize*actualDrafts}] total={gpuMs:.1f}ms (draft={dMs:.1f} verify={vMs:.1f} extract={eMs:.1f} post={cMs:.1f})"
+    hippoEventDestroy(evBatchDraftEnd)
+    hippoEventDestroy(evBatchVerifyEnd)
+    hippoEventDestroy(evBatchExtractEnd)

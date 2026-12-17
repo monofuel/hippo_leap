@@ -172,6 +172,46 @@ proc testQwen4ModeAwareSamplingDefaults() =
   doAssert abs(resolvedGreedy.topP - 0.80'f32) < 1e-6'f32
   doAssert resolvedGreedy.topK == 20
 
+proc testOpt151HeapTopKAndHashResidual() =
+  ## Verify O(N log K) min-heap top-k selection, no-sort full softmax, and O(N+M) hash speculative residual.
+  var cands = newSeq[LogitCandidate](4000)
+  for i in 0 ..< cands.len:
+    cands[i] = LogitCandidate(id: int32(i), logit: float32(((i * 37 + 13) mod 1000) - 500) * 0.01'f32, prob: 0.0'f32)
+  cands[1337].logit = 9.5'f32
+  cands[42].logit = 9.0'f32
+  cands[2999].logit = 8.5'f32
+  var candsCopy = cands
+  let sp = SamplingParams(temperature: 0.8'f32, topP: 0.95'f32, topK: 20, minP: 0.0'f32,
+                          presencePenalty: 0.0'f32, repeatPenalty: 1.0'f32)
+  let dHeap = buildSampleDistributionFromCands(cands, sp)
+  doAssert dHeap.len <= 20
+  doAssert dHeap[0].id == 1337'i32
+  doAssert dHeap[1].id == 42'i32
+  doAssert dHeap[2].id == 2999'i32
+
+  let spNoSort = SamplingParams(temperature: 1.0'f32, topP: 1.0'f32, topK: 0, minP: 0.0'f32,
+                                presencePenalty: 0.0'f32, repeatPenalty: 1.0'f32)
+  let dNoSort = buildSampleDistributionFromCands(candsCopy, spNoSort)
+  doAssert dNoSort.len == 4000
+  var sumP = 0.0'f64
+  for c in dNoSort:
+    sumP += float64(c.prob)
+  doAssert abs(sumP - 1.0'f64) < 1e-4
+
+  var pDist = newSeq[LogitCandidate](128)
+  var qDist = newSeq[LogitCandidate](128)
+  for i in 0 ..< 128:
+    pDist[i] = LogitCandidate(id: int32(i), logit: 0.0'f32, prob: if i == 99: 0.5'f32 else: 0.5'f32 / 127.0'f32)
+    qDist[i] = LogitCandidate(id: int32(i), logit: 0.0'f32, prob: if i == 0: 0.9'f32 else: 0.1'f32 / 127.0'f32)
+  var rng = initRand(1234)
+  var hit99 = 0
+  for _ in 0 ..< 400:
+    let (acc, tok) = speculativeSampleStep(0'i32, qDist, pDist, rng)
+    if not acc and tok == 99'i32:
+      inc hit99
+  doAssert hit99 > 120, "expected residual mass concentrated on token 99, got " & $hit99
+  echo "PASS: testOpt151HeapTopKAndHashResidual"
+
 when isMainModule:
   testArgmaxLastRowMajor()
   testArgmaxLastColMajor()
@@ -181,3 +221,4 @@ when isMainModule:
   testLargeVocabSamplingSpeed()
   testLosslessSpeculativeSampling()
   testQwen4ModeAwareSamplingDefaults()
+  testOpt151HeapTopKAndHashResidual()

@@ -17,6 +17,9 @@ Options:
   --mtp <int>                MTP speculative draft tokens per step (default: 0, off)
   --batch <int>              Simultaneous batch slots for decode throughput (default: 1, max 8)
   --temperature <float>      Sampling temperature (default: 0.0, greedy)
+  --top-p <float>            Nucleus sampling top-p (default: 1.0)
+  --top-k <int>              Top-k sampling limit (default: 0, off)
+  --presence-penalty <float> Presence penalty for seen tokens (default: 0.0)
   --seed <int>               Optional RNG seed for deterministic sampling
   --lora <path[:scale]>      Runtime LoRA adapter (repeatable; use "base" for no LoRA)
   --reasoning-effort <lvl>   Qwen4 reasoning effort (off/none, low, high, xhigh)
@@ -119,6 +122,24 @@ proc cmdBench*(args: seq[string]) =
         echo "Error: --temperature requires a float"
         quit(1)
       sampling.temperature = parseFloat(args[i]).float32
+    of "--top-p":
+      inc i
+      if i >= args.len:
+        echo "Error: --top-p requires a float"
+        quit(1)
+      sampling.topP = parseFloat(args[i]).float32
+    of "--top-k":
+      inc i
+      if i >= args.len:
+        echo "Error: --top-k requires an integer"
+        quit(1)
+      sampling.topK = parseInt(args[i])
+    of "--presence-penalty":
+      inc i
+      if i >= args.len:
+        echo "Error: --presence-penalty requires a float"
+        quit(1)
+      sampling.presencePenalty = parseFloat(args[i]).float32
     of "--seed":
       inc i
       if i >= args.len:
