@@ -2351,3 +2351,21 @@ For each completed experiment record:
   - **Tests:** Full `tests/simple_gpu_kernels.nim` on real `gfx1103` HIP GPU, all `tests/test_*.nim`, `make test-scheduler`, `make test-moe-lora-grouped`, `make test-vision`, and `gfx1100` + `gfx1151` builds — all PASS.
 - **Verdict:** **PROMOTE**
 - **Next candidate:** Opt #147 — `DeltaNet (30x)` (`22.02 ms` at `B=4 MTP=3`, `15.26 ms` at `B=1 MTP=3`) & `HC (81x)` (`10.25 ms` at `B=4 MTP=3`, `7.33 ms` at `B=1 MTP=3` vs `3.0 ms` bandwidth floor!) sub-stage profiling & optimization.
+
+---
+
+### 2026-12-17 — Opt #147: 5-MBlk Parallel-Inject `hcDownInj4MBlk{16,32}` PipeW Kernels (`Racha Flywheel #46` — **`1.32×` faster 81× HC Down+Inject microbench, `-0.57 ms` E2E `HC (81x)`, `-82` LOC**)
+
+- **Hypothesis:** Cold-L2 sub-stage profiling of `HC (81x)` at `B=4 MTP=3` (`seqLen=16`) revealed that the serial post-loop `wantInject` pass inside `hcDownInj4MBlk{16,32}{Q4K,Q6K_Q4K}PipeW*` re-read `xn` across all 4 `mBlk` blocks with `2 * sbCnt` extra `hippoSyncthreads()` barriers while 240/256 threads idled, costing `+1.14 ms` (`41x` Q4_K) + `~1.1 ms` (`40x` Q6_K). Moving `wInject` (`hc = 4` rows) into a parallel 5th M-block (`mBlk == mBlocksLo`, `grid.x = mBlocksLo + 1`) running the same PipeW WMMA loop hides `wInject` completely behind `mBlk 0..3`, deletes 260+ lines of serial post-loop code, and boosts CU wave utilization on Azem (`64 -> 80` blocks = 2 full waves on 40 CUs) and High Steel (`+25%` active CUs).
+- **Baseline / Machine:** `0c203c1` (Opt #146) on `cieldalaes` (`gfx1103`, `v11.gguf + azem-out-r20-moe-sft:0.85`, `q8_0` KV) and `high-steel` (`gfx1100` build & CPU tests).
+- **Exact change (`src/hippo_leap/gpu/kernels_qwen4.nim`):**
+  - Refactored `hcDownInj4MBlk16Q4KPipeW*`, `hcDownInj4MBlk16Q6K_Q4KPipeW*`, `hcDownInj4MBlk32Q4KPipeW*`, and `hcDownInj4MBlk32Q6K_Q4KPipeW*` to execute `wInject` in parallel on `mBlk == mBlocksLo` (`grid4.x = mBlocks4 = mBlocksLo + 1`), removing all four serial post-loop inject blocks (net `-82` LOC).
+  - **Rejected micro-variant (kept clean, not merged):** *1-MBlk single-pass `sX` reuse (`hcDown1MBlk16`)* regressed `10.46 -> 25.66 ms` (`0.41×`) because removing PipeW weight prefetching + adding 10 barriers/K-tile stalled on DRAM latency.
+- **Measured evidence (`cieldalaes` `gfx1103`):**
+  - **Same-process A/B 81× HC Down+Inject (`Q4_K`, `seqLen=16`):** `10.59 -> 8.03 ms` (**`1.32×`**, `-2.56 ms`).
+  - **E2E `8.8k ctx16k B=4 MTP=3 + LoRA` (`v11.gguf + azem-out-r20-moe-sft:0.85`, `q8_0` KV, `-d:profileHippo`):**
+    - Exact character-for-character greedy output parity (`class ASTNode: ...`, `176/192 = 91.7%` acceptance, `3.32 tok/step`).
+    - `HC (81x)`: **`10.25 -> 9.68 ms` (`-0.57 ms`)**; step sum `87.58 -> 87.10 ms`; Wall **`126.34 -> 127.12 tok/s`** (peak `128.0`), GPU **`126.56 -> 127.35 tok/s`** (peak `128.2`), PP `755.30 -> 757.07 tok/s`.
+  - **Tests:** Full `tests/simple_gpu_kernels.nim` on real `gfx1103` HIP GPU, all `tests/test_*.nim`, `make test-scheduler`, `make test-moe-lora-grouped`, `make test-vision`, and `gfx1100` build — all PASS.
+- **Verdict:** **PROMOTE**
+- **Next candidate:** Opt #148 — Enable `PipeW_F16X` (`seqLen == 4`, `B=1 MTP=3`) across `HC upQ4 (81x)`, `DeltaNet qkv+z+ba (30x)`, `FullAttn q+k+v (10x)`, and `LM Head (1x)` (pre-measured `-3.52 ms/step` on `cieldalaes`: `DeltaNet 21.86->19.59 ms`, `FullAttn 3.29->2.70 ms`, `HC up 2.41->2.04 ms`, `LM Head 6.24->5.95 ms`).
