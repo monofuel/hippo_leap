@@ -7730,14 +7730,18 @@ when HippoWarpSize >= 32:
       pAcc[accBase + b1] = a4; pAcc[accBase + b1 + 1'i32] = a5
       pAcc[accBase + b1 + 2'i32] = a6; pAcc[accBase + b1 + 3'i32] = a7
 
-    template gqa8QsaSparseLoopQ8(kBasePtr, vBasePtr, kvScaleOffBytes, sel, sK, sV, sValid, lane, warpId,
+    template gqa8QsaSparseLoopQ8(kBasePtr, vBasePtr, kvScaleOffBytes, sel, sK, sV, sKS, sVS, sValid, lane, warpId,
                                  kvDim, kvHeadOff, b0, b1,
                                  q0, q1, q2, q3, q4, q5, q6, q7, scale,
                                  wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7,
                                  selBase, nTopPools, maxKeyPos, tailStart, s, nSplits: untyped) =
-      ## Cooperative 2-pool (8-KV) uint64 LDS loop for QSA sparse attention over Q8_0 KV cache.
+      ## Opt #146: Cooperative 2-pool (8-KV) direct-Q8 uint32 LDS loop for QSA sparse attention over Q8_0 KV cache.
       block:
-        let myW0 = warpId * Gqa8LdsStrideU64 + lane
+        let kBytes = cast[ptr UncheckedArray[uint8]](kBasePtr)
+        let vBytes = cast[ptr UncheckedArray[uint8]](vBasePtr)
+        let kSc = cast[ptr UncheckedArray[uint16]](cast[uint](kBasePtr) + uint(kvScaleOffBytes))
+        let vSc = cast[ptr UncheckedArray[uint16]](cast[uint](vBasePtr) + uint(kvScaleOffBytes))
+        let myW0 = warpId * Gqa8LdsStrideU32 + lane
         let myW1 = myW0 + 32
         let pChunk = (nTopPools + nSplits - 1'i32) div nSplits
         let pStart = s * pChunk
@@ -7755,10 +7759,14 @@ when HippoWarpSize >= 32:
               let kp = poolId * 4'i32 + inPool
               if kp <= maxKeyPos:
                 let kb = int64(kp) * int64(kvDim) + int64(kvHeadOff)
-                sK[myW0] = kvLoadHalf4Q8(kBasePtr, kvScaleOffBytes, kb + int64(b0))
-                sK[myW1] = kvLoadHalf4Q8(kBasePtr, kvScaleOffBytes, kb + int64(b1))
-                sV[myW0] = kvLoadHalf4Q8(vBasePtr, kvScaleOffBytes, kb + int64(b0))
-                sV[myW1] = kvLoadHalf4Q8(vBasePtr, kvScaleOffBytes, kb + int64(b1))
+                sK[myW0] = hippoLoadU32(addr kBytes[kb + int64(b0)])
+                sK[myW1] = hippoLoadU32(addr kBytes[kb + int64(b1)])
+                sV[myW0] = hippoLoadU32(addr vBytes[kb + int64(b0)])
+                sV[myW1] = hippoLoadU32(addr vBytes[kb + int64(b1)])
+                if lane < 8:
+                  let scBase = kb shr 5
+                  sKS[warpId * 8 + lane] = hippoHalfToFloat(kSc[scBase + int64(lane)])
+                  sVS[warpId * 8 + lane] = hippoHalfToFloat(vSc[scBase + int64(lane)])
                 myValid = 1'i32
           if lane == 0:
             sValid[warpId] = myValid
@@ -7767,14 +7775,14 @@ when HippoWarpSize >= 32:
           let allValid = (sValid[0] and sValid[1] and sValid[2] and sValid[3] and
                           sValid[4] and sValid[5] and sValid[6] and sValid[7]) != 0'i32
           if allValid:
-            gqa8LdsScoreTile8(sK, sV, lane, q0, q1, q2, q3, q4, q5, q6, q7, scale,
-                              wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7)
+            gqa8LdsScoreTile8Q8(sK, sV, sKS, sVS, lane, q0, q1, q2, q3, q4, q5, q6, q7, scale,
+                                wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7)
           else:
             var m = 0
             while m < 8:
               if sValid[m] != 0'i32:
-                gqa8LdsScoreOne(sK, sV, lane, m, q0, q1, q2, q3, q4, q5, q6, q7, scale,
-                                wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7)
+                gqa8LdsScoreOneQ8(sK, sV, sKS, sVS, lane, m, q0, q1, q2, q3, q4, q5, q6, q7, scale,
+                                  wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7)
               m += 1
           hippoSyncthreads()
           pIdx = pIdx + 2'i32
@@ -7792,9 +7800,11 @@ when HippoWarpSize >= 32:
                                                 selPools: ptr int32,
                                                 nHead, nHeadKv, headDim, startPos, kpool, nTopPools, nSplits: cint,
                                                 kvScaleOffBytes: int64, scale: cfloat) {.hippoGlobal.} =
-      ## GQA-8 cooperative LDS-T8 QSA sparse split-K FlashDecoding over split-layout Q8_0 KV cache.
-      var sK {.hippoShared.}: array[8 * Gqa8LdsStrideU64, uint64]
-      var sV {.hippoShared.}: array[8 * Gqa8LdsStrideU64, uint64]
+      ## GQA-8 cooperative direct-Q8 LDS-T8 QSA sparse split-K FlashDecoding over split-layout Q8_0 KV cache.
+      var sK {.hippoShared.}: array[8 * Gqa8LdsStrideU32, uint32]
+      var sV {.hippoShared.}: array[8 * Gqa8LdsStrideU32, uint32]
+      var sKS {.hippoShared.}: array[8 * 8, cfloat]
+      var sVS {.hippoShared.}: array[8 * 8, cfloat]
       var sValid {.hippoShared.}: array[8, int32]
       let kvHead = cint(blockIdx.x)
       let t = cint(blockIdx.y)
@@ -7825,7 +7835,7 @@ when HippoWarpSize >= 32:
       var wMax = -1e30'f32; var wSum = 0.0'f32
 
       let selBase = t * nTopPools
-      gqa8QsaSparseLoopQ8(kCache, vCache, kvScaleOffBytes, sel, sK, sV, sValid, lane, warpId,
+      gqa8QsaSparseLoopQ8(kCache, vCache, kvScaleOffBytes, sel, sK, sV, sKS, sVS, sValid, lane, warpId,
                           kvDim, kvHeadOff, b0, b1,
                           q0, q1, q2, q3, q4, q5, q6, q7, scale,
                           wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7,
@@ -9631,9 +9641,11 @@ when HippoWarpSize >= 32:
                                                       selPools: ptr int32, posBuf: ptr cint,
                                                       nHead, nHeadKv, headDim, seqLen, kpool, maxTopPools, nSplits: cint,
                                                       kvScaleOffBytes: int64, scale: cfloat) {.hippoGlobal.} =
-      ## GQA-8 cooperative LDS-T8 QSA sparse split-K FlashDecoding over Q8_0 KV cache reading startPos from posBuf[0].
-      var sK {.hippoShared.}: array[8 * Gqa8LdsStrideU64, uint64]
-      var sV {.hippoShared.}: array[8 * Gqa8LdsStrideU64, uint64]
+      ## GQA-8 cooperative direct-Q8 LDS-T8 QSA sparse split-K FlashDecoding over Q8_0 KV cache reading startPos from posBuf[0].
+      var sK {.hippoShared.}: array[8 * Gqa8LdsStrideU32, uint32]
+      var sV {.hippoShared.}: array[8 * Gqa8LdsStrideU32, uint32]
+      var sKS {.hippoShared.}: array[8 * 8, cfloat]
+      var sVS {.hippoShared.}: array[8 * 8, cfloat]
       var sValid {.hippoShared.}: array[8, int32]
       let startPos = cast[ptr UncheckedArray[cint]](posBuf)[0]
       let nPools = (startPos + seqLen) div kpool
@@ -9667,7 +9679,7 @@ when HippoWarpSize >= 32:
       var wMax = -1e30'f32; var wSum = 0.0'f32
 
       let selBase = t * nTopPools
-      gqa8QsaSparseLoopQ8(kCache, vCache, kvScaleOffBytes, sel, sK, sV, sValid, lane, warpId,
+      gqa8QsaSparseLoopQ8(kCache, vCache, kvScaleOffBytes, sel, sK, sV, sKS, sVS, sValid, lane, warpId,
                           kvDim, kvHeadOff, b0, b1,
                           q0, q1, q2, q3, q4, q5, q6, q7, scale,
                           wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7,
@@ -10737,9 +10749,11 @@ when HippoWarpSize >= 32:
                                                        nHead, nHeadKv, headDim, kpool, maxTopPools, topK, nSplits: cint,
                                                        kvSlotBytes, kvScaleOffBytes: int64,
                                                        scale: cfloat) {.hippoGlobal.} =
-      ## Batched multi-slot mixed dense/sparse GQA-8 cooperative LDS-T8 split-K FlashDecoding over Q8_0 KV cache.
-      var sK {.hippoShared.}: array[8 * Gqa8LdsStrideU64, uint64]
-      var sV {.hippoShared.}: array[8 * Gqa8LdsStrideU64, uint64]
+      ## Batched multi-slot mixed dense/sparse GQA-8 cooperative direct-Q8 LDS-T8 split-K FlashDecoding over Q8_0 KV cache.
+      var sK {.hippoShared.}: array[8 * Gqa8LdsStrideU32, uint32]
+      var sV {.hippoShared.}: array[8 * Gqa8LdsStrideU32, uint32]
+      var sKS {.hippoShared.}: array[8 * 8, cfloat]
+      var sVS {.hippoShared.}: array[8 * 8, cfloat]
       var sValid {.hippoShared.}: array[8, int32]
       let kvHead = cint(blockIdx.x)
       let t = cint(blockIdx.y)
@@ -10778,7 +10792,7 @@ when HippoWarpSize >= 32:
         let kStart = s * chunk
         var kEnd = kStart + chunk
         if kEnd > nKeys: kEnd = nKeys
-        gqa8LdsDenseLoopQ8(kSlot, vSlot, kvScaleOffBytes, sK, sV, lane, warpId, kvDim, kvHeadOff,
+        gqa8LdsDenseLoopQ8(kSlot, vSlot, kvScaleOffBytes, sK, sV, sKS, sVS, lane, warpId, kvDim, kvHeadOff,
                            b0, b1, q0, q1, q2, q3, q4, q5, q6, q7, scale,
                            wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7, kStart, kEnd)
       else:
@@ -10786,7 +10800,7 @@ when HippoWarpSize >= 32:
         let nTopPools = if nPools < maxTopPools: nPools else: maxTopPools
         let tailStart = nPools * kpool
         let selBase = t * maxTopPools
-        gqa8QsaSparseLoopQ8(kSlot, vSlot, kvScaleOffBytes, sel, sK, sV, sValid, lane, warpId,
+        gqa8QsaSparseLoopQ8(kSlot, vSlot, kvScaleOffBytes, sel, sK, sV, sKS, sVS, sValid, lane, warpId,
                             kvDim, kvHeadOff, b0, b1,
                             q0, q1, q2, q3, q4, q5, q6, q7, scale,
                             wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7,

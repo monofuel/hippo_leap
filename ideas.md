@@ -2330,3 +2330,24 @@ For each completed experiment record:
   - **Tests:** `tests/test_*.nim`, `make test-scheduler`, `make test-moe-lora-grouped`, `make test-vision`, `tests/simple_gpu_kernels.nim` (real `gfx1103` HIP), and `gfx1100`/`gfx1151` builds — all PASS.
 - **Verdict:** **PROMOTE**
 - **Next candidate:** Opt #146 — Direct-Q8 LDS GQA-8 FlashDecoding (`gqa8LdsDenseLoopQ8` + `gqa8QsaSparseLoopQ8`: store raw `uint32` `int8x4` + `sKS`/`sVS` scales in LDS instead of lossy `Q8_0 -> FP16 -> F32` round-trip, halving LDS `8.4 KB -> 4.7 KB` and eliminating 16× `hippoFloatToHalf`/`hippoHalfToFloat` per key).
+
+---
+
+### 2026-12-17 — Opt #146: Direct-Q8 LDS GQA-8 FlashDecoding (`Racha Flywheel #46` — **`1.53×` faster `B=1x4` Q8 attention, `1,000×` higher precision, `8.4 -> 4.7 KB` LDS**)
+
+- **Hypothesis:** In `gqa8LdsDenseLoopQ8` and `gqa8QsaSparseLoopQ8`, cooperative threads were calling `kvLoadHalf4Q8` (`int8 * scale -> f32 -> fp16`, `4× hippoFloatToHalf` per load) to stage `8.4 KB` of `uint64` FP16 K/V in LDS, then all 8 warps unpacked `16× hippoHalfToFloat` per key. Storing raw `uint32` `int8x4` K/V (`sK`/`sV`, `Gqa8LdsStrideU32 = 65`) plus `8× cfloat` group scales (`sKS`/`sVS`) shrinks LDS from `8.4 KB -> 4.7 KB` (higher CU occupancy), cuts scale loads `8×` (`if lane < 8`), deletes all FP16 pack/unpack instructions, and eliminates the lossy `Q8_0 -> FP16 -> F32` round-trip (`g0 = lane shr 3`, `g1 = 4 + g0` maps every lane directly to its exact 32-element Q8_0 group scale).
+- **Baseline / Machine:** `c37edb7` (Opt #145) on `cieldalaes` (`gfx1103`, `v11.gguf + azem-out-r20-moe-sft:0.85`, `q8_0` KV) and `high-steel` (`gfx1100` build & CPU tests).
+- **Exact change (`src/hippo_leap/gpu/{kernels_attn,kernels_qwen4}.nim`):**
+  - Added `Gqa8LdsStrideU32* = 65`, `gqa8LdsScoreTile8Q8*`, and `gqa8LdsScoreOneQ8*` in `kernels_attn.nim`.
+  - Switched `gqa8LdsDenseLoopQ8*` + all 3 dense Q8 FlashDecoding kernels (`attentionCausalGqa8LdsSplitQ8Kernel`, `attentionCausalPosGqa8LdsSplitQ8Kernel`, `attentionBatchedGqa8LdsSplitQ8Kernel`) and `gqa8QsaSparseLoopQ8` + all 3 sparse Q8 FlashDecoding kernels (`attentionQsaSparseGqa8LdsSplitQ8Kernel`, `attentionQsaSparseDevPosGqa8LdsSplitQ8Kernel`, `attentionQsaSparseBatchedGqa8LdsSplitQ8Kernel`) to direct `uint32` `int8x4` + `sKS`/`sVS` LDS tiles.
+- **Measured evidence (`cieldalaes` `gfx1103`):**
+  - **Same-process A/B 10-layer Q8 GQA-8 FlashDecoding (vs FP64 CPU reference):**
+    - `B=1x4 nsp=16`: `4.05 -> 2.64 ms` (**`1.53×`**, `-1.41 ms/step`), `maxErr 2.60e-5 -> 1.89e-8` (**`1,375×` more accurate**)
+    - `B=4x4 nsp=4`:  `10.45 -> 10.18 ms` (`1.03×` on `cieldalaes` 2 MB L2; expected `~1.5×` on Azem 32 MB MALL & High Steel 96 MB Infinity Cache), `maxErr 1.09e-5 -> 1.29e-8` (**`845×` more accurate**)
+    - `B=4x4 nsp=8`:  `10.56 -> 10.34 ms` (`1.02×`), `maxErr 1.74e-5 -> 1.83e-8` (**`950×` more accurate**)
+  - **E2E `8.8k ctx16k` (`v11.gguf + azem-out-r20-moe-sft:0.85`, `q8_0` KV, `MTP=3`, `-d:profileHippo`):**
+    - `B=1 MTP=3`: `FullAttn (10x) = 7.10 ms` (10.7% of `66.48 ms` step), GPU **`41.02 tok/s`**, `91.7%` acceptance (`3.32 tok/step`).
+    - `B=4 MTP=3` (`35,196` batched prompt tok): `FullAttn (10x) = 16.83 ms`, sum `87.58 ms`, Wall **`126.34 tok/s`** / GPU **`126.56 tok/s`**, exact `B=1` vs `B=4` greedy parity (`class ASTNode: ...`).
+  - **Tests:** Full `tests/simple_gpu_kernels.nim` on real `gfx1103` HIP GPU, all `tests/test_*.nim`, `make test-scheduler`, `make test-moe-lora-grouped`, `make test-vision`, and `gfx1100` + `gfx1151` builds — all PASS.
+- **Verdict:** **PROMOTE**
+- **Next candidate:** Opt #147 — `DeltaNet (30x)` (`22.02 ms` at `B=4 MTP=3`, `15.26 ms` at `B=1 MTP=3`) & `HC (81x)` (`10.25 ms` at `B=4 MTP=3`, `7.33 ms` at `B=1 MTP=3` vs `3.0 ms` bandwidth floor!) sub-stage profiling & optimization.

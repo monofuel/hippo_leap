@@ -928,6 +928,7 @@ const
   AttnSplitMaxSeq* = 16
   AttnSplitMaxK* = 32
   Gqa8LdsStrideU64* = 65 # 64 uint64 (256 fp16) + 1 uint64 padding -> zero LDS bank conflicts
+  Gqa8LdsStrideU32* = 65 # 64 uint32 (256 int8) + 1 uint32 padding -> zero LDS bank conflicts
 
 when HippoWarpSize >= 32:
   template warpAllReduceSum*(valExpr: cfloat): cfloat =
@@ -1947,34 +1948,129 @@ when HippoWarpSize >= 32:
       pAcc[accBase + b1] = a4; pAcc[accBase + b1 + 1'i32] = a5
       pAcc[accBase + b1 + 2'i32] = a6; pAcc[accBase + b1 + 3'i32] = a7
 
-    template gqa8LdsDenseLoopQ8*(kBasePtr, vBasePtr, kvScaleOffBytes, sK, sV, lane, warpId, kvDim, kvHeadOff,
+    template gqa8LdsScoreTile8Q8*(sK, sV, sKS, sVS, lane, q0, q1, q2, q3, q4, q5, q6, q7, scale,
+                                  wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7: untyped) =
+      ## Opt #146: Score a full 8-KV direct-Q8 uint32 LDS tile (4.7 KB LDS, zero FP16 round-trip, 1000x higher precision).
+      block:
+        let g0 = lane shr 3
+        let g1 = 4 + g0
+        template scoreKey(m: static int): cfloat =
+          block:
+            let pk0 = sK[m * Gqa8LdsStrideU32 + lane]
+            let pk1 = sK[m * Gqa8LdsStrideU32 + 32 + lane]
+            let d0 = hippoFmaf(q0, cfloat(cast[int8](uint8(pk0 and 0xFF'u32))),
+                     hippoFmaf(q1, cfloat(cast[int8](uint8((pk0 shr 8'u32) and 0xFF'u32))),
+                     hippoFmaf(q2, cfloat(cast[int8](uint8((pk0 shr 16'u32) and 0xFF'u32))),
+                               q3 * cfloat(cast[int8](uint8(pk0 shr 24'u32))))))
+            let d1 = hippoFmaf(q4, cfloat(cast[int8](uint8(pk1 and 0xFF'u32))),
+                     hippoFmaf(q5, cfloat(cast[int8](uint8((pk1 shr 8'u32) and 0xFF'u32))),
+                     hippoFmaf(q6, cfloat(cast[int8](uint8((pk1 shr 16'u32) and 0xFF'u32))),
+                               q7 * cfloat(cast[int8](uint8(pk1 shr 24'u32))))))
+            warpAllReduceSum(hippoFmaf(d0, sKS[m * 8 + g0], d1 * sKS[m * 8 + g1])) * scale
+        let sc0 = scoreKey(0); let sc1 = scoreKey(1)
+        let sc2 = scoreKey(2); let sc3 = scoreKey(3)
+        let sc4 = scoreKey(4); let sc5 = scoreKey(5)
+        let sc6 = scoreKey(6); let sc7 = scoreKey(7)
+        let tMax = hippoFmaxf(hippoFmaxf(hippoFmaxf(sc0, sc1), hippoFmaxf(sc2, sc3)),
+                              hippoFmaxf(hippoFmaxf(sc4, sc5), hippoFmaxf(sc6, sc7)))
+        let newMax = hippoFmaxf(wMax, tMax)
+        let oldScale = hippoExpf(wMax - newMax)
+        wMax = newMax
+        a0 = a0 * oldScale; a1 = a1 * oldScale; a2 = a2 * oldScale; a3 = a3 * oldScale
+        a4 = a4 * oldScale; a5 = a5 * oldScale; a6 = a6 * oldScale; a7 = a7 * oldScale
+        let w0 = hippoExpf(sc0 - newMax); let w1 = hippoExpf(sc1 - newMax)
+        let w2 = hippoExpf(sc2 - newMax); let w3 = hippoExpf(sc3 - newMax)
+        let w4 = hippoExpf(sc4 - newMax); let w5 = hippoExpf(sc5 - newMax)
+        let w6 = hippoExpf(sc6 - newMax); let w7 = hippoExpf(sc7 - newMax)
+        wSum = wSum * oldScale + (w0 + w1 + w2 + w3) + (w4 + w5 + w6 + w7)
+        template accVal(m: static int, wm: cfloat) =
+          block:
+            let pv0 = sV[m * Gqa8LdsStrideU32 + lane]
+            let pv1 = sV[m * Gqa8LdsStrideU32 + 32 + lane]
+            let w0s = wm * sVS[m * 8 + g0]
+            let w1s = wm * sVS[m * 8 + g1]
+            a0 = hippoFmaf(w0s, cfloat(cast[int8](uint8(pv0 and 0xFF'u32))), a0)
+            a1 = hippoFmaf(w0s, cfloat(cast[int8](uint8((pv0 shr 8'u32) and 0xFF'u32))), a1)
+            a2 = hippoFmaf(w0s, cfloat(cast[int8](uint8((pv0 shr 16'u32) and 0xFF'u32))), a2)
+            a3 = hippoFmaf(w0s, cfloat(cast[int8](uint8(pv0 shr 24'u32))), a3)
+            a4 = hippoFmaf(w1s, cfloat(cast[int8](uint8(pv1 and 0xFF'u32))), a4)
+            a5 = hippoFmaf(w1s, cfloat(cast[int8](uint8((pv1 shr 8'u32) and 0xFF'u32))), a5)
+            a6 = hippoFmaf(w1s, cfloat(cast[int8](uint8((pv1 shr 16'u32) and 0xFF'u32))), a6)
+            a7 = hippoFmaf(w1s, cfloat(cast[int8](uint8(pv1 shr 24'u32))), a7)
+        accVal(0, w0); accVal(1, w1); accVal(2, w2); accVal(3, w3)
+        accVal(4, w4); accVal(5, w5); accVal(6, w6); accVal(7, w7)
+
+    template gqa8LdsScoreOneQ8*(sK, sV, sKS, sVS, lane, mIdx, q0, q1, q2, q3, q4, q5, q6, q7, scale,
+                                wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7: untyped) =
+      ## Opt #146: Score a single key index mIdx from the direct-Q8 uint32 LDS tile with online softmax.
+      block:
+        let g0 = lane shr 3
+        let g1 = 4 + g0
+        let pk0 = sK[mIdx * Gqa8LdsStrideU32 + lane]
+        let pk1 = sK[mIdx * Gqa8LdsStrideU32 + 32 + lane]
+        let d0 = hippoFmaf(q0, cfloat(cast[int8](uint8(pk0 and 0xFF'u32))),
+                 hippoFmaf(q1, cfloat(cast[int8](uint8((pk0 shr 8'u32) and 0xFF'u32))),
+                 hippoFmaf(q2, cfloat(cast[int8](uint8((pk0 shr 16'u32) and 0xFF'u32))),
+                           q3 * cfloat(cast[int8](uint8(pk0 shr 24'u32))))))
+        let d1 = hippoFmaf(q4, cfloat(cast[int8](uint8(pk1 and 0xFF'u32))),
+                 hippoFmaf(q5, cfloat(cast[int8](uint8((pk1 shr 8'u32) and 0xFF'u32))),
+                 hippoFmaf(q6, cfloat(cast[int8](uint8((pk1 shr 16'u32) and 0xFF'u32))),
+                           q7 * cfloat(cast[int8](uint8(pk1 shr 24'u32))))))
+        let sc = warpAllReduceSum(hippoFmaf(d0, sKS[mIdx * 8 + g0], d1 * sKS[mIdx * 8 + g1])) * scale
+        let newMax = hippoFmaxf(wMax, sc)
+        let oldScale = hippoExpf(wMax - newMax)
+        let cw = hippoExpf(sc - newMax)
+        wSum = wSum * oldScale + cw
+        wMax = newMax
+        let pv0 = sV[mIdx * Gqa8LdsStrideU32 + lane]
+        let pv1 = sV[mIdx * Gqa8LdsStrideU32 + 32 + lane]
+        let w0s = cw * sVS[mIdx * 8 + g0]
+        let w1s = cw * sVS[mIdx * 8 + g1]
+        a0 = hippoFmaf(w0s, cfloat(cast[int8](uint8(pv0 and 0xFF'u32))), a0 * oldScale)
+        a1 = hippoFmaf(w0s, cfloat(cast[int8](uint8((pv0 shr 8'u32) and 0xFF'u32))), a1 * oldScale)
+        a2 = hippoFmaf(w0s, cfloat(cast[int8](uint8((pv0 shr 16'u32) and 0xFF'u32))), a2 * oldScale)
+        a3 = hippoFmaf(w0s, cfloat(cast[int8](uint8(pv0 shr 24'u32))), a3 * oldScale)
+        a4 = hippoFmaf(w1s, cfloat(cast[int8](uint8(pv1 and 0xFF'u32))), a4 * oldScale)
+        a5 = hippoFmaf(w1s, cfloat(cast[int8](uint8((pv1 shr 8'u32) and 0xFF'u32))), a5 * oldScale)
+        a6 = hippoFmaf(w1s, cfloat(cast[int8](uint8((pv1 shr 16'u32) and 0xFF'u32))), a6 * oldScale)
+        a7 = hippoFmaf(w1s, cfloat(cast[int8](uint8(pv1 shr 24'u32))), a7 * oldScale)
+
+    template gqa8LdsDenseLoopQ8*(kBasePtr, vBasePtr, kvScaleOffBytes, sK, sV, sKS, sVS, lane, warpId, kvDim, kvHeadOff,
                                  b0, b1, q0, q1, q2, q3, q4, q5, q6, q7, scale,
                                  wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7,
                                  kStart, kEnd: untyped) =
-      ## Cooperative 8-KV uint64 LDS dense range loop for GQA-8 headDim=256 FlashDecoding over Q8_0 KV cache.
+      ## Cooperative 8-KV direct-Q8 uint32 LDS dense range loop for GQA-8 headDim=256 FlashDecoding.
       block:
-        let myW0 = warpId * Gqa8LdsStrideU64 + lane
+        let kBytes = cast[ptr UncheckedArray[uint8]](kBasePtr)
+        let vBytes = cast[ptr UncheckedArray[uint8]](vBasePtr)
+        let kSc = cast[ptr UncheckedArray[uint16]](cast[uint](kBasePtr) + uint(kvScaleOffBytes))
+        let vSc = cast[ptr UncheckedArray[uint16]](cast[uint](vBasePtr) + uint(kvScaleOffBytes))
+        let myW0 = warpId * Gqa8LdsStrideU32 + lane
         let myW1 = myW0 + 32
         var kpBase = kStart
         while kpBase < kEnd:
           let myKp = kpBase + cint(warpId)
           if myKp < kEnd:
             let kb = int64(myKp) * int64(kvDim) + int64(kvHeadOff)
-            sK[myW0] = kvLoadHalf4Q8(kBasePtr, kvScaleOffBytes, kb + int64(b0))
-            sK[myW1] = kvLoadHalf4Q8(kBasePtr, kvScaleOffBytes, kb + int64(b1))
-            sV[myW0] = kvLoadHalf4Q8(vBasePtr, kvScaleOffBytes, kb + int64(b0))
-            sV[myW1] = kvLoadHalf4Q8(vBasePtr, kvScaleOffBytes, kb + int64(b1))
+            sK[myW0] = hippoLoadU32(addr kBytes[kb + int64(b0)])
+            sK[myW1] = hippoLoadU32(addr kBytes[kb + int64(b1)])
+            sV[myW0] = hippoLoadU32(addr vBytes[kb + int64(b0)])
+            sV[myW1] = hippoLoadU32(addr vBytes[kb + int64(b1)])
+            if lane < 8:
+              let scBase = kb shr 5
+              sKS[warpId * 8 + lane] = hippoHalfToFloat(kSc[scBase + int64(lane)])
+              sVS[warpId * 8 + lane] = hippoHalfToFloat(vSc[scBase + int64(lane)])
           hippoSyncthreads()
           let rem = kEnd - kpBase
           if rem >= 8'i32:
-            gqa8LdsScoreTile8(sK, sV, lane, q0, q1, q2, q3, q4, q5, q6, q7, scale,
-                              wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7)
+            gqa8LdsScoreTile8Q8(sK, sV, sKS, sVS, lane, q0, q1, q2, q3, q4, q5, q6, q7, scale,
+                                wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7)
           else:
             let tl = int(rem)
             var m = 0
             while m < tl:
-              gqa8LdsScoreOne(sK, sV, lane, m, q0, q1, q2, q3, q4, q5, q6, q7, scale,
-                              wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7)
+              gqa8LdsScoreOneQ8(sK, sV, sKS, sVS, lane, m, q0, q1, q2, q3, q4, q5, q6, q7, scale,
+                                wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7)
               m += 1
           hippoSyncthreads()
           kpBase = kpBase + 8'i32
@@ -1983,9 +2079,11 @@ when HippoWarpSize >= 32:
                                              kCache, vCache: ptr uint8,
                                              nHead, nHeadKv, headDim, startPos, nSplits: cint,
                                              kvScaleOffBytes: int64, scale: cfloat) {.hippoGlobal.} =
-      ## GQA-8 cooperative LDS-T8 split-K FlashDecoding over split-layout Q8_0 KV cache (headDim=256).
-      var sK {.hippoShared.}: array[8 * Gqa8LdsStrideU64, uint64]
-      var sV {.hippoShared.}: array[8 * Gqa8LdsStrideU64, uint64]
+      ## GQA-8 cooperative direct-Q8 LDS-T8 split-K FlashDecoding over split-layout Q8_0 KV cache (headDim=256).
+      var sK {.hippoShared.}: array[8 * Gqa8LdsStrideU32, uint32]
+      var sV {.hippoShared.}: array[8 * Gqa8LdsStrideU32, uint32]
+      var sKS {.hippoShared.}: array[8 * 8, cfloat]
+      var sVS {.hippoShared.}: array[8 * 8, cfloat]
       let kvHead = cint(blockIdx.x)
       let t = cint(blockIdx.y)
       let s = cint(blockIdx.z)
@@ -2017,7 +2115,7 @@ when HippoWarpSize >= 32:
       let kStart = s * chunk
       var kEnd = kStart + chunk
       if kEnd > nKeys: kEnd = nKeys
-      gqa8LdsDenseLoopQ8(kCache, vCache, kvScaleOffBytes, sK, sV, lane, warpId, kvDim, kvHeadOff,
+      gqa8LdsDenseLoopQ8(kCache, vCache, kvScaleOffBytes, sK, sV, sKS, sVS, lane, warpId, kvDim, kvHeadOff,
                          b0, b1, q0, q1, q2, q3, q4, q5, q6, q7, scale,
                          wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7, kStart, kEnd)
 
@@ -2035,9 +2133,11 @@ when HippoWarpSize >= 32:
                                                 posPtr: ptr cint,
                                                 nHead, nHeadKv, headDim, nSplits: cint,
                                                 kvScaleOffBytes: int64, scale: cfloat) {.hippoGlobal.} =
-      ## GQA-8 cooperative LDS-T8 split-K FlashDecoding over Q8_0 KV cache reading startPos from posPtr[].
-      var sK {.hippoShared.}: array[8 * Gqa8LdsStrideU64, uint64]
-      var sV {.hippoShared.}: array[8 * Gqa8LdsStrideU64, uint64]
+      ## GQA-8 cooperative direct-Q8 LDS-T8 split-K FlashDecoding over Q8_0 KV cache reading startPos from posPtr[].
+      var sK {.hippoShared.}: array[8 * Gqa8LdsStrideU32, uint32]
+      var sV {.hippoShared.}: array[8 * Gqa8LdsStrideU32, uint32]
+      var sKS {.hippoShared.}: array[8 * 8, cfloat]
+      var sVS {.hippoShared.}: array[8 * 8, cfloat]
       let kvHead = cint(blockIdx.x)
       let t = cint(blockIdx.y)
       let s = cint(blockIdx.z)
@@ -2070,7 +2170,7 @@ when HippoWarpSize >= 32:
       let kStart = s * chunk
       var kEnd = kStart + chunk
       if kEnd > nKeys: kEnd = nKeys
-      gqa8LdsDenseLoopQ8(kCache, vCache, kvScaleOffBytes, sK, sV, lane, warpId, kvDim, kvHeadOff,
+      gqa8LdsDenseLoopQ8(kCache, vCache, kvScaleOffBytes, sK, sV, sKS, sVS, lane, warpId, kvDim, kvHeadOff,
                          b0, b1, q0, q1, q2, q3, q4, q5, q6, q7, scale,
                          wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7, kStart, kEnd)
 
@@ -2089,9 +2189,11 @@ when HippoWarpSize >= 32:
                                               nHead, nHeadKv, headDim, nSplits: cint,
                                               kvSlotBytes, kvScaleOffBytes: int64,
                                               scale: cfloat) {.hippoGlobal.} =
-      ## Batched multi-slot GQA-8 cooperative LDS-T8 split-K FlashDecoding over Q8_0 KV cache.
-      var sK {.hippoShared.}: array[8 * Gqa8LdsStrideU64, uint64]
-      var sV {.hippoShared.}: array[8 * Gqa8LdsStrideU64, uint64]
+      ## Batched multi-slot GQA-8 cooperative direct-Q8 LDS-T8 split-K FlashDecoding over Q8_0 KV cache.
+      var sK {.hippoShared.}: array[8 * Gqa8LdsStrideU32, uint32]
+      var sV {.hippoShared.}: array[8 * Gqa8LdsStrideU32, uint32]
+      var sKS {.hippoShared.}: array[8 * 8, cfloat]
+      var sVS {.hippoShared.}: array[8 * 8, cfloat]
       let kvHead = cint(blockIdx.x)
       let t = cint(blockIdx.y)
       let s = cint(blockIdx.z)
@@ -2127,7 +2229,7 @@ when HippoWarpSize >= 32:
       let kStart = s * chunk
       var kEnd = kStart + chunk
       if kEnd > nKeys: kEnd = nKeys
-      gqa8LdsDenseLoopQ8(kSlot, vSlot, kvScaleOffBytes, sK, sV, lane, warpId, kvDim, kvHeadOff,
+      gqa8LdsDenseLoopQ8(kSlot, vSlot, kvScaleOffBytes, sK, sV, sKS, sVS, lane, warpId, kvDim, kvHeadOff,
                          b0, b1, q0, q1, q2, q3, q4, q5, q6, q7, scale,
                          wMax, wSum, a0, a1, a2, a3, a4, a5, a6, a7, kStart, kEnd)
 
