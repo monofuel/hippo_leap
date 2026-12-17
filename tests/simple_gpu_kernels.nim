@@ -12991,11 +12991,11 @@ proc testOpt118DeltaNetDeferredPingPong(stream: HippoStream) =
       freeGpuBuf(stRefB); freeGpuBuf(oRefMtpB); freeGpuBuf(oRefDecB)
 
 proc testOpt121FusedQ6KLmHeadArgmax(stream: HippoStream) =
-  ## Verify Opt #121 fused greedy Q6_K LM Head + argmax matches gpuLinear + gpuArgmaxBatch for seqLen in 5..32.
+  ## Verify Opt #121/#148 fused greedy Q6_K LM Head + argmax matches gpuLinear + gpuArgmaxBatch for seqLen in 4..32.
   const
     NCols = 2048
     NRows = 355
-  doAssert not canFuseQ6KLmHeadArgmaxBatch(GgmlTypeQ6K, NCols, NRows, 4, 1 shl 20)
+  doAssert not canFuseQ6KLmHeadArgmaxBatch(GgmlTypeQ6K, NCols, NRows, 3, 1 shl 20)
   doAssert not canFuseQ6KLmHeadArgmaxBatch(GgmlTypeQ6K, NCols, NRows, 33, 1 shl 20)
   doAssert not canFuseQ6KLmHeadArgmaxBatch(GgmlTypeQ4K, NCols, NRows, 8, 1 shl 20)
   doAssert not canFuseQ6KLmHeadArgmaxBatch(GgmlTypeQ6K, NCols, NRows, 8, 16)
@@ -13019,7 +13019,7 @@ proc testOpt121FusedQ6KLmHeadArgmax(stream: HippoStream) =
     )
     defer: freeGpuBuf(wMat.buf)
 
-    for sl in [5, 8, 16, 17, 24, 32]:
+    for sl in [4, 5, 8, 16, 17, 24, 32]:
       let scratchBytes = max(lmHeadArgmaxBatchScratchBytes(NRows, sl), sl * NRows * sizeof(float32))
       doAssert canFuseQ6KLmHeadArgmaxBatch(GgmlTypeQ6K, NCols, NRows, sl, scratchBytes)
       var xH = newSeq[float32](sl * NCols)
@@ -14086,7 +14086,7 @@ proc testOpt131DirectFp16HcUpDualTripleAndTile16(stream: HippoStream) =
       freeGpuBuf(q6B.buf); freeGpuBuf(q4C.buf); freeGpuBuf(q6C.buf)
 
     # 1. Verify Dual PipeW F16X (Q4K+Q4K, Q6K+Q6K, Q6K+Q4K) across 64x16 and 64x32.
-    for sl in [8, 16, 24, 32]:
+    for sl in [4, 8, 16, 24, 32]:
       for mode in 0 .. 2:
         let mA = if mode == 0: q4A else: q6A
         let mB = if mode == 1: q6B else: q4B
@@ -14108,7 +14108,7 @@ proc testOpt131DirectFp16HcUpDualTripleAndTile16(stream: HippoStream) =
             "Opt #131 Dual PipeW F16X B mismatch sl=" & $sl & " mode=" & $mode & " i=" & $i
 
     # 2. Verify Triple PipeW F16X (Q4K, Q6K, Q4K+Q6K+Q6K) across 64x16 and 64x32.
-    for sl in [8, 16, 24, 32]:
+    for sl in [4, 8, 16, 24, 32]:
       for mode in 0 .. 2:
         let mA = if mode == 1: q6A else: q4A
         let mB = if mode == 0: q4B else: q6B
@@ -14219,7 +14219,7 @@ proc testOpt131DirectFp16HcUpDualTripleAndTile16(stream: HippoStream) =
     var bfRefB = allocGpuBuf(MaxSl * BfRows * 4); var bfGotB = allocGpuBuf(MaxSl * BfRows * 4)
     defer:
       freeGpuBuf(bfMat.buf); freeGpuBuf(bfRefB); freeGpuBuf(bfGotB)
-    for sl in [8, 16, 24, 32]:
+    for sl in [4, 8, 16, 24, 32]:
       doAssert canLinearBf16SmallRowFp16X(bfMat, sl)
       gpuLinear(bfRefB.devPtr, x32B.devPtr, bfMat, sl, stream, xIsFp16 = false)
       gpuLinear(bfGotB.devPtr, x16B.devPtr, bfMat, sl, stream, xIsFp16 = true)

@@ -2369,3 +2369,28 @@ For each completed experiment record:
   - **Tests:** Full `tests/simple_gpu_kernels.nim` on real `gfx1103` HIP GPU, all `tests/test_*.nim`, `make test-scheduler`, `make test-moe-lora-grouped`, `make test-vision`, and `gfx1100` build — all PASS.
 - **Verdict:** **PROMOTE**
 - **Next candidate:** Opt #148 — Enable `PipeW_F16X` (`seqLen == 4`, `B=1 MTP=3`) across `HC upQ4 (81x)`, `DeltaNet qkv+z+ba (30x)`, `FullAttn q+k+v (10x)`, and `LM Head (1x)` (pre-measured `-3.52 ms/step` on `cieldalaes`: `DeltaNet 21.86->19.59 ms`, `FullAttn 3.29->2.70 ms`, `HC up 2.41->2.04 ms`, `LM Head 6.24->5.95 ms`).
+
+---
+
+### 2026-12-17 — Opt #148: `seqLen == 4` `PipeW_F16X` Dispatch for `B=1 MTP=3` & `B=4 MTP=0` (`Racha Flywheel #46` — **`-4.24 ms/step` / `1.07×` faster `B=1 MTP=3` verify**)
+
+- **Hypothesis:** At `seqLen == 4` (single-slot `B=1 MTP=3` verify and `B=4 MTP=0` batched decode), Qwen4's fused `DeltaNet qkv+z` (`Q6_K+Q4_K`), `FullAttn q+k+v` (`Q4_K+Q6_K+Q6_K`), `HC upQ4` (`81x`), and `LM Head` (`Q6_K`) were still falling into scalar VALU `Tile4` kernels (which had lower effective bandwidth than WMMA `PipeW_F16X` `64x16` kernels and wrote/read intermediate FP32 `act1`), while single-matrix `ssmOut`/`wo` (`linearQ6KTile4_2RKw2_64TKernel`) and `HC down` (`Tile4`) remained faster on `Tile4`. Lowering `PipeW_F16X` dual/triple/BF16-small-row/HC-up-Q4K/LM-head thresholds from `seqLen >= 5` to `seqLen >= 4` (while keeping single-matrix `canLinearPipeWFp16X` at `seqLen >= 5` and preserving full FP32 logits in `act0` for the shared HIP verify graph used by stochastic MTP) cuts `B=1 MTP=3` latency across all three paths (HIP graph `useDevPos`, non-graph `slot > 0` / profiled, and `B=4 MTP=0` batched decode) with zero new kernels.
+- **Baseline / Machine:** `5992cbe` (Opt #147) / `0c203c1` (Opt #146 `B=1 MTP=3` profile baseline) on `cieldalaes` (`gfx1103`, `v11.gguf + azem-out-r20-moe-sft:0.85`, `q8_0` KV) and `high-steel` CPU tests.
+- **Exact change (`src/hippo_leap/gpu/{kernels_quant,kernels_qwen4,engine}.nim`, `tests/simple_gpu_kernels.nim`):**
+  - `kernels_quant.nim`: Enabled `seqLen >= 4` in `gpuLinearDual` PipeW, `gpuLinearTriple` PipeW, `linearBf16SmallRowTile16F16XKernel`, `canLinearPipeWDualFp16X`, `canLinearPipeWTripleFp16X`, `canLinearBf16SmallRowFp16X`, and `canFuseQ6KLmHeadArgmaxBatch`; added `canLinearQ6KPipeWLogitsFp16X` for non-greedy LM Head direct FP16-X input; kept single-matrix `canLinearPipeWFp16X` at `seqLen >= 5`.
+  - `kernels_qwen4.nim`: Enabled `hcUpGatedMeanWmma64x16Q4KPipeW[OutF16]Kernel` at `seqLen == 4` for `hcLowRank == 256 and qType == GgmlTypeQ4K`.
+  - `engine.nim`: Wired direct-FP16 `xFp16` HC Up -> `DeltaNet` (`gpuLinearDual` + `gpuDeltaNetBetaAlphaGateQuant` Q8_0 F16X), `FullAttn` (`gpuLinearTriple` + `indexerQ/KProj` BF16 F16X for `isBatch`, `useDevPos`, and single-slot non-M-RoPE `seqLen == 4`), and final LM Head (`lmCanDirectF16` for both greedy `gpuLinearQ6KArgmaxBatch` and shared-graph/stochastic `canLinearQ6KPipeWLogitsFp16X`).
+  - `tests/simple_gpu_kernels.nim`: Extended `testOpt121FusedQ6KLmHeadArgmax` and `testOpt131*` parity checks to cover `seqLen == 4` (updating negative boundary assertion `4 -> 3`).
+- **Measured evidence (`cieldalaes` `gfx1103`):**
+  - **E2E `B=1 MTP=3 + LoRA` (`v11.gguf + azem-out-r20-moe-sft:0.85`, `q8_0` KV, `-d:profileHippo`):**
+    - `seqLen=4` verify step sum: **`66.48 -> 62.24 ms` (`-4.24 ms/step`, `-6.4%`, `1.07×`)**:
+      - `HC (81x)`: **`7.33 -> 6.63 ms` (`-0.70 ms`, `-9.5%`)**
+      - `DeltaNet (30x)`: **`15.26 -> 14.22 ms` (`-1.04 ms`, `-6.8%`)**
+      - `FullAttn (10x)`: **`7.10 -> 6.36 ms` (`-0.74 ms`, `-10.4%`)**
+  - **E2E release HIP-graph checks (`cieldalaes` `gfx1103`):**
+    - `B=1 MTP=3` greedy (7.2k ctx): `33.92 tok/s` GPU (`759.19 tok/s` PP), exact greedy output (`class ASTNode: ...`).
+    - `B=1 MTP=3` stochastic (`--temperature 1.0 --seed 42`): coherent output via shared HIP verify graph (`50.0%` accept, `2.47 tok/step`, peak `27.3 tok/s`).
+    - `B=4 MTP=3` greedy: coherent output (`125.7 tok/s` GPU peak); `B=4 MTP=0` greedy (`seqLen=4` batched PipeW_F16X): coherent output (`72.4 tok/s` GPU peak).
+  - **Tests:** Full `tests/simple_gpu_kernels.nim` on real `gfx1103` HIP GPU, all `tests/test_*.nim`, and `make test-scheduler` — all PASS.
+- **Verdict:** **PROMOTE**
+- **Next candidate:** Set up toggleable `hippo-leap-cieldalaes.service` (Monofuel priority interrupt), then profile MTP draft head (`blk.40`) + `MoE+Sh` (`44.5%` of `B=1 MTP=3`, `37%` of `B=4 MTP=3`).

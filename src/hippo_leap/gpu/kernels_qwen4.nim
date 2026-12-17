@@ -5815,7 +5815,8 @@ proc gpuHcUpGatedMeanQuant*(mixedOut, xn, lo, wUpData: pointer,
   when not (HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16)):
     discard xFp16Out; discard skipF32Out; discard loIsFp16
   when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
-    if seqLen >= 5 and hcLowRank >= 256 and (hcLowRank and 255) == 0 and
+    if ((seqLen >= 5) or (seqLen == 4 and hcLowRank == 256 and qType == GgmlTypeQ4K)) and
+       hcLowRank >= 256 and (hcLowRank and 255) == 0 and
        qType in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeQ8_0]:
       var mp = mixedOut; var xp = xn; var lp = lo; var x16p = xFp16Out; var wp = wUpData
       var mpOpt = if skipF32Out and xFp16Out != nil: nil else: mixedOut

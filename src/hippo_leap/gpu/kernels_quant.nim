@@ -8287,7 +8287,7 @@ proc gpuLinear*(dst, x: pointer, w: GpuQuantMatrix, seqLen: int,
                           blockDim = newDim3(256'u32), stream = stream,
                           args = hippoArgs(dPtr, xPtr, wPtr, nc, nr, sl, out16))
         return
-      if xIsFp16 and seqLen >= 5 and seqLen <= 32 and not accum and (not outIsFp16) and
+      if xIsFp16 and seqLen >= 4 and seqLen <= 32 and not accum and (not outIsFp16) and
          w.nRows <= 512 and w.nCols >= 1024 and (w.nCols and 3) == 0:
         var sl = seqLen.cint
         let grid16 = newDim3(w.nRows.uint32, ((seqLen + 15) div 16).uint32)
@@ -10389,7 +10389,7 @@ proc gpuLinearDual*(dstA, dstB, x: pointer, matA, matB: GpuQuantMatrix,
                           args = hippoArgs(dA, dB, xPtr, wAPtr, wBPtr, nc, nrA, nrB, bA, sl))
       return
     when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
-      if seqLen >= 5 and seqLen <= 32 and matA.nCols == matB.nCols and
+      if seqLen >= 4 and seqLen <= 32 and matA.nCols == matB.nCols and
          matA.nCols >= 1024 and (matA.nCols and 255) == 0 and
          matA.nRows >= 512 and matB.nRows >= 512 and
          matA.qType in [GgmlTypeQ4K, GgmlTypeQ6K] and matB.qType in [GgmlTypeQ4K, GgmlTypeQ6K]:
@@ -10813,7 +10813,7 @@ proc gpuLinearTriple*(dstA, dstB, dstC, x: pointer, matA, matB, matC: GpuQuantMa
   ## Compute dstA = matA*x, dstB = matB*x, dstC = matC*x in a single launch for FullAttn wq+wk+wv (optional direct FP16 x on PipeW).
   when HippoWarpSize >= 32:
     when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
-      if seqLen >= 5 and seqLen <= 32 and matA.nCols == matB.nCols and matA.nCols == matC.nCols and
+      if seqLen >= 4 and seqLen <= 32 and matA.nCols == matB.nCols and matA.nCols == matC.nCols and
          matA.nCols >= 1024 and (matA.nCols and 255) == 0 and
          matA.nRows >= 512 and matB.nRows >= 512 and matC.nRows >= 512:
         let qA = matA.qType; let qB = matB.qType; let qC = matC.qType
@@ -13482,24 +13482,46 @@ proc canLinearPipeWFp16X*(w: GpuQuantMatrix, seqLen: int): bool =
     discard w; discard seqLen
     false
 
+proc canLinearQ6KPipeWLogitsFp16X*(w: GpuQuantMatrix, seqLen: int): bool =
+  ## Return true when gpuLinear uses PipeW FP16-X for Q6_K LM Head logits (seqLen 5..32, or 4 on <32-CU GPUs).
+  when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+    w.qType == GgmlTypeQ6K and (w.nCols and 255) == 0 and
+      ((seqLen >= 5 and seqLen <= 32 and w.nRows >= 512 and w.nCols >= 1024) or
+       (seqLen == 4 and w.nRows >= 32768 and getCachedQuantCuCount() < 32))
+  else:
+    discard w; discard seqLen
+    false
+
 proc canLinearPipeWDualFp16X*(matA, matB: GpuQuantMatrix, seqLen: int): bool =
-  ## Return true when fused PipeW 64x16/64x32 dual linear supports direct FP16 x input for seqLen in 5..32.
-  canLinearPipeWFp16X(matA, seqLen) and canLinearPipeWFp16X(matB, seqLen) and matA.nCols == matB.nCols
+  ## Return true when fused PipeW 64x16/64x32 dual linear supports direct FP16 x input for seqLen in 4..32.
+  when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+    seqLen >= 4 and seqLen <= 32 and matA.nCols == matB.nCols and
+      matA.nCols >= 1024 and (matA.nCols and 255) == 0 and
+      matA.nRows >= 512 and matB.nRows >= 512 and
+      matA.qType in [GgmlTypeQ4K, GgmlTypeQ6K] and matB.qType in [GgmlTypeQ4K, GgmlTypeQ6K]
+  else:
+    discard matA; discard matB; discard seqLen
+    false
 
 proc canLinearPipeWTripleFp16X*(matA, matB, matC: GpuQuantMatrix, seqLen: int): bool =
-  ## Return true when fused PipeW 64x16/64x32 triple linear supports direct FP16 x input for seqLen in 5..32.
-  if not (canLinearPipeWFp16X(matA, seqLen) and canLinearPipeWFp16X(matB, seqLen) and
-          canLinearPipeWFp16X(matC, seqLen) and matA.nCols == matB.nCols and matA.nCols == matC.nCols):
-    return false
-  let qA = matA.qType; let qB = matB.qType; let qC = matC.qType
-  (qA == GgmlTypeQ4K and qB == GgmlTypeQ4K and qC == GgmlTypeQ4K) or
-    (qA == GgmlTypeQ6K and qB == GgmlTypeQ6K and qC == GgmlTypeQ6K) or
-    (qA == GgmlTypeQ4K and qB == GgmlTypeQ6K and qC == GgmlTypeQ6K)
+  ## Return true when fused PipeW 64x16/64x32 triple linear supports direct FP16 x input for seqLen in 4..32.
+  when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+    if seqLen < 4 or seqLen > 32 or matA.nCols != matB.nCols or matA.nCols != matC.nCols or
+       matA.nCols < 1024 or (matA.nCols and 255) != 0 or
+       matA.nRows < 512 or matB.nRows < 512 or matC.nRows < 512:
+      return false
+    let qA = matA.qType; let qB = matB.qType; let qC = matC.qType
+    (qA == GgmlTypeQ4K and qB == GgmlTypeQ4K and qC == GgmlTypeQ4K) or
+      (qA == GgmlTypeQ6K and qB == GgmlTypeQ6K and qC == GgmlTypeQ6K) or
+      (qA == GgmlTypeQ4K and qB == GgmlTypeQ6K and qC == GgmlTypeQ6K)
+  else:
+    discard matA; discard matB; discard matC; discard seqLen
+    false
 
 proc canLinearBf16SmallRowFp16X*(w: GpuQuantMatrix, seqLen: int): bool =
-  ## Return true when BF16 small-row Tile16 linear supports direct FP16 x input for seqLen in 5..32.
+  ## Return true when BF16 small-row Tile16 linear supports direct FP16 x input for seqLen in 4..32.
   when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
-    seqLen >= 5 and seqLen <= 32 and w.qType == GgmlTypeBF16 and
+    seqLen >= 4 and seqLen <= 32 and w.qType == GgmlTypeBF16 and
       w.nRows > 0 and w.nRows <= 512 and w.nCols >= 1024 and (w.nCols and 3) == 0
   else:
     discard w; discard seqLen
@@ -13517,7 +13539,7 @@ proc canLinearF32SmallRowFp16X*(w: GpuQuantMatrix, seqLen: int): bool =
 proc canFuseQ6KLmHeadArgmaxBatch*(qType: int32, nCols, nRows, seqLen, scratchBytes: int): bool =
   ## Check whether fused greedy Q6_K LM Head + argmax is supported for this shape and scratch budget.
   when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
-    qType == GgmlTypeQ6K.int32 and seqLen >= 5 and seqLen <= 32 and
+    qType == GgmlTypeQ6K.int32 and seqLen >= 4 and seqLen <= 32 and
       nCols > 0 and (nCols and 255) == 0 and nRows > 0 and
       scratchBytes >= lmHeadArgmaxBatchScratchBytes(nRows, seqLen)
   else:
