@@ -2085,12 +2085,12 @@ proc testQsaRadixTopKAndScorePools(stream: HippoStream) =
   var vH = newSeq[uint16]((StartPos + 1) * KvDim)
   var qH = newSeq[float32](NHead * HeadDim)
   var idxQH = newSeq[float32](NIdxHead * IdxDim)
-  var poolKH = newSeq[float32](NPools * IdxDim)
+  var poolKH = newSeq[uint16](NPools * IdxDim)
   for i in 0 ..< kH.len: kH[i] = quant.floatToHalf(float32(((i * 7 + 3) mod 23) - 11) * 0.05'f32)
   for i in 0 ..< vH.len: vH[i] = quant.floatToHalf(float32(((i * 5 + 1) mod 19) - 9) * 0.05'f32)
   for i in 0 ..< qH.len: qH[i] = float32(((i * 11 + 5) mod 21) - 10) * 0.06'f32
   for i in 0 ..< idxQH.len: idxQH[i] = float32(((i * 13 + 7) mod 29) - 14) * 0.05'f32
-  for i in 0 ..< poolKH.len: poolKH[i] = float32(((i * 17 + 9) mod 31) - 15) * 0.04'f32
+  for i in 0 ..< poolKH.len: poolKH[i] = quant.floatToHalf(float32(((i * 17 + 9) mod 31) - 15) * 0.04'f32)
 
   let idxScale = 1.0'f64 / math.sqrt(float64(IdxDim))
   var cpuScores = newSeq[float32](NPools)
@@ -2099,7 +2099,7 @@ proc testQsaRadixTopKAndScorePools(stream: HippoStream) =
     for h in 0 ..< NIdxHead:
       var dot = 0.0'f64
       for d in 0 ..< IdxDim:
-        dot += float64(idxQH[h * IdxDim + d]) * float64(poolKH[p * IdxDim + d])
+        dot += float64(idxQH[h * IdxDim + d]) * float64(quant.halfToFloat(poolKH[p * IdxDim + d]))
       if dot > 0.0'f64:
         tot += dot * idxScale
     cpuScores[p] = float32(tot)
@@ -2109,7 +2109,7 @@ proc testQsaRadixTopKAndScorePools(stream: HippoStream) =
   let vB = uploadGpuBuf(addr vH[0], vH.len * 2, stream)
   let qB = uploadGpuBuf(addr qH[0], qH.len * 4, stream)
   let idxQB = uploadGpuBuf(addr idxQH[0], idxQH.len * 4, stream)
-  let poolKB = uploadGpuBuf(addr poolKH[0], poolKH.len * 4, stream)
+  let poolKB = uploadGpuBuf(addr poolKH[0], poolKH.len * 2, stream)
   let scB = allocGpuBuf(NPools * 4)
   let selB = allocGpuBuf(NTopPools * 4)
   let outB = allocGpuBuf(NHead * HeadDim * 4)
@@ -2281,16 +2281,16 @@ proc testQsaIncrementalPoolKeys(stream: HippoStream) =
   let rawAll = uploadGpuBuf(addr kRawH[0], kRawH.len * 4, stream)
   let nwB = uploadGpuBuf(addr kNormH[0], kNormH.len * 4, stream)
   let nPoolsRef = TotalToks div KPool
-  let refPoolB = allocGpuBuf(MaxPools * IdxDim * 4)
+  let refPoolB = allocGpuBuf(MaxPools * IdxDim * 2)
   gpuQsaPoolKeys(refPoolB.devPtr, rawAll.devPtr, nwB.devPtr, IdxDim, KPool, RopeDim,
                  nPoolsRef, Eps, FreqBase, stream)
   hippoStreamSynchronize(stream)
-  var refPool = newSeq[float32](nPoolsRef * IdxDim)
-  hippoMemcpy(addr refPool[0], refPoolB.devPtr, refPool.len * 4, HippoMemcpyDeviceToHost)
+  var refPool = newSeq[uint16](nPoolsRef * IdxDim)
+  hippoMemcpy(addr refPool[0], refPoolB.devPtr, refPool.len * 2, HippoMemcpyDeviceToHost)
 
   # 1) Chunked prefill via gpuQsaPoolKeysRange (0..13, 13..25, 25..37).
   let rawRange = allocGpuBuf(MaxCtx * IdxDim * 4)
-  let poolRange = allocGpuBuf(MaxPools * IdxDim * 4)
+  let poolRange = allocGpuBuf(MaxPools * IdxDim * 2)
   for rng in [(0, 13), (13, 25), (25, TotalToks)]:
     let sPos = rng[0]
     let sl = rng[1] - rng[0]
@@ -2302,15 +2302,15 @@ proc testQsaIncrementalPoolKeys(stream: HippoStream) =
       gpuQsaPoolKeysRange(poolRange.devPtr, rawRange.devPtr, nwB.devPtr,
                           IdxDim, KPool, RopeDim, fp, np, Eps, FreqBase, stream)
   hippoStreamSynchronize(stream)
-  var gotRange = newSeq[float32](nPoolsRef * IdxDim)
-  hippoMemcpy(addr gotRange[0], poolRange.devPtr, gotRange.len * 4, HippoMemcpyDeviceToHost)
+  var gotRange = newSeq[uint16](nPoolsRef * IdxDim)
+  hippoMemcpy(addr gotRange[0], poolRange.devPtr, gotRange.len * 2, HippoMemcpyDeviceToHost)
   for i in 0 ..< refPool.len:
-    doAssert approxEq(gotRange[i], refPool[i], 1e-6'f32),
-      "Range pool mismatch at " & $i & ": " & $gotRange[i] & " vs " & $refPool[i]
+    doAssert approxEq(quant.halfToFloat(gotRange[i]), quant.halfToFloat(refPool[i]), 1e-6'f32),
+      "Range pool mismatch at " & $i & ": " & $quant.halfToFloat(gotRange[i]) & " vs " & $quant.halfToFloat(refPool[i])
 
   # 2) Step-by-step fused 1-token DevPos (0..21) + 4-token IncDevPos chunks (21..37).
   let rawInc = allocGpuBuf(MaxCtx * IdxDim * 4)
-  let poolInc = allocGpuBuf(MaxPools * IdxDim * 4)
+  let poolInc = allocGpuBuf(MaxPools * IdxDim * 2)
   let posB = allocGpuBuf(sizeof(cint))
   for p in 0 ..< 21:
     var pv = p.cint
@@ -2326,11 +2326,11 @@ proc testQsaIncrementalPoolKeys(stream: HippoStream) =
     gpuQsaPoolKeysIncDevPos(poolInc.devPtr, rawInc.devPtr, nwB.devPtr, posB.devPtr,
                             IdxDim, KPool, RopeDim, 4, Eps, FreqBase, stream)
   hippoStreamSynchronize(stream)
-  var gotInc = newSeq[float32](nPoolsRef * IdxDim)
-  hippoMemcpy(addr gotInc[0], poolInc.devPtr, gotInc.len * 4, HippoMemcpyDeviceToHost)
+  var gotInc = newSeq[uint16](nPoolsRef * IdxDim)
+  hippoMemcpy(addr gotInc[0], poolInc.devPtr, gotInc.len * 2, HippoMemcpyDeviceToHost)
   for i in 0 ..< refPool.len:
-    doAssert approxEq(gotInc[i], refPool[i], 1e-6'f32),
-      "Incremental DevPos pool mismatch at " & $i & ": " & $gotInc[i] & " vs " & $refPool[i]
+    doAssert approxEq(quant.halfToFloat(gotInc[i]), quant.halfToFloat(refPool[i]), 1e-6'f32),
+      "Incremental DevPos pool mismatch at " & $i & ": " & $quant.halfToFloat(gotInc[i]) & " vs " & $quant.halfToFloat(refPool[i])
 
   # 3) Batched fused store+pool with non-identity slot mapping (slot 2 & slot 0) + pooledBySlot sparse attention.
   const
@@ -2343,7 +2343,7 @@ proc testQsaIncrementalPoolKeys(stream: HippoStream) =
     TopK = 16
     MaxTopPools = TopK div KPool
   let rawBatch = allocGpuBuf(NSlots * MaxCtx * IdxDim * 4)
-  let poolBatch = allocGpuBuf(NSlots * MaxPools * IdxDim * 4)
+  let poolBatch = allocGpuBuf(NSlots * MaxPools * IdxDim * 2)
   var slotsArr = [2.cint, 0.cint]
   let slotB = uploadGpuBuf(addr slotsArr[0], B * sizeof(cint), stream)
   let bPosB = allocGpuBuf(B * sizeof(cint))
@@ -2360,12 +2360,12 @@ proc testQsaIncrementalPoolKeys(stream: HippoStream) =
                                   bPosB.devPtr, slotB.devPtr, IdxDim, KPool, RopeDim,
                                   MaxCtx, MaxPools, B, Eps, FreqBase, stream)
   hippoStreamSynchronize(stream)
-  var gotSlot2 = newSeq[float32](nPoolsRef * IdxDim)
-  let slot2Ptr = cast[pointer](cast[uint](poolBatch.devPtr) + uint(2 * MaxPools * IdxDim * 4))
-  hippoMemcpy(addr gotSlot2[0], slot2Ptr, gotSlot2.len * 4, HippoMemcpyDeviceToHost)
+  var gotSlot2 = newSeq[uint16](nPoolsRef * IdxDim)
+  let slot2Ptr = cast[pointer](cast[uint](poolBatch.devPtr) + uint(2 * MaxPools * IdxDim * 2))
+  hippoMemcpy(addr gotSlot2[0], slot2Ptr, gotSlot2.len * 2, HippoMemcpyDeviceToHost)
   for i in 0 ..< refPool.len:
-    doAssert approxEq(gotSlot2[i], refPool[i], 1e-6'f32),
-      "Batched slot pool mismatch at " & $i & ": " & $gotSlot2[i] & " vs " & $refPool[i]
+    doAssert approxEq(quant.halfToFloat(gotSlot2[i]), quant.halfToFloat(refPool[i]), 1e-6'f32),
+      "Batched slot pool mismatch at " & $i & ": " & $quant.halfToFloat(gotSlot2[i]) & " vs " & $quant.halfToFloat(refPool[i])
 
   # Verify pooledBySlot=true in gpuQsaSparseAttentionBatched matches pooledBySlot=false with gpuQsaPoolKeysBatched.
   var qH = newSeq[float32](B * NHead * HeadDim)
@@ -4193,13 +4193,13 @@ proc testOpt63Gqa8FlashDecode(stream: HippoStream) =
   let dGate = uploadGpuBuf(addr hGate[0], hGate.len * 4, stream)
 
   var hIdxQ = newSeq[float32](4 * NIdxHead * IdxDim)
-  var hPoolK = newSeq[float32](NSlots * MaxPools * IdxDim)
+  var hPoolK = newSeq[uint16](NSlots * MaxPools * IdxDim)
   for i in 0 ..< hIdxQ.len:
     hIdxQ[i] = float32(int((uint32(i + 17) * 2654435761'u32) shr 24) - 128) * 0.01'f32
   for i in 0 ..< hPoolK.len:
-    hPoolK[i] = float32(int((uint32(i + 53) * 2246822519'u32) shr 24) - 128) * 0.01'f32
+    hPoolK[i] = quant.floatToHalf(float32(int((uint32(i + 53) * 2246822519'u32) shr 24) - 128) * 0.01'f32)
   let dIdxQ = uploadGpuBuf(addr hIdxQ[0], hIdxQ.len * 4, stream)
-  let dPoolK = uploadGpuBuf(addr hPoolK[0], hPoolK.len * 4, stream)
+  let dPoolK = uploadGpuBuf(addr hPoolK[0], hPoolK.len * 2, stream)
 
   let dOut = allocGpuBuf(4 * QDim * 4)
   let dRef = allocGpuBuf(4 * QDim * 4)
@@ -5584,7 +5584,7 @@ proc testOpt74PleConvBetaAlphaAndQsaPrefill(stream: HippoStream) =
     var hK = newSeq[uint16](totalPos * kvDim)
     var hV = newSeq[uint16](totalPos * kvDim)
     var hIdxQ = newSeq[float32](qCfg.sl * QNIH * QID)
-    var hPoolK = newSeq[float32](nPools * QID)
+    var hPoolK = newSeq[uint16](nPools * QID)
     for i in 0 ..< hQ.len:
       hQ[i] = float32(((i * 7 + 3) mod 23) - 11) * 0.05'f32
       hGate[i] = float32(((i * 5 + 1) mod 19) - 9) * 0.1'f32
@@ -5592,14 +5592,14 @@ proc testOpt74PleConvBetaAlphaAndQsaPrefill(stream: HippoStream) =
       hK[i] = quant.floatToHalf(float32(((i * 11 + 2) mod 29) - 14) * 0.04'f32)
       hV[i] = quant.floatToHalf(float32(((i * 13 + 5) mod 31) - 15) * 0.04'f32)
     for i in 0 ..< hIdxQ.len: hIdxQ[i] = float32(((i * 3 + 7) mod 17) - 8) * 0.05'f32
-    for i in 0 ..< hPoolK.len: hPoolK[i] = float32(((i * 9 + 1) mod 23) - 11) * 0.05'f32
+    for i in 0 ..< hPoolK.len: hPoolK[i] = quant.floatToHalf(float32(((i * 9 + 1) mod 23) - 11) * 0.05'f32)
 
     var dQ = uploadGpuBuf(addr hQ[0], hQ.len * 4, stream); defer: freeGpuBuf(dQ)
     var dGate = uploadGpuBuf(addr hGate[0], hGate.len * 4, stream); defer: freeGpuBuf(dGate)
     var dK = uploadGpuBuf(addr hK[0], hK.len * 2, stream); defer: freeGpuBuf(dK)
     var dV = uploadGpuBuf(addr hV[0], hV.len * 2, stream); defer: freeGpuBuf(dV)
     var dIdxQ = uploadGpuBuf(addr hIdxQ[0], hIdxQ.len * 4, stream); defer: freeGpuBuf(dIdxQ)
-    var dPoolK = uploadGpuBuf(addr hPoolK[0], hPoolK.len * 4, stream); defer: freeGpuBuf(dPoolK)
+    var dPoolK = uploadGpuBuf(addr hPoolK[0], hPoolK.len * 2, stream); defer: freeGpuBuf(dPoolK)
     var dScores = allocGpuBuf(qCfg.sl * nPools * 4); defer: freeGpuBuf(dScores)
     var dSel = allocGpuBuf(qCfg.sl * qCfg.topP * 4); defer: freeGpuBuf(dSel)
     var dOut = allocGpuBuf(qCfg.sl * qDim * 4); defer: freeGpuBuf(dOut)
@@ -7044,7 +7044,7 @@ proc testOpt85Fp16XWmmaAndQsaGqa4Bc32(stream: HippoStream) =
     var kH = newSeq[uint16](QTotal * QKvDim)
     var vH = newSeq[uint16](QTotal * QKvDim)
     var iqH = newSeq[float32](QSl * QNIdxHead * QIdxDim)
-    var pkH = newSeq[float32](QNPools * QIdxDim)
+    var pkH = newSeq[uint16](QNPools * QIdxDim)
     for i in 0 ..< qH.len:
       qH[i] = float32(((i * 7 + 3) mod 17) - 8) * 0.0625'f32
       gH[i] = float32(((i * 5 + 1) mod 19) - 9) * 0.125'f32
@@ -7052,13 +7052,13 @@ proc testOpt85Fp16XWmmaAndQsaGqa4Bc32(stream: HippoStream) =
       kH[i] = quant.floatToHalf(float32(((i * 11 + 5) mod 15) - 7) * 0.0625'f32)
       vH[i] = quant.floatToHalf(float32(((i * 13 + 7) mod 13) - 6) * 0.0625'f32)
     for i in 0 ..< iqH.len: iqH[i] = float32(((i * 3 + 1) mod 11) - 5) * 0.05'f32
-    for i in 0 ..< pkH.len: pkH[i] = float32(((i * 7 + 2) mod 13) - 6) * 0.05'f32
+    for i in 0 ..< pkH.len: pkH[i] = quant.floatToHalf(float32(((i * 7 + 2) mod 13) - 6) * 0.05'f32)
     var qB = uploadGpuBuf(addr qH[0], qH.len * 4, stream)
     var gB = uploadGpuBuf(addr gH[0], gH.len * 4, stream)
     var kB = uploadGpuBuf(addr kH[0], kH.len * 2, stream)
     var vB = uploadGpuBuf(addr vH[0], vH.len * 2, stream)
     var iqB = uploadGpuBuf(addr iqH[0], iqH.len * 4, stream)
-    var pkB = uploadGpuBuf(addr pkH[0], pkH.len * 4, stream)
+    var pkB = uploadGpuBuf(addr pkH[0], pkH.len * 2, stream)
     var scB = allocGpuBuf(QSl * QNPools * 4)
     var selB = allocGpuBuf(QSl * QNTopPools * 4)
     var qo0 = allocGpuBuf(QSl * QDim * 4)
@@ -7356,7 +7356,7 @@ proc testOpt87DirectFp16OutputsAndSeqMoeInter(stream: HippoStream) =
     var akH = newSeq[uint16](ATot * AKvDim)
     var avH = newSeq[uint16](ATot * AKvDim)
     var aiqH = newSeq[float32](ASl * AIdxH * AIdxD)
-    var apkH = newSeq[float32](ANPools * AIdxD)
+    var apkH = newSeq[uint16](ANPools * AIdxD)
     for i in 0 ..< aqH.len:
       aqH[i] = float32(((i * 7 + 3) mod 17) - 8) * 0.0625'f32
       agH[i] = float32(((i * 5 + 1) mod 19) - 9) * 0.125'f32
@@ -7364,13 +7364,13 @@ proc testOpt87DirectFp16OutputsAndSeqMoeInter(stream: HippoStream) =
       akH[i] = quant.floatToHalf(float32(((i * 11 + 5) mod 15) - 7) * 0.0625'f32)
       avH[i] = quant.floatToHalf(float32(((i * 13 + 7) mod 13) - 6) * 0.0625'f32)
     for i in 0 ..< aiqH.len: aiqH[i] = float32(((i * 3 + 1) mod 11) - 5) * 0.05'f32
-    for i in 0 ..< apkH.len: apkH[i] = float32(((i * 7 + 2) mod 13) - 6) * 0.05'f32
+    for i in 0 ..< apkH.len: apkH[i] = quant.floatToHalf(float32(((i * 7 + 2) mod 13) - 6) * 0.05'f32)
     var aqB = uploadGpuBuf(addr aqH[0], aqH.len * 4, stream)
     var agB = uploadGpuBuf(addr agH[0], agH.len * 4, stream)
     var akB = uploadGpuBuf(addr akH[0], akH.len * 2, stream)
     var avB = uploadGpuBuf(addr avH[0], avH.len * 2, stream)
     var aiqB = uploadGpuBuf(addr aiqH[0], aiqH.len * 4, stream)
-    var apkB = uploadGpuBuf(addr apkH[0], apkH.len * 4, stream)
+    var apkB = uploadGpuBuf(addr apkH[0], apkH.len * 2, stream)
     var ascB = allocGpuBuf(ASl * ANPools * 4)
     var aselB = allocGpuBuf(ASl * ANTopPools * 4)
     var ao32 = allocGpuBuf(ASl * ADim * 4)
@@ -7589,14 +7589,14 @@ proc testOpt88Fp16Intermediates(stream: HippoStream) =
     var srcQH = newSeq[float32](ASl * ADim * 2)
     var qnH = newSeq[float32](AHD)
     var akH = newSeq[uint16](ATot * AKvDim); var avH = newSeq[uint16](ATot * AKvDim)
-    var aiqH = newSeq[float32](ASl * AIdxH * AIdxD); var apkH = newSeq[float32](ANPools * AIdxD)
+    var aiqH = newSeq[float32](ASl * AIdxH * AIdxD); var apkH = newSeq[uint16](ANPools * AIdxD)
     for i in 0 ..< srcQH.len: srcQH[i] = float32(((i * 7 + 3) mod 17) - 8) * 0.0625'f32
     for i in 0 ..< qnH.len: qnH[i] = 0.8'f32 + 0.01'f32 * float32(i mod 11)
     for i in 0 ..< akH.len:
       akH[i] = quant.floatToHalf(float32(((i * 11 + 5) mod 15) - 7) * 0.0625'f32)
       avH[i] = quant.floatToHalf(float32(((i * 13 + 7) mod 13) - 6) * 0.0625'f32)
     for i in 0 ..< aiqH.len: aiqH[i] = float32(((i * 3 + 1) mod 11) - 5) * 0.05'f32
-    for i in 0 ..< apkH.len: apkH[i] = float32(((i * 7 + 2) mod 13) - 6) * 0.05'f32
+    for i in 0 ..< apkH.len: apkH[i] = quant.floatToHalf(float32(((i * 7 + 2) mod 13) - 6) * 0.05'f32)
     var srcQ32 = uploadGpuBuf(addr srcQH[0], srcQH.len * 4, stream)
     var srcQ16 = allocGpuBuf(srcQH.len * 2)
     gpuConvertF32ToF16(srcQ16.devPtr, srcQ32.devPtr, srcQH.len, stream)
@@ -7611,7 +7611,7 @@ proc testOpt88Fp16Intermediates(stream: HippoStream) =
     var akB = uploadGpuBuf(addr akH[0], akH.len * 2, stream)
     var avB = uploadGpuBuf(addr avH[0], avH.len * 2, stream)
     var aiqB = uploadGpuBuf(addr aiqH[0], aiqH.len * 4, stream)
-    var apkB = uploadGpuBuf(addr apkH[0], apkH.len * 4, stream)
+    var apkB = uploadGpuBuf(addr apkH[0], apkH.len * 2, stream)
     var ascB = allocGpuBuf(ASl * ANPools * 4); var aselB = allocGpuBuf(ASl * ANTopPools * 4)
     var aoRef = allocGpuBuf(ASl * ADim * 2); var aoGot = allocGpuBuf(ASl * ADim * 2)
     gpuAttention(aoRef.devPtr, aq32.devPtr, akB.devPtr, avB.devPtr, AH, AKvH, AHD, ASp, ASl, stream,
@@ -8088,7 +8088,7 @@ proc testOpt90DeltaNetCompactQsaWmmaConv16HcLoFp16AndSwizzle(stream: HippoStream
       QIdxD = 128
     var qsaQH = newSeq[uint16](QSl * QNH * QHD); var qsaGH = newSeq[uint16](QSl * QNH * QHD)
     var qsaKH = newSeq[uint16](QTot * QNKv * QHD); var qsaVH = newSeq[uint16](QTot * QNKv * QHD)
-    var qsaIqH = newSeq[float32](QSl * QIdxH * QIdxD); var qsaPkH = newSeq[float32](QNPools * QIdxD)
+    var qsaIqH = newSeq[float32](QSl * QIdxH * QIdxD); var qsaPkH = newSeq[uint16](QNPools * QIdxD)
     for i in 0 ..< qsaQH.len:
       qsaQH[i] = quant.floatToHalf(float32(((i * 7 + 3) mod 15) - 7) * 0.05'f32)
       qsaGH[i] = quant.floatToHalf(float32(((i * 11 + 1) mod 13) - 6) * 0.06'f32)
@@ -8099,7 +8099,7 @@ proc testOpt90DeltaNetCompactQsaWmmaConv16HcLoFp16AndSwizzle(stream: HippoStream
     for p in 0 ..< QNPools:
       let amp = 0.02'f32 + 0.002'f32 * float32((p * 17 + 5) mod QNPools)
       for d in 0 ..< QIdxD:
-        qsaPkH[p * QIdxD + d] = amp * (if ((p + d) and 1) == 0: 1.0'f32 else: -0.3'f32)
+        qsaPkH[p * QIdxD + d] = quant.floatToHalf(amp * (if ((p + d) and 1) == 0: 1.0'f32 else: -0.3'f32))
     for t in 0 ..< QSl:
       for h in 0 ..< QIdxH:
         for d in 0 ..< QIdxD:
@@ -8109,7 +8109,7 @@ proc testOpt90DeltaNetCompactQsaWmmaConv16HcLoFp16AndSwizzle(stream: HippoStream
     var qsaKB = uploadGpuBuf(addr qsaKH[0], qsaKH.len * 2, stream)
     var qsaVB = uploadGpuBuf(addr qsaVH[0], qsaVH.len * 2, stream)
     var qsaIqB = uploadGpuBuf(addr qsaIqH[0], qsaIqH.len * 4, stream)
-    var qsaPkB = uploadGpuBuf(addr qsaPkH[0], qsaPkH.len * 4, stream)
+    var qsaPkB = uploadGpuBuf(addr qsaPkH[0], qsaPkH.len * 2, stream)
     var qsaScB = allocGpuBuf(QSl * QNPools * 4); var qsaSelB = allocGpuBuf(QSl * QNTop * 4)
     var qsaOutB = allocGpuBuf(QSl * QNH * QHD * 2)
     var qsaOut1B = allocGpuBuf(QNH * QHD * 4)
@@ -9009,7 +9009,7 @@ proc testOpt94Bf16HcConv1dVec4AndPipeWMoeDown(stream: HippoStream) =
       var hK = newSeq[uint16](TotalCtx * NHKv * HD)
       var hV = newSeq[uint16](TotalCtx * NHKv * HD)
       var hIdxQ = newSeq[float32](SL * IdxNH * IdxD)
-      var hPoolK = newSeq[float32](NPools * IdxD)
+      var hPoolK = newSeq[uint16](NPools * IdxD)
       for i in 0 ..< hQ.len:
         hQ[i] = quant.floatToHalf(float32(((i * 13 + 7) mod 23) - 11) * 0.03'f32)
         hG[i] = quant.floatToHalf(float32(((i * 11 + 5) mod 19) - 9) * 0.05'f32)
@@ -9017,13 +9017,13 @@ proc testOpt94Bf16HcConv1dVec4AndPipeWMoeDown(stream: HippoStream) =
         hK[i] = quant.floatToHalf(float32(((i * 17 + 3) mod 21) - 10) * 0.03'f32)
         hV[i] = quant.floatToHalf(float32(((i * 19 + 1) mod 25) - 12) * 0.04'f32)
       for i in 0 ..< hIdxQ.len: hIdxQ[i] = float32(((i * 5 + 3) mod 17) - 8) * 0.05'f32
-      for i in 0 ..< hPoolK.len: hPoolK[i] = float32(((i * 7 + 1) mod 19) - 9) * 0.05'f32
+      for i in 0 ..< hPoolK.len: hPoolK[i] = quant.floatToHalf(float32(((i * 7 + 1) mod 19) - 9) * 0.05'f32)
       let qB = uploadGpuBuf(addr hQ[0], hQ.len * 2, stream)
       let gB = uploadGpuBuf(addr hG[0], hG.len * 2, stream)
       let kB = uploadGpuBuf(addr hK[0], hK.len * 2, stream)
       let vB = uploadGpuBuf(addr hV[0], hV.len * 2, stream)
       let iqB = uploadGpuBuf(addr hIdxQ[0], hIdxQ.len * 4, stream)
-      let pkB = uploadGpuBuf(addr hPoolK[0], hPoolK.len * 4, stream)
+      let pkB = uploadGpuBuf(addr hPoolK[0], hPoolK.len * 2, stream)
       let scB = allocGpuBuf(SL * NPools * 4)
       let selB = allocGpuBuf(SL * NTop * 4)
       let oB = allocGpuBuf(SL * NH * HD * 2)
@@ -10020,7 +10020,7 @@ proc testOpt100FlashAttnPipeVAndQsaWarpAny(stream: HippoStream) =
     var hK = newSeq[uint16](TotK * NKv * HDA)
     var hV = newSeq[uint16](TotK * NKv * HDA)
     var hIdxQ = newSeq[float32](SlA * NIdxH * IdxD)
-    var hPoolK = newSeq[float32](NPools * IdxD)
+    var hPoolK = newSeq[uint16](NPools * IdxD)
     for i in 0 ..< hQ.len:
       hQ[i] = quant.floatToHalf(float32(((i * 7 + 3) mod 15) - 7) * 0.05'f32)
       hG[i] = quant.floatToHalf(float32(((i * 5 + 2) mod 13) - 6) * 0.1'f32)
@@ -10033,14 +10033,14 @@ proc testOpt100FlashAttnPipeVAndQsaWarpAny(stream: HippoStream) =
     for p in 0 ..< NPools:
       let s = if p < 8 or p >= NPools - 8: 2.0'f32 else: -2.0'f32
       for d in 0 ..< IdxD:
-        hPoolK[p * IdxD + d] = s
+        hPoolK[p * IdxD + d] = quant.floatToHalf(s)
 
     var dQ = uploadGpuBuf(addr hQ[0], hQ.len * 2, stream)
     var dG = uploadGpuBuf(addr hG[0], hG.len * 2, stream)
     var dK = uploadGpuBuf(addr hK[0], hK.len * 2, stream)
     var dV = uploadGpuBuf(addr hV[0], hV.len * 2, stream)
     var dIdxQ = uploadGpuBuf(addr hIdxQ[0], hIdxQ.len * 4, stream)
-    var dPoolK = uploadGpuBuf(addr hPoolK[0], hPoolK.len * 4, stream)
+    var dPoolK = uploadGpuBuf(addr hPoolK[0], hPoolK.len * 2, stream)
     var dScores = allocGpuBuf(SlA * max(NPools, 32) * 4)
     var dSel = allocGpuBuf(SlA * NTop * 4)
     var dOut16 = allocGpuBuf(SlA * NH * HDA * 2)
@@ -10881,7 +10881,7 @@ proc testQ8KvCacheParity(stream: HippoStream) =
     var pMax = allocGpuBuf(AttnSplitMaxSeq * NHead * AttnSplitMaxK * 4)
     var pSum = allocGpuBuf(AttnSplitMaxSeq * NHead * AttnSplitMaxK * 4)
     var idxKRaw = allocGpuBuf(MaxCtx * IdxDim * 4)
-    var idxKPool = allocGpuBuf(MaxPools * IdxDim * 4)
+    var idxKPool = allocGpuBuf(MaxPools * IdxDim * 2)
     var scoresB = allocGpuBuf(PrefillLen * MaxPools * 4)
     var selB = allocGpuBuf(PrefillLen * MaxTopPools * 4)
     var posB = allocGpuBuf(sizeof(cint))
@@ -11058,7 +11058,7 @@ proc testQ8KvCacheParity(stream: HippoStream) =
     var kBatchQ8 = allocGpuBuf(NSlots * SlotBytesQ8)
     var vBatchQ8 = allocGpuBuf(NSlots * SlotBytesQ8)
     var idxBatchRaw = allocGpuBuf(NSlots * MaxCtx * IdxDim * 4)
-    var idxBatchPool = allocGpuBuf(NSlots * MaxPools * IdxDim * 4)
+    var idxBatchPool = allocGpuBuf(NSlots * MaxPools * IdxDim * 2)
     var slotsArr = [2.cint, 0.cint]
     var bPosArr = [(totalQsa - 1).cint, 6.cint]
     var slotB = uploadGpuBuf(addr slotsArr[0], B * sizeof(cint), stream)
@@ -11071,7 +11071,7 @@ proc testQ8KvCacheParity(stream: HippoStream) =
     let slot2F16Off = uint(2 * MaxCtx * KvDim * 2)
     let slot2Q8Off = uint(2 * SlotBytesQ8)
     let slot2RawOff = uint(2 * MaxCtx * IdxDim * 4)
-    let slot2PoolOff = uint(2 * MaxPools * IdxDim * 4)
+    let slot2PoolOff = uint(2 * MaxPools * IdxDim * 2)
     hippoMemcpyAsync(kBatchF16.devPtr, kF16.devPtr, MaxCtx * KvDim * 2, HippoMemcpyDeviceToDevice, stream)
     hippoMemcpyAsync(vBatchF16.devPtr, vF16.devPtr, MaxCtx * KvDim * 2, HippoMemcpyDeviceToDevice, stream)
     hippoMemcpyAsync(cast[pointer](cast[uint](kBatchF16.devPtr) + slot2F16Off), kF16.devPtr, MaxCtx * KvDim * 2, HippoMemcpyDeviceToDevice, stream)
@@ -11082,8 +11082,8 @@ proc testQ8KvCacheParity(stream: HippoStream) =
     hippoMemcpyAsync(cast[pointer](cast[uint](vBatchQ8.devPtr) + slot2Q8Off), vQ8.devPtr, SlotBytesQ8, HippoMemcpyDeviceToDevice, stream)
     hippoMemcpyAsync(idxBatchRaw.devPtr, idxKRaw.devPtr, MaxCtx * IdxDim * 4, HippoMemcpyDeviceToDevice, stream)
     hippoMemcpyAsync(cast[pointer](cast[uint](idxBatchRaw.devPtr) + slot2RawOff), idxKRaw.devPtr, MaxCtx * IdxDim * 4, HippoMemcpyDeviceToDevice, stream)
-    hippoMemcpyAsync(idxBatchPool.devPtr, idxKPool.devPtr, MaxPools * IdxDim * 4, HippoMemcpyDeviceToDevice, stream)
-    hippoMemcpyAsync(cast[pointer](cast[uint](idxBatchPool.devPtr) + slot2PoolOff), idxKPool.devPtr, MaxPools * IdxDim * 4, HippoMemcpyDeviceToDevice, stream)
+    hippoMemcpyAsync(idxBatchPool.devPtr, idxKPool.devPtr, MaxPools * IdxDim * 2, HippoMemcpyDeviceToDevice, stream)
+    hippoMemcpyAsync(cast[pointer](cast[uint](idxBatchPool.devPtr) + slot2PoolOff), idxKPool.devPtr, MaxPools * IdxDim * 2, HippoMemcpyDeviceToDevice, stream)
 
     gpuPrepAttnQkvIdxBatched(qTmpF16.devPtr, nil, qB.devPtr, qnB.devPtr,
                              kBatchF16.devPtr, vBatchF16.devPtr, kIn.devPtr, vIn.devPtr, knB.devPtr,
@@ -12234,7 +12234,7 @@ proc testParallelMtpKernels(stream: HippoStream) =
   var newSrcB = uploadGpuBuf(addr newSrcH[0], newSrcH.len * 4, stream)
   var posArrB = uploadGpuBuf(addr posArr[0], totalToks * sizeof(cint), stream)
   var slArrB = uploadGpuBuf(addr slArr[0], totalToks * sizeof(cint), stream)
-  var poolGotB = allocGpuBuf(NSlots * MaxPools * IdxDim * 4)
+  var poolGotB = allocGpuBuf(NSlots * MaxPools * IdxDim * 2)
   zeroGpuBuf(poolGotB, stream)
   defer:
     freeGpuBuf(rawIdxB); freeGpuBuf(kNormB); freeGpuBuf(newSrcB)
@@ -12248,24 +12248,24 @@ proc testParallelMtpKernels(stream: HippoStream) =
                              Eps, 10000.0'f32, stream)
   hippoStreamSynchronize(stream)
 
-  var poolGot = newSeq[float32](NSlots * MaxPools * IdxDim)
-  hippoMemcpy(addr poolGot[0], poolGotB.devPtr, poolGot.len * 4, HippoMemcpyDeviceToHost)
+  var poolGot = newSeq[uint16](NSlots * MaxPools * IdxDim)
+  hippoMemcpy(addr poolGot[0], poolGotB.devPtr, poolGot.len * 2, HippoMemcpyDeviceToHost)
 
   # Slot 3 crossed pos=3 (pool 0) and slot 1 crossed pos=7 (pool 1); compare against gpuQsaPoolKeysRange.
   for b in 0 ..< BatchSlots:
     let sl = int(activeSlots[b])
     let targetPool = if b == 0: 0 else: 1
-    var poolRefB = allocGpuBuf(MaxPools * IdxDim * 4)
+    var poolRefB = allocGpuBuf(MaxPools * IdxDim * 2)
     let rawSlotPtr = cast[pointer](cast[uint](rawIdxB.devPtr) + uint(sl * MaxCtx * IdxDim * 4))
     gpuQsaPoolKeysRange(poolRefB.devPtr, rawSlotPtr, kNormB.devPtr,
                         IdxDim, KPool, IdxDim, targetPool, 1, Eps, 10000.0'f32, stream)
     hippoStreamSynchronize(stream)
-    var poolRef = newSeq[float32](MaxPools * IdxDim)
-    hippoMemcpy(addr poolRef[0], poolRefB.devPtr, poolRef.len * 4, HippoMemcpyDeviceToHost)
+    var poolRef = newSeq[uint16](MaxPools * IdxDim)
+    hippoMemcpy(addr poolRef[0], poolRefB.devPtr, poolRef.len * 2, HippoMemcpyDeviceToHost)
     freeGpuBuf(poolRefB)
     for d in 0 ..< IdxDim:
-      let gotVal = poolGot[(sl * MaxPools + targetPool) * IdxDim + d]
-      let refVal = poolRef[targetPool * IdxDim + d]
+      let gotVal = quant.halfToFloat(poolGot[(sl * MaxPools + targetPool) * IdxDim + d])
+      let refVal = quant.halfToFloat(poolRef[targetPool * IdxDim + d])
       doAssert abs(gotVal - refVal) <= 1e-5'f32
 
 proc testOpt113DraftLmHeadBatch(stream: HippoStream) =

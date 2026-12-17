@@ -672,7 +672,7 @@ proc estimateGpuVramBytes*(m: Model, maxContextLen: int, loadMtp: bool, nSlots: 
           result.kvBytes += layerIdxBytes
         let cr = if l < hp.compressRatios.len: int(hp.compressRatios[l]) else: 0
         if cr > 0 and hp.indexerHeadSize <= 256:
-          result.kvBytes += int64(slots) * int64(maxContextLen div cr) * int64(hp.indexerHeadSize) * int64(sizeof(float32))
+          result.kvBytes += int64(slots) * int64(maxContextLen div cr) * int64(hp.indexerHeadSize) * int64(sizeof(uint16))
     if hp.arch == "qwen4exp" and isPleLayer(hp, l):
       inc nPleLayers
 
@@ -690,7 +690,7 @@ proc estimateGpuVramBytes*(m: Model, maxContextLen: int, loadMtp: bool, nSlots: 
         result.kvBytes += mtpIdxBytes
       let cr = if hp.nLayer < hp.compressRatios.len: int(hp.compressRatios[hp.nLayer]) else: 0
       if cr > 0 and hp.indexerHeadSize <= 256:
-        result.kvBytes += int64(slots) * int64(maxContextLen div cr) * int64(hp.indexerHeadSize) * int64(sizeof(float32))
+        result.kvBytes += int64(slots) * int64(maxContextLen div cr) * int64(hp.indexerHeadSize) * int64(sizeof(uint16))
 
   if hostKv and result.savedHostKvBytes > 0'i64:
     # Single shared VRAM staging buffer (1 layer x 1 slot K+V) for fast sequential prefill DMA.
@@ -748,7 +748,7 @@ proc estimateGpuVramBytes*(m: Model, maxContextLen: int, loadMtp: bool, nSlots: 
     let maxPools = max(maxContextLen div minCompress, 1)
     let maxTopPools = max(hp.indexerTopK div minCompress, 1)
     if hp.indexerHeadSize > 256:
-      wsBytes += int64(slots) * int64(maxPools) * int64(hp.indexerHeadSize) * int64(sizeof(float32))
+      wsBytes += int64(slots) * int64(maxPools) * int64(hp.indexerHeadSize) * int64(sizeof(uint16))
     let scoreRows = min(max(peakSeq, slots), QsaScoreMaxSeq)
     wsBytes += int64(scoreRows) * int64(maxPools) * int64(sizeof(float32))
     wsBytes += int64(max(peakSeq, slots)) * int64(maxTopPools) * int64(sizeof(int32))
@@ -918,7 +918,7 @@ proc initWorkspace(ws: var GpuWorkspace, hp: HParams, maxSeqLen, maxContextLen: 
     let maxTopPools = max(hp.indexerTopK div minCompress, 1)
     let poolSlots = clamp(nSlots, 1, GpuMaxBatchSlots)
     if hp.indexerHeadSize > 256:
-      ensureGpuBuf(ws.qsaPoolK, poolSlots * maxPools * hp.indexerHeadSize * sizeof(float32))
+      ensureGpuBuf(ws.qsaPoolK, poolSlots * maxPools * hp.indexerHeadSize * sizeof(uint16))
     let scoreRows = min(max(maxSeqLen, poolSlots), QsaScoreMaxSeq)
     ensureGpuBuf(ws.qsaScores, scoreRows * maxPools * sizeof(float32))
     ensureGpuBuf(ws.qsaSelPools, max(maxSeqLen, poolSlots) * maxTopPools * sizeof(int32))
@@ -1004,7 +1004,7 @@ proc initCaches(engine: var HippoEngine, hp: HParams, maxContextLen: int,
         engine.kv.idxK.add(allocKvBuf(slots * idxKBytes, hostKv))
         let cr = engine.weights.layers[layer].compressRatio
         let maxPools = if cr > 0: maxContextLen div cr else: 0
-        let poolSlotBytes = maxPools * hp.indexerHeadSize * sizeof(float32)
+        let poolSlotBytes = maxPools * hp.indexerHeadSize * sizeof(uint16)
         if poolSlotBytes > 0 and hp.indexerHeadSize <= 256:
           engine.kv.idxKPool.add(allocGpuBuf(slots * poolSlotBytes))
           engine.kv.idxKPoolSlotBytes.add(poolSlotBytes)
@@ -1031,7 +1031,7 @@ proc initCaches(engine: var HippoEngine, hp: HParams, maxContextLen: int,
       engine.kv.idxK.add(allocKvBuf(slots * idxKBytes, hostKv))
       let cr = engine.weights.mtp.layer.compressRatio
       let maxPools = if cr > 0: maxContextLen div cr else: 0
-      let poolSlotBytes = maxPools * hp.indexerHeadSize * sizeof(float32)
+      let poolSlotBytes = maxPools * hp.indexerHeadSize * sizeof(uint16)
       if poolSlotBytes > 0 and hp.indexerHeadSize <= 256:
         engine.kv.idxKPool.add(allocGpuBuf(slots * poolSlotBytes))
         engine.kv.idxKPoolSlotBytes.add(poolSlotBytes)
@@ -1681,7 +1681,7 @@ proc savePrefixCheckpoint(engine: var HippoEngine, hp: HParams, slot = 0,
         let tailRows = tokCount - tailStart
         ckpt.idxKTailRow[s] = tailStart
         if nPools > 0:
-          ckpt.idxKPool[s] = reserveSlice(nPools * hp.indexerHeadSize * sizeof(float32))
+          ckpt.idxKPool[s] = reserveSlice(nPools * hp.indexerHeadSize * sizeof(uint16))
         if tailRows > 0:
           ckpt.idxKTail[s] = reserveSlice(tailRows * hp.indexerHeadSize * sizeof(float32))
       else:

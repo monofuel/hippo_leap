@@ -2306,3 +2306,27 @@ For each completed experiment record:
     - *8 KB LDS `sQ` + 4 pools/warp inside `qsaScorePoolsBatchedMtpWarpKernel`:* regressed `5.62 -> 5.67 ms` (`32k`) and `10.90 -> 11.38 ms` (`64k`) because LDS reduced occupancy while `8 KB` `idxQ` already stayed L1-resident.
 - **Verdict:** **PROMOTE**
 - **Next candidate:** Opt #145 — FP16 `idxKPool` (`-670 MiB` VRAM on Azem `262k x 4`, `-168 MiB` on High Steel `262k x 1`, `~2×` faster QSA pool scoring & `2×` smaller prefix-cache `idxKPool` slabs) + Opt #146 — `DeltaNet (30x)` sub-kernel profiling & optimization (`22.8 ms` at `B=4 MTP=3`).
+
+---
+
+### 2026-12-17 — Opt #145: FP16 `idxKPool` Storage + 64-bit `hippoLoadU64` QSA Pool Scoring (`Racha Flywheel #46` — **`-704 MiB` VRAM on Azem `262k x 4`, `-176 MiB` on High Steel `262k x 1`, `1.35×–2.00×` faster QSA scoring, `2×` smaller prefix-cache `idxKPool` slabs**)
+
+- **Hypothesis:** Qwen4 QSA `idxKPool` stores RMSNorm'd + RoPE'd unit-scale indexer keys (`11` layers × `slots` × `65,536` pools × `128` dims at `--context 262144`) exclusively for approximate ReLU Top-512 pool selection (and prefill `qsaScorePoolsWmma128Kernel` already converted `pooledK` to FP16 on the fly). Storing `idxKPool` and `ws.qsaPoolK` natively as IEEE-754 FP16 (`uint16`) halves VRAM (`-704 MiB` at `262k x 4`, `-176 MiB` at `262k x 1`), halves prefix-cache `idxKPool` slab RAM & DMA, eliminates FP32->FP16 conversion in prefill WMMA scoring, and halves decode `pooledK` DRAM bandwidth via 64-bit coalesced `hippoLoadU64` loads.
+- **Baseline / Machine:** `f99f774` (Opt #144) on `cieldalaes` (`gfx1103`, `v11.gguf + azem-out-r20-moe-sft:0.85`, `q8_0` KV) and `high-steel` (`gfx1100` build & CPU SIMPLE tests).
+- **Exact change (`src/hippo_leap/gpu/{engine,kernels_qwen4,kernels_vision}.nim`, `tests/simple_gpu_kernels.nim`):**
+  - Changed `engine.kv.idxKPool`, `ws.qsaPoolK`, preflight VRAM estimator (`estimateVramBytes`), and `savePrefixCheckpoint` `idxKPool` slab allocation from `sizeof(float32)` to `sizeof(uint16)`.
+  - Updated all QSA pool writers (`qsaPoolOnePoolBody`, `qsaPoolKeys*`, `storeIdxKRawAndPool*`, `qsaPoolCompletedBatchedKernel`, `prepAttnQkvIdx*`, and `qsaPoolKeysMropeKernel` in `kernels_vision.nim`) to emit `hippoFloatToHalf(val)` into `ptr uint16`.
+  - Updated all QSA pool scorers (`qsaScorePools*`, `qsaScoreOnePoolWarp`, `qsaScorePools*MtpWarpKernel`) to read FP16 via `loadPooledK4Fp16` (`hippoLoadU64` + 4× `hippoHalfToFloat` outside head/token loops), and updated prefill `qsaScorePoolsWmma128Kernel` to copy 64-bit FP16 chunks directly into `sK` with zero conversion.
+  - Updated host-side `pooledK` test fixtures in `tests/simple_gpu_kernels.nim` to `uint16`.
+- **Measured evidence (`cieldalaes` `gfx1103`):**
+  - **Same-process A/B 10-layer QSA pool scoring (`F32 -> F16`, `--context 262k`):**
+    - `6.3k  B=4x4`: `2.56 -> 1.28 ms` (**`2.00×`**, `maxDiff=2.83e-4`)
+    - `32k   B=4x4`: `7.21 -> 5.12 ms` (**`1.41×`**, `-2.09 ms`, `maxDiff=3.27e-4`)
+    - `64k   B=4x4`: `13.78 -> 10.23 ms` (**`1.35×`**, `-3.55 ms`, `maxDiff=3.70e-4`)
+    - `128k  B=4x4`: `25.07 -> 21.76 ms` (**`1.15×`**, `-3.31 ms`, `maxDiff=4.19e-4`)
+    - `32k   B=1x4`: `1.97 -> 1.35 ms` (**`1.46×`**, `-0.62 ms`, `maxDiff=3.27e-4`)
+  - **E2E `6.3k ctx16k B=4 MTP=3 + LoRA` (`v11.gguf + azem-out-r20-moe-sft:0.85`, `-d:profileHippo`):**
+    - Exact character-for-character greedy output parity (`class Node: ...`), `PP = 784.58 tok/s`, `FullAttn (10x)` dropped `17.11 -> 14.57 ms` (`-2.54 ms`), total step sum `95.24 -> 85.99 ms`, Wall `89.26 -> 101.04 tok/s`.
+  - **Tests:** `tests/test_*.nim`, `make test-scheduler`, `make test-moe-lora-grouped`, `make test-vision`, `tests/simple_gpu_kernels.nim` (real `gfx1103` HIP), and `gfx1100`/`gfx1151` builds — all PASS.
+- **Verdict:** **PROMOTE**
+- **Next candidate:** Opt #146 — Direct-Q8 LDS GQA-8 FlashDecoding (`gqa8LdsDenseLoopQ8` + `gqa8QsaSparseLoopQ8`: store raw `uint32` `int8x4` + `sKS`/`sVS` scales in LDS instead of lossy `Q8_0 -> FP16 -> F32` round-trip, halving LDS `8.4 KB -> 4.7 KB` and eliminating 16× `hippoFloatToHalf`/`hippoHalfToFloat` per key).

@@ -839,12 +839,12 @@ proc gpuImRope*(data, mropePos: pointer,
 # QSA Indexer Pool Keys with 3D IMROPE positions (poolMropePos: [3 * nPools])
 # ---------------------------------------------------------------------------
 
-proc qsaPoolKeysMropeKernel(poolOut, idxKRaw, idxKNormW: ptr cfloat,
+proc qsaPoolKeysMropeKernel(poolOut: ptr uint16, idxKRaw, idxKNormW: ptr cfloat,
                             poolMropePos: ptr cint,
                             idxDim, compressRatio, ropeDim, firstPool, nPools: cint,
                             sec0, sec1, sec2: cint,
                             eps, freqBase: cfloat) {.hippoGlobal.} =
-  ## Mean-pool raw F32 indexer keys, RMSNorm, and apply 3D IMROPE at each pool's first-member position.
+  ## Mean-pool raw F32 indexer keys, RMSNorm, and apply 3D IMROPE at each pool's first-member position (FP16 output).
   var sVal {.hippoShared.}: array[GpuBlockSize, cfloat]
   var sRed {.hippoShared.}: array[GpuBlockSize, cfloat]
   let pRel = cint(blockIdx.x)
@@ -853,7 +853,7 @@ proc qsaPoolKeysMropeKernel(poolOut, idxKRaw, idxKNormW: ptr cfloat,
   let d = cint(tid)
   let active = d < idxDim
   let rawArr = cast[ptr UncheckedArray[cfloat]](idxKRaw)
-  let outArr = cast[ptr UncheckedArray[cfloat]](poolOut)
+  let outArr = cast[ptr UncheckedArray[uint16]](poolOut)
   let wArr = cast[ptr UncheckedArray[cfloat]](idxKNormW)
 
   var meanVal = 0.0'f32
@@ -893,7 +893,7 @@ proc qsaPoolKeysMropeKernel(poolOut, idxKRaw, idxKNormW: ptr cfloat,
       let x1 = sVal[int(pair + halfRope)]
       finalVal = if d < halfRope: x0 * c - x1 * s else: x0 * s + x1 * c
     let dstOff = int64(poolIdx) * int64(idxDim) + int64(d)
-    outArr[dstOff] = finalVal
+    outArr[dstOff] = hippoFloatToHalf(finalVal)
 
 proc gpuQsaPoolKeysMrope*(poolOut, idxKRaw, idxKNormW, poolMropePos: pointer,
                           idxDim, compressRatio, ropeDim, firstPool, nPools: int,
