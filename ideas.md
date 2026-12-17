@@ -2394,3 +2394,23 @@ For each completed experiment record:
   - **Tests:** Full `tests/simple_gpu_kernels.nim` on real `gfx1103` HIP GPU, all `tests/test_*.nim`, and `make test-scheduler` — all PASS.
 - **Verdict:** **PROMOTE**
 - **Next candidate:** Set up toggleable `hippo-leap-cieldalaes.service` (Monofuel priority interrupt), then profile MTP draft head (`blk.40`) + `MoE+Sh` (`44.5%` of `B=1 MTP=3`, `37%` of `B=4 MTP=3`).
+
+---
+
+### 2026-12-17 — Opt #149: Token-Tiled & WMMA Trunk/Shared-Expert LoRA (`seqLen 2..31`) + Direct-FP16 `Q8_0` Small-Row `ssm_beta_alpha` (`Racha Flywheel #46` — **`1.48×–1.71×` trunk LoRA microbench, `+5.1%` profiled `B=4 MTP=3` on live V12 `lora-r20-085`**)
+
+- **Hypothesis:** Profiling live production V12 (`lora-r20-085:0.85`, 390 pairs `r=32` trunk + `r=8` routed MoE) revealed two major overhead sources on `B=1..4 MTP`: (1) in `kernels_lora.nim`, Stage-A (`loraProject*AF16Kernel`) launched `grid.y = seqLen` with zero weight reuse for `seqLen < 32`, Stage-B WMMA (`loraProjectBAddWmma64x16`) only kicked in at `seqLen >= 16` (leaving adaptive MTP `seqLen = 4, 8, 12` on `seqLen`-pass scalar reads), and shared-expert `gpuLoraWriteGateUpPair` (`shGate+shUp`, 40L) + `gpuLoraAddWeightedSlot` (`shDown`, 40L) never used WMMA or token-tiling at any `seqLen`; (2) because `lora-r20-085` targets `in_proj_a`/`in_proj_b` (`hasSsmBaLora = true`) and `lw.ssmBetaAlpha` is `Q8_0`, `ssmBaSupportsF16X` evaluated `false`, disabling direct-FP16 HC Up across all 30 DeltaNet layers.
+- **Baseline / Machine:** `b5a88e6` (Opt #148) on `cieldalaes` (`gfx1103`, `v11.gguf + lora-r20-085:0.85`, `q8_0` KV) and `high-steel` CPU tests.
+- **Exact change (`src/hippo_leap/gpu/{kernels_lora,kernels_quant,engine}.nim`, `tests/simple_gpu_kernels.nim`):**
+  - `kernels_lora.nim`: Added 1×-weight-read token-tiled Stage-A (`loraProject{,Dual,Triple,ASlot}Tile{8,16}F16Kernel`, 1 block/rank row × `hippoLoadU64` across up to 8/16 tokens for `seqLen = 2..31`), lowered Stage-B WMMA 64×16 threshold `16 -> 6` (`outDim >= 256`) across single/dual/triple, added WMMA 64×16 Stage-B kernels for strided shared-expert `gateUpWrite` (`loraProjectBWriteStridedWmma64x16Kernel`) and weighted `shDown` (`loraProjectBAddWeightedWmma64x16Kernel`) at `seqLen >= 6`, and added `Tile8` Stage-B kernels (`loraProject{,Dual,Triple}BAddTile8F16Kernel`, `DualBWriteTile8`, `BAddWeightedTile8`) for `seqLen = 2..5` and small `outDim < 256` (`ssmAlpha`/`ssmBeta`).
+  - `kernels_quant.nim`: Added `linearQ8_0SmallRowPrefillF16XKernel` + `canLinearQ8_0SmallRowFp16X` (`seqLen 1..32`) and guarded the FP32-only `Q8_0` WMMA prefill branch with `not xIsFp16`.
+  - `engine.nim`: Wired `canLinearQ8_0SmallRowFp16X` into `ssmBaSupportsF16X` and `baUseF16`, restoring direct-FP16 HC Up (`skipAttnF32Out = true`) across all 30 DeltaNet layers when `hasSsmBaLora = true`.
+  - `tests/simple_gpu_kernels.nim`: Added `testOpt149TokenTiledTrunkLoraAndQ8SmallRowF16X` verifying all 5 trunk LoRA ops (`seqLen in [3, 4, 6, 8, 12, 16]`) vs FP64 CPU reference and `Q8_0` small-row FP16-X (`seqLen in [1, 4, 12, 16]`).
+- **Measured evidence (`cieldalaes` `gfx1103`):**
+  - **Same-process A/B 30L cold trunk LoRA (`[2048 -> 32 -> 8192]`):** `seq=4` `1.235 -> 0.999 ms` (**`1.24×`**), `seq=8` `1.365 -> 0.925 ms` (**`1.48×`**), `seq=12` `1.486 -> 0.867 ms` (**`1.71×`**), `maxDiff = 1.42e-7`.
+  - **E2E live V12 `lora-r20-085:0.85` (390 pairs `r=32` trunk + `r=8` MoE, `q8_0` KV):**
+    - Profiled `B=4 MTP=3` (`seqLen=12`): step sum **`78.46 -> 76.80 ms` (`-1.66 ms/step`)** (`MoE+Sh 32.05 -> 31.23 ms`, `DeltaNet 25.39 -> 24.89 ms`), GPU **`82.03 -> 86.21 tok/s` (`+5.1%`)**, exact greedy output parity.
+    - Release HIP-graph 2k prompt `B=4 MTP=3`: GPU `100.60 -> 100.87 tok/s` (peak `101.0`), exact parity; `B=1 MTP=3`: PP `778.34 -> 783.05 tok/s`, GPU `32.69 -> 32.91 tok/s`, exact parity.
+  - **Tests:** Full `tests/simple_gpu_kernels.nim` on real `gfx1103` HIP GPU, all `tests/test_*.nim`, and `make test-scheduler` — all PASS.
+- **Verdict:** **PROMOTE**
+- **Next candidate:** Opt #150 — Profile live V12 `lora-r20-085` **prefill** (`seqLen=512`, `940 -> 783 tok/s`, `-16.7%` gap vs base) + MTP draft head (`blk.40`) overhead (`~12 ms/step` outside verify).

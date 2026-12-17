@@ -4862,13 +4862,16 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
       ((lw.ssmBetaAlpha.buf.devPtr != nil and
         (canLinearF32SmallRowFp16X(lw.ssmBetaAlpha, seqLen) or
          canLinearBf16SmallRowFp16X(lw.ssmBetaAlpha, seqLen) or
+         canLinearQ8_0SmallRowFp16X(lw.ssmBetaAlpha, seqLen) or
          canLinearWmmaFp16X(lw.ssmBetaAlpha, seqLen))) or
        (lw.ssmBetaAlpha.buf.devPtr == nil and
         (canLinearF32SmallRowFp16X(lw.ssmAlpha, seqLen) or
          canLinearBf16SmallRowFp16X(lw.ssmAlpha, seqLen) or
+         canLinearQ8_0SmallRowFp16X(lw.ssmAlpha, seqLen) or
          canLinearWmmaFp16X(lw.ssmAlpha, seqLen)) and
         (canLinearF32SmallRowFp16X(lw.ssmBeta, seqLen) or
          canLinearBf16SmallRowFp16X(lw.ssmBeta, seqLen) or
+         canLinearQ8_0SmallRowFp16X(lw.ssmBeta, seqLen) or
          canLinearWmmaFp16X(lw.ssmBeta, seqLen))))
     let baX = if baUseF16: xF16 else: xNorm
     if lw.ssmBetaAlpha.buf.devPtr != nil:
@@ -5636,13 +5639,16 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
       let ssmBaSupportsF16X = if hasSsmBaLora:
         (lw.ssmBetaAlpha.buf.devPtr != nil and
          (canLinearF32SmallRowFp16X(lw.ssmBetaAlpha, seqLen) or
-          canLinearBf16SmallRowFp16X(lw.ssmBetaAlpha, seqLen))) or
+          canLinearBf16SmallRowFp16X(lw.ssmBetaAlpha, seqLen) or
+          canLinearQ8_0SmallRowFp16X(lw.ssmBetaAlpha, seqLen))) or
         (lw.ssmBetaAlpha.buf.devPtr == nil and
          lw.ssmBeta.buf.devPtr != nil and lw.ssmAlpha.buf.devPtr != nil and
          (canLinearF32SmallRowFp16X(lw.ssmAlpha, seqLen) or
-          canLinearBf16SmallRowFp16X(lw.ssmAlpha, seqLen)) and
+          canLinearBf16SmallRowFp16X(lw.ssmAlpha, seqLen) or
+          canLinearQ8_0SmallRowFp16X(lw.ssmAlpha, seqLen)) and
          (canLinearF32SmallRowFp16X(lw.ssmBeta, seqLen) or
-          canLinearBf16SmallRowFp16X(lw.ssmBeta, seqLen)))
+          canLinearBf16SmallRowFp16X(lw.ssmBeta, seqLen) or
+          canLinearQ8_0SmallRowFp16X(lw.ssmBeta, seqLen)))
       else:
         (lw.ssmBetaAlpha.buf.devPtr != nil and
          canDeltaNetBaFp16X(lw.ssmBetaAlpha.qType, hp.nEmb, hp.ssmDtRank, seqLen)) or

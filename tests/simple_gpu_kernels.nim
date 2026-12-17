@@ -14614,6 +14614,191 @@ proc testRoutedMoeLoraKernels(stream: HippoStream) =
       doAssert approxEq(yGot[i], yCpu[i], 1e-4'f32),
         "Routed MoE LoRA mismatch sl=" & $sl & " i=" & $i & ": got=" & $yGot[i] & " ref=" & $yCpu[i]
 
+proc testOpt149TokenTiledTrunkLoraAndQ8SmallRowF16X(stream: HippoStream) =
+  ## Verify Opt #149 token-tiled/WMMA trunk LoRA (single, dual, triple, gateUpWrite, weightedSlot) and Q8_0 small-row FP16-X.
+  const
+    InD = 512
+    OutD0 = 320
+    OutD1 = 288
+    OutD2 = 256
+    R0 = 32
+    R1 = 16
+    R2 = 24
+    MaxSl = 16
+    SlotStride = 5
+    SlotIdx = 4
+  var xF32 = newSeq[float32](MaxSl * InD)
+  var xF16 = newSeq[uint16](MaxSl * InD)
+  for i in 0 ..< xF32.len:
+    let v = float32(((i * 13 + 7) mod 29) - 14) * 0.04'f32
+    xF16[i] = quant.floatToHalf(v)
+    xF32[i] = quant.halfToFloat(xF16[i])
+  var interF32 = newSeq[float32](MaxSl * SlotStride * InD)
+  var interF16 = newSeq[uint16](MaxSl * SlotStride * InD)
+  for i in 0 ..< interF32.len:
+    let v = float32(((i * 17 + 3) mod 23) - 11) * 0.03'f32
+    interF16[i] = quant.floatToHalf(v)
+    interF32[i] = quant.halfToFloat(interF16[i])
+  var weightsH = newSeq[float32](MaxSl * SlotStride)
+  for i in 0 ..< weightsH.len:
+    weightsH[i] = 0.25'f32 + float32((i * 5 + 1) mod 7) * 0.1'f32
+
+  proc makeHalfMat(rows, cols, seed: int): seq[uint16] =
+    result = newSeq[uint16](rows * cols)
+    for i in 0 ..< result.len:
+      result[i] = quant.floatToHalf(float32(((i * (seed + 7) + seed * 3) mod 31) - 15) * 0.02'f32)
+
+  let a0H = makeHalfMat(R0, InD, 1); let b0H = makeHalfMat(R0, OutD0, 2)
+  let a1H = makeHalfMat(R1, InD, 3); let b1H = makeHalfMat(R1, OutD1, 4)
+  let a2H = makeHalfMat(R2, InD, 5); let b2H = makeHalfMat(R2, OutD2, 6)
+  let bGuG = makeHalfMat(R0, OutD0, 7); let bGuU = makeHalfMat(R1, OutD0, 8)
+  var x32B = uploadGpuBuf(addr xF32[0], xF32.len * 4, stream)
+  var x16B = uploadGpuBuf(addr xF16[0], xF16.len * 2, stream)
+  var int32B = uploadGpuBuf(addr interF32[0], interF32.len * 4, stream)
+  var int16B = uploadGpuBuf(addr interF16[0], interF16.len * 2, stream)
+  var wB = uploadGpuBuf(addr weightsH[0], weightsH.len * 4, stream)
+  var a0B = uploadGpuBuf(addr a0H[0], a0H.len * 2, stream); var b0B = uploadGpuBuf(addr b0H[0], b0H.len * 2, stream)
+  var a1B = uploadGpuBuf(addr a1H[0], a1H.len * 2, stream); var b1B = uploadGpuBuf(addr b1H[0], b1H.len * 2, stream)
+  var a2B = uploadGpuBuf(addr a2H[0], a2H.len * 2, stream); var b2B = uploadGpuBuf(addr b2H[0], b2H.len * 2, stream)
+  var bGuGB = uploadGpuBuf(addr bGuG[0], bGuG.len * 2, stream); var bGuUB = uploadGpuBuf(addr bGuU[0], bGuU.len * 2, stream)
+  var tmpB = allocGpuBuf(MaxSl * (R0 + R1 + R2) * 4)
+  var y0B = allocGpuBuf(MaxSl * OutD0 * 4)
+  var y1B = allocGpuBuf(MaxSl * OutD1 * 4)
+  var y2B = allocGpuBuf(MaxSl * OutD2 * 4)
+  var guOutB = allocGpuBuf(MaxSl * 2 * OutD0 * 4)
+  defer:
+    freeGpuBuf(x32B); freeGpuBuf(x16B); freeGpuBuf(int32B); freeGpuBuf(int16B); freeGpuBuf(wB)
+    freeGpuBuf(a0B); freeGpuBuf(b0B); freeGpuBuf(a1B); freeGpuBuf(b1B); freeGpuBuf(a2B); freeGpuBuf(b2B)
+    freeGpuBuf(bGuGB); freeGpuBuf(bGuUB); freeGpuBuf(tmpB); freeGpuBuf(y0B); freeGpuBuf(y1B); freeGpuBuf(y2B); freeGpuBuf(guOutB)
+
+  proc cpuLoraRef(xSrc: seq[float32], aH, bTH: seq[uint16], inD, outD, r, sl: int, sc: float32,
+                  xStride = 1, xOff = 0): seq[float32] =
+    result = newSeq[float32](sl * outD)
+    for t in 0 ..< sl:
+      var tmp = newSeq[float64](r)
+      let xb = (t * xStride + xOff) * inD
+      for k in 0 ..< r:
+        var s = 0.0'f64
+        for j in 0 ..< inD:
+          s += float64(xSrc[xb + j]) * float64(quant.halfToFloat(aH[k * inD + j]))
+        tmp[k] = s
+      for o in 0 ..< outD:
+        var s = 0.0'f64
+        for k in 0 ..< r:
+          s += tmp[k] * float64(quant.halfToFloat(bTH[k * outD + o]))
+        result[t * outD + o] = float32(float64(sc) * s)
+
+  for sl in [3, 4, 6, 8, 12, 16]:
+    let ref0 = cpuLoraRef(xF32, a0H, b0H, InD, OutD0, R0, sl, 0.85'f32)
+    let ref1 = cpuLoraRef(xF32, a1H, b1H, InD, OutD1, R1, sl, 0.70'f32)
+    let ref2 = cpuLoraRef(xF32, a2H, b2H, InD, OutD2, R2, sl, 0.55'f32)
+    hippoMemsetAsync(y0B.devPtr, 0, sl * OutD0 * 4, stream)
+    gpuLoraAdd(y0B.devPtr, tmpB.devPtr, x16B.devPtr, a0B.devPtr, b0B.devPtr, InD, OutD0, R0, sl, 0.85'f32, stream, xIsFp16 = true)
+    hippoStreamSynchronize(stream)
+    var g0 = newSeq[float32](sl * OutD0)
+    hippoMemcpy(addr g0[0], y0B.devPtr, g0.len * 4, HippoMemcpyDeviceToHost)
+    for i in 0 ..< g0.len:
+      doAssert abs(g0[i] - ref0[i]) <= max(2e-3'f32, abs(ref0[i]) * 2e-3'f32),
+        "Opt #149 single LoRA mismatch sl=" & $sl & " i=" & $i
+    hippoMemsetAsync(y0B.devPtr, 0, sl * OutD0 * 4, stream)
+    hippoMemsetAsync(y1B.devPtr, 0, sl * OutD1 * 4, stream)
+    gpuLoraAddDual(y0B.devPtr, y1B.devPtr, tmpB.devPtr, x32B.devPtr, a0B.devPtr, b0B.devPtr, a1B.devPtr, b1B.devPtr,
+                   InD, OutD0, OutD1, R0, R1, sl, 0.85'f32, 0.70'f32, xIsFp16 = false, stream = stream)
+    hippoStreamSynchronize(stream)
+    var g1 = newSeq[float32](sl * OutD1)
+    hippoMemcpy(addr g0[0], y0B.devPtr, g0.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr g1[0], y1B.devPtr, g1.len * 4, HippoMemcpyDeviceToHost)
+    for i in 0 ..< g0.len:
+      doAssert abs(g0[i] - ref0[i]) <= max(2e-3'f32, abs(ref0[i]) * 2e-3'f32),
+        "Opt #149 dual LoRA y0 mismatch sl=" & $sl & " i=" & $i
+    for i in 0 ..< g1.len:
+      doAssert abs(g1[i] - ref1[i]) <= max(2e-3'f32, abs(ref1[i]) * 2e-3'f32),
+        "Opt #149 dual LoRA y1 mismatch sl=" & $sl & " i=" & $i
+    hippoMemsetAsync(y0B.devPtr, 0, sl * OutD0 * 4, stream)
+    hippoMemsetAsync(y1B.devPtr, 0, sl * OutD1 * 4, stream)
+    hippoMemsetAsync(y2B.devPtr, 0, sl * OutD2 * 4, stream)
+    gpuLoraAddTriple(y0B.devPtr, y1B.devPtr, y2B.devPtr, tmpB.devPtr, x16B.devPtr,
+                     a0B.devPtr, b0B.devPtr, a1B.devPtr, b1B.devPtr, a2B.devPtr, b2B.devPtr,
+                     InD, OutD0, OutD1, OutD2, R0, R1, R2, sl, 0.85'f32, 0.70'f32, 0.55'f32,
+                     xIsFp16 = true, stream = stream)
+    hippoStreamSynchronize(stream)
+    var g2 = newSeq[float32](sl * OutD2)
+    hippoMemcpy(addr g0[0], y0B.devPtr, g0.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr g1[0], y1B.devPtr, g1.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr g2[0], y2B.devPtr, g2.len * 4, HippoMemcpyDeviceToHost)
+    for i in 0 ..< g2.len:
+      doAssert abs(g2[i] - ref2[i]) <= max(2e-3'f32, abs(ref2[i]) * 2e-3'f32),
+        "Opt #149 triple LoRA y2 mismatch sl=" & $sl & " i=" & $i
+    let refGuG = cpuLoraRef(xF32, a0H, bGuG, InD, OutD0, R0, sl, 0.85'f32)
+    let refGuU = cpuLoraRef(xF32, a1H, bGuU, InD, OutD0, R1, sl, 0.70'f32)
+    gpuLoraWriteGateUpPair(guOutB.devPtr, tmpB.devPtr, x16B.devPtr, a0B.devPtr, bGuGB.devPtr,
+                           a1B.devPtr, bGuUB.devPtr, InD, OutD0, R0, R1, sl, 0.85'f32, 0.70'f32,
+                           xIsFp16 = true, stream = stream)
+    hippoStreamSynchronize(stream)
+    var guGot = newSeq[float32](sl * 2 * OutD0)
+    hippoMemcpy(addr guGot[0], guOutB.devPtr, guGot.len * 4, HippoMemcpyDeviceToHost)
+    for t in 0 ..< sl:
+      for o in 0 ..< OutD0:
+        let rg = refGuG[t * OutD0 + o]
+        let ru = refGuU[t * OutD0 + o]
+        doAssert abs(guGot[t * 2 * OutD0 + o] - rg) <= max(2e-3'f32, abs(rg) * 2e-3'f32),
+          "Opt #149 gateUpWrite gate mismatch sl=" & $sl
+        doAssert abs(guGot[t * 2 * OutD0 + OutD0 + o] - ru) <= max(2e-3'f32, abs(ru) * 2e-3'f32),
+          "Opt #149 gateUpWrite up mismatch sl=" & $sl
+    let refW = cpuLoraRef(interF32, a0H, b0H, InD, OutD0, R0, sl, 0.85'f32, SlotStride, SlotIdx)
+    hippoMemsetAsync(y0B.devPtr, 0, sl * OutD0 * 4, stream)
+    gpuLoraAddWeightedSlot(y0B.devPtr, tmpB.devPtr, int16B.devPtr, a0B.devPtr, b0B.devPtr, wB.devPtr,
+                           InD, OutD0, R0, SlotIdx, SlotStride, SlotStride, sl, 0.85'f32,
+                           interIsFp16 = true, stream = stream)
+    hippoStreamSynchronize(stream)
+    hippoMemcpy(addr g0[0], y0B.devPtr, g0.len * 4, HippoMemcpyDeviceToHost)
+    for t in 0 ..< sl:
+      let wt = weightsH[t * SlotStride + SlotIdx]
+      for o in 0 ..< OutD0:
+        let rv = refW[t * OutD0 + o] * wt
+        doAssert abs(g0[t * OutD0 + o] - rv) <= max(2e-3'f32, abs(rv) * 2e-3'f32),
+          "Opt #149 weightedSlot mismatch sl=" & $sl
+
+  const
+    Q8Rows = 64
+    Q8Cols = 1024
+  var q8Raw = newSeq[uint8](Q8Rows * (Q8Cols div 32) * 34)
+  for r in 0 ..< Q8Rows:
+    for b in 0 ..< (Q8Cols div 32):
+      let off = (r * (Q8Cols div 32) + b) * 34
+      let d16 = quant.floatToHalf(0.02'f32 + float32((r + b) mod 7) * 0.005'f32)
+      q8Raw[off] = uint8(d16 and 0xFF'u16)
+      q8Raw[off + 1] = uint8(d16 shr 8)
+      for j in 0 ..< 32:
+        q8Raw[off + 2 + j] = cast[uint8](int8(((r * 5 + b * 3 + j) mod 25) - 12))
+  var q8Mat = GpuQuantMatrix(buf: uploadGpuBuf(addr q8Raw[0], q8Raw.len, stream),
+                             qType: int32(GgmlTypeQ8_0), nCols: Q8Cols, nRows: Q8Rows, sliceBytes: q8Raw.len)
+  var xQ8F32 = newSeq[float32](MaxSl * Q8Cols)
+  var xQ8F16 = newSeq[uint16](MaxSl * Q8Cols)
+  for i in 0 ..< xQ8F32.len:
+    let v = float32(((i * 9 + 5) mod 21) - 10) * 0.05'f32
+    xQ8F16[i] = quant.floatToHalf(v)
+    xQ8F32[i] = quant.halfToFloat(xQ8F16[i])
+  var xQ8F32B = uploadGpuBuf(addr xQ8F32[0], xQ8F32.len * 4, stream)
+  var xQ8F16B = uploadGpuBuf(addr xQ8F16[0], xQ8F16.len * 2, stream)
+  var q8RefB = allocGpuBuf(MaxSl * Q8Rows * 4)
+  var q8GotB = allocGpuBuf(MaxSl * Q8Rows * 4)
+  defer:
+    freeGpuBuf(q8Mat.buf); freeGpuBuf(xQ8F32B); freeGpuBuf(xQ8F16B); freeGpuBuf(q8RefB); freeGpuBuf(q8GotB)
+  when HippoWarpSize >= 32:
+    for sl in [1, 4, 12, 16]:
+      doAssert canLinearQ8_0SmallRowFp16X(q8Mat, sl)
+      gpuLinear(q8RefB.devPtr, xQ8F32B.devPtr, q8Mat, sl, stream, xIsFp16 = false)
+      gpuLinear(q8GotB.devPtr, xQ8F16B.devPtr, q8Mat, sl, stream, xIsFp16 = true)
+      hippoStreamSynchronize(stream)
+      var rQ = newSeq[float32](sl * Q8Rows); var gQ = newSeq[float32](sl * Q8Rows)
+      hippoMemcpy(addr rQ[0], q8RefB.devPtr, rQ.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr gQ[0], q8GotB.devPtr, gQ.len * 4, HippoMemcpyDeviceToHost)
+      let tol = if sl >= 16: 2e-3'f32 else: 1e-4'f32
+      for i in 0 ..< rQ.len:
+        doAssert abs(gQ[i] - rQ[i]) <= max(tol, abs(rQ[i]) * tol),
+          "Opt #149 Q8_0 small-row F16X mismatch sl=" & $sl & " i=" & $i
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -14723,6 +14908,7 @@ proc main() =
   testOpt132DirectFp16MoePipeline(stream)
   testOpt134Conv4CompactSnapAndDnMtpTree4(stream)
   testRoutedMoeLoraKernels(stream)
+  testOpt149TokenTiledTrunkLoraAndQ8SmallRowF16X(stream)
 
 when isMainModule:
   main()
