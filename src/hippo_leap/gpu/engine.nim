@@ -2977,7 +2977,7 @@ proc loadLoraAdapter*(engine: var HippoEngine, hp: HParams, path: string,
     raise newException(ValueError, &"No compatible LoRA pairs found in {path} (unmatched: {unmatched.len})")
 
   adapter.active = true
-  let loraMaxPairs = max(PrefillChunkSize, 256) * max(hp.nExpertsUsed, 3)
+  let loraMaxPairs = max(PrefillChunkSize, 256) * max(hp.nExpertsUsed, 4)
   let neededTmpBytes = loraMaxPairs * max(adapter.maxRank, 64) * sizeof(float32)
   ensureGpuBuf(engine.ws.loraTmp, neededTmpBytes)
   var maxMoeGuOut = 0
@@ -4064,13 +4064,37 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                           hp.rmsEps, hp.ropeFreqBase, neox, stream,
                           kvScaleOffBytes = kvScaleOff)
   elif (not useMrope) and hp.headDim <= GpuBlockSize:
+    var faTmpQ, faTmpK, faTmpV: pointer = nil
+    if hasLora and xF16 != nil and (not useDevPos) and seqLen >= 64:
+      let pQ = engine.lora.layers[layerIdx].wq
+      let pK = engine.lora.layers[layerIdx].wk
+      let pV = engine.lora.layers[layerIdx].wv
+      let aQ = pQ.rank > 0 and pQ.a.devPtr != nil and pQ.scale != 0.0'f32
+      let aK = pK.rank > 0 and pK.a.devPtr != nil and pK.scale != 0.0'f32
+      let aV = pV.rank > 0 and pV.a.devPtr != nil and pV.scale != 0.0'f32
+      let maxR = max(pQ.rank, max(pK.rank, pV.rank))
+      if aQ and aK and aV and canLoraMultiAWmma(hp.nEmb, seqLen, true, maxR):
+        let needBytes = seqLen * (pQ.rank + pK.rank + pV.rank) * sizeof(float32)
+        if engine.ws.loraTmp.sizeBytes >= needBytes:
+          faTmpQ = engine.ws.loraTmp.devPtr
+          faTmpK = cast[pointer](cast[uint](faTmpQ) + uint(seqLen * pQ.rank * sizeof(float32)))
+          faTmpV = cast[pointer](cast[uint](faTmpK) + uint(seqLen * pK.rank * sizeof(float32)))
+          gpuLoraProjectTripleA(faTmpQ, faTmpK, faTmpV, xF16,
+                                pQ.a.devPtr, pK.a.devPtr, pV.a.devPtr,
+                                hp.nEmb, pQ.rank, pK.rank, pV.rank, seqLen,
+                                xIsFp16 = true, stream = stream)
     if hasQGate:
       let wqOutF16 = linearMaybeFp16X(s3, xNorm, xF16, lw.wq, seqLen, stream,
                                       outIsFp16 = not useDevPos)
       if hasLora:
-        maybeLoraAdd(engine, s3, (if xF16 != nil: xF16 else: xNorm),
-                     engine.lora.layers[layerIdx].wq, seqLen,
-                     xIsFp16 = (xF16 != nil), yIsFp16 = wqOutF16)
+        if faTmpQ != nil:
+          let pQ = engine.lora.layers[layerIdx].wq
+          gpuLoraProjectBAdd(s3, faTmpQ, pQ.bT.devPtr, pQ.outDim, pQ.rank, seqLen,
+                             pQ.scale, stream = stream, yIsFp16 = wqOutF16)
+        else:
+          maybeLoraAdd(engine, s3, (if xF16 != nil: xF16 else: xNorm),
+                       engine.lora.layers[layerIdx].wq, seqLen,
+                       xIsFp16 = (xF16 != nil), yIsFp16 = wqOutF16)
       if useDevPos:
         gpuPrepQGateRmsRopeDevPos(s0, s2, s3, lw.attnQNorm.devPtr, posPtr,
                                   hp.nHead, hp.headDim, ropeDim, seqLen,
@@ -4083,8 +4107,13 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
     else:
       linearMaybeFp16X(s0, xNorm, xF16, lw.wq, seqLen, stream)
       if hasLora:
-        maybeLoraAdd(engine, s0, (if xF16 != nil: xF16 else: xNorm),
-                     engine.lora.layers[layerIdx].wq, seqLen, xIsFp16 = (xF16 != nil))
+        if faTmpQ != nil:
+          let pQ = engine.lora.layers[layerIdx].wq
+          gpuLoraProjectBAdd(s0, faTmpQ, pQ.bT.devPtr, pQ.outDim, pQ.rank, seqLen,
+                             pQ.scale, stream = stream)
+        else:
+          maybeLoraAdd(engine, s0, (if xF16 != nil: xF16 else: xNorm),
+                       engine.lora.layers[layerIdx].wq, seqLen, xIsFp16 = (xF16 != nil))
       if useDevPos:
         gpuPrepQGateRmsRopeDevPos(s0, nil, s0, lw.attnQNorm.devPtr, posPtr,
                                   hp.nHead, hp.headDim, ropeDim, seqLen,
@@ -4098,9 +4127,15 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
       linearMaybeFp16X(s1, xNorm, xF16, lw.wk, seqLen, stream)
       linearMaybeFp16X(s3, xNorm, xF16, lw.wv, seqLen, stream)
       if hasLora:
-        maybeLoraAddDual(engine, s1, s3, xF16,
-                         engine.lora.layers[layerIdx].wk,
-                         engine.lora.layers[layerIdx].wv, seqLen, xIsFp16 = true)
+        if faTmpK != nil:
+          let pK = engine.lora.layers[layerIdx].wk
+          let pV = engine.lora.layers[layerIdx].wv
+          gpuLoraProjectBAdd(s1, faTmpK, pK.bT.devPtr, pK.outDim, pK.rank, seqLen, pK.scale, stream = stream)
+          gpuLoraProjectBAdd(s3, faTmpV, pV.bT.devPtr, pV.outDim, pV.rank, seqLen, pV.scale, stream = stream)
+        else:
+          maybeLoraAddDual(engine, s1, s3, xF16,
+                           engine.lora.layers[layerIdx].wk,
+                           engine.lora.layers[layerIdx].wv, seqLen, xIsFp16 = true)
     elif not hasLora:
       gpuLinearDual(s1, s3, xNorm, lw.wk, lw.wv, seqLen, stream)
     else:
@@ -4645,6 +4680,37 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
        engine.ws.xFp16.devPtr != nil and
        engine.ws.xFp16.sizeBytes >= seqLen * hp.nEmb * sizeof(uint16):
     xF16 = engine.ws.xFp16.devPtr
+  var dnTmpWqkv, dnTmpZ, dnTmpAlpha, dnTmpBeta: pointer = nil
+  if (not isBatch) and canFuseConv and (not hasFusedZ) and (not canDualQkvZ) and
+     hasLora and xF16 != nil and seqLen >= 64:
+    let pQkv = engine.lora.layers[layerIdx].wqkv
+    let pZ = engine.lora.layers[layerIdx].ssmGate
+    let pAl = engine.lora.layers[layerIdx].ssmAlpha
+    let pBe = engine.lora.layers[layerIdx].ssmBeta
+    let aQkv = pQkv.rank > 0 and pQkv.a.devPtr != nil and pQkv.scale != 0.0'f32
+    let aZ = pZ.rank > 0 and pZ.a.devPtr != nil and pZ.scale != 0.0'f32
+    let aAl = pAl.rank > 0 and pAl.a.devPtr != nil and pAl.scale != 0.0'f32
+    let aBe = pBe.rank > 0 and pBe.a.devPtr != nil and pBe.scale != 0.0'f32
+    if aQkv and aZ and aAl and aBe:
+      let maxR = max(max(pQkv.rank, pZ.rank), max(pAl.rank, pBe.rank))
+      let needBytes = seqLen * (pQkv.rank + pZ.rank + pAl.rank + pBe.rank) * sizeof(float32)
+      if canLoraMultiAWmma(hp.nEmb, seqLen, true, maxR) and engine.ws.loraTmp.sizeBytes >= needBytes:
+        dnTmpWqkv = engine.ws.loraTmp.devPtr
+        dnTmpZ = cast[pointer](cast[uint](dnTmpWqkv) + uint(seqLen * pQkv.rank * sizeof(float32)))
+        dnTmpAlpha = cast[pointer](cast[uint](dnTmpZ) + uint(seqLen * pZ.rank * sizeof(float32)))
+        dnTmpBeta = cast[pointer](cast[uint](dnTmpAlpha) + uint(seqLen * pAl.rank * sizeof(float32)))
+        gpuLoraProjectQuadA(dnTmpWqkv, dnTmpZ, dnTmpAlpha, dnTmpBeta, xF16,
+                            pQkv.a.devPtr, pZ.a.devPtr, pAl.a.devPtr, pBe.a.devPtr,
+                            hp.nEmb, pQkv.rank, pZ.rank, pAl.rank, pBe.rank, seqLen,
+                            xIsFp16 = true, stream = stream)
+    elif aQkv and aZ and (not hasSsmBaLora):
+      let maxR = max(pQkv.rank, pZ.rank)
+      let needBytes = seqLen * (pQkv.rank + pZ.rank) * sizeof(float32)
+      if canLoraMultiAWmma(hp.nEmb, seqLen, true, maxR) and engine.ws.loraTmp.sizeBytes >= needBytes:
+        dnTmpWqkv = engine.ws.loraTmp.devPtr
+        dnTmpZ = cast[pointer](cast[uint](dnTmpWqkv) + uint(seqLen * pQkv.rank * sizeof(float32)))
+        gpuLoraProjectDualA(dnTmpWqkv, dnTmpZ, xF16, pQkv.a.devPtr, pZ.a.devPtr,
+                            hp.nEmb, pQkv.rank, pZ.rank, seqLen, xIsFp16 = true, stream = stream)
   if isBatch:
     template launchBatchConv(zOutPtr, inPtr: pointer, inStrideVal: int) =
       if batchVerifyLen > 1:
@@ -4787,9 +4853,14 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
         wqkvF16 = linearMaybeFp16X(s1, xNorm, xF16, lw.wqkv, seqLen, stream,
                                    outIsFp16 = useWyFp16)
         if hasLora:
-          maybeLoraAdd(engine, s1, (if xF16 != nil: xF16 else: xNorm),
-                       engine.lora.layers[layerIdx].wqkv, seqLen,
-                       xIsFp16 = (xF16 != nil), yIsFp16 = wqkvF16)
+          if dnTmpWqkv != nil:
+            let pQkv = engine.lora.layers[layerIdx].wqkv
+            gpuLoraProjectBAdd(s1, dnTmpWqkv, pQkv.bT.devPtr, pQkv.outDim, pQkv.rank, seqLen,
+                               pQkv.scale, stream = stream, yIsFp16 = wqkvF16)
+          else:
+            maybeLoraAdd(engine, s1, (if xF16 != nil: xF16 else: xNorm),
+                         engine.lora.layers[layerIdx].wqkv, seqLen,
+                         xIsFp16 = (xF16 != nil), yIsFp16 = wqkvF16)
       gpuConv1dSiluSplitL2Norm(convStPtr,
                                qPtr, kPtr, vPtr, nil, s1, lw.ssmConv1dW.devPtr,
                                convDim, nKHeads, headDim, vDim, hp.ssmConvKernel,
@@ -4887,10 +4958,16 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
       gpuLinear(alphaPtr, baX, lw.ssmAlpha, seqLen, stream, xIsFp16 = baUseF16)
       gpuLinear(betaRawPtr, baX, lw.ssmBeta, seqLen, stream, xIsFp16 = baUseF16)
     if hasSsmBaLora:
-      maybeLoraAddDual(engine, alphaPtr, betaRawPtr, baX,
-                       engine.lora.layers[layerIdx].ssmAlpha,
-                       engine.lora.layers[layerIdx].ssmBeta,
-                       seqLen, xIsFp16 = baUseF16)
+      if dnTmpAlpha != nil:
+        let pAl = engine.lora.layers[layerIdx].ssmAlpha
+        let pBe = engine.lora.layers[layerIdx].ssmBeta
+        gpuLoraProjectBAdd(alphaPtr, dnTmpAlpha, pAl.bT.devPtr, pAl.outDim, pAl.rank, seqLen, pAl.scale, stream = stream)
+        gpuLoraProjectBAdd(betaRawPtr, dnTmpBeta, pBe.bT.devPtr, pBe.outDim, pBe.rank, seqLen, pBe.scale, stream = stream)
+      else:
+        maybeLoraAddDual(engine, alphaPtr, betaRawPtr, baX,
+                         engine.lora.layers[layerIdx].ssmAlpha,
+                         engine.lora.layers[layerIdx].ssmBeta,
+                         seqLen, xIsFp16 = baUseF16)
     gpuDeltaNetGate(gatePtr, betaPtr, alphaPtr, lw.ssmDtBias.devPtr,
                     lw.ssmA.devPtr, betaRawPtr, nVHeads, seqLen, stream)
 
@@ -4900,9 +4977,14 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
     zIsFp16 = linearMaybeFp16X(s1, xNorm, xF16, lw.ssmGate, seqLen, stream,
                                outIsFp16 = useWyFp16)
     if hasLora:
-      maybeLoraAdd(engine, s1, (if xF16 != nil: xF16 else: xNorm),
-                   engine.lora.layers[layerIdx].ssmGate, seqLen,
-                   xIsFp16 = (xF16 != nil), yIsFp16 = zIsFp16)
+      if dnTmpZ != nil:
+        let pZ = engine.lora.layers[layerIdx].ssmGate
+        gpuLoraProjectBAdd(s1, dnTmpZ, pZ.bT.devPtr, pZ.outDim, pZ.rank, seqLen,
+                           pZ.scale, stream = stream, yIsFp16 = zIsFp16)
+      else:
+        maybeLoraAdd(engine, s1, (if xF16 != nil: xF16 else: xNorm),
+                     engine.lora.layers[layerIdx].ssmGate, seqLen,
+                     xIsFp16 = (xF16 != nil), yIsFp16 = zIsFp16)
 
   if isBatch:
     let dnWantF16 = canLinearPipeWFp16X(lw.ssmOut, seqLen)

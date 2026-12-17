@@ -7146,7 +7146,8 @@ proc gpuMoePrefillGrouped*(dstOut, interBuf, x, indices, weights: pointer,
                                             moeGu.inDim, moeGu.outDim, moeGu.rank,
                                             tileBn, maxTilesF, moeGu.scale,
                                             xIsFp16 = (xFp16 != nil),
-                                            outIsFp16 = true, stream = stream)
+                                            outIsFp16 = true, totalPairs = totalPairs,
+                                            stream = stream)
           dGuPtr = loraGuDelta
         let guGridF = newDim3(((gateExps.nRows + WmmaBm - 1) div WmmaBm).uint32, maxTilesF.uint32)
         let dnGridF = newDim3(((downExps.nRows + WmmaBm - 1) div WmmaBm).uint32, maxTilesF.uint32)
@@ -7290,13 +7291,14 @@ proc gpuMoePrefillGrouped*(dstOut, interBuf, x, indices, weights: pointer,
         if hasMoeDown:
           if loraGuDelta != nil:
             loraDownPtr = loraGuDelta
-            hippoMemsetAsync(loraDownPtr, 0, seqLen * downExps.nRows * sizeof(float32), stream)
             gpuMoeLoraDownAddGroupedTiles(loraDownPtr, loraTmp, interPtr,
                                           moeDown.a.devPtr, moeDown.bT.devPtr,
                                           cPtr, oPtr, aPtr, pPtr, wPtr,
                                           moeDown.inDim, moeDown.outDim, moeDown.rank,
                                           topK, tileBn, maxTilesF, moeDown.scale,
-                                          interIsFp16 = true, stream = stream)
+                                          interIsFp16 = true, indices = iPtr,
+                                          seqLen = seqLen, overwriteDst = true,
+                                          stream = stream)
           else:
             gpuMoeLoraDownAddPairsGroupedTiles(pairPtr, loraTmp, interPtr,
                                                moeDown.a.devPtr, moeDown.bT.devPtr,
