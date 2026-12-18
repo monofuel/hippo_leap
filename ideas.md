@@ -2526,3 +2526,24 @@ For each completed experiment record:
     - `greedy_sl16` (all `cnt >= 4`, pure WMMA path): `15.50/16.06 -> 14.50/14.51 ms` (zero regression).
   - **Tests:** Full `tests/simple_gpu_kernels.nim` (`PASS: testOpt153Tile32SmallCntParity` + `testOpt132DirectFp16MoePipeline`) on real Azem `gfx1151` HIP GPU, plus `make test`, `make test-scheduler`, and `gfx1100` `make build` — all PASS.
 - **Verdict:** **PROMOTE**
+
+---
+
+### 2026-12-17 — Opt #154: Single-Launch Fused Vectorized Routed-MoE LoRA Kernels (`seqLen=1` GateUp + `GroupedMeta` GateUp & Down — **`-22%` `seq1` GateUp, `-24% / 1.31×` `Tile4` (`seq4`), `-26% / 1.35×` `Tile32` (`seq16`), `-80` kernel launches/step**)
+
+- **Hypothesis:** Live Azem `:1235` V12 serving (`lora-r20-085:0.85`, `r=8`, 40 layers) launched **2 separate kernels** (`ProjectA` -> global `tmp` -> `ProjectB`) for every routed-MoE GateUp and Down LoRA call (`160` launches/step across 40 layers, `640` launches per `B=1 MTP=3` step), and `moeLoraProjectAF16Kernel` still issued 2× `hippoLoadU32` loads instead of 1× `hippoLoadU64`. For `r <= 8` (`cnt <= 32`, `cnt * r <= 256` floats = 1 KB LDS), Stage A and Stage B share the exact same `(1, maxGroups)` / `(1, nPairs)` grid, allowing single-launch fusion with zero global `tmp` traffic and `hippoLoadU64` + 128-bit coalesced stores.
+- **Baseline / Machine:** `4647a6b` (Opt #153) on Azem (`gfx1151`, DRAM-cold 6-bank = `120 MB > 32 MB` MALL A/B microbenchmark with `active_requests: 0` + full GPU kernel parity suite) and `high-steel` (`gfx1100` build + CPU tests).
+- **Exact change (`src/hippo_leap/gpu/kernels_lora.nim`, `tests/simple_gpu_kernels.nim`):**
+  - `kernels_lora.nim`:
+    - Upgraded `moeLoraProjectAF16Kernel` to `hippoLoadU64`.
+    - Added single-launch `moeLoraGateUpFusedVec4F16Kernel` (`r <= 16`, `outDim <= 1024`, zero global `tmp`, `U64` A/B loads + 128-bit stores), dispatched by `gpuMoeLoraGateUpDelta`.
+    - Added single-launch `moeLoraGroupedMetaGateUpFusedVec4F16Kernel` (`r <= 8`, `cnt <= 32`, `outDim <= 1024`, 1 KB LDS `sTmp`, `wmmaFdot2Dev` FP16-X + `U64` B + 128-bit stores) and `moeLoraGroupedMetaDownFusedVec8F16Kernel` (`r <= 8`, `cnt <= 32`, `outDim <= 2048`, 2× `Vec4` passes supporting both non-atomic `pairOut` and atomic `dstOut`), dispatched by `gpuMoeLoraGateUpDeltaGroupedMeta` and `gpuMoeLoraDownAddGroupedMeta`.
+    - **Rejected sub-variants (logged):** Low-warp `seqLen=1` Down Stage-B (`Vec2Warp` `block=32`: `8.41 -> 8.77 us`; `Vec4` `block=64`: `19.26 -> 25.66 us` under contention) regressed vs 64-warp `moeLoraDownBAddF16Kernel` (`block=256`, 8 warps/block) due to reduced memory-latency hiding. Kept `moeLoraDownBAddF16Kernel` for `seqLen=1` Down.
+  - `tests/simple_gpu_kernels.nim`: Added `testOpt154FusedMoeLoraKernels` verifying exact CPU FP64 parity across `r in [4, 8, 12]`, `seqLen in [1, 2]`, and `GroupedMeta` (`xIsFp16 = false/true`, `interIsFp16 = false/true`, `dstIsPairOut = false/true`).
+- **Measured evidence (`azem` `gfx1151`, DRAM-cold 6-bank Qwen4 V12 `256E/top8/r=8`, `active_requests=0` pre & post):**
+  - `seq1_cold` (`B=1` decode & MTP draft): GateUp **`14.79 -> 12.70 us` R1 / `8.22 -> 6.41 us` R2 (`-14%` to `-22%` / `1.28×`, `-40` launches/step)**; `Down` keeps proven 64-warp `moeLoraDownBAddF16Kernel` + `U64` Stage A.
+  - `seq4_cold` (`Tile4`, `B=1 MTP=3` verify & `B=4` decode): GateUp **`15.80 -> 12.21–12.76 us` (`-21%` / `1.26×`)**, Down **`10.06 -> 7.19–7.46 us` (`-27%` / `1.37×`)**, 40L total **`1.04 -> 0.78–0.81 ms` (`-24%` / `1.31×`, `-80` launches/step)**.
+  - `seq16_cold` (`Tile32`, `B=4 MTP=3` verify, diverse 86 groups): GateUp **`26.15 -> 19.90–21.13 us` (`-22%` / `1.28×`)**, Down **`22.30 -> 14.88–15.79 us` (`-31%` / `1.45×`)**, 40L total **`1.94 -> 1.39–1.48 ms` (`-26%` / `1.35×`, `-80` launches/step, `-0.50 ms/step`)**.
+  - **Register usage (`llvm-readobj --notes`):** `GateUpFusedVec4`: 18 VGPRs, 0 spills; `GroupedMetaGateUpFusedVec4`: 51 VGPRs, 0 spills; `GroupedMetaDownFusedVec8`: 50 VGPRs, 0 spills.
+  - **Tests:** Full `tests/simple_gpu_kernels.nim` (`PASS: testOpt154FusedMoeLoraKernels`) on real Azem `gfx1151` HIP GPU, `make test`, `make test-scheduler`, and `gfx1100` `make build` — all PASS.
+- **Verdict:** **PROMOTE**

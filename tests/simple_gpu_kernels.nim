@@ -15529,6 +15529,295 @@ proc testOpt153Tile32SmallCntParity(stream: HippoStream) =
   else:
     discard stream
 
+proc testOpt154FusedMoeLoraKernels(stream: HippoStream) =
+  ## Verify Opt #154 single-launch fused GateUp/Down routed-MoE LoRA (seqLen=1 & GroupedMeta) + Vec2 warp Down vs CPU FP64.
+  const
+    NExperts = 12
+    TopK = 4
+    TotalSlots = TopK + 1
+    InDimGu = 256
+    OutDimGu = 1024
+    InDimDn = 128
+    OutDimDn = 2048
+    Scale = 1.7'f32
+
+  for rank in [4, 8, 12]:
+    # 1. Ungrouped seqLen=1..2 GateUp (r<=16 fused) + Down (Vec2 warp)
+    for seqLen in [1, 2]:
+      let nPairs = seqLen * TopK
+      var aGuH = newSeq[uint16](NExperts * rank * InDimGu)
+      var bGuTH = newSeq[uint16](NExperts * rank * OutDimGu)
+      for i in 0 ..< aGuH.len:
+        aGuH[i] = quant.floatToHalf(float32(((i * 13 + 7) mod 29) - 14) * 0.025'f32)
+      for i in 0 ..< bGuTH.len:
+        bGuTH[i] = quant.floatToHalf(float32(((i * 17 + 3) mod 23) - 11) * 0.02'f32)
+      var xH = newSeq[float32](seqLen * InDimGu)
+      for i in 0 ..< xH.len:
+        xH[i] = float32(((i * 11 + 5) mod 19) - 9) * 0.04'f32
+      var idxH = newSeq[int32](nPairs)
+      for p in 0 ..< nPairs:
+        idxH[p] = int32((p * 3 + 1) mod NExperts)
+
+      var aGuB = uploadGpuBuf(addr aGuH[0], aGuH.len * sizeof(uint16), stream)
+      var bGuB = uploadGpuBuf(addr bGuTH[0], bGuTH.len * sizeof(uint16), stream)
+      var xB = uploadGpuBuf(addr xH[0], xH.len * sizeof(float32), stream)
+      var idxB = uploadGpuBuf(addr idxH[0], idxH.len * sizeof(int32), stream)
+      var tmpB = allocGpuBuf(nPairs * rank * sizeof(float32))
+      var outGuB = allocGpuBuf(nPairs * OutDimGu * sizeof(float32))
+      defer:
+        freeGpuBuf(aGuB); freeGpuBuf(bGuB); freeGpuBuf(xB); freeGpuBuf(idxB)
+        freeGpuBuf(tmpB); freeGpuBuf(outGuB)
+
+      gpuMoeLoraGateUpDelta(outGuB.devPtr, tmpB.devPtr, xB.devPtr,
+                            aGuB.devPtr, bGuB.devPtr, idxB.devPtr,
+                            InDimGu, OutDimGu, rank, TopK, seqLen, Scale, stream)
+      hippoStreamSynchronize(stream)
+      var gotGu = newSeq[float32](nPairs * OutDimGu)
+      hippoMemcpy(addr gotGu[0], outGuB.devPtr, gotGu.len * sizeof(float32), HippoMemcpyDeviceToHost)
+
+      for p in 0 ..< nPairs:
+        let tok = p div TopK
+        let e = int(idxH[p])
+        var mid = newSeq[float64](rank)
+        for k in 0 ..< rank:
+          var s = 0.0
+          for i in 0 ..< InDimGu:
+            s += float64(xH[tok * InDimGu + i]) * float64(quant.halfToFloat(aGuH[(e * rank + k) * InDimGu + i]))
+          mid[k] = s
+        for o in 0 ..< OutDimGu:
+          var s = 0.0
+          for k in 0 ..< rank:
+            s += mid[k] * float64(quant.halfToFloat(bGuTH[(e * rank + k) * OutDimGu + o]))
+          let expected = float32(float64(Scale) * s)
+          let d = abs(gotGu[p * OutDimGu + o] - expected)
+          doAssert d <= max(2e-3'f32, abs(expected) * 2e-3'f32),
+            "opt154 GateUp fused mismatch r=" & $rank & " sl=" & $seqLen & " p=" & $p & " o=" & $o &
+            " got=" & $gotGu[p * OutDimGu + o] & " exp=" & $expected
+
+      # Down Vec2 warp
+      var aDnH = newSeq[uint16](NExperts * rank * InDimDn)
+      var bDnTH = newSeq[uint16](NExperts * rank * OutDimDn)
+      for i in 0 ..< aDnH.len:
+        aDnH[i] = quant.floatToHalf(float32(((i * 19 + 5) mod 25) - 12) * 0.025'f32)
+      for i in 0 ..< bDnTH.len:
+        bDnTH[i] = quant.floatToHalf(float32(((i * 7 + 11) mod 21) - 10) * 0.02'f32)
+      var interH = newSeq[float32](seqLen * TotalSlots * InDimDn)
+      for i in 0 ..< interH.len:
+        interH[i] = float32(((i * 23 + 3) mod 17) - 8) * 0.04'f32
+      var wtsH = newSeq[float32](seqLen * TotalSlots)
+      for i in 0 ..< wtsH.len:
+        wtsH[i] = 0.15'f32 + float32(i mod 5) * 0.07'f32
+      var yInitH = newSeq[float32](seqLen * OutDimDn)
+      for i in 0 ..< yInitH.len:
+        yInitH[i] = float32(((i * 5 + 1) mod 13) - 6) * 0.1'f32
+
+      var aDnB = uploadGpuBuf(addr aDnH[0], aDnH.len * sizeof(uint16), stream)
+      var bDnB = uploadGpuBuf(addr bDnTH[0], bDnTH.len * sizeof(uint16), stream)
+      var interB = uploadGpuBuf(addr interH[0], interH.len * sizeof(float32), stream)
+      var wtsB = uploadGpuBuf(addr wtsH[0], wtsH.len * sizeof(float32), stream)
+      var yB = uploadGpuBuf(addr yInitH[0], yInitH.len * sizeof(float32), stream)
+      defer:
+        freeGpuBuf(aDnB); freeGpuBuf(bDnB); freeGpuBuf(interB); freeGpuBuf(wtsB); freeGpuBuf(yB)
+
+      gpuMoeLoraDownAdd(yB.devPtr, tmpB.devPtr, interB.devPtr,
+                        aDnB.devPtr, bDnB.devPtr, idxB.devPtr, wtsB.devPtr,
+                        InDimDn, OutDimDn, rank, TopK, seqLen, Scale, stream,
+                        interSlotStride = TotalSlots, weightStride = TotalSlots)
+      hippoStreamSynchronize(stream)
+      var gotY = newSeq[float32](seqLen * OutDimDn)
+      hippoMemcpy(addr gotY[0], yB.devPtr, gotY.len * sizeof(float32), HippoMemcpyDeviceToHost)
+
+      for t in 0 ..< seqLen:
+        var expRow = newSeq[float64](OutDimDn)
+        for o in 0 ..< OutDimDn:
+          expRow[o] = float64(yInitH[t * OutDimDn + o])
+        for sl in 0 ..< TopK:
+          let p = t * TopK + sl
+          let e = int(idxH[p])
+          let wt = float64(wtsH[t * TotalSlots + sl]) * float64(Scale)
+          var mid = newSeq[float64](rank)
+          for k in 0 ..< rank:
+            var s = 0.0
+            for i in 0 ..< InDimDn:
+              s += float64(interH[(t * TotalSlots + sl) * InDimDn + i]) *
+                   float64(quant.halfToFloat(aDnH[(e * rank + k) * InDimDn + i]))
+            mid[k] = s
+          for o in 0 ..< OutDimDn:
+            var s = 0.0
+            for k in 0 ..< rank:
+              s += mid[k] * float64(quant.halfToFloat(bDnTH[(e * rank + k) * OutDimDn + o]))
+            expRow[o] += wt * s
+        for o in 0 ..< OutDimDn:
+          let expected = float32(expRow[o])
+          let d = abs(gotY[t * OutDimDn + o] - expected)
+          doAssert d <= max(2e-3'f32, abs(expected) * 2e-3'f32),
+            "opt154 Down Vec2 mismatch r=" & $rank & " sl=" & $seqLen & " t=" & $t & " o=" & $o &
+            " got=" & $gotY[t * OutDimDn + o] & " exp=" & $expected
+
+  # 2. GroupedMeta fused GateUp (r=4,8, xIsFp16=false/true) + fused Down Vec8 (dstIsPairOut=false/true, interIsFp16=false/true)
+  const
+    SeqGrp = 6
+    MetaStride = 34
+  for rank in [4, 8]:
+    let nPairs = SeqGrp * TopK
+    var aGuH = newSeq[uint16](NExperts * rank * InDimGu)
+    var bGuTH = newSeq[uint16](NExperts * rank * OutDimGu)
+    var aDnH = newSeq[uint16](NExperts * rank * InDimDn)
+    var bDnTH = newSeq[uint16](NExperts * rank * OutDimDn)
+    for i in 0 ..< aGuH.len: aGuH[i] = quant.floatToHalf(float32(((i * 13 + 5) mod 23) - 11) * 0.025'f32)
+    for i in 0 ..< bGuTH.len: bGuTH[i] = quant.floatToHalf(float32(((i * 17 + 9) mod 19) - 9) * 0.02'f32)
+    for i in 0 ..< aDnH.len: aDnH[i] = quant.floatToHalf(float32(((i * 11 + 7) mod 21) - 10) * 0.025'f32)
+    for i in 0 ..< bDnTH.len: bDnTH[i] = quant.floatToHalf(float32(((i * 29 + 3) mod 17) - 8) * 0.02'f32)
+
+    var xF32H = newSeq[float32](SeqGrp * InDimGu)
+    var xF16H = newSeq[uint16](SeqGrp * InDimGu)
+    for i in 0 ..< xF32H.len:
+      xF16H[i] = quant.floatToHalf(float32(((i * 7 + 3) mod 19) - 9) * 0.04'f32)
+      xF32H[i] = quant.halfToFloat(xF16H[i])
+
+    var interF32H = newSeq[float32](SeqGrp * TotalSlots * InDimDn)
+    var interF16H = newSeq[uint16](SeqGrp * TotalSlots * InDimDn)
+    for i in 0 ..< interF32H.len:
+      interF16H[i] = quant.floatToHalf(float32(((i * 19 + 1) mod 21) - 10) * 0.04'f32)
+      interF32H[i] = quant.halfToFloat(interF16H[i])
+
+    var wtsH = newSeq[float32](SeqGrp * TotalSlots)
+    for i in 0 ..< wtsH.len: wtsH[i] = 0.12'f32 + float32(i mod 6) * 0.06'f32
+
+    # Build grpMeta with shared expert (e=-1, skipped) + routed experts of counts 1, 2, 5, 7, 9
+    let counts = [1, 2, 5, 7, 9]
+    var idxH = newSeq[int32](nPairs)
+    var metaH = newSeq[int32](1 + (1 + counts.len) * MetaStride)
+    metaH[0] = int32(1 + counts.len)
+    metaH[1] = -1'i32
+    metaH[2] = SeqGrp.int32
+    var p = 0
+    for eId, c in counts:
+      let b = 1 + (1 + eId) * MetaStride
+      metaH[b] = int32(eId)
+      metaH[b + 1] = int32(c)
+      for k in 0 ..< c:
+        let tok = p div TopK
+        let sl = p mod TopK
+        idxH[p] = int32(eId)
+        metaH[b + 2 + k] = int32((tok shl 8) or sl)
+        inc p
+
+    var aGuB = uploadGpuBuf(addr aGuH[0], aGuH.len * sizeof(uint16), stream)
+    var bGuB = uploadGpuBuf(addr bGuTH[0], bGuTH.len * sizeof(uint16), stream)
+    var aDnB = uploadGpuBuf(addr aDnH[0], aDnH.len * sizeof(uint16), stream)
+    var bDnB = uploadGpuBuf(addr bDnTH[0], bDnTH.len * sizeof(uint16), stream)
+    var xF32B = uploadGpuBuf(addr xF32H[0], xF32H.len * sizeof(float32), stream)
+    var xF16B = uploadGpuBuf(addr xF16H[0], xF16H.len * sizeof(uint16), stream)
+    var interF32B = uploadGpuBuf(addr interF32H[0], interF32H.len * sizeof(float32), stream)
+    var interF16B = uploadGpuBuf(addr interF16H[0], interF16H.len * sizeof(uint16), stream)
+    var wtsB = uploadGpuBuf(addr wtsH[0], wtsH.len * sizeof(float32), stream)
+    var metaB = uploadGpuBuf(addr metaH[0], metaH.len * sizeof(int32), stream)
+    var tmpB = allocGpuBuf(nPairs * rank * sizeof(float32))
+    var outGuB = allocGpuBuf(nPairs * OutDimGu * sizeof(float32))
+    var outDnB = allocGpuBuf(SeqGrp * OutDimDn * sizeof(float32))
+    var pairOutB = allocGpuBuf(SeqGrp * TotalSlots * OutDimDn * sizeof(float32))
+    defer:
+      freeGpuBuf(aGuB); freeGpuBuf(bGuB); freeGpuBuf(aDnB); freeGpuBuf(bDnB)
+      freeGpuBuf(xF32B); freeGpuBuf(xF16B); freeGpuBuf(interF32B); freeGpuBuf(interF16B)
+      freeGpuBuf(wtsB); freeGpuBuf(metaB); freeGpuBuf(tmpB)
+      freeGpuBuf(outGuB); freeGpuBuf(outDnB); freeGpuBuf(pairOutB)
+
+    for xIsF16 in [false, true]:
+      hippoMemsetAsync(outGuB.devPtr, 0, nPairs * OutDimGu * sizeof(float32), stream)
+      gpuMoeLoraGateUpDeltaGroupedMeta(outGuB.devPtr, tmpB.devPtr,
+                                       (if xIsF16: xF16B.devPtr else: xF32B.devPtr),
+                                       aGuB.devPtr, bGuB.devPtr, metaB.devPtr,
+                                       InDimGu, OutDimGu, rank, TopK, MetaStride, 1 + counts.len,
+                                       Scale, xIsFp16 = xIsF16, stream = stream)
+      hippoStreamSynchronize(stream)
+      var gotGu = newSeq[float32](nPairs * OutDimGu)
+      hippoMemcpy(addr gotGu[0], outGuB.devPtr, gotGu.len * sizeof(float32), HippoMemcpyDeviceToHost)
+      for pp in 0 ..< nPairs:
+        let tok = pp div TopK
+        let e = int(idxH[pp])
+        var mid = newSeq[float64](rank)
+        for k in 0 ..< rank:
+          var s = 0.0
+          for i in 0 ..< InDimGu:
+            s += float64(xF32H[tok * InDimGu + i]) * float64(quant.halfToFloat(aGuH[(e * rank + k) * InDimGu + i]))
+          mid[k] = s
+        for o in 0 ..< OutDimGu:
+          var s = 0.0
+          for k in 0 ..< rank:
+            s += mid[k] * float64(quant.halfToFloat(bGuTH[(e * rank + k) * OutDimGu + o]))
+          let expected = float32(float64(Scale) * s)
+          let d = abs(gotGu[pp * OutDimGu + o] - expected)
+          doAssert d <= max(2e-3'f32, abs(expected) * 2e-3'f32),
+            "opt154 GrpMeta GateUp fused mismatch r=" & $rank & " xF16=" & $xIsF16 &
+            " got=" & $gotGu[pp * OutDimGu + o] & " exp=" & $expected
+
+    for interF16 in [false, true]:
+      for dstPair in [false, true]:
+        if dstPair:
+          hippoMemsetAsync(pairOutB.devPtr, 0, SeqGrp * TotalSlots * OutDimDn * sizeof(float32), stream)
+        else:
+          hippoMemsetAsync(outDnB.devPtr, 0, SeqGrp * OutDimDn * sizeof(float32), stream)
+        gpuMoeLoraDownAddGroupedMeta((if dstPair: pairOutB.devPtr else: outDnB.devPtr),
+                                     tmpB.devPtr,
+                                     (if interF16: interF16B.devPtr else: interF32B.devPtr),
+                                     aDnB.devPtr, bDnB.devPtr, metaB.devPtr, wtsB.devPtr,
+                                     InDimDn, OutDimDn, rank, TopK, TotalSlots, TotalSlots,
+                                     MetaStride, 1 + counts.len, Scale,
+                                     interIsFp16 = interF16, dstIsPairOut = dstPair, stream = stream)
+        hippoStreamSynchronize(stream)
+        if dstPair:
+          var gotP = newSeq[float32](SeqGrp * TotalSlots * OutDimDn)
+          hippoMemcpy(addr gotP[0], pairOutB.devPtr, gotP.len * sizeof(float32), HippoMemcpyDeviceToHost)
+          for pp in 0 ..< nPairs:
+            let tok = pp div TopK
+            let sl = pp mod TopK
+            let e = int(idxH[pp])
+            let wt = float64(wtsH[tok * TotalSlots + sl]) * float64(Scale)
+            var mid = newSeq[float64](rank)
+            for k in 0 ..< rank:
+              var s = 0.0
+              for i in 0 ..< InDimDn:
+                s += float64(interF32H[(tok * TotalSlots + sl) * InDimDn + i]) *
+                     float64(quant.halfToFloat(aDnH[(e * rank + k) * InDimDn + i]))
+              mid[k] = s
+            for o in 0 ..< OutDimDn:
+              var s = 0.0
+              for k in 0 ..< rank:
+                s += mid[k] * float64(quant.halfToFloat(bDnTH[(e * rank + k) * OutDimDn + o]))
+              let expected = float32(wt * s)
+              let gotV = gotP[(tok * TotalSlots + sl) * OutDimDn + o]
+              let d = abs(gotV - expected)
+              doAssert d <= max(2e-3'f32, abs(expected) * 2e-3'f32),
+                "opt154 GrpMeta Down pairOut mismatch r=" & $rank & " got=" & $gotV & " exp=" & $expected
+        else:
+          var gotD = newSeq[float32](SeqGrp * OutDimDn)
+          hippoMemcpy(addr gotD[0], outDnB.devPtr, gotD.len * sizeof(float32), HippoMemcpyDeviceToHost)
+          for tok in 0 ..< SeqGrp:
+            var expRow = newSeq[float64](OutDimDn)
+            for sl in 0 ..< TopK:
+              let e = int(idxH[tok * TopK + sl])
+              let wt = float64(wtsH[tok * TotalSlots + sl]) * float64(Scale)
+              var mid = newSeq[float64](rank)
+              for k in 0 ..< rank:
+                var s = 0.0
+                for i in 0 ..< InDimDn:
+                  s += float64(interF32H[(tok * TotalSlots + sl) * InDimDn + i]) *
+                       float64(quant.halfToFloat(aDnH[(e * rank + k) * InDimDn + i]))
+                mid[k] = s
+              for o in 0 ..< OutDimDn:
+                var s = 0.0
+                for k in 0 ..< rank:
+                  s += mid[k] * float64(quant.halfToFloat(bDnTH[(e * rank + k) * OutDimDn + o]))
+                expRow[o] += wt * s
+            for o in 0 ..< OutDimDn:
+              let expected = float32(expRow[o])
+              let gotV = gotD[tok * OutDimDn + o]
+              let d = abs(gotV - expected)
+              doAssert d <= max(2e-3'f32, abs(expected) * 2e-3'f32),
+                "opt154 GrpMeta Down atomic mismatch r=" & $rank & " got=" & $gotV & " exp=" & $expected
+  echo "PASS: testOpt154FusedMoeLoraKernels"
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -15642,6 +15931,7 @@ proc main() =
   testOpt150PrefillLoraAcceleration(stream)
   testOpt151AdaptiveCandidatesAndDraftLogits(stream)
   testOpt153Tile32SmallCntParity(stream)
+  testOpt154FusedMoeLoraKernels(stream)
 
 when isMainModule:
   main()

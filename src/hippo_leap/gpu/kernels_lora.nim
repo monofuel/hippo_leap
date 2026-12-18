@@ -2049,8 +2049,13 @@ proc moeLoraProjectAF16Kernel(tmp, x, aBank, indices: pointer,
           hippoLoadF32x4(addr xRow[off], x0, x1, x2, x3)
         else:
           x0 = xRow[off]; x1 = xRow[off + 1]; x2 = xRow[off + 2]; x3 = xRow[off + 3]
-        let p01 = hippoLoadU32(addr aRowU8[off * 2])
-        let p23 = hippoLoadU32(addr aRowU8[off * 2 + 4])
+        when declared(hippoLoadU64):
+          let p64 = hippoLoadU64(addr aRowU8[off * 2])
+          let p01 = uint32(p64 and 0xFFFF_FFFF'u64)
+          let p23 = uint32(p64 shr 32'u64)
+        else:
+          let p01 = hippoLoadU32(addr aRowU8[off * 2])
+          let p23 = hippoLoadU32(addr aRowU8[off * 2 + 4])
         let a0 = hippoHalfToFloat(uint16(p01 and 0xFFFF'u32))
         let a1 = hippoHalfToFloat(uint16(p01 shr 16))
         let a2 = hippoHalfToFloat(uint16(p23 and 0xFFFF'u32))
@@ -2199,6 +2204,110 @@ proc moeLoraDownBAddF16Kernel(y, tmp, bTBank, indices, weights: pointer,
   let yArr = cast[ptr UncheckedArray[cfloat]](y)
   yArr[t * outD + o] = hippoFmaf(scale, total, yArr[t * outD + o])
 
+proc moeLoraGateUpFusedVec4F16Kernel(outDelta, x, aBank, bTBank, indices: pointer,
+                                     inDim, outDim, rank, topK, nPairs: cint,
+                                     scale: cfloat) {.hippoGlobal.} =
+  ## Opt #154: Single-launch fused A+B Gate+Up routed-MoE LoRA (r<=16, outDim<=1024, zero global tmp, uint64 A/B loads + 128-bit stores).
+  var sTmp {.hippoShared.}: array[16, cfloat]
+  when HippoRuntime != "HIP":
+    var sWarp {.hippoShared.}: array[GpuBlockSize, cfloat]
+  let pairIdx = int(blockIdx.y)
+  if pairIdx >= int(nPairs):
+    return
+  let tid = int(threadIdx.x)
+  let warpId = tid div GpuWarpSize
+  let lane = tid mod GpuWarpSize
+  let inD = int(inDim)
+  let outD = int(outDim)
+  let r = int(rank)
+  let tk = int(topK)
+  let e = int(cast[ptr UncheckedArray[int32]](indices)[pairIdx])
+  let tok = pairIdx div tk
+  let xRow = cast[ptr UncheckedArray[cfloat]](cast[uint](x) + uint(int64(tok) * int64(inD) * int64(sizeof(cfloat))))
+  let n4 = inD shr 2
+
+  var kPass = 0
+  while kPass < r:
+    let k = kPass + warpId
+    var acc = 0.0'f32
+    if k < r:
+      let aOffBytes = (int64(e) * int64(r) + int64(k)) * int64(inD) * int64(sizeof(uint16))
+      let aRowU8 = cast[ptr UncheckedArray[uint8]](cast[uint](aBank) + uint(aOffBytes))
+      var i = lane
+      while i < n4:
+        let off = i shl 2
+        var x0, x1, x2, x3: cfloat
+        when declared(hippoLoadF32x4):
+          hippoLoadF32x4(addr xRow[off], x0, x1, x2, x3)
+        else:
+          x0 = xRow[off]; x1 = xRow[off + 1]; x2 = xRow[off + 2]; x3 = xRow[off + 3]
+        when declared(hippoLoadU64):
+          let p64 = hippoLoadU64(addr aRowU8[off * 2])
+          let p01 = uint32(p64 and 0xFFFF_FFFF'u64)
+          let p23 = uint32(p64 shr 32'u64)
+        else:
+          let p01 = hippoLoadU32(addr aRowU8[off * 2])
+          let p23 = hippoLoadU32(addr aRowU8[off * 2 + 4])
+        let a0 = hippoHalfToFloat(uint16(p01 and 0xFFFF'u32))
+        let a1 = hippoHalfToFloat(uint16(p01 shr 16))
+        let a2 = hippoHalfToFloat(uint16(p23 and 0xFFFF'u32))
+        let a3 = hippoHalfToFloat(uint16(p23 shr 16))
+        acc = hippoFmaf(x0, a0, hippoFmaf(x1, a1, hippoFmaf(x2, a2, hippoFmaf(x3, a3, acc))))
+        i = i + GpuWarpSize
+    when HippoRuntime == "HIP":
+      if k < r:
+        acc = warpReduceSum(acc)
+        if lane == 0:
+          sTmp[k] = acc
+    else:
+      sWarp[tid] = acc
+      hippoSyncthreads()
+      var stride = GpuWarpSize shr 1
+      while stride > 0:
+        if lane < stride:
+          sWarp[tid] = sWarp[tid] + sWarp[tid + stride]
+        hippoSyncthreads()
+        stride = stride shr 1
+      if lane == 0 and k < r:
+        sTmp[k] = sWarp[tid]
+      hippoSyncthreads()
+    kPass = kPass + GpuWarpsPerBlock
+  hippoSyncthreads()
+
+  let o4 = tid * 4
+  if o4 + 3 >= outD:
+    return
+  let bOffBytes = int64(e) * int64(r) * int64(outD) * int64(sizeof(uint16))
+  let bTU8 = cast[ptr UncheckedArray[uint8]](cast[uint](bTBank) + uint(bOffBytes))
+  var a0 = 0.0'f32; var a1 = 0.0'f32; var a2 = 0.0'f32; var a3 = 0.0'f32
+  for k in 0 ..< r:
+    let tv = sTmp[k]
+    when declared(hippoLoadU64):
+      let pk = hippoLoadU64(addr bTU8[(int64(k) * int64(outD) + int64(o4)) * 2'i64])
+      a0 = hippoFmaf(tv, hippoHalfToFloat(uint16(pk and 0xFFFF'u64)), a0)
+      a1 = hippoFmaf(tv, hippoHalfToFloat(uint16((pk shr 16'u64) and 0xFFFF'u64)), a1)
+      a2 = hippoFmaf(tv, hippoHalfToFloat(uint16((pk shr 32'u64) and 0xFFFF'u64)), a2)
+      a3 = hippoFmaf(tv, hippoHalfToFloat(uint16(pk shr 48'u64)), a3)
+    else:
+      let bT = cast[ptr UncheckedArray[uint16]](bTU8)
+      let bo = k * outD + o4
+      a0 = hippoFmaf(tv, hippoHalfToFloat(bT[bo]), a0)
+      a1 = hippoFmaf(tv, hippoHalfToFloat(bT[bo + 1]), a1)
+      a2 = hippoFmaf(tv, hippoHalfToFloat(bT[bo + 2]), a2)
+      a3 = hippoFmaf(tv, hippoHalfToFloat(bT[bo + 3]), a3)
+  let outArr = cast[ptr UncheckedArray[cfloat]](outDelta)
+  let dstOff = int64(pairIdx) * int64(outD) + int64(o4)
+  when HippoRuntime == "HIP":
+    cast[ptr uint64](addr outArr[dstOff])[] =
+      uint64(cast[uint32](scale * a0)) or (uint64(cast[uint32](scale * a1)) shl 32'u64)
+    cast[ptr uint64](addr outArr[dstOff + 2'i64])[] =
+      uint64(cast[uint32](scale * a2)) or (uint64(cast[uint32](scale * a3)) shl 32'u64)
+  else:
+    outArr[dstOff] = scale * a0
+    outArr[dstOff + 1'i64] = scale * a1
+    outArr[dstOff + 2'i64] = scale * a2
+    outArr[dstOff + 3'i64] = scale * a3
+
 proc gpuMoeLoraGateUpDelta*(outDelta, tmp, x, aBank, bTBank, indices: pointer,
                             inDim, outDim, rank, topK, seqLen: int,
                             scale: float32, stream: HippoStream = nil) =
@@ -2206,14 +2315,21 @@ proc gpuMoeLoraGateUpDelta*(outDelta, tmp, x, aBank, bTBank, indices: pointer,
   if rank <= 0 or seqLen <= 0 or topK <= 0 or scale == 0.0'f32:
     return
   let nPairs = seqLen * topK
+  let blk = newDim3(GpuBlockSize.uint32)
+  var xP = x; var aP = aBank; var bTP = bTBank; var idxP = indices; var outP = outDelta
+  var inC = cint(inDim); var outC = cint(outDim); var rC = cint(rank)
+  var tkC = cint(topK); var npC = cint(nPairs); var scC = cfloat(scale)
+  if rank <= 16 and (inDim and 3) == 0 and (outDim and 3) == 0 and outDim <= GpuBlockSize * 4:
+    hippoLaunchKernel(moeLoraGateUpFusedVec4F16Kernel,
+                      gridDim = newDim3(1'u32, nPairs.uint32),
+                      blockDim = blk,
+                      stream = stream,
+                      args = hippoArgs(outP, xP, aP, bTP, idxP, inC, outC, rC, tkC, npC, scC))
+    return
   let gridAX = uint32((rank + GpuWarpsPerBlock - 1) div GpuWarpsPerBlock)
   let gridBX = uint32((outDim + GpuBlockSize - 1) div GpuBlockSize)
-  let blk = newDim3(GpuBlockSize.uint32)
-  var tmpP = tmp; var xP = x; var aP = aBank; var bTP = bTBank; var idxP = indices
-  var outP = outDelta
-  var inC = cint(inDim); var outC = cint(outDim); var rC = cint(rank)
-  var tkC = cint(topK); var npC = cint(nPairs); var perPairC = 0'i32; var xStrideC = cint(topK)
-  var scC = cfloat(scale)
+  var tmpP = tmp
+  var perPairC = 0'i32; var xStrideC = cint(topK)
   hippoLaunchKernel(moeLoraProjectAF16Kernel,
                     gridDim = newDim3(gridAX, nPairs.uint32),
                     blockDim = blk,
@@ -2236,7 +2352,6 @@ proc gpuMoeLoraDownAdd*(y, tmp, interBuf, aBank, bTBank, indices, weights: point
   let effWeightStride = if weightStride > 0: weightStride else: topK
   let nPairs = seqLen * topK
   let gridAX = uint32((rank + GpuWarpsPerBlock - 1) div GpuWarpsPerBlock)
-  let gridBX = uint32((outDim + GpuBlockSize - 1) div GpuBlockSize)
   let blk = newDim3(GpuBlockSize.uint32)
   var tmpP = tmp; var xP = interBuf; var aP = aBank; var bTP = bTBank
   var idxP = indices; var wP = weights; var yP = y
@@ -2249,6 +2364,7 @@ proc gpuMoeLoraDownAdd*(y, tmp, interBuf, aBank, bTBank, indices, weights: point
                     blockDim = blk,
                     stream = stream,
                     args = hippoArgs(tmpP, xP, aP, idxP, inC, rC, tkC, npC, perPairC, xStrideC))
+  let gridBX = uint32((outDim + GpuBlockSize - 1) div GpuBlockSize)
   hippoLaunchKernel(moeLoraDownBAddF16Kernel,
                     gridDim = newDim3(gridBX, seqLen.uint32),
                     blockDim = blk,
@@ -3862,6 +3978,376 @@ proc moeLoraGroupedMetaDownBAddVec4F16Kernel(dstOut, tmp, bTBank, grpMeta, weigh
     if mLen > 3: emit4(ltBase + 3, a30, a31, a32, a33)
     ltBase = ltBase + 4
 
+proc moeLoraGroupedMetaGateUpFusedVec4F16Kernel(outDelta, x, aBank, bTBank, grpMeta: pointer,
+                                                inDim, outDim, rank, topK, metaStride, xIsFp16: cint,
+                                                scale: cfloat) {.hippoGlobal.} =
+  ## Opt #154: Single-launch fused A+B grpMeta Gate+Up routed-MoE LoRA (r<=8, cnt<=32, outDim<=1024, zero global tmp).
+  var sRow {.hippoShared.}: array[32, cint]
+  var sPair {.hippoShared.}: array[32, cint]
+  var sTmp {.hippoShared.}: array[256, cfloat]
+  when HippoRuntime != "HIP":
+    var sWarp {.hippoShared.}: array[GpuBlockSize, cfloat]
+
+  let meta = cast[ptr UncheckedArray[int32]](grpMeta)
+  let g = cint(blockIdx.y)
+  if g >= meta[0]:
+    return
+  let mBase = 1'i32 + g * metaStride
+  let e = int(meta[mBase])
+  if e < 0:
+    return
+  let cnt = int(meta[mBase + 1'i32])
+  if cnt <= 0 or cnt > 32:
+    return
+
+  let tid = int(threadIdx.x)
+  let warpId = tid div GpuWarpSize
+  let lane = tid mod GpuWarpSize
+  let r = int(rank)
+  let inD = int(inDim)
+  let outD = int(outDim)
+  let tk = int(topK)
+
+  if tid < cnt:
+    let ts = meta[mBase + 2'i32 + cint(tid)]
+    let tok = int(ts shr 8'i32)
+    let slot = int(ts and 0xFF'i32)
+    sRow[tid] = cint(tok)
+    sPair[tid] = cint(tok * tk + slot)
+  hippoSyncthreads()
+
+  let validK = warpId < r
+  let aOffBytes = (int64(e) * int64(r) + int64(if validK: warpId else: 0)) * int64(inD) * int64(sizeof(uint16))
+  let aRowU8 = cast[ptr UncheckedArray[uint8]](cast[uint](aBank) + uint(aOffBytes))
+  let n4 = inD shr 2
+
+  var ltBase = 0
+  while ltBase < cnt:
+    let mLen = min(LoraGroupChunkM, cnt - ltBase)
+    var acc {.noinit.}: array[LoraGroupChunkM, cfloat]
+    for m in 0 ..< LoraGroupChunkM:
+      acc[m] = 0.0'f32
+    if validK:
+      var i = lane
+      while i < n4:
+        let off = i shl 2
+        when declared(hippoLoadU64):
+          let p64 = hippoLoadU64(addr aRowU8[off * 2])
+          let p01 = uint32(p64 and 0xFFFF_FFFF'u64)
+          let p23 = uint32(p64 shr 32'u64)
+        else:
+          let p01 = hippoLoadU32(addr aRowU8[off * 2])
+          let p23 = hippoLoadU32(addr aRowU8[off * 2 + 4])
+        if xIsFp16 != 0'i32:
+          when HippoRuntime == "HIP" and declared(wmmaFdot2Dev) and declared(hippoLoadU64):
+            for m in 0 ..< mLen:
+              let rowIdx = int(sRow[ltBase + m])
+              let xRowU8 = cast[ptr UncheckedArray[uint8]](cast[uint](x) + uint(int64(rowIdx) * int64(inD) * int64(sizeof(uint16))))
+              let x64 = hippoLoadU64(addr xRowU8[off * 2])
+              let x01 = uint32(x64 and 0xFFFF_FFFF'u64)
+              let x23 = uint32(x64 shr 32'u64)
+              acc[m] = wmmaFdot2Dev(p01, x01, wmmaFdot2Dev(p23, x23, acc[m]))
+          else:
+            let a0 = hippoHalfToFloat(uint16(p01 and 0xFFFF'u32))
+            let a1 = hippoHalfToFloat(uint16(p01 shr 16))
+            let a2 = hippoHalfToFloat(uint16(p23 and 0xFFFF'u32))
+            let a3 = hippoHalfToFloat(uint16(p23 shr 16))
+            for m in 0 ..< mLen:
+              let rowIdx = int(sRow[ltBase + m])
+              let xRowU16 = cast[ptr UncheckedArray[uint16]](cast[uint](x) + uint(int64(rowIdx) * int64(inD) * int64(sizeof(uint16))))
+              acc[m] = hippoFmaf(hippoHalfToFloat(xRowU16[off]), a0,
+                       hippoFmaf(hippoHalfToFloat(xRowU16[off + 1]), a1,
+                       hippoFmaf(hippoHalfToFloat(xRowU16[off + 2]), a2,
+                       hippoFmaf(hippoHalfToFloat(xRowU16[off + 3]), a3, acc[m]))))
+        else:
+          let a0 = hippoHalfToFloat(uint16(p01 and 0xFFFF'u32))
+          let a1 = hippoHalfToFloat(uint16(p01 shr 16))
+          let a2 = hippoHalfToFloat(uint16(p23 and 0xFFFF'u32))
+          let a3 = hippoHalfToFloat(uint16(p23 shr 16))
+          for m in 0 ..< mLen:
+            let rowIdx = int(sRow[ltBase + m])
+            let xRow = cast[ptr UncheckedArray[cfloat]](cast[uint](x) + uint(int64(rowIdx) * int64(inD) * int64(sizeof(cfloat))))
+            var x0, x1, x2, x3: cfloat
+            when declared(hippoLoadF32x4):
+              hippoLoadF32x4(addr xRow[off], x0, x1, x2, x3)
+            else:
+              x0 = xRow[off]; x1 = xRow[off + 1]; x2 = xRow[off + 2]; x3 = xRow[off + 3]
+            acc[m] = hippoFmaf(x0, a0, hippoFmaf(x1, a1, hippoFmaf(x2, a2, hippoFmaf(x3, a3, acc[m]))))
+        i = i + GpuWarpSize
+
+    when HippoRuntime == "HIP":
+      if validK:
+        for m in 0 ..< mLen:
+          let s = warpReduceSum(acc[m])
+          if lane == 0:
+            sTmp[(ltBase + m) * r + warpId] = s
+    else:
+      for m in 0 ..< mLen:
+        sWarp[tid] = acc[m]
+        hippoSyncthreads()
+        var stride = GpuWarpSize shr 1
+        while stride > 0:
+          if lane < stride:
+            sWarp[tid] = sWarp[tid] + sWarp[tid + stride]
+          hippoSyncthreads()
+          stride = stride shr 1
+        if lane == 0 and validK:
+          sTmp[(ltBase + m) * r + warpId] = sWarp[tid]
+        hippoSyncthreads()
+    ltBase = ltBase + LoraGroupChunkM
+  hippoSyncthreads()
+
+  let o4 = tid * 4
+  if o4 + 3 >= outD:
+    return
+  let bOffBytes = int64(e) * int64(r) * int64(outD) * int64(sizeof(uint16))
+  let bTU8 = cast[ptr UncheckedArray[uint8]](cast[uint](bTBank) + uint(bOffBytes))
+  let outArr = cast[ptr UncheckedArray[cfloat]](outDelta)
+
+  template loadB4Gu(kIdx: int): uint64 =
+    when declared(hippoLoadU64):
+      hippoLoadU64(addr bTU8[(int64(kIdx) * int64(outD) + int64(o4)) * 2'i64])
+    else:
+      let bT = cast[ptr UncheckedArray[uint16]](bTU8)
+      let bo = kIdx * outD + o4
+      uint64(bT[bo]) or (uint64(bT[bo + 1]) shl 16'u64) or
+        (uint64(bT[bo + 2]) shl 32'u64) or (uint64(bT[bo + 3]) shl 48'u64)
+
+  let bp0 = if r > 0: loadB4Gu(0) else: 0'u64
+  let bp1 = if r > 1: loadB4Gu(1) else: 0'u64
+  let bp2 = if r > 2: loadB4Gu(2) else: 0'u64
+  let bp3 = if r > 3: loadB4Gu(3) else: 0'u64
+  let bp4 = if r > 4: loadB4Gu(4) else: 0'u64
+  let bp5 = if r > 5: loadB4Gu(5) else: 0'u64
+  let bp6 = if r > 6: loadB4Gu(6) else: 0'u64
+  let bp7 = if r > 7: loadB4Gu(7) else: 0'u64
+
+  template accKGu(kIdx: static int, pk: uint64, tBase: int, a0, a1, a2, a3: var cfloat) =
+    if r > kIdx:
+      let tv = sTmp[tBase + kIdx]
+      a0 = hippoFmaf(tv, hippoHalfToFloat(uint16(pk and 0xFFFF'u64)), a0)
+      a1 = hippoFmaf(tv, hippoHalfToFloat(uint16((pk shr 16'u64) and 0xFFFF'u64)), a1)
+      a2 = hippoFmaf(tv, hippoHalfToFloat(uint16((pk shr 32'u64) and 0xFFFF'u64)), a2)
+      a3 = hippoFmaf(tv, hippoHalfToFloat(uint16(pk shr 48'u64)), a3)
+
+  for lt in 0 ..< cnt:
+    let tBase = lt * r
+    var a0 = 0.0'f32; var a1 = 0.0'f32; var a2 = 0.0'f32; var a3 = 0.0'f32
+    accKGu(0, bp0, tBase, a0, a1, a2, a3)
+    accKGu(1, bp1, tBase, a0, a1, a2, a3)
+    accKGu(2, bp2, tBase, a0, a1, a2, a3)
+    accKGu(3, bp3, tBase, a0, a1, a2, a3)
+    accKGu(4, bp4, tBase, a0, a1, a2, a3)
+    accKGu(5, bp5, tBase, a0, a1, a2, a3)
+    accKGu(6, bp6, tBase, a0, a1, a2, a3)
+    accKGu(7, bp7, tBase, a0, a1, a2, a3)
+    let dstOff = int64(sPair[lt]) * int64(outD) + int64(o4)
+    when HippoRuntime == "HIP":
+      cast[ptr uint64](addr outArr[dstOff])[] =
+        uint64(cast[uint32](scale * a0)) or (uint64(cast[uint32](scale * a1)) shl 32'u64)
+      cast[ptr uint64](addr outArr[dstOff + 2'i64])[] =
+        uint64(cast[uint32](scale * a2)) or (uint64(cast[uint32](scale * a3)) shl 32'u64)
+    else:
+      outArr[dstOff] = scale * a0
+      outArr[dstOff + 1'i64] = scale * a1
+      outArr[dstOff + 2'i64] = scale * a2
+      outArr[dstOff + 3'i64] = scale * a3
+
+proc moeLoraGroupedMetaDownFusedVec8F16Kernel(dstOut, x, aBank, bTBank, grpMeta, weightsData: pointer,
+                                              inDim, outDim, rank, topK, weightStride, pairSlotStride,
+                                              metaStride, xIsFp16, dstIsPairOut: cint,
+                                              scale: cfloat) {.hippoGlobal.} =
+  ## Opt #154: Single-launch fused A+B grpMeta Down routed-MoE LoRA (r<=8, cnt<=32, outDim<=2048, zero global tmp).
+  var sTok {.hippoShared.}: array[32, cint]
+  var sRow {.hippoShared.}: array[32, cint]
+  var sW {.hippoShared.}: array[32, cfloat]
+  var sTmp {.hippoShared.}: array[256, cfloat]
+  when HippoRuntime != "HIP":
+    var sWarp {.hippoShared.}: array[GpuBlockSize, cfloat]
+
+  let meta = cast[ptr UncheckedArray[int32]](grpMeta)
+  let g = cint(blockIdx.y)
+  if g >= meta[0]:
+    return
+  let mBase = 1'i32 + g * metaStride
+  let e = int(meta[mBase])
+  if e < 0:
+    return
+  let cnt = int(meta[mBase + 1'i32])
+  if cnt <= 0 or cnt > 32:
+    return
+
+  let tid = int(threadIdx.x)
+  let warpId = tid div GpuWarpSize
+  let lane = tid mod GpuWarpSize
+  let r = int(rank)
+  let inD = int(inDim)
+  let outD = int(outDim)
+  let ws = int(weightStride)
+  let ps = int(pairSlotStride)
+  let wArr = cast[ptr UncheckedArray[cfloat]](weightsData)
+
+  if tid < cnt:
+    let ts = meta[mBase + 2'i32 + cint(tid)]
+    let tok = int(ts shr 8'i32)
+    let slot = int(ts and 0xFF'i32)
+    sTok[tid] = cint(tok)
+    sRow[tid] = cint(tok * ps + slot)
+    sW[tid] = scale * wArr[tok * ws + slot]
+  hippoSyncthreads()
+
+  let validK = warpId < r
+  let aOffBytes = (int64(e) * int64(r) + int64(if validK: warpId else: 0)) * int64(inD) * int64(sizeof(uint16))
+  let aRowU8 = cast[ptr UncheckedArray[uint8]](cast[uint](aBank) + uint(aOffBytes))
+  let n4 = inD shr 2
+
+  var ltBase = 0
+  while ltBase < cnt:
+    let mLen = min(LoraGroupChunkM, cnt - ltBase)
+    var acc {.noinit.}: array[LoraGroupChunkM, cfloat]
+    for m in 0 ..< LoraGroupChunkM:
+      acc[m] = 0.0'f32
+    if validK:
+      var i = lane
+      while i < n4:
+        let off = i shl 2
+        when declared(hippoLoadU64):
+          let p64 = hippoLoadU64(addr aRowU8[off * 2])
+          let p01 = uint32(p64 and 0xFFFF_FFFF'u64)
+          let p23 = uint32(p64 shr 32'u64)
+        else:
+          let p01 = hippoLoadU32(addr aRowU8[off * 2])
+          let p23 = hippoLoadU32(addr aRowU8[off * 2 + 4])
+        if xIsFp16 != 0'i32:
+          when HippoRuntime == "HIP" and declared(wmmaFdot2Dev) and declared(hippoLoadU64):
+            for m in 0 ..< mLen:
+              let rowIdx = int(sRow[ltBase + m])
+              let xRowU8 = cast[ptr UncheckedArray[uint8]](cast[uint](x) + uint(int64(rowIdx) * int64(inD) * int64(sizeof(uint16))))
+              let x64 = hippoLoadU64(addr xRowU8[off * 2])
+              let x01 = uint32(x64 and 0xFFFF_FFFF'u64)
+              let x23 = uint32(x64 shr 32'u64)
+              acc[m] = wmmaFdot2Dev(p01, x01, wmmaFdot2Dev(p23, x23, acc[m]))
+          else:
+            let a0 = hippoHalfToFloat(uint16(p01 and 0xFFFF'u32))
+            let a1 = hippoHalfToFloat(uint16(p01 shr 16))
+            let a2 = hippoHalfToFloat(uint16(p23 and 0xFFFF'u32))
+            let a3 = hippoHalfToFloat(uint16(p23 shr 16))
+            for m in 0 ..< mLen:
+              let rowIdx = int(sRow[ltBase + m])
+              let xRowU16 = cast[ptr UncheckedArray[uint16]](cast[uint](x) + uint(int64(rowIdx) * int64(inD) * int64(sizeof(uint16))))
+              acc[m] = hippoFmaf(hippoHalfToFloat(xRowU16[off]), a0,
+                       hippoFmaf(hippoHalfToFloat(xRowU16[off + 1]), a1,
+                       hippoFmaf(hippoHalfToFloat(xRowU16[off + 2]), a2,
+                       hippoFmaf(hippoHalfToFloat(xRowU16[off + 3]), a3, acc[m]))))
+        else:
+          let a0 = hippoHalfToFloat(uint16(p01 and 0xFFFF'u32))
+          let a1 = hippoHalfToFloat(uint16(p01 shr 16))
+          let a2 = hippoHalfToFloat(uint16(p23 and 0xFFFF'u32))
+          let a3 = hippoHalfToFloat(uint16(p23 shr 16))
+          for m in 0 ..< mLen:
+            let rowIdx = int(sRow[ltBase + m])
+            let xRow = cast[ptr UncheckedArray[cfloat]](cast[uint](x) + uint(int64(rowIdx) * int64(inD) * int64(sizeof(cfloat))))
+            var x0, x1, x2, x3: cfloat
+            when declared(hippoLoadF32x4):
+              hippoLoadF32x4(addr xRow[off], x0, x1, x2, x3)
+            else:
+              x0 = xRow[off]; x1 = xRow[off + 1]; x2 = xRow[off + 2]; x3 = xRow[off + 3]
+            acc[m] = hippoFmaf(x0, a0, hippoFmaf(x1, a1, hippoFmaf(x2, a2, hippoFmaf(x3, a3, acc[m]))))
+        i = i + GpuWarpSize
+
+    when HippoRuntime == "HIP":
+      if validK:
+        for m in 0 ..< mLen:
+          let s = warpReduceSum(acc[m])
+          if lane == 0:
+            sTmp[(ltBase + m) * r + warpId] = s
+    else:
+      for m in 0 ..< mLen:
+        sWarp[tid] = acc[m]
+        hippoSyncthreads()
+        var stride = GpuWarpSize shr 1
+        while stride > 0:
+          if lane < stride:
+            sWarp[tid] = sWarp[tid] + sWarp[tid + stride]
+          hippoSyncthreads()
+          stride = stride shr 1
+        if lane == 0 and validK:
+          sTmp[(ltBase + m) * r + warpId] = sWarp[tid]
+        hippoSyncthreads()
+    ltBase = ltBase + LoraGroupChunkM
+  hippoSyncthreads()
+
+  let bOffBytes = int64(e) * int64(r) * int64(outD) * int64(sizeof(uint16))
+  let bTU8 = cast[ptr UncheckedArray[uint8]](cast[uint](bTBank) + uint(bOffBytes))
+  let dstArr = cast[ptr UncheckedArray[cfloat]](dstOut)
+
+  for halfPass in 0 ..< 2:
+    let o4 = (halfPass * GpuBlockSize + tid) * 4
+    if o4 + 3 < outD:
+      template loadB4Dn(kIdx: int): uint64 =
+        when declared(hippoLoadU64):
+          hippoLoadU64(addr bTU8[(int64(kIdx) * int64(outD) + int64(o4)) * 2'i64])
+        else:
+          let bT = cast[ptr UncheckedArray[uint16]](bTU8)
+          let bo = kIdx * outD + o4
+          uint64(bT[bo]) or (uint64(bT[bo + 1]) shl 16'u64) or
+            (uint64(bT[bo + 2]) shl 32'u64) or (uint64(bT[bo + 3]) shl 48'u64)
+
+      let bp0 = if r > 0: loadB4Dn(0) else: 0'u64
+      let bp1 = if r > 1: loadB4Dn(1) else: 0'u64
+      let bp2 = if r > 2: loadB4Dn(2) else: 0'u64
+      let bp3 = if r > 3: loadB4Dn(3) else: 0'u64
+      let bp4 = if r > 4: loadB4Dn(4) else: 0'u64
+      let bp5 = if r > 5: loadB4Dn(5) else: 0'u64
+      let bp6 = if r > 6: loadB4Dn(6) else: 0'u64
+      let bp7 = if r > 7: loadB4Dn(7) else: 0'u64
+
+      template accKDn(kIdx: static int, pk: uint64, tBase: int, a0, a1, a2, a3: var cfloat) =
+        if r > kIdx:
+          let tv = sTmp[tBase + kIdx]
+          a0 = hippoFmaf(tv, hippoHalfToFloat(uint16(pk and 0xFFFF'u64)), a0)
+          a1 = hippoFmaf(tv, hippoHalfToFloat(uint16((pk shr 16'u64) and 0xFFFF'u64)), a1)
+          a2 = hippoFmaf(tv, hippoHalfToFloat(uint16((pk shr 32'u64) and 0xFFFF'u64)), a2)
+          a3 = hippoFmaf(tv, hippoHalfToFloat(uint16(pk shr 48'u64)), a3)
+
+      for lt in 0 ..< cnt:
+        let tBase = lt * r
+        var a0 = 0.0'f32; var a1 = 0.0'f32; var a2 = 0.0'f32; var a3 = 0.0'f32
+        accKDn(0, bp0, tBase, a0, a1, a2, a3)
+        accKDn(1, bp1, tBase, a0, a1, a2, a3)
+        accKDn(2, bp2, tBase, a0, a1, a2, a3)
+        accKDn(3, bp3, tBase, a0, a1, a2, a3)
+        accKDn(4, bp4, tBase, a0, a1, a2, a3)
+        accKDn(5, bp5, tBase, a0, a1, a2, a3)
+        accKDn(6, bp6, tBase, a0, a1, a2, a3)
+        accKDn(7, bp7, tBase, a0, a1, a2, a3)
+        let wv = sW[lt]
+        if dstIsPairOut != 0'i32:
+          let off = int64(sRow[lt]) * int64(outD) + int64(o4)
+          var c0, c1, c2, c3: cfloat
+          when declared(hippoLoadF32x4):
+            hippoLoadF32x4(addr dstArr[off], c0, c1, c2, c3)
+          else:
+            c0 = dstArr[off]; c1 = dstArr[off + 1'i64]; c2 = dstArr[off + 2'i64]; c3 = dstArr[off + 3'i64]
+          when HippoRuntime == "HIP":
+            cast[ptr uint64](addr dstArr[off])[] =
+              uint64(cast[uint32](hippoFmaf(wv, a0, c0))) or
+              (uint64(cast[uint32](hippoFmaf(wv, a1, c1))) shl 32'u64)
+            cast[ptr uint64](addr dstArr[off + 2'i64])[] =
+              uint64(cast[uint32](hippoFmaf(wv, a2, c2))) or
+              (uint64(cast[uint32](hippoFmaf(wv, a3, c3))) shl 32'u64)
+          else:
+            dstArr[off] = hippoFmaf(wv, a0, c0)
+            dstArr[off + 1'i64] = hippoFmaf(wv, a1, c1)
+            dstArr[off + 2'i64] = hippoFmaf(wv, a2, c2)
+            dstArr[off + 3'i64] = hippoFmaf(wv, a3, c3)
+        else:
+          let off = int64(sTok[lt]) * int64(outD) + int64(o4)
+          loraAtomicAddF32(addr dstArr[off], wv * a0)
+          loraAtomicAddF32(addr dstArr[off + 1'i64], wv * a1)
+          loraAtomicAddF32(addr dstArr[off + 2'i64], wv * a2)
+          loraAtomicAddF32(addr dstArr[off + 3'i64], wv * a3)
+
 proc gpuMoeLoraGateUpDeltaGroupedMeta*(outDelta, tmp, x, aBank, bTBank, grpMeta: pointer,
                                        inDim, outDim, rank, topK, metaStride, maxGroups: int,
                                        scale: float32, xIsFp16 = false,
@@ -3869,14 +4355,21 @@ proc gpuMoeLoraGateUpDeltaGroupedMeta*(outDelta, tmp, x, aBank, bTBank, grpMeta:
   ## Compute routed-MoE Gate+Up LoRA deltas outDelta[tok*topK+slot, outDim] using grpMeta expert groups.
   if rank <= 0 or maxGroups <= 0 or topK <= 0 or scale == 0.0'f32:
     return
-  let gridAX = uint32((rank + GpuWarpsPerBlock - 1) div GpuWarpsPerBlock)
   let blk = newDim3(GpuBlockSize.uint32)
-  var tmpP = tmp; var xP = x; var aP = aBank; var bTP = bTBank
-  var mP = grpMeta; var outP = outDelta
+  var xP = x; var aP = aBank; var bTP = bTBank; var mP = grpMeta; var outP = outDelta
   var inC = cint(inDim); var outC = cint(outDim); var rC = cint(rank)
   var tkC = cint(topK); var msC = cint(metaStride)
-  var f16C = cint(if xIsFp16: 1 else: 0); var xssC = 0'i32
+  var f16C = cint(if xIsFp16: 1 else: 0)
   var scC = cfloat(scale)
+  if rank <= 8 and (inDim and 3) == 0 and (outDim and 3) == 0 and outDim <= GpuBlockSize * 4 and metaStride <= 34:
+    hippoLaunchKernel(moeLoraGroupedMetaGateUpFusedVec4F16Kernel,
+                      gridDim = newDim3(1'u32, maxGroups.uint32),
+                      blockDim = blk,
+                      stream = stream,
+                      args = hippoArgs(outP, xP, aP, bTP, mP, inC, outC, rC, tkC, msC, f16C, scC))
+    return
+  let gridAX = uint32((rank + GpuWarpsPerBlock - 1) div GpuWarpsPerBlock)
+  var tmpP = tmp; var xssC = 0'i32
   hippoLaunchKernel(moeLoraGroupedMetaProjectAF16Kernel,
                     gridDim = newDim3(gridAX, maxGroups.uint32),
                     blockDim = blk,
@@ -3906,15 +4399,23 @@ proc gpuMoeLoraDownAddGroupedMeta*(dstOut, tmp, interBuf, aBank, bTBank, grpMeta
   ## Add weighted routed-MoE Down LoRA deltas into FP32 dstOut[seqLen, outDim] or non-atomic pairOut[seqLen*interSlotStride, outDim].
   if rank <= 0 or maxGroups <= 0 or topK <= 0 or scale == 0.0'f32:
     return
-  let gridAX = uint32((rank + GpuWarpsPerBlock - 1) div GpuWarpsPerBlock)
   let blk = newDim3(GpuBlockSize.uint32)
-  var tmpP = tmp; var xP = interBuf; var aP = aBank; var bTP = bTBank
+  var xP = interBuf; var aP = aBank; var bTP = bTBank
   var mP = grpMeta; var wP = weights; var dstP = dstOut
   var inC = cint(inDim); var outC = cint(outDim); var rC = cint(rank)
   var tkC = cint(topK); var wsC = cint(weightStride); var msC = cint(metaStride)
   var f16C = cint(if interIsFp16: 1 else: 0); var xssC = cint(interSlotStride)
   var dipC = cint(if dstIsPairOut: 1 else: 0)
   var scC = cfloat(scale)
+  if rank <= 8 and (inDim and 3) == 0 and (outDim and 3) == 0 and outDim <= GpuBlockSize * 8 and metaStride <= 34:
+    hippoLaunchKernel(moeLoraGroupedMetaDownFusedVec8F16Kernel,
+                      gridDim = newDim3(1'u32, maxGroups.uint32),
+                      blockDim = blk,
+                      stream = stream,
+                      args = hippoArgs(dstP, xP, aP, bTP, mP, wP, inC, outC, rC, tkC, wsC, xssC, msC, f16C, dipC, scC))
+    return
+  let gridAX = uint32((rank + GpuWarpsPerBlock - 1) div GpuWarpsPerBlock)
+  var tmpP = tmp
   hippoLaunchKernel(moeLoraGroupedMetaProjectAF16Kernel,
                     gridDim = newDim3(gridAX, maxGroups.uint32),
                     blockDim = blk,
