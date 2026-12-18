@@ -285,6 +285,30 @@ proc main() =
         doAssert abs(gpuDist[i].prob - cpuDist[i].prob) <= 1e-6'f32,
           "row " & $r & " idx " & $i & " prob mismatch"
 
+    # Also verify sliding-window PenaltyTracker (lastN=3) on GPU fast path when extraSeen evicts top-1!
+    let rWin = 7
+    let winTop0 = int32((rWin * 257 + 0 * 73 + 5) mod NVocab)
+    let winTop1 = int32((rWin * 257 + 1 * 73 + 5) mod NVocab)
+    let winTop2 = int32((rWin * 257 + 2 * 73 + 5) mod NVocab)
+    var trWin = initPenaltyTracker(3)
+    trWin.recordToken(winTop0) # oldest -> will slide out once 2 extraSeen tokens are appended
+    trWin.recordToken(winTop1)
+    trWin.recordToken(winTop2)
+    let winExtra = @[int32(999), int32(998)]
+    var winSp = samps[rWin]
+    winSp.penaltyLastN = 3
+    let gpuWinDist = buildDistFromAdaptiveRow(pe, hp, candBatch, rWin, trWin, winSp, rowBuf, winExtra)
+    var cpuWinRow = logitsH[rWin * NVocab ..< (rWin + 1) * NVocab]
+    var trWinCopy = trWin
+    for tok in winExtra:
+      trWinCopy.recordToken(tok)
+    let cpuWinDist = buildSampleDistribution(cpuWinRow, trWinCopy, winSp)
+    doAssert gpuWinDist.len == cpuWinDist.len
+    for i in 0 ..< cpuWinDist.len:
+      doAssert gpuWinDist[i].id == cpuWinDist[i].id
+      doAssert abs(gpuWinDist[i].logit - cpuWinDist[i].logit) <= 1e-6'f32
+      doAssert abs(gpuWinDist[i].prob - cpuWinDist[i].prob) <= 1e-6'f32
+
   let ms = (epochTime() - t0) * 1000.0
   echo "PASS: simple_scheduler_lora (" & $expected & " ok swaps + " & $expected &
        " error swaps + " & $expected & " cancelled jobs + forced-abort shutdown + affinity + Kanban #51 adaptive penalty parity in " &

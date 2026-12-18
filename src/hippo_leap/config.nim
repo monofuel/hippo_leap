@@ -33,6 +33,7 @@ type
     hostMmprojMode*: HostEmbMode
     imageMaxTokens*: int
     servedModelName*: string
+    penaltyLastN*: int
 
 proc parseHostEmbMode*(s: string): HostEmbMode =
   ## Parse host-mapped token embedding mode from CLI/env ("auto", "on"/"1"/"true", "off"/"0"/"false").
@@ -252,6 +253,7 @@ proc defaultConfig*(): ServerConfig =
     hostMmprojMode: hemAuto,
     imageMaxTokens: 46 * 46,
     servedModelName: "",
+    penaltyLastN: 0,
   )
 
 proc loadConfig*(): ServerConfig =
@@ -314,3 +316,6 @@ proc loadConfig*(): ServerConfig =
   let servedModelEnv = getEnv("HIPPO_LEAP_SERVED_MODEL_NAME", "").strip()
   if servedModelEnv.len > 0:
     result.servedModelName = servedModelEnv
+  let penLastNEnv = getEnv("HIPPO_LEAP_PENALTY_LAST_N", "").strip()
+  if penLastNEnv.len > 0:
+    result.penaltyLastN = max(0, parseInt(penLastNEnv))

@@ -266,15 +266,22 @@ proc parseSamplingParams(root: JsonNode): tuple[params: SamplingParams, override
   elif root.hasKey("repetition_penalty") and root["repetition_penalty"].kind in {JInt, JFloat}:
     result.params.repeatPenalty = float32(root["repetition_penalty"].getFloat())
     result.overrides.hasRepeatPenalty = true
+  if root.hasKey("penalty_last_n") and root["penalty_last_n"].kind == JInt:
+    result.params.penaltyLastN = max(0, root["penalty_last_n"].getInt())
+    result.overrides.hasPenaltyLastN = true
+  elif root.hasKey("repeat_last_n") and root["repeat_last_n"].kind == JInt:
+    result.params.penaltyLastN = max(0, root["repeat_last_n"].getInt())
+    result.overrides.hasPenaltyLastN = true
   if root.hasKey("seed") and root["seed"].kind == JInt:
     result.params.seed = some(int64(root["seed"].getBiggestInt()))
     result.overrides.hasSeed = true
 
 proc resolveRequestSampling*(parsed: SamplingParams, overrides: SamplingOverrides,
-                             arch: string, chatOpts: ChatFormatOptions): SamplingParams =
+                             arch: string, chatOpts: ChatFormatOptions,
+                             defaultPenaltyLastN = 0): SamplingParams =
   ## Resolve effective per-request sampling parameters using architecture and thinking-mode defaults.
   let thinkingEnabled = normalizeReasoningEffort(chatOpts.reasoningEffort) != "off"
-  resolveSamplingParams(parsed, overrides, arch, thinkingEnabled)
+  resolveSamplingParams(parsed, overrides, arch, thinkingEnabled, defaultPenaltyLastN = defaultPenaltyLastN)
 
 proc parseChatFormatOptions(root: JsonNode): ChatFormatOptions =
   ## Parse reasoning effort, thinking toggles, and tool definitions from a JSON request body.

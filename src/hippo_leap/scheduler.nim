@@ -48,7 +48,7 @@ type
     decodedText: string
     detokenizedTokCount: int
     emittedTextLen: int
-    seenCounts: Table[int32, int]
+    penalty: PenaltyTracker
     rng: Rand
     tStart: float64
     prefillMs: float64
@@ -380,12 +380,12 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
             initRand(job.sampling.seed.get)
           else:
             initRand(int64(epochTime() * 1_000_000.0) xor int64(s * 9973))
-          var seen = initTable[int32, int]()
+          var penalty = initPenaltyTracker(job.sampling.penaltyLastN)
           let tok0 = if isGreedy(job.sampling):
             argmaxSlice(logits.data)
           else:
-            sampleFromLogits(logits.data, seen, job.sampling, rng)
-          seen[tok0] = seen.getOrDefault(tok0) + 1
+            sampleFromLogits(logits.data, penalty, job.sampling, rng)
+          penalty.recordToken(tok0)
 
           slots[s] = ActiveSlot(
             inUse: true,
@@ -395,7 +395,7 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
             cachedPromptTokens: cachedToks,
             generated: @[tok0],
             emittedTextLen: 0,
-            seenCounts: seen,
+            penalty: penalty,
             rng: rng,
             tStart: t0,
             prefillMs: prefillMs,
@@ -480,19 +480,19 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
         if useMtp:
           var maxEmits = newSeq[int](activeIds.len)
           var samplings = newSeq[SamplingParams](activeIds.len)
-          var seenPtrs = newSeq[ptr Table[int32, int]](activeIds.len)
+          var trackerPtrs = newSeq[ptr PenaltyTracker](activeIds.len)
           var rngList = newSeq[Rand](activeIds.len)
           for j, slId in activeIds:
             let s = int(slId)
             maxEmits[j] = max(slots[s].maxGen - slots[s].generated.len, 1)
             samplings[j] = slots[s].job.sampling
-            seenPtrs[j] = addr slots[s].seenCounts
+            trackerPtrs[j] = addr slots[s].penalty
             rngList[j] = slots[s].rng
           acquire(ctx[].lock)
           try:
             forwardMtpStepBatchTimed(ctx[].engine, hp, activeIds, activeToks,
                                      mtpDrafts, maxEmits, ctx[].vocab.stopTokenIds,
-                                     samplings, seenPtrs, rngList,
+                                     samplings, trackerPtrs, rngList,
                                      emittedPerSlot, accPerSlot, draftPerSlot, stepMs)
           finally:
             release(ctx[].lock)
@@ -511,17 +511,17 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
           stepMs = gMs
         else:
           var samplings = newSeq[SamplingParams](activeIds.len)
-          var seenPtrs = newSeq[ptr Table[int32, int]](activeIds.len)
+          var trackerPtrs = newSeq[ptr PenaltyTracker](activeIds.len)
           var rngList = newSeq[Rand](activeIds.len)
           for j, slId in activeIds:
             let s = int(slId)
             samplings[j] = slots[s].job.sampling
-            seenPtrs[j] = addr slots[s].seenCounts
+            trackerPtrs[j] = addr slots[s].penalty
             rngList[j] = slots[s].rng
           acquire(ctx[].lock)
           let (nt, gMs) = try:
             forwardDecodeBatchSampledTimed(ctx[].engine, hp, activeIds, activeToks,
-                                           samplings, seenPtrs, rngList)
+                                           samplings, trackerPtrs, rngList)
           finally:
             release(ctx[].lock)
           stepMs = gMs
@@ -543,7 +543,7 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
             slots[s].curToken = nt
             slots[s].generated.add(nt)
             if not didMtpStep:
-              slots[s].seenCounts[nt] = slots[s].seenCounts.getOrDefault(nt) + 1
+              slots[s].penalty.recordToken(nt)
             if nt in ctx[].vocab.stopTokenIds:
               hitStop = true
               break

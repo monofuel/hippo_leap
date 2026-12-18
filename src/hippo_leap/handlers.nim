@@ -26,6 +26,7 @@ var
   inferKvQuant*: string = "f16"
   inferBaseModelId*: string = ""
   inferServedModelName*: string = ""
+  inferPenaltyLastN*: int = 0
   inferStartupLoraActive*: bool = false
   inferStartupLoraName*: string = ""
   inferStartupLoraPath*: string = ""
@@ -559,7 +560,8 @@ proc chatCompletionsHandler*(request: Request) {.gcsafe.} =
     startedInThink = promptStartsInThink(inferCtx[].vocab, parsed.chatOpts)
     let thinkingEnabled = normalizeReasoningEffort(parsed.chatOpts.reasoningEffort) != "off"
     let effectiveSampling = resolveRequestSampling(parsed.sampling, parsed.samplingOverrides,
-                                                   inferCtx[].model.hparams.arch, parsed.chatOpts)
+                                                   inferCtx[].model.hparams.arch, parsed.chatOpts,
+                                                   defaultPenaltyLastN = inferPenaltyLastN)
     let effortTag = if parsed.chatOpts.reasoningEffort.len > 0: parsed.chatOpts.reasoningEffort else: "default"
     stderr.writeLine(&"[hippo_leap] req /v1/chat/completions model={effectiveModel} req_model={parsed.model} stream={parsed.stream} effort={effortTag} " &
                      formatSamplingLog(effectiveSampling, parsed.samplingOverrides,
@@ -699,7 +701,8 @@ proc createResponseHandler*(request: Request) {.gcsafe.} =
     let startedInThink = promptStartsInThink(inferCtx[].vocab, parsed.chatOpts)
     let thinkingEnabled = normalizeReasoningEffort(parsed.chatOpts.reasoningEffort) != "off"
     let effectiveSampling = resolveRequestSampling(parsed.sampling, parsed.samplingOverrides,
-                                                   inferCtx[].model.hparams.arch, parsed.chatOpts)
+                                                   inferCtx[].model.hparams.arch, parsed.chatOpts,
+                                                   defaultPenaltyLastN = inferPenaltyLastN)
     let effortTag = if parsed.chatOpts.reasoningEffort.len > 0: parsed.chatOpts.reasoningEffort else: "default"
     stderr.writeLine(&"[hippo_leap] req /v1/responses model={effectiveModel} req_model={parsed.model} stream={parsed.stream} effort={effortTag} " &
                      formatSamplingLog(effectiveSampling, parsed.samplingOverrides,

@@ -375,7 +375,7 @@ proc generateFromTokens(ctx: var InferenceContext, promptTokens: seq[int32],
   else:
     initRand(int64(epochTime() * 1_000_000.0))
 
-  var seenCounts = initTable[int32, int]()
+  var penalty = initPenaltyTracker(sampling.penaltyLastN)
   var logitsVec: seq[float32]
 
   var cachedPromptTokens = 0
@@ -408,8 +408,8 @@ proc generateFromTokens(ctx: var InferenceContext, promptTokens: seq[int32],
     nextToken = argmaxLast(logits, hp.nVocab)
   else:
     extractLastLogits(logits, hp.nVocab, logitsVec)
-    nextToken = sampleFromLogits(logitsVec, seenCounts, sampling, rng)
-    seenCounts[nextToken] = seenCounts.getOrDefault(nextToken) + 1
+    nextToken = sampleFromLogits(logitsVec, penalty, sampling, rng)
+    penalty.recordToken(nextToken)
 
   var generated: seq[int32]
   generated.add(nextToken)
@@ -449,7 +449,7 @@ proc generateFromTokens(ctx: var InferenceContext, promptTokens: seq[int32],
                               ctx.vocab.stopTokenIds, emitted, stepAcc, stepDrafted, stepMs)
         else:
           forwardMtpStepStochasticTimed(ctx.engine, hp, nextToken, mtpDrafts, remaining,
-                                        ctx.vocab.stopTokenIds, seenCounts, sampling, rng,
+                                        ctx.vocab.stopTokenIds, penalty, sampling, rng,
                                         emitted, stepAcc, stepDrafted, stepMs)
         totalGpuMs += stepMs
         if stepDrafted > 0:
@@ -486,9 +486,9 @@ proc generateFromTokens(ctx: var InferenceContext, promptTokens: seq[int32],
           break
         var stepMs: float32
         nextToken = forwardDecodeTokenSampledTimed(ctx.engine, hp, nextToken,
-                                                   seenCounts, sampling, rng, stepMs)
+                                                   penalty, sampling, rng, stepMs)
         totalGpuMs += stepMs
-        seenCounts[nextToken] = seenCounts.getOrDefault(nextToken) + 1
+        penalty.recordToken(nextToken)
         generated.add(nextToken)
         if nextToken in ctx.vocab.stopTokenIds:
           hitStop = true
@@ -604,13 +604,13 @@ when UseHippoEngine:
     var curToks = newSeq[int32](batchSize)
     var slotIds = newSeq[int32](batchSize)
     var slotGen = newSeq[seq[int32]](batchSize)
-    var seenList = newSeq[Table[int32, int]](batchSize)
+    var trackerList = newSeq[PenaltyTracker](batchSize)
     var rngList = newSeq[Rand](batchSize)
     var samplings = newSeq[SamplingParams](batchSize)
     for b in 0 ..< batchSize:
       slotIds[b] = int32(b)
       samplings[b] = sampling
-      seenList[b] = initTable[int32, int]()
+      trackerList[b] = initPenaltyTracker(sampling.penaltyLastN)
       rngList[b] = if sampling.seed.isSome:
         initRand(sampling.seed.get + int64(b))
       else:
@@ -625,10 +625,10 @@ when UseHippoEngine:
             bestIdx = k
         int32(bestIdx)
       else:
-        sampleFromLogits(logits.data, seenList[b], sampling, rngList[b])
+        sampleFromLogits(logits.data, trackerList[b], sampling, rngList[b])
       curToks[b] = tok0
       slotGen[b].add(tok0)
-      seenList[b][tok0] = seenList[b].getOrDefault(tok0) + 1
+      trackerList[b].recordToken(tok0)
     let prefillMs = (epochTime() - tPrefill0) * 1000.0
 
     let tDec0 = epochTime()
@@ -646,7 +646,7 @@ when UseHippoEngine:
         var activeToks: seq[int32]
         var activeMaxEmits: seq[int]
         var activeSamplings: seq[SamplingParams]
-        var activeSeen: seq[ptr Table[int32, int]]
+        var activeTrackers: seq[ptr PenaltyTracker]
         var activeRngs: seq[Rand]
         for b in 0 ..< batchSize:
           if slotActive[b]:
@@ -654,7 +654,7 @@ when UseHippoEngine:
             activeToks.add(curToks[b])
             activeMaxEmits.add(max(maxTokens - slotGen[b].len, 1))
             activeSamplings.add(samplings[b])
-            activeSeen.add(addr seenList[b])
+            activeTrackers.add(addr trackerList[b])
             activeRngs.add(rngList[b])
         if activeIds.len == 0:
           break
@@ -662,7 +662,7 @@ when UseHippoEngine:
         var accOut, draftOut: seq[int]
         var stepMs = 0.0
         forwardMtpStepBatchTimed(ctx.engine, hp, activeIds, activeToks, mtpDrafts,
-                                 activeMaxEmits, @[], activeSamplings, activeSeen, activeRngs,
+                                 activeMaxEmits, @[], activeSamplings, activeTrackers, activeRngs,
                                  emitted, accOut, draftOut, stepMs)
         totalGpuMs += stepMs
         for j, slId in activeIds:

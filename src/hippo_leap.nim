@@ -34,6 +34,7 @@ Serve Options (override environment):
       --host-mmproj          Keep vision projector in host RAM and stream layers on demand (~0 persistent VRAM)
       --no-host-mmproj       Keep vision projector resident in GPU VRAM
       --image-max-tokens <n> Max merged vision tokens per image (default: 2116)
+      --penalty-last-n <n>   Sliding window for presence/repeat penalties (0=unbounded, default: 0)
       --no-vram-check        Skip preflight discrete-GPU VRAM budget check
 
 Environment:
@@ -53,6 +54,7 @@ Environment:
   HIPPO_LEAP_MMPROJ          Vision projector GGUF path (or 'auto')
   HIPPO_LEAP_HOST_MMPROJ     Host-stream vision projector: auto|on|off (default: auto)
   HIPPO_LEAP_IMAGE_MAX_TOKENS Max merged vision tokens per image (default: 2116)
+  HIPPO_LEAP_PENALTY_LAST_N  Sliding window for presence/repeat penalties (0=unbounded)
   HIPPO_LEAP_NO_VRAM_CHECK   Set to 1 to skip preflight discrete-GPU VRAM check"""
 
 proc cmdServe(args: seq[string]) =
@@ -116,6 +118,9 @@ proc cmdServe(args: seq[string]) =
     of "--image-max-tokens":
       inc i
       if i < args.len: cfg.imageMaxTokens = parseInt(args[i])
+    of "--penalty-last-n":
+      inc i
+      if i < args.len: cfg.penaltyLastN = max(0, parseInt(args[i]))
     of "--no-vram-check":
       cfg.skipVramCheck = true
     of "-h", "--help":

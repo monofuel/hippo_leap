@@ -396,6 +396,31 @@ proc testQwen4DefaultSamplingResolution() =
   let sPureGreedy = resolveRequestSampling(pureGreedy.sampling, pureGreedy.samplingOverrides, "qwen4exp", pureGreedy.chatOpts)
   doAssert isGreedy(sPureGreedy)
 
+  # 5. Sliding-window penalty_last_n + repeat_last_n alias + -1 clamping to 0 (unbounded).
+  let winChat = parseChatCompletionRequest($(%*{
+    "model": "qwen4",
+    "penalty_last_n": 256,
+    "messages": [{"role": "user", "content": "hi"}],
+  }))
+  doAssert winChat.samplingOverrides.hasPenaltyLastN
+  doAssert resolveRequestSampling(winChat.sampling, winChat.samplingOverrides, "qwen4exp", winChat.chatOpts, defaultPenaltyLastN = 64).penaltyLastN == 256
+
+  let aliasResp = parseResponseRequest($(%*{
+    "model": "qwen4",
+    "input": "hello",
+    "repeat_last_n": 128,
+  }))
+  doAssert aliasResp.samplingOverrides.hasPenaltyLastN
+  doAssert resolveRequestSampling(aliasResp.sampling, aliasResp.samplingOverrides, "qwen4exp", aliasResp.chatOpts).penaltyLastN == 128
+
+  let negChat = parseChatCompletionRequest($(%*{
+    "model": "qwen4",
+    "repeat_last_n": -1,
+    "messages": [{"role": "user", "content": "hi"}],
+  }))
+  doAssert negChat.samplingOverrides.hasPenaltyLastN
+  doAssert resolveRequestSampling(negChat.sampling, negChat.samplingOverrides, "qwen4exp", negChat.chatOpts, defaultPenaltyLastN = 128).penaltyLastN == 0
+
 proc testReasoningTokenCountingAndTelemetry() =
   ## Verify reasoning token counting across think spans and usage details serialization on both APIs.
   # 1. Special-token vocab (like Qwen4 / DeepSeek with dedicated <think> and </think> token IDs).

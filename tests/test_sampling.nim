@@ -285,6 +285,70 @@ proc testKanban51PenaltyAndMtpSeenParity() =
   doAssert d.len == 1 and d[0].id == 1'i32 and abs(d[0].logit - 9.0'f32) < 1e-6'f32
   echo "PASS: testKanban51PenaltyAndMtpSeenParity"
 
+proc testPenaltyLastNSlidingWindowAndMtpParity() =
+  ## Verify PenaltyTracker sliding window eviction, duplicate preservation, and exact tentative extraSeen parity.
+  let stream = @[10'i32, 20, 10, 30, 40, 50, 20, 60, 10, 70]
+  let extras = @[
+    newSeq[int32](),
+    @[80'i32],
+    @[80'i32, 10],
+    @[80'i32, 90, 90],
+  ]
+
+  for lastN in [0, 1, 2, 3, 4, 8]:
+    var tr = initPenaltyTracker(lastN)
+    for stepIdx, tok in stream:
+      tr.recordToken(tok)
+      # Verify against brute-force window slice of stream[0..stepIdx].
+      for extra in extras:
+        var fullSeq = stream[0 .. stepIdx]
+        for e in extra:
+          fullSeq.add(e)
+        let winStart = if lastN > 0 and fullSeq.len > lastN: fullSeq.len - lastN else: 0
+        var expectedSet = initTable[int32, bool]()
+        for i in winStart ..< fullSeq.len:
+          expectedSet[fullSeq[i]] = true
+        for probe in [10'i32, 20, 30, 40, 50, 60, 70, 80, 90, 99]:
+          let want = expectedSet.getOrDefault(probe)
+          let got = tr.isTokenPenalized(probe, extra)
+          doAssert got == want,
+            "sliding window mismatch lastN=" & $lastN & " step=" & $stepIdx &
+            " extraLen=" & $extra.len & " probe=" & $probe & " got=" & $got & " want=" & $want
+
+        # Verify buildSampleDistribution with tracker+extraSeen matches a freshly mutated tracker copy bit-for-bit.
+        var copyTr = tr
+        for e in extra:
+          copyTr.recordToken(e)
+        var logitsA = newSeq[float32](128)
+        for i in 0 ..< 128:
+          logitsA[i] = float32((i * 17 + stepIdx * 13) mod 41) * 0.15'f32 - 1.0'f32
+        var logitsB = logitsA
+        let sp = SamplingParams(temperature: 0.6'f32, topP: 0.95'f32, topK: 20, minP: 0.0'f32,
+                                presencePenalty: 1.2'f32, repeatPenalty: 1.05'f32, penaltyLastN: lastN)
+        let distA = buildSampleDistribution(logitsA, tr, sp, extra)
+        let distB = buildSampleDistribution(logitsB, copyTr, sp)
+        doAssert distA.len == distB.len
+        for i in 0 ..< distA.len:
+          doAssert distA[i].id == distB[i].id
+          doAssert abs(distA[i].logit - distB[i].logit) <= 1e-6'f32
+          doAssert abs(distA[i].prob - distB[i].prob) <= 1e-6'f32
+
+  # Verify resolveSamplingParams server defaultPenaltyLastN + explicit request override + log formatting.
+  let emptyOv = SamplingOverrides()
+  let defWin = resolveSamplingParams(defaultSamplingParams(), emptyOv, "qwen4exp",
+                                     thinkingEnabled = true, defaultPenaltyLastN = 128)
+  doAssert defWin.penaltyLastN == 128
+  doAssert "pen_last_n=128(def)" in formatSamplingLog(defWin, emptyOv, "qwen4exp", true)
+
+  var parsedOv = defaultSamplingParams()
+  parsedOv.penaltyLastN = 0
+  let explicitZeroOv = SamplingOverrides(hasPenaltyLastN: true)
+  let ovZero = resolveSamplingParams(parsedOv, explicitZeroOv, "qwen4exp",
+                                     thinkingEnabled = true, defaultPenaltyLastN = 128)
+  doAssert ovZero.penaltyLastN == 0
+  doAssert "pen_last_n=0(cli)" in formatSamplingLog(ovZero, explicitZeroOv, "qwen4exp", true)
+  echo "PASS: testPenaltyLastNSlidingWindowAndMtpParity"
+
 when isMainModule:
   testArgmaxLastRowMajor()
   testArgmaxLastColMajor()
@@ -296,3 +360,4 @@ when isMainModule:
   testQwen4ModeAwareSamplingDefaults()
   testOpt151HeapTopKAndHashResidual()
   testKanban51PenaltyAndMtpSeenParity()
+  testPenaltyLastNSlidingWindowAndMtpParity()

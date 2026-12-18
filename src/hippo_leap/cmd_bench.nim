@@ -20,6 +20,7 @@ Options:
   --top-p <float>            Nucleus sampling top-p (default: 1.0)
   --top-k <int>              Top-k sampling limit (default: 0, off)
   --presence-penalty <float> Presence penalty for seen tokens (default: 0.0)
+  --penalty-last-n <int>     Sliding window for penalties (0=unbounded, default: 0)
   --seed <int>               Optional RNG seed for deterministic sampling
   --lora <path[:scale]>      Runtime LoRA adapter (repeatable; use "base" for no LoRA)
   --reasoning-effort <lvl>   Qwen4 reasoning effort (off/none, low, high, xhigh)
@@ -140,6 +141,12 @@ proc cmdBench*(args: seq[string]) =
         echo "Error: --presence-penalty requires a float"
         quit(1)
       sampling.presencePenalty = parseFloat(args[i]).float32
+    of "--penalty-last-n":
+      inc i
+      if i >= args.len:
+        echo "Error: --penalty-last-n requires an integer"
+        quit(1)
+      sampling.penaltyLastN = max(0, parseInt(args[i]))
     of "--seed":
       inc i
       if i >= args.len:

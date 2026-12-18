@@ -12,6 +12,7 @@ type
     minP*: float32
     presencePenalty*: float32
     repeatPenalty*: float32
+    penaltyLastN*: int
     seed*: Option[int64]
 
   SamplingOverrides* = object
@@ -21,7 +22,14 @@ type
     hasMinP*: bool
     hasPresencePenalty*: bool
     hasRepeatPenalty*: bool
+    hasPenaltyLastN*: bool
     hasSeed*: bool
+
+  PenaltyTracker* = object
+    counts*: Table[int32, int]
+    history*: seq[int32]
+    head*: int
+    lastN*: int
 
   LogitCandidate* = object
     id*: int32
@@ -79,10 +87,12 @@ proc defaultQwen4SamplingParams*(thinkingEnabled: bool): SamplingParams =
     )
 
 proc resolveSamplingParams*(parsed: SamplingParams, overrides: SamplingOverrides,
-                            arch: string, thinkingEnabled: bool): SamplingParams =
+                            arch: string, thinkingEnabled: bool,
+                            defaultPenaltyLastN = 0): SamplingParams =
   ## Resolve architecture-aware sampling defaults while preserving every explicit client override.
   let isQwen4 = arch.toLowerAscii().startsWith("qwen4")
   result = if isQwen4: defaultQwen4SamplingParams(thinkingEnabled) else: defaultSamplingParams()
+  result.penaltyLastN = max(0, defaultPenaltyLastN)
   if overrides.hasTemperature:
     result.temperature = parsed.temperature
   if overrides.hasTopP:
@@ -95,8 +105,68 @@ proc resolveSamplingParams*(parsed: SamplingParams, overrides: SamplingOverrides
     result.presencePenalty = parsed.presencePenalty
   if overrides.hasRepeatPenalty:
     result.repeatPenalty = parsed.repeatPenalty
+  if overrides.hasPenaltyLastN:
+    result.penaltyLastN = max(0, parsed.penaltyLastN)
   if overrides.hasSeed:
     result.seed = parsed.seed
+
+proc initPenaltyTracker*(lastN = 0): PenaltyTracker =
+  ## Create a token penalty tracker (lastN == 0 tracks full generated history; lastN > 0 uses a sliding window).
+  PenaltyTracker(
+    counts: initTable[int32, int](),
+    history: @[],
+    head: 0,
+    lastN: max(0, lastN),
+  )
+
+proc recordToken*(tracker: var PenaltyTracker, tok: int32) {.inline.} =
+  ## Record one generated token into the penalty tracker, evicting the oldest token when lastN > 0.
+  tracker.counts[tok] = tracker.counts.getOrDefault(tok) + 1
+  if tracker.lastN > 0:
+    if tracker.history.len < tracker.lastN:
+      tracker.history.add(tok)
+    else:
+      let oldTok = tracker.history[tracker.head]
+      tracker.history[tracker.head] = tok
+      tracker.head = (tracker.head + 1) mod tracker.lastN
+      let prev = tracker.counts.getOrDefault(oldTok)
+      if prev <= 1:
+        tracker.counts.del(oldTok)
+      else:
+        tracker.counts[oldTok] = prev - 1
+
+proc isTokenPenalized*(tracker: PenaltyTracker, tok: int32,
+                       extraSeen: openArray[int32] = []): bool {.inline.} =
+  ## Return true when tok is present in the effective penalty window after tentatively appending extraSeen.
+  if extraSeen.len == 0:
+    return tracker.counts.getOrDefault(tok) > 0
+  if tracker.lastN <= 0:
+    if tracker.counts.getOrDefault(tok) > 0:
+      return true
+    for e in extraSeen:
+      if e == tok:
+        return true
+    return false
+  if extraSeen.len >= tracker.lastN:
+    let startIdx = extraSeen.len - tracker.lastN
+    for i in startIdx ..< extraSeen.len:
+      if extraSeen[i] == tok:
+        return true
+    return false
+  for e in extraSeen:
+    if e == tok:
+      return true
+  var eff = tracker.counts.getOrDefault(tok)
+  if eff <= 0:
+    return false
+  let dropCount = tracker.history.len + extraSeen.len - tracker.lastN
+  if dropCount > 0:
+    for di in 0 ..< dropCount:
+      if tracker.history[(tracker.head + di) mod tracker.lastN] == tok:
+        dec eff
+        if eff <= 0:
+          return false
+  eff > 0
 
 proc isGreedy*(p: SamplingParams): bool =
   ## Return true when sampling reduces to pure argmax with no temperature or repetition penalties.
@@ -115,6 +185,8 @@ proc formatSamplingLog*(resolved: SamplingParams, overrides: SamplingOverrides,
     " min_p=" & formatFloat(resolved.minP, ffDecimal, 2) & "(" & srcTag(overrides.hasMinP) & ")" &
     " pres_pen=" & formatFloat(resolved.presencePenalty, ffDecimal, 2) & "(" & srcTag(overrides.hasPresencePenalty) & ")" &
     " rep_pen=" & formatFloat(resolved.repeatPenalty, ffDecimal, 2) & "(" & srcTag(overrides.hasRepeatPenalty) & ")"
+  if resolved.penaltyLastN > 0 or overrides.hasPenaltyLastN:
+    result.add(" pen_last_n=" & $resolved.penaltyLastN & "(" & srcTag(overrides.hasPenaltyLastN) & ")")
   if resolved.seed.isSome:
     result.add(" seed=" & $resolved.seed.get & "(" & srcTag(overrides.hasSeed) & ")")
 
@@ -273,29 +345,45 @@ proc buildSampleDistributionFromCands*(cands: var seq[LogitCandidate],
     cands[i].prob = float32(float64(cands[i].prob) * invFinal)
   cands
 
-proc buildSampleDistribution*(logits: var openArray[float32], seenCounts: Table[int32, int],
-                              params: SamplingParams): seq[LogitCandidate] =
-  ## Apply penalties, min-p, top-k, top-p, and temperature to logits in place and return a normalized distribution.
+proc applyTokenPenalty(logits: var openArray[float32], tokId: int32, params: SamplingParams) {.inline.} =
+  ## Apply repeat and presence penalties to one token logit in place.
+  let idx = int(tokId)
+  if idx < 0 or idx >= logits.len:
+    return
+  var val = logits[idx]
+  if params.repeatPenalty != 1.0'f32 and params.repeatPenalty > 0.0'f32:
+    if val > 0.0'f32:
+      val = val / params.repeatPenalty
+    else:
+      val = val * params.repeatPenalty
+  if params.presencePenalty != 0.0'f32:
+    val -= params.presencePenalty
+  logits[idx] = val
+
+proc buildSampleDistribution*(logits: var openArray[float32], tracker: PenaltyTracker,
+                              params: SamplingParams,
+                              extraSeen: openArray[int32] = []): seq[LogitCandidate] =
+  ## Apply penalties (including optional sliding-window penaltyLastN + tentative extraSeen),
+  ## min-p, top-k, top-p, and temperature to logits in place and return a normalized distribution.
   let nVocab = logits.len
   if nVocab == 0:
     raise newException(ValueError, "empty logits vector")
 
   if params.presencePenalty != 0.0'f32 or params.repeatPenalty != 1.0'f32:
-    for tokId, count in seenCounts.pairs:
-      if count <= 0:
+    for tokId, count in tracker.counts.pairs:
+      if count > 0 and tracker.isTokenPenalized(tokId, extraSeen):
+        applyTokenPenalty(logits, tokId, params)
+    for ei in 0 ..< extraSeen.len:
+      let tokId = extraSeen[ei]
+      if tracker.counts.getOrDefault(tokId) > 0:
         continue
-      let idx = int(tokId)
-      if idx < 0 or idx >= nVocab:
-        continue
-      var val = logits[idx]
-      if params.repeatPenalty != 1.0'f32 and params.repeatPenalty > 0.0'f32:
-        if val > 0.0'f32:
-          val = val / params.repeatPenalty
-        else:
-          val = val * params.repeatPenalty
-      if params.presencePenalty != 0.0'f32:
-        val -= params.presencePenalty
-      logits[idx] = val
+      var dup = false
+      for prev in 0 ..< ei:
+        if extraSeen[prev] == tokId:
+          dup = true
+          break
+      if not dup and tracker.isTokenPenalized(tokId, extraSeen):
+        applyTokenPenalty(logits, tokId, params)
 
   var maxIdx = 0
   var maxVal = logits[0]
@@ -314,6 +402,12 @@ proc buildSampleDistribution*(logits: var openArray[float32], seenCounts: Table[
     if v >= cutoff:
       cands.add(LogitCandidate(id: int32(i), logit: v, prob: 0.0'f32))
   buildSampleDistributionFromCands(cands, params)
+
+proc buildSampleDistribution*(logits: var openArray[float32], seenCounts: Table[int32, int],
+                              params: SamplingParams): seq[LogitCandidate] =
+  ## Apply penalties from a plain seenCounts table and return a normalized distribution.
+  let tracker = PenaltyTracker(counts: seenCounts, history: @[], head: 0, lastN: 0)
+  buildSampleDistribution(logits, tracker, params)
 
 proc sampleFromDistribution*(dist: openArray[LogitCandidate], rng: var Rand): int32 =
   ## Draw one token ID from a normalized candidate distribution.
@@ -372,9 +466,15 @@ proc speculativeSampleStep*(draftTok: int32, draftDist, targetDist: openArray[Lo
     return (false, sampleFromDistribution(residual, rng))
   (false, sampleFromDistribution(targetDist, rng))
 
-proc sampleFromLogits*(logits: var openArray[float32], seenCounts: Table[int32, int],
+proc sampleFromLogits*(logits: var openArray[float32], tracker: PenaltyTracker,
                        params: SamplingParams, rng: var Rand): int32 =
   ## Apply penalties, top-k, min-p, top-p, and temperature sampling to a logits vector in place.
+  let dist = buildSampleDistribution(logits, tracker, params)
+  sampleFromDistribution(dist, rng)
+
+proc sampleFromLogits*(logits: var openArray[float32], seenCounts: Table[int32, int],
+                       params: SamplingParams, rng: var Rand): int32 =
+  ## Apply penalties from a plain seenCounts table and sample one token ID.
   let dist = buildSampleDistribution(logits, seenCounts, params)
   sampleFromDistribution(dist, rng)
 

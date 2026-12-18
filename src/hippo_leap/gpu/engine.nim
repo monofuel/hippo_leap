@@ -7312,16 +7312,9 @@ proc extractAdaptiveCandidatesRaw*(engine: var HippoEngine, hp: HParams,
                      totalRows * GpuCandMaxOut * sizeof(float32), HippoMemcpyDeviceToHost, stream)
   hippoStreamSynchronize(stream)
 
-proc tokInExtraSeen(id: int32, extraSeen: openArray[int32]): bool {.inline.} =
-  ## Return true if token id appears in the tiny per-step extraSeen list.
-  for t in extraSeen:
-    if t == id:
-      return true
-  false
-
 proc buildDistFromAdaptiveRow*(engine: HippoEngine, hp: HParams,
                                batch: AdaptiveCandBatch, r: int,
-                               seenCounts: Table[int32, int],
+                               tracker: PenaltyTracker,
                                sampling: SamplingParams,
                                rowBuf: var seq[float32],
                                extraSeen: openArray[int32] = []): seq[LogitCandidate] =
@@ -7347,7 +7340,7 @@ proc buildDistFromAdaptiveRow*(engine: HippoEngine, hp: HParams,
       for i in 0 ..< cnt:
         let id = batch.ids[off + i]
         var v = batch.vals[off + i]
-        if presPen > 0.0'f32 and (seenCounts.getOrDefault(id) > 0 or tokInExtraSeen(id, extraSeen)):
+        if presPen > 0.0'f32 and tracker.isTokenPenalized(id, extraSeen):
           v -= presPen
         if v > penMax:
           penMax = v
@@ -7379,31 +7372,20 @@ proc buildDistFromAdaptiveRow*(engine: HippoEngine, hp: HParams,
     rowBuf = newSeq[float32](hp.nVocab)
   let rowPtr = cast[pointer](cast[uint](engine.ws.act0.devPtr) + uint(r * hp.nVocab * sizeof(float32)))
   hippoMemcpy(addr rowBuf[0], rowPtr, hp.nVocab * sizeof(float32), HippoMemcpyDeviceToHost)
-  if extraSeen.len > 0 and (presPen != 0.0'f32 or sampling.repeatPenalty != 1.0'f32):
-    for ei in 0 ..< extraSeen.len:
-      let tokId = extraSeen[ei]
-      if seenCounts.getOrDefault(tokId) > 0:
-        continue
-      var dup = false
-      for prev in 0 ..< ei:
-        if extraSeen[prev] == tokId:
-          dup = true
-          break
-      if dup:
-        continue
-      let idx = int(tokId)
-      if idx >= 0 and idx < hp.nVocab:
-        var val = rowBuf[idx]
-        if sampling.repeatPenalty != 1.0'f32 and sampling.repeatPenalty > 0.0'f32:
-          if val > 0.0'f32: val = val / sampling.repeatPenalty
-          else: val = val * sampling.repeatPenalty
-        if presPen != 0.0'f32:
-          val -= presPen
-        rowBuf[idx] = val
-  buildSampleDistribution(rowBuf, seenCounts, sampling)
+  buildSampleDistribution(rowBuf, tracker, sampling, extraSeen)
+
+proc buildDistFromAdaptiveRow*(engine: HippoEngine, hp: HParams,
+                               batch: AdaptiveCandBatch, r: int,
+                               seenCounts: Table[int32, int],
+                               sampling: SamplingParams,
+                               rowBuf: var seq[float32],
+                               extraSeen: openArray[int32] = []): seq[LogitCandidate] =
+  ## Convenience overload accepting a plain seenCounts table (unbounded window).
+  let tracker = PenaltyTracker(counts: seenCounts, history: @[], head: 0, lastN: 0)
+  buildDistFromAdaptiveRow(engine, hp, batch, r, tracker, sampling, rowBuf, extraSeen)
 
 proc extractBatchDistributionsFromGpu(engine: var HippoEngine, hp: HParams,
-                                      seqLen: int, seenCounts: Table[int32, int],
+                                      seqLen: int, tracker: PenaltyTracker,
                                       sampling: SamplingParams,
                                       extraSeen: openArray[int32] = []): seq[seq[LogitCandidate]] =
   ## Extract normalized candidate distributions for seqLen logit rows in act0 using single-shot adaptive GPU filtering.
@@ -7416,10 +7398,10 @@ proc extractBatchDistributionsFromGpu(engine: var HippoEngine, hp: HParams,
   result = newSeq[seq[LogitCandidate]](seqLen)
   var rowBuf: seq[float32]
   for t in 0 ..< seqLen:
-    result[t] = buildDistFromAdaptiveRow(engine, hp, batch, t, seenCounts, sampling, rowBuf, extraSeen)
+    result[t] = buildDistFromAdaptiveRow(engine, hp, batch, t, tracker, sampling, rowBuf, extraSeen)
 
 proc forwardDecodeTokenSampledTimed*(engine: var HippoEngine, hp: HParams,
-                                     token: int32, seenCounts: Table[int32, int],
+                                     token: int32, tracker: PenaltyTracker,
                                      sampling: SamplingParams, rng: var Rand,
                                      gpuMs: var float32): int32 =
   ## Run one decode step via captured HIP Graph and GPU candidate extraction (avoids 1 MB/tok D2H).
@@ -7487,14 +7469,14 @@ proc forwardDecodeTokenSampledTimed*(engine: var HippoEngine, hp: HParams,
     gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream)
     hippoEventRecord(engine.ws.benchEndEvt, stream)
 
-  let dists = extractBatchDistributionsFromGpu(engine, hp, 1, seenCounts, sampling)
+  let dists = extractBatchDistributionsFromGpu(engine, hp, 1, tracker, sampling)
   gpuMs = hippoEventElapsedTime(engine.ws.benchStartEvt, engine.ws.benchEndEvt)
   sampleFromDistribution(dists[0], rng)
 
 proc forwardMtpStepStochasticTimed*(engine: var HippoEngine, hp: HParams,
                                     lastToken: int32, nDrafts, maxEmit: int,
                                     stopTokenIds: openArray[int32],
-                                    seenCounts: var Table[int32, int],
+                                    tracker: var PenaltyTracker,
                                     sampling: SamplingParams, rng: var Rand,
                                     emittedOut: var seq[int32],
                                     acceptedOut, draftedOut: var int,
@@ -7510,13 +7492,13 @@ proc forwardMtpStepStochasticTimed*(engine: var HippoEngine, hp: HParams,
   var kDraft = min(nDrafts, min(maxCtxDrafts, maxEmit - 1))
   if kDraft <= 0 or not engine.weights.mtp.present:
     if slot == 0:
-      let nextTok = forwardDecodeTokenSampledTimed(engine, hp, lastToken, seenCounts, sampling, rng, gpuMs)
+      let nextTok = forwardDecodeTokenSampledTimed(engine, hp, lastToken, tracker, sampling, rng, gpuMs)
       if engine.kv.slotCurLen.len > 0:
         engine.kv.slotCurLen[0] = engine.kv.curLen
         engine.slotCachedTokens[0].add(lastToken)
         if hp.arch == "qwen4exp":
           engine.slotPrevTokens[0].add(lastToken)
-      seenCounts[nextTok] = seenCounts.getOrDefault(nextTok) + 1
+      tracker.recordToken(nextTok)
       emittedOut.add(nextTok)
       return
     let stream = engine.ws.stream
@@ -7528,7 +7510,7 @@ proc forwardMtpStepStochasticTimed*(engine: var HippoEngine, hp: HParams,
       pleLookupAndUpload(engine, hp, [tokVal], startPos, slotIdx = slot)
     forwardGpuBody(engine, hp, 1, startPos, useDevPos = false, slotIdx = slot)
     gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream)
-    let dist = extractBatchDistributionsFromGpu(engine, hp, 1, seenCounts, sampling)[0]
+    let dist = extractBatchDistributionsFromGpu(engine, hp, 1, tracker, sampling)[0]
     hippoEventRecord(engine.ws.benchEndEvt, stream)
     hippoStreamSynchronize(stream)
     gpuMs = hippoEventElapsedTime(engine.ws.benchStartEvt, engine.ws.benchEndEvt)
@@ -7537,7 +7519,7 @@ proc forwardMtpStepStochasticTimed*(engine: var HippoEngine, hp: HParams,
     engine.slotCachedTokens[slot].add(lastToken)
     if hp.arch == "qwen4exp":
       engine.slotPrevTokens[slot].add(lastToken)
-    seenCounts[nextTok] = seenCounts.getOrDefault(nextTok) + 1
+    tracker.recordToken(nextTok)
     emittedOut.add(nextTok)
     return
 
@@ -7651,7 +7633,7 @@ proc forwardMtpStepStochasticTimed*(engine: var HippoEngine, hp: HParams,
                          HippoMemcpyDeviceToDevice, stream)
 
     let qDist = extractBatchDistributionsFromGpu(
-      engine, hp, 1, seenCounts, sampling,
+      engine, hp, 1, tracker, sampling,
       draftAdded.toOpenArray(0, draftAddedLen - 1))[0]
     let dTok = sampleFromDistribution(qDist, rng)
     draftDists[d] = qDist
@@ -7712,10 +7694,10 @@ proc forwardMtpStepStochasticTimed*(engine: var HippoEngine, hp: HParams,
   var nAcc = 0
   var rejected = false
   for j in 0 ..< kDraft:
-    let pDist = buildDistFromAdaptiveRow(engine, hp, candBatch, j, seenCounts, sampling, rawVerifyRow)
+    let pDist = buildDistFromAdaptiveRow(engine, hp, candBatch, j, tracker, sampling, rawVerifyRow)
     let (acc, tok) = speculativeSampleStep(drafts[j], draftDists[j], pDist, rng)
     emittedOut.add(tok)
-    seenCounts[tok] = seenCounts.getOrDefault(tok) + 1
+    tracker.recordToken(tok)
     if acc:
       inc nAcc
     else:
@@ -7723,10 +7705,10 @@ proc forwardMtpStepStochasticTimed*(engine: var HippoEngine, hp: HParams,
       break
 
   if not rejected:
-    let bonusDist = buildDistFromAdaptiveRow(engine, hp, candBatch, kDraft, seenCounts, sampling, rawVerifyRow)
+    let bonusDist = buildDistFromAdaptiveRow(engine, hp, candBatch, kDraft, tracker, sampling, rawVerifyRow)
     let bonusTok = sampleFromDistribution(bonusDist, rng)
     emittedOut.add(bonusTok)
-    seenCounts[bonusTok] = seenCounts.getOrDefault(bonusTok) + 1
+    tracker.recordToken(bonusTok)
 
   acceptedOut = nAcc
   let newLen = startPos + nAcc + 1
@@ -8453,15 +8435,15 @@ proc forwardDecodeBatchSampledTimed*(engine: var HippoEngine, hp: HParams,
                                      slots: openArray[int32],
                                      tokens: openArray[int32],
                                      samplings: openArray[SamplingParams],
-                                     seenCounts: openArray[ptr Table[int32, int]],
+                                     trackers: openArray[ptr PenaltyTracker],
                                      rngs: var seq[Rand]): tuple[
                                        tokens: seq[int32],
                                        gpuMs: float64] =
   ## Decode and sample one token per active slot in a single batched pass using lossless adaptive GPU filtering
-  ## (exact presence_penalty, repeat_penalty, min_p, top_k, and top_p parity with full-vocab CPU sampling).
+  ## (exact presence_penalty, repeat_penalty, penalty_last_n, min_p, top_k, and top_p parity with full-vocab CPU sampling).
   let batchSize = tokens.len
   if batchSize <= 0 or batchSize != slots.len or batchSize != samplings.len or
-     batchSize != seenCounts.len or batchSize != rngs.len or batchSize > GpuMaxBatchSlots:
+     batchSize != trackers.len or batchSize != rngs.len or batchSize > GpuMaxBatchSlots:
     raise newException(ValueError, "invalid batch size for sampled decode: " & $batchSize)
 
   result.tokens = newSeq[int32](batchSize)
@@ -8498,7 +8480,7 @@ proc forwardDecodeBatchSampledTimed*(engine: var HippoEngine, hp: HParams,
         result.tokens[i] = int32(nextTok)
       else:
         let candBatch = extractAdaptiveCandidatesRaw(engine, hp, 1, [true], [samplings[i]])
-        let dist = buildDistFromAdaptiveRow(engine, hp, candBatch, 0, seenCounts[i][], samplings[i], rowBuf)
+        let dist = buildDistFromAdaptiveRow(engine, hp, candBatch, 0, trackers[i][], samplings[i], rowBuf)
         result.tokens[i] = sampleFromDistribution(dist, rngs[i])
       totMs += hippoEventElapsedTime(engine.ws.benchStartEvt, engine.ws.benchEndEvt)
       engine.kv.slotCurLen[sl] = p + 1
@@ -8613,7 +8595,7 @@ proc forwardDecodeBatchSampledTimed*(engine: var HippoEngine, hp: HParams,
     if isGreedy(samplings[i]):
       result.tokens[i] = int32(argmaxHost[i])
     else:
-      let dist = buildDistFromAdaptiveRow(engine, hp, candBatch, i, seenCounts[i][], samplings[i], rowBuf)
+      let dist = buildDistFromAdaptiveRow(engine, hp, candBatch, i, trackers[i][], samplings[i], rowBuf)
       result.tokens[i] = sampleFromDistribution(dist, rngs[i])
     engine.kv.slotCurLen[sl] = int(batchPos[i]) + 1
     engine.slotCachedTokens[sl].add(tokens[i])
@@ -8738,7 +8720,7 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
                                maxEmits: openArray[int],
                                stopTokenIds: openArray[int32],
                                samplings: openArray[SamplingParams],
-                               seenCounts: openArray[ptr Table[int32, int]],
+                               trackers: openArray[ptr PenaltyTracker],
                                rngs: var seq[Rand],
                                emittedOut: var seq[seq[int32]],
                                acceptedOut, draftedOut: var seq[int],
@@ -8766,10 +8748,10 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
         forwardMtpStepTimed(engine, hp, lastTokens[j], nDrafts, maxEmits[j], stopTokenIds,
                             emittedOut[j], acceptedOut[j], draftedOut[j], gMs32, slot = sl)
         for tok in emittedOut[j]:
-          seenCounts[j][][tok] = seenCounts[j][].getOrDefault(tok) + 1
+          trackers[j][].recordToken(tok)
       else:
         forwardMtpStepStochasticTimed(engine, hp, lastTokens[j], nDrafts, maxEmits[j], stopTokenIds,
-                                      seenCounts[j][], samplings[j], rngs[j],
+                                      trackers[j][], samplings[j], rngs[j],
                                       emittedOut[j], acceptedOut[j], draftedOut[j], gMs32, slot = sl)
       totMs += float64(gMs32)
     gpuMs = totMs
@@ -8805,14 +8787,14 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
       gMs = stepMs
       for j in 0 ..< batchSize:
         emittedOut[j].add(nt[j])
-        seenCounts[j][][nt[j]] = seenCounts[j][].getOrDefault(nt[j]) + 1
+        trackers[j][].recordToken(nt[j])
     else:
       let (nt, stepMs) = forwardDecodeBatchSampledTimed(engine, hp, slots, lastTokens,
-                                                        samplings, seenCounts, rngs)
+                                                        samplings, trackers, rngs)
       gMs = stepMs
       for j in 0 ..< batchSize:
         emittedOut[j].add(nt[j])
-        seenCounts[j][][nt[j]] = seenCounts[j][].getOrDefault(nt[j]) + 1
+        trackers[j][].recordToken(nt[j])
     if engine.weights.mtp.present:
       var posC = newSeq[cint](batchSize)
       var slC = newSeq[cint](batchSize)
@@ -9004,7 +8986,7 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
           int32(argmaxDraftHost[j])
         else:
           let qDist = buildDistFromAdaptiveRow(
-            engine, hp, candBatch, j, seenCounts[j][], samplings[j], draftRowBuf,
+            engine, hp, candBatch, j, trackers[j][], samplings[j], draftRowBuf,
             draftAdded[j].toOpenArray(0, draftAddedLen[j] - 1))
           draftDists[j][d] = qDist
           let t = sampleFromDistribution(qDist, rngs[j])
@@ -9149,7 +9131,7 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
       while nAcc < slotDraftCap and int32(targetPreds[base + nAcc]) == drafts[j][nAcc]:
         let tok = drafts[j][nAcc]
         emittedOut[j].add(tok)
-        seenCounts[j][][tok] = seenCounts[j][].getOrDefault(tok) + 1
+        trackers[j][].recordToken(tok)
         inc nAcc
         if tok in stopTokenIds:
           hitStop = true
@@ -9157,17 +9139,17 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
       if not hitStop:
         let bonusTok = int32(targetPreds[base + nAcc])
         emittedOut[j].add(bonusTok)
-        seenCounts[j][][bonusTok] = seenCounts[j][].getOrDefault(bonusTok) + 1
+        trackers[j][].recordToken(bonusTok)
     else:
       let sp = samplings[j]
       var rejected = false
       var hitStop = false
       for v in 0 ..< slotDraftCap:
         let r = base + v
-        let pDist = buildDistFromAdaptiveRow(engine, hp, verifyCandBatch, r, seenCounts[j][], sp, rawVerifyRow)
+        let pDist = buildDistFromAdaptiveRow(engine, hp, verifyCandBatch, r, trackers[j][], sp, rawVerifyRow)
         let (acc, tok) = speculativeSampleStep(drafts[j][v], draftDists[j][v], pDist, rngs[j])
         emittedOut[j].add(tok)
-        seenCounts[j][][tok] = seenCounts[j][].getOrDefault(tok) + 1
+        trackers[j][].recordToken(tok)
         if acc:
           inc nAcc
           if tok in stopTokenIds:
@@ -9178,10 +9160,10 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
           break
       if not rejected and not hitStop:
         let r = base + nAcc
-        let bonusDist = buildDistFromAdaptiveRow(engine, hp, verifyCandBatch, r, seenCounts[j][], sp, rawVerifyRow)
+        let bonusDist = buildDistFromAdaptiveRow(engine, hp, verifyCandBatch, r, trackers[j][], sp, rawVerifyRow)
         let bonusTok = sampleFromDistribution(bonusDist, rngs[j])
         emittedOut[j].add(bonusTok)
-        seenCounts[j][][bonusTok] = seenCounts[j][].getOrDefault(bonusTok) + 1
+        trackers[j][].recordToken(bonusTok)
 
     acceptedOut[j] = nAcc
     nAccs[j] = nAcc

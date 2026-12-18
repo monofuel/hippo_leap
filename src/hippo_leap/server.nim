@@ -75,6 +75,7 @@ proc runServer*(cfg: ServerConfig) =
   inferMaxContext = cfg.maxContextLen
   inferKvQuant = if cfg.kvQuantQ8: "q8_0" else: "f16"
   inferServedModelName = cfg.servedModelName.strip()
+  inferPenaltyLastN = max(0, cfg.penaltyLastN)
   inferStartupLoraActive = false
   inferStartupLoraName = ""
   inferStartupLoraPath = ""
