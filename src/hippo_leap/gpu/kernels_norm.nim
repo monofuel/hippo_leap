@@ -1394,3 +1394,471 @@ proc gpuConvertF32ToF16*(dstF16, srcF32: pointer, nElems: int, stream: HippoStre
     let grid = newDim3(((nElems + GpuBlockSize - 1) div GpuBlockSize).uint32)
     hippoLaunchKernel(convertF32ToF16ScalarKernel, gridDim = grid, blockDim = blk,
                       stream = stream, args = hippoArgs(dPtr, sPtr, n))
+
+const
+  StochDraftMaxDistOut* = 128
+  StochDraftParamStride* = 5
+
+proc seenBitsetSetBatchKernel(bitset: ptr uint32, slotIds, tokOffsets, tokCounts, tokIds: ptr cint,
+                              bitsetWords, nSlotsBatch: cint) {.hippoGlobal.} =
+  ## Set presence-penalty bitset bits for per-slot newly generated (or synced) token IDs.
+  let j = cint(blockIdx.x)
+  if threadIdx.x != 0'u32 or j >= nSlotsBatch:
+    return
+  let sl = cast[ptr UncheckedArray[cint]](slotIds)[j]
+  let off = cast[ptr UncheckedArray[cint]](tokOffsets)[j]
+  let cnt = cast[ptr UncheckedArray[cint]](tokCounts)[j]
+  let bs = cast[ptr UncheckedArray[uint32]](bitset)
+  let toks = cast[ptr UncheckedArray[cint]](tokIds)
+  let slotBase = int64(sl) * int64(bitsetWords)
+  var i = 0'i32
+  while i < cnt:
+    let tok = toks[off + i]
+    if tok >= 0'i32:
+      let wIdx = tok shr 5'i32
+      if wIdx < bitsetWords:
+        let bit = 1'u32 shl uint32(tok and 31'i32)
+        bs[slotBase + int64(wIdx)] = bs[slotBase + int64(wIdx)] or bit
+    i = i + 1'i32
+
+proc gpuSeenBitsetSetBatch*(bitset, slotIds, tokOffsets, tokCounts, tokIds: pointer,
+                            bitsetWords, nSlotsBatch: int, stream: HippoStream) =
+  ## Update per-slot GPU presence-penalty bitsets from flat per-slot token ranges.
+  if nSlotsBatch <= 0 or bitsetWords <= 0:
+    return
+  var bPtr = bitset; var sPtr = slotIds; var oPtr = tokOffsets; var cPtr = tokCounts; var tPtr = tokIds
+  var bw = bitsetWords.cint; var ns = nSlotsBatch.cint
+  hippoLaunchKernel(seenBitsetSetBatchKernel, gridDim = newDim3(uint32(nSlotsBatch)),
+                    blockDim = newDim3(1'u32), stream = stream,
+                    args = hippoArgs(bPtr, sPtr, oPtr, cPtr, tPtr, bw, ns))
+
+proc mtpSampleDraftFromCandsBatchKernel(
+  tokenIdBuf, batchPosBuf, batchSlotBuf, argmaxBuf, draftOutBuf: ptr cint,
+  distCountOut, distIdsOut: ptr int32, distProbsOut: ptr cfloat,
+  overflowBuf: ptr int32,
+  candCounts, candIds: ptr int32,
+  candVals, candChosenDelta, candTotalZ, candMaxDelta, candInvTemp: ptr cfloat,
+  seenBitset: ptr uint32,
+  paramsBuf, randUBuf: ptr cfloat,
+  nVocab, bitsetWords, maxCandOut, maxDistOut, kDraft, draftIdx: cint
+) {.hippoGlobal.} =
+  ## Opt #159: In-graph GPU stochastic (or mixed greedy) MTP draft sampler over adaptive candidates + GPU seenBitset.
+  ## Computes exact penalized top-K / min-P / top-P distribution, samples next draft token, advances tokenIdBuf & batchPosBuf.
+  var sId {.hippoShared.}: array[1024, int32]
+  var sVal {.hippoShared.}: array[1024, cfloat]
+  var sTopId {.hippoShared.}: array[128, int32]
+  var sTopVal {.hippoShared.}: array[128, cfloat]
+  var sTopProb {.hippoShared.}: array[128, cfloat]
+  var sRedVal {.hippoShared.}: array[GpuBlockSize, cfloat]
+  var sRedPos {.hippoShared.}: array[GpuBlockSize, int32]
+  var sRedTok {.hippoShared.}: array[GpuBlockSize, int32]
+  var sStatus {.hippoShared.}: array[4, int32]
+  var sScalarF {.hippoShared.}: array[4, cfloat]
+
+  let j = cint(blockIdx.x)
+  let tid = cint(threadIdx.x)
+  let pArr = cast[ptr UncheckedArray[cfloat]](paramsBuf)
+  let pBase = j * StochDraftParamStride.cint
+  let temp = pArr[pBase]
+  let topP = pArr[pBase + 1'i32]
+  let minPCutoff = pArr[pBase + 2'i32]
+  let presPen = pArr[pBase + 3'i32]
+  let topK = cint(pArr[pBase + 4'i32])
+
+  let ovArr = cast[ptr UncheckedArray[int32]](overflowBuf)
+  let tokArr = cast[ptr UncheckedArray[cint]](tokenIdBuf)
+  let posArr = cast[ptr UncheckedArray[cint]](batchPosBuf)
+  let dOutArr = cast[ptr UncheckedArray[cint]](draftOutBuf)
+  let dcOut = cast[ptr UncheckedArray[int32]](distCountOut)
+  let diOut = cast[ptr UncheckedArray[int32]](distIdsOut)
+  let dpOut = cast[ptr UncheckedArray[cfloat]](distProbsOut)
+  let draftSlotIdx = j * kDraft + draftIdx
+  let distBase = draftSlotIdx * maxDistOut
+
+  if temp <= 0.0'f32:
+    if tid == 0'i32:
+      let tok = cast[ptr UncheckedArray[cint]](argmaxBuf)[j]
+      dOutArr[draftSlotIdx] = tok
+      tokArr[j] = tok
+      posArr[j] = posArr[j] + 1'i32
+      dcOut[draftSlotIdx] = 1'i32
+      diOut[distBase] = int32(tok)
+      dpOut[distBase] = 1.0'f32
+    return
+
+  if ovArr[j] != 0'i32:
+    if tid == 0'i32:
+      let tok = cast[ptr UncheckedArray[cint]](argmaxBuf)[j]
+      dOutArr[draftSlotIdx] = tok
+      tokArr[j] = tok
+      posArr[j] = posArr[j] + 1'i32
+      dcOut[draftSlotIdx] = 0'i32
+    return
+
+  let cnt = cint(cast[ptr UncheckedArray[int32]](candCounts)[j])
+  let maxD = cast[ptr UncheckedArray[cfloat]](candMaxDelta)[j]
+  if cnt <= 0'i32 or cnt > maxCandOut or cnt > 1024'i32 or maxD < 0.0'f32:
+    if tid == 0'i32:
+      ovArr[j] = 1'i32
+      let tok = cast[ptr UncheckedArray[cint]](argmaxBuf)[j]
+      dOutArr[draftSlotIdx] = tok
+      tokArr[j] = tok
+      posArr[j] = posArr[j] + 1'i32
+      dcOut[draftSlotIdx] = 0'i32
+    return
+
+  let cOff = j * maxCandOut
+  let cIds = cast[ptr UncheckedArray[int32]](candIds)
+  let cVals = cast[ptr UncheckedArray[cfloat]](candVals)
+  let chosenD = cast[ptr UncheckedArray[cfloat]](candChosenDelta)[j]
+  let totalZ = cast[ptr UncheckedArray[cfloat]](candTotalZ)[j]
+  let invT = cast[ptr UncheckedArray[cfloat]](candInvTemp)[j]
+  let sl = cast[ptr UncheckedArray[cint]](batchSlotBuf)[j]
+  let bs = cast[ptr UncheckedArray[uint32]](seenBitset)
+  let slotBsBase = int64(sl) * int64(bitsetWords)
+
+  # Step 1: Load raw candidates into LDS and compute rawMax.
+  var localRawMax = -1e38'f32
+  var idx = tid
+  while idx < cnt:
+    let id = cIds[cOff + idx]
+    let v = cVals[cOff + idx]
+    sId[idx] = id
+    sVal[idx] = v
+    if v > localRawMax:
+      localRawMax = v
+    idx = idx + GpuBlockSize.cint
+  sRedVal[tid] = localRawMax
+  hippoSyncthreads()
+  var rStride = GpuBlockSize.cint shr 1'i32
+  while rStride > 0'i32:
+    if tid < rStride:
+      if sRedVal[tid + rStride] > sRedVal[tid]:
+        sRedVal[tid] = sRedVal[tid + rStride]
+    hippoSyncthreads()
+    rStride = rStride shr 1'i32
+  if tid == 0'i32:
+    sScalarF[0] = sRedVal[0]
+  hippoSyncthreads()
+  let rawMax = sScalarF[0]
+  let rawFloor = rawMax - chosenD
+
+  # Step 2: Apply presence_penalty (GPU seenBitset + earlier drafts in this chain), compute penMax, aboveFloor, keptZ.
+  var localPenMax = -1e38'f32
+  var localAbove = 0'i32
+  var localKeptZ = 0.0'f32
+  idx = tid
+  while idx < cnt:
+    let id = sId[idx]
+    var v = sVal[idx]
+    if presPen > 0.0'f32 and id >= 0'i32 and id < nVocab:
+      var seen = false
+      let wIdx = cint(id) shr 5'i32
+      if wIdx < bitsetWords:
+        let word = bs[slotBsBase + int64(wIdx)]
+        if ((word shr uint32(id and 31'i32)) and 1'u32) != 0'u32:
+          seen = true
+      if not seen:
+        var pd = 0'i32
+        while pd < draftIdx:
+          if dOutArr[j * kDraft + pd] == cint(id):
+            seen = true
+            break
+          pd = pd + 1'i32
+      if seen:
+        v = v - presPen
+        sVal[idx] = v
+    if v > localPenMax:
+      localPenMax = v
+    if v >= rawFloor:
+      localAbove = localAbove + 1'i32
+    if invT > 0.0'f32:
+      localKeptZ = localKeptZ + hippoExpf((v - rawMax) * invT)
+    idx = idx + GpuBlockSize.cint
+
+  sRedVal[tid] = localPenMax
+  sRedPos[tid] = localAbove
+  hippoSyncthreads()
+  rStride = GpuBlockSize.cint shr 1'i32
+  while rStride > 0'i32:
+    if tid < rStride:
+      if sRedVal[tid + rStride] > sRedVal[tid]:
+        sRedVal[tid] = sRedVal[tid + rStride]
+      sRedPos[tid] = sRedPos[tid] + sRedPos[tid + rStride]
+    hippoSyncthreads()
+    rStride = rStride shr 1'i32
+  if tid == 0'i32:
+    sScalarF[1] = sRedVal[0]
+    sStatus[1] = sRedPos[0]
+  hippoSyncthreads()
+  let penMax = sScalarF[1]
+  let aboveFloor = sStatus[1]
+
+  var keptZ = 0.0'f32
+  if invT > 0.0'f32:
+    sRedVal[tid] = localKeptZ
+    hippoSyncthreads()
+    rStride = GpuBlockSize.cint shr 1'i32
+    while rStride > 0'i32:
+      if tid < rStride:
+        sRedVal[tid] = sRedVal[tid] + sRedVal[tid + rStride]
+      hippoSyncthreads()
+      rStride = rStride shr 1'i32
+    if tid == 0'i32:
+      sScalarF[2] = sRedVal[0]
+    hippoSyncthreads()
+    keptZ = sScalarF[2]
+
+  # Step 3: Validate exact adaptive extraction coverage (matching buildDistFromAdaptiveRow).
+  let reachedMax = chosenD >= maxD - 1e-4'f32
+  let exactTopK = topK > 0'i32 and aboveFloor >= topK
+  let exactTopP = topK <= 0'i32 and presPen == 0.0'f32 and
+                  topP > 0.0'f32 and topP < 1.0'f32 and
+                  totalZ > 0.0'f32 and keptZ >= totalZ * topP + 1e-5'f32
+  if not (reachedMax or exactTopK or exactTopP):
+    if tid == 0'i32:
+      ovArr[j] = 1'i32
+      let tok = cast[ptr UncheckedArray[cint]](argmaxBuf)[j]
+      dOutArr[draftSlotIdx] = tok
+      tokArr[j] = tok
+      posArr[j] = posArr[j] + 1'i32
+      dcOut[draftSlotIdx] = 0'i32
+    return
+
+  # Step 4: Apply post-penalty min-p / log-prob cutoff when presence_penalty > 0, count valid candidates & allSumProb.
+  let invTemp = 1.0'f32 / temp
+  let cutFloor = penMax - minPCutoff
+  var localValid = 0'i32
+  var localAllSum = 0.0'f32
+  idx = tid
+  while idx < cnt:
+    let v = sVal[idx]
+    if presPen > 0.0'f32 and v < cutFloor:
+      sVal[idx] = -1e38'f32
+    else:
+      localValid = localValid + 1'i32
+      if topK <= 0'i32:
+        localAllSum = localAllSum + hippoExpf((v - penMax) * invTemp)
+    idx = idx + GpuBlockSize.cint
+
+  sRedPos[tid] = localValid
+  sRedVal[tid] = localAllSum
+  hippoSyncthreads()
+  rStride = GpuBlockSize.cint shr 1'i32
+  while rStride > 0'i32:
+    if tid < rStride:
+      sRedPos[tid] = sRedPos[tid] + sRedPos[tid + rStride]
+      sRedVal[tid] = sRedVal[tid] + sRedVal[tid + rStride]
+    hippoSyncthreads()
+    rStride = rStride shr 1'i32
+  if tid == 0'i32:
+    sStatus[0] = 0'i32
+    sStatus[1] = sRedPos[0]
+    sScalarF[2] = sRedVal[0]
+  hippoSyncthreads()
+  let validCount = sStatus[1]
+  let allSumProb = sScalarF[2]
+
+  if validCount <= 0'i32 or (topK > maxDistOut):
+    if tid == 0'i32:
+      ovArr[j] = 1'i32
+      let tok = cast[ptr UncheckedArray[cint]](argmaxBuf)[j]
+      dOutArr[draftSlotIdx] = tok
+      tokArr[j] = tok
+      posArr[j] = posArr[j] + 1'i32
+      dcOut[draftSlotIdx] = 0'i32
+    return
+
+  let wantTopP = topP > 0.0'f32 and topP < 1.0'f32
+  if topK <= 0'i32 and (not wantTopP) and validCount > maxDistOut:
+    if tid == 0'i32:
+      ovArr[j] = 1'i32
+      let tok = cast[ptr UncheckedArray[cint]](argmaxBuf)[j]
+      dOutArr[draftSlotIdx] = tok
+      tokArr[j] = tok
+      posArr[j] = posArr[j] + 1'i32
+      dcOut[draftSlotIdx] = 0'i32
+    return
+
+  # Step 5: Iteratively extract descending (val, -id) candidates via parallel block argmax.
+  let maxExtract =
+    if topK > 0'i32:
+      if validCount < topK: validCount else: topK
+    else:
+      if validCount < maxDistOut: validCount else: maxDistOut
+  let denomPre =
+    if topK <= 0'i32:
+      if exactTopP and (not reachedMax) and totalZ > allSumProb: totalZ else: allSumProb
+    else:
+      0.0'f32
+  let invDenomPre = if denomPre > 0.0'f32: 1.0'f32 / denomPre else: 1.0'f32
+
+  if tid == 0'i32:
+    sStatus[2] = 0'i32 # extractedCount
+    sScalarF[3] = 0.0'f32 # running cumProb for topK<=0 early stop
+  hippoSyncthreads()
+
+  var stepK = 0'i32
+  while stepK < maxExtract:
+    var bVal = -1e38'f32
+    var bTok = 2147483647'i32
+    var bPos = -1'i32
+    idx = tid
+    while idx < cnt:
+      let v = sVal[idx]
+      let id = sId[idx]
+      if v > bVal or (v == bVal and id < bTok and v > -1e37'f32):
+        bVal = v
+        bTok = id
+        bPos = idx
+      idx = idx + GpuBlockSize.cint
+    sRedVal[tid] = bVal
+    sRedTok[tid] = bTok
+    sRedPos[tid] = bPos
+    hippoSyncthreads()
+    rStride = GpuBlockSize.cint shr 1'i32
+    while rStride > 0'i32:
+      if tid < rStride:
+        let ov = sRedVal[tid + rStride]
+        let ot = sRedTok[tid + rStride]
+        let op = sRedPos[tid + rStride]
+        if ov > sRedVal[tid] or (ov == sRedVal[tid] and ot < sRedTok[tid] and ov > -1e37'f32):
+          sRedVal[tid] = ov
+          sRedTok[tid] = ot
+          sRedPos[tid] = op
+      hippoSyncthreads()
+      rStride = rStride shr 1'i32
+    if tid == 0'i32:
+      let wp = sRedPos[0]
+      if wp < 0'i32 or sRedVal[0] <= -1e37'f32:
+        sStatus[0] = 2'i32
+      else:
+        sTopId[stepK] = sRedTok[0]
+        sTopVal[stepK] = sRedVal[0]
+        sVal[wp] = -1e38'f32
+        sStatus[2] = stepK + 1'i32
+        if topK <= 0'i32 and wantTopP:
+          let pCur = hippoExpf((sRedVal[0] - sTopVal[0]) * invTemp)
+          sTopProb[stepK] = pCur
+          sScalarF[3] = sScalarF[3] + pCur * invDenomPre
+          if sScalarF[3] >= topP:
+            sStatus[0] = 2'i32
+    hippoSyncthreads()
+    if sStatus[0] == 2'i32:
+      break
+    stepK = stepK + 1'i32
+
+  # Step 6: Finalize softmax, top-P truncation, renormalization, and CDF draw on thread 0.
+  if tid == 0'i32:
+    var keepCount = sStatus[2]
+    if keepCount <= 0'i32:
+      ovArr[j] = 1'i32
+      let tok = cast[ptr UncheckedArray[cint]](argmaxBuf)[j]
+      dOutArr[draftSlotIdx] = tok
+      tokArr[j] = tok
+      posArr[j] = posArr[j] + 1'i32
+      dcOut[draftSlotIdx] = 0'i32
+      return
+    if topK <= 0'i32 and wantTopP and sScalarF[3] < topP and validCount > keepCount:
+      ovArr[j] = 1'i32
+      let tok = cast[ptr UncheckedArray[cint]](argmaxBuf)[j]
+      dOutArr[draftSlotIdx] = tok
+      tokArr[j] = tok
+      posArr[j] = posArr[j] + 1'i32
+      dcOut[draftSlotIdx] = 0'i32
+      return
+
+    let maxVal = sTopVal[0]
+    var sumProb = 0.0'f64
+    var k = 0'i32
+    while k < keepCount:
+      let p = float64(hippoExpf((sTopVal[k] - maxVal) * invTemp))
+      sTopProb[k] = cfloat(p)
+      sumProb = sumProb + p
+      k = k + 1'i32
+
+    if sumProb <= 0.0'f64:
+      let tok = cint(sTopId[0])
+      dOutArr[draftSlotIdx] = tok
+      tokArr[j] = tok
+      posArr[j] = posArr[j] + 1'i32
+      dcOut[draftSlotIdx] = 1'i32
+      diOut[distBase] = sTopId[0]
+      dpOut[distBase] = 1.0'f32
+      return
+
+    if topK > 0'i32 and wantTopP:
+      let invSum = 1.0'f64 / sumProb
+      var cum = 0.0'f64
+      var cut = keepCount
+      k = 0'i32
+      while k < keepCount:
+        cum = cum + float64(sTopProb[k]) * invSum
+        if cum >= float64(topP):
+          cut = k + 1'i32
+          break
+        k = k + 1'i32
+      if cut < 1'i32:
+        cut = 1'i32
+      keepCount = cut
+
+    var finalSum = 0.0'f64
+    k = 0'i32
+    while k < keepCount:
+      finalSum = finalSum + float64(sTopProb[k])
+      k = k + 1'i32
+    let invFinal = if finalSum > 0.0'f64: 1.0'f64 / finalSum else: 1.0'f64
+    var normTotal = 0.0'f64
+    k = 0'i32
+    while k < keepCount:
+      let np = cfloat(float64(sTopProb[k]) * invFinal)
+      sTopProb[k] = np
+      diOut[distBase + k] = sTopId[k]
+      dpOut[distBase + k] = np
+      normTotal = normTotal + float64(np)
+      k = k + 1'i32
+    dcOut[draftSlotIdx] = keepCount
+
+    var pickedTok = cint(sTopId[keepCount - 1'i32])
+    if keepCount == 1'i32:
+      pickedTok = cint(sTopId[0])
+    else:
+      let u = float64(cast[ptr UncheckedArray[cfloat]](randUBuf)[draftSlotIdx])
+      let target = u * normTotal
+      var acc = 0.0'f64
+      k = 0'i32
+      while k < keepCount:
+        acc = acc + float64(sTopProb[k])
+        if acc >= target:
+          pickedTok = cint(sTopId[k])
+          break
+        k = k + 1'i32
+    dOutArr[draftSlotIdx] = pickedTok
+    tokArr[j] = pickedTok
+    posArr[j] = posArr[j] + 1'i32
+
+proc gpuMtpSampleDraftFromCandsBatch*(
+  tokenIdBuf, batchPosBuf, batchSlotBuf, argmaxBuf, draftOutBuf: pointer,
+  distCountOut, distIdsOut, distProbsOut, overflowBuf: pointer,
+  candCounts, candIds, candVals, candChosenDelta, candTotalZ, candMaxDelta, candInvTemp: pointer,
+  seenBitset, paramsBuf, randUBuf: pointer,
+  nVocab, bitsetWords, maxCandOut, maxDistOut, batchSize, kDraft, draftIdx: int,
+  stream: HippoStream
+) =
+  ## Sample one stochastic/mixed MTP draft step across B slots directly on GPU and advance tokenIdBuf/batchPosBuf.
+  if batchSize <= 0:
+    return
+  var tb = tokenIdBuf; var pb = batchPosBuf; var sb = batchSlotBuf; var ab = argmaxBuf; var db = draftOutBuf
+  var dco = distCountOut; var dio = distIdsOut; var dpo = distProbsOut; var ov = overflowBuf
+  var cc = candCounts; var ci = candIds; var cv = candVals; var cd = candChosenDelta
+  var tz = candTotalZ; var md = candMaxDelta; var it = candInvTemp
+  var bs = seenBitset; var pr = paramsBuf; var ru = randUBuf
+  var nv = nVocab.cint; var bw = bitsetWords.cint; var mco = maxCandOut.cint
+  var mdo = maxDistOut.cint; var kd = kDraft.cint; var di = draftIdx.cint
+  hippoLaunchKernel(mtpSampleDraftFromCandsBatchKernel,
+                    gridDim = newDim3(uint32(batchSize)),
+                    blockDim = newDim3(GpuBlockSize.uint32),
+                    stream = stream,
+                    args = hippoArgs(tb, pb, sb, ab, db, dco, dio, dpo, ov,
+                                     cc, ci, cv, cd, tz, md, it, bs, pr, ru,
+                                     nv, bw, mco, mdo, kd, di))

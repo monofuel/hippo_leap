@@ -4,7 +4,7 @@
 import
   std/math,
   hippo,
-  hippo_leap/[model, quant],
+  hippo_leap/[model, quant, sampling],
   hippo_leap/gpu/[types, kernels_norm, kernels_quant, kernels_attn, kernels_deltanet, kernels_moe, kernels_qwen4, kernels_lora]
 
 proc approxEq(a, b: float32, tol = 1e-4'f32): bool =
@@ -16104,6 +16104,174 @@ proc testOpt158MtpAdvanceDraftBatch(stream: HippoStream) =
       doAssert gotPos[j] == initPos[j] + cint(K), "opt158 batchPosBuf mismatch at j=" & $j
   echo "PASS: testOpt158MtpAdvanceDraftBatch"
 
+proc testOpt159StochDraftChainSampler(stream: HippoStream) =
+  ## Verify gpuSeenBitsetSetBatch + gpuMtpSampleDraftFromCandsBatch exact parity against CPU buildSampleDistribution across 3 chained drafts.
+  const
+    NVocab = 16384
+    B = 4
+    KDraft = 3
+    MaxCand = 1024
+    BitsetWords = (NVocab + 31) div 32
+
+  var logits = newSeq[float32](B * NVocab)
+  for j in 0 ..< B:
+    for v in 0 ..< NVocab:
+      logits[j * NVocab + v] = -8.0'f32 - float32((v * 37 + j * 13) mod 100) * 0.05'f32
+    # Plant 600 competitive tokens near peak (spans all 8 warps > 256!) including an exact tie at 42 and 100.
+    logits[j * NVocab + 42] = 6.0'f32
+    logits[j * NVocab + 100] = 6.0'f32
+    for k in 0 ..< 598:
+      let tokId = 200 + k * 23 + j * 3
+      logits[j * NVocab + tokId] = 5.95'f32 - float32(k) * 0.020'f32
+
+  let samplings = [
+    SamplingParams(temperature: 0.6'f32, topP: 0.95'f32, topK: 20, minP: 0.0'f32, presencePenalty: 0.5'f32, repeatPenalty: 1.0'f32),
+    SamplingParams(temperature: 0.7'f32, topP: 0.80'f32, topK: 20, minP: 0.0'f32, presencePenalty: 1.5'f32, repeatPenalty: 1.0'f32),
+    SamplingParams(temperature: 0.8'f32, topP: 0.90'f32, topK: 0, minP: 0.0'f32, presencePenalty: 0.0'f32, repeatPenalty: 1.0'f32),
+    SamplingParams(temperature: 0.0'f32, topP: 1.0'f32, topK: 0, minP: 0.0'f32, presencePenalty: 0.0'f32, repeatPenalty: 1.0'f32),
+  ]
+  var trackers = [initPenaltyTracker(0), initPenaltyTracker(0), initPenaltyTracker(0), initPenaltyTracker(0)]
+  # Pre-populate seen tokens for slots 0 & 1 (including tied peak token 42 in slot 0 and 100 in slot 1!).
+  for tok in [42'i32, 200'i32, 238'i32]:
+    trackers[0].recordToken(tok)
+  for tok in [100'i32, 203'i32, 222'i32, 42'i32]:
+    trackers[1].recordToken(tok)
+
+  let dLogits = uploadGpuBuf(addr logits[0], logits.len * sizeof(float32), stream)
+  let dArgmax = allocGpuBuf(B * sizeof(cint))
+  let dArgPart = allocGpuBuf(argmaxScratchBytes(B))
+  gpuArgmaxBatch(dArgmax.devPtr, dLogits.devPtr, NVocab, B, stream, scratchBuf = dArgPart.devPtr)
+
+  var wantMin = newSeq[int32](B)
+  var extraDelta = newSeq[float32](B)
+  var maxDelta = newSeq[float32](B)
+  var invTemp = newSeq[float32](B)
+  var params = newSeq[float32](B * StochDraftParamStride)
+  for j in 0 ..< B:
+    let sp = samplings[j]
+    let pb = j * StochDraftParamStride
+    if isGreedy(sp):
+      maxDelta[j] = -1.0'f32
+      params[pb] = 0.0'f32; params[pb + 1] = 1.0'f32; params[pb + 2] = 0.0'f32
+      params[pb + 3] = 0.0'f32; params[pb + 4] = 0.0'f32
+    else:
+      let baseCut = computeLogitDeltaCutoff(sp)
+      wantMin[j] = int32(sp.topK)
+      extraDelta[j] = sp.presencePenalty
+      maxDelta[j] = baseCut + sp.presencePenalty
+      invTemp[j] = if sp.topK <= 0 and sp.presencePenalty == 0.0'f32 and sp.topP > 0.0'f32 and sp.topP < 1.0'f32:
+                     1.0'f32 / sp.temperature else: 0.0'f32
+      params[pb] = sp.temperature
+      params[pb + 1] = sp.topP
+      params[pb + 2] = baseCut
+      params[pb + 3] = sp.presencePenalty
+      params[pb + 4] = float32(sp.topK)
+
+  let dWantMin = uploadGpuBuf(addr wantMin[0], B * sizeof(int32), stream)
+  let dExtraDelta = uploadGpuBuf(addr extraDelta[0], B * sizeof(float32), stream)
+  let dMaxDelta = uploadGpuBuf(addr maxDelta[0], B * sizeof(float32), stream)
+  let dInvTemp = uploadGpuBuf(addr invTemp[0], B * sizeof(float32), stream)
+  let dCounts = allocGpuBuf(B * sizeof(int32))
+  let dIds = allocGpuBuf(B * MaxCand * sizeof(int32))
+  let dVals = allocGpuBuf(B * MaxCand * sizeof(float32))
+  let dChosen = allocGpuBuf(B * sizeof(float32))
+  let dTotalZ = allocGpuBuf(B * sizeof(float32))
+  let dHist = allocGpuBuf(B * LogitHistBins * sizeof(int32))
+  let dBlockZ = allocGpuBuf(B * LogitFilterBlocks * sizeof(float32))
+
+  let dBitset = allocGpuBuf(B * BitsetWords * sizeof(uint32))
+  zeroGpuBuf(dBitset, stream)
+  var syncSlots = [0'i32, 1'i32]
+  var syncOffs = [0'i32, 3'i32]
+  var syncCnts = [3'i32, 4'i32]
+  var syncToks = [42'i32, 200'i32, 238'i32, 100'i32, 203'i32, 222'i32, 42'i32]
+  let dSS = uploadGpuBuf(addr syncSlots[0], sizeof(syncSlots), stream)
+  let dSO = uploadGpuBuf(addr syncOffs[0], sizeof(syncOffs), stream)
+  let dSC = uploadGpuBuf(addr syncCnts[0], sizeof(syncCnts), stream)
+  let dST = uploadGpuBuf(addr syncToks[0], sizeof(syncToks), stream)
+  gpuSeenBitsetSetBatch(dBitset.devPtr, dSS.devPtr, dSO.devPtr, dSC.devPtr, dST.devPtr, BitsetWords, 2, stream)
+
+  var initToks = [1'i32, 2'i32, 3'i32, 4'i32]
+  var initPos = [10'i32, 20'i32, 30'i32, 40'i32]
+  var slotIds = [0'i32, 1'i32, 2'i32, 3'i32]
+  var randU = [
+    0.15'f32, 0.55'f32, 0.85'f32,
+    0.25'f32, 0.65'f32, 0.10'f32,
+    0.40'f32, 0.75'f32, 0.20'f32,
+    0.00'f32, 0.00'f32, 0.00'f32,
+  ]
+  let dTok = uploadGpuBuf(addr initToks[0], sizeof(initToks), stream)
+  let dPos = uploadGpuBuf(addr initPos[0], sizeof(initPos), stream)
+  let dSl = uploadGpuBuf(addr slotIds[0], sizeof(slotIds), stream)
+  let dDraftOut = allocGpuBuf(B * KDraft * sizeof(cint))
+  let dDistCnt = allocGpuBuf(B * KDraft * sizeof(int32))
+  let dDistIds = allocGpuBuf(B * KDraft * StochDraftMaxDistOut * sizeof(int32))
+  let dDistProbs = allocGpuBuf(B * KDraft * StochDraftMaxDistOut * sizeof(float32))
+  let dOverflow = allocGpuBuf(B * sizeof(int32))
+  zeroGpuBuf(dOverflow, stream)
+  let dParams = uploadGpuBuf(addr params[0], params.len * sizeof(float32), stream)
+  let dRandU = uploadGpuBuf(addr randU[0], sizeof(randU), stream)
+
+  # Run 3 chained drafts on GPU using identical logits each step so intra-chain presence penalty is exercised!
+  for d in 0 ..< KDraft:
+    gpuExtractAdaptiveCandidatesBatch(
+      dCounts.devPtr, dIds.devPtr, dVals.devPtr, dChosen.devPtr, dTotalZ.devPtr,
+      dHist.devPtr, dBlockZ.devPtr, dWantMin.devPtr, dExtraDelta.devPtr,
+      dMaxDelta.devPtr, dInvTemp.devPtr, dLogits.devPtr, dArgmax.devPtr,
+      NVocab, B, MaxCand, stream)
+    gpuMtpSampleDraftFromCandsBatch(
+      dTok.devPtr, dPos.devPtr, dSl.devPtr, dArgmax.devPtr, dDraftOut.devPtr,
+      dDistCnt.devPtr, dDistIds.devPtr, dDistProbs.devPtr, dOverflow.devPtr,
+      dCounts.devPtr, dIds.devPtr, dVals.devPtr, dChosen.devPtr, dTotalZ.devPtr,
+      dMaxDelta.devPtr, dInvTemp.devPtr, dBitset.devPtr, dParams.devPtr, dRandU.devPtr,
+      NVocab, BitsetWords, MaxCand, StochDraftMaxDistOut, B, KDraft, d, stream)
+  hippoStreamSynchronize(stream)
+
+  var gotDrafts = newSeq[cint](B * KDraft)
+  var gotOv = newSeq[int32](B)
+  var gotCnt = newSeq[int32](B * KDraft)
+  var gotIds = newSeq[int32](B * KDraft * StochDraftMaxDistOut)
+  var gotProbs = newSeq[float32](B * KDraft * StochDraftMaxDistOut)
+  var gotPos = newSeq[cint](B)
+  hippoMemcpy(addr gotDrafts[0], dDraftOut.devPtr, gotDrafts.len * sizeof(cint), HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr gotOv[0], dOverflow.devPtr, gotOv.len * sizeof(int32), HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr gotCnt[0], dDistCnt.devPtr, gotCnt.len * sizeof(int32), HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr gotIds[0], dDistIds.devPtr, gotIds.len * sizeof(int32), HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr gotProbs[0], dDistProbs.devPtr, gotProbs.len * sizeof(float32), HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr gotPos[0], dPos.devPtr, gotPos.len * sizeof(cint), HippoMemcpyDeviceToHost)
+
+  for j in 0 ..< B:
+    doAssert gotOv[j] == 0'i32, "opt159 unexpected overflow on slot " & $j
+    doAssert gotPos[j] == initPos[j] + cint(KDraft), "opt159 pos mismatch on slot " & $j
+    var extra: seq[int32]
+    for d in 0 ..< KDraft:
+      let dsIdx = j * KDraft + d
+      var row = logits[j * NVocab ..< (j + 1) * NVocab]
+      let refDist = buildSampleDistribution(row, trackers[j], samplings[j], extra)
+      let gc = int(gotCnt[dsIdx])
+      doAssert gc == refDist.len, "opt159 dist len mismatch j=" & $j & " d=" & $d & " got=" & $gc & " ref=" & $refDist.len
+      let base = dsIdx * StochDraftMaxDistOut
+      var probSum = 0.0'f64
+      for k in 0 ..< gc:
+        doAssert gotIds[base + k] == refDist[k].id, "opt159 id mismatch j=" & $j & " d=" & $d & " k=" & $k
+        doAssert approxEq(gotProbs[base + k], refDist[k].prob, 1e-4'f32),
+          "opt159 prob mismatch j=" & $j & " d=" & $d & " k=" & $k & " got=" & $gotProbs[base + k] & " ref=" & $refDist[k].prob
+        probSum += float64(refDist[k].prob)
+      var refTok = refDist[^1].id
+      if refDist.len == 1:
+        refTok = refDist[0].id
+      else:
+        let target = float64(randU[dsIdx]) * probSum
+        var acc = 0.0'f64
+        for c in refDist:
+          acc += float64(c.prob)
+          if acc >= target:
+            refTok = c.id
+            break
+      doAssert int32(gotDrafts[dsIdx]) == refTok, "opt159 sampled tok mismatch j=" & $j & " d=" & $d & " got=" & $gotDrafts[dsIdx] & " ref=" & $refTok
+      extra.add(refTok)
+  echo "PASS: testOpt159StochDraftChainSampler"
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -16221,6 +16389,7 @@ proc main() =
   testOpt155DraftLmHeadQ4S32(stream)
   testOpt156FastArgmaxAndAdaptiveExtract(stream)
   testOpt158MtpAdvanceDraftBatch(stream)
+  testOpt159StochDraftChainSampler(stream)
 
 when isMainModule:
   main()

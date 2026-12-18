@@ -308,6 +308,18 @@ type
     candTotalZ*: GpuBuf
     candHostPinned*: PinnedHostBuf
     catchupHostPinned*: PinnedHostBuf
+    seenBitset*: GpuBuf
+    seenSyncToksBuf*: GpuBuf
+    seenSyncSlotBuf*: GpuBuf
+    seenSyncOffBuf*: GpuBuf
+    seenSyncCntBuf*: GpuBuf
+    stochDraftParamsBuf*: GpuBuf
+    stochDraftRandUBuf*: GpuBuf
+    stochDraftDistCount*: GpuBuf
+    stochDraftDistIds*: GpuBuf
+    stochDraftDistProbs*: GpuBuf
+    stochDraftOverflow*: GpuBuf
+    stochDraftHostPinned*: PinnedHostBuf
     visionEmbsBuf*: GpuBuf
     visionEmbMapBuf*: GpuBuf
     mropePosBuf*: GpuBuf

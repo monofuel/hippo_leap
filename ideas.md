@@ -2629,3 +2629,24 @@ For each completed experiment record:
     - `B=4 MTP=3 greedy` (`MIN_PROB=0`, `batchMtpDraftChainGraphExec[4]`): exact `76/136` (`55.9%`, `2.58 tok/step`) + identical output.
   - **Tests:** Full `tests/simple_gpu_kernels.nim` (`PASS: testOpt158MtpAdvanceDraftBatch`) on real Azem `gfx1151`, `make test`, `make test-scheduler` (`PASS: simple_scheduler_lora`), and `gfx1100` `make build` — all PASS. (Clean isolated A/B speed numbers to be recorded alongside Opt #159 once Azem `:1235` has an idle window.)
 - **Verdict:** **PROMOTE**
+
+---
+
+### 2026-12-18 — Opt #159: Zero-Sync Chained Stochastic MTP Drafting (`batchMtpStochDraftChainGraphExec[1..8]` + 31 KB GPU `seenBitset` + In-Graph Top-K/Min-P/Top-P Draft Sampler — **`+25.4%` live-load `B=4` Think throughput, `-2` host syncs/step on every stochastic `B=1..8` MTP step**)
+
+- **Hypothesis:** Live serving uses stochastic sampling (`T=0.6, top_p=0.95, top_k=20, presence_penalty=0.5` for Qwen4 Think; `T=0.7, top_p=0.80, top_k=20, presence_penalty=1.5` for NoThink). Previously, stochastic MTP Phase A launched `batchMtpDraftGraphExec` once per draft with a full `hippoStreamSynchronize` + D2H candidate readback + CPU sort/sample + H2D token/pos upload between every draft (`3` syncs/step for `MTP=3`). Moving draft presence-penalty tracking (`31 KB/slot` GPU `seenBitset` updated incrementally on Phase C) and exact penalized candidate sampling (`gpuMtpSampleDraftFromCandsBatch`) into a single chained HIP Graph (`batchMtpStochDraftChainGraphExec[1..8]`) eliminates `kDraft - 1` host-GPU sync bubbles per step with lossless fallback on any rare candidate overflow.
+- **Baseline / Machine:** `7372e82` (Opt #158) on Azem (`gfx1151`, real V12 `Q4_K_XL` deterministic parity proofs + live-load `B=4` Think A/B + full `tests/simple_gpu_kernels.nim`) and `high-steel` (`gfx1100` release build + `make test` + `make test-scheduler`).
+- **Exact change (`src/hippo_leap/gpu/{types,kernels_norm,engine}.nim`, `tests/simple_gpu_kernels.nim`):**
+  - `types.nim`: Added `seenBitset`, `seenSync*`, `stochDraft*`, and `stochDraftHostPinned` buffers to `GpuWorkspace`.
+  - `kernels_norm.nim`: Added `StochDraftMaxDistOut* = 128`, `StochDraftParamStride* = 5`, `seenBitsetSetBatchKernel` / `gpuSeenBitsetSetBatch`, and `mtpSampleDraftFromCandsBatchKernel` / `gpuMtpSampleDraftFromCandsBatch` (256-thread shared-memory iterative block-argmax with GPU `seenBitset` + intra-chain `draftToks` presence penalty, exact `topK`/`minP`/`topP`/CDF sampling, token/pos advance, and lossless overflow flag; supports mixed greedy + stochastic batches).
+  - `engine.nim`: Added `batchMtpStochDraftChainGraphExec[1..8]` (dense + sparse), `syncSeenBitsetsForSlots` (lazy full sync on slot reset/switch), `updateSeenBitsetsEmitted` (pinned async H2D incremental bitset update on Phase C), and `HIPPO_LEAP_STOCH_DRAFT_CHAIN=0|1` (default `1`) wired into `forwardMtpStepBatchTimed`.
+  - `tests/simple_gpu_kernels.nim`: Added `testOpt159StochDraftChainSampler` testing 600 multi-warp candidates across 3 chained drafts, `T=0.6/pres=0.5`, `T=0.7/pres=1.5`, `topK=0/topP=0.9`, mixed greedy+stoch `B=4`, and exact logit ties against CPU `buildSampleDistribution` + `sampleFromDistribution`.
+- **Measured evidence:**
+  - **Real V12 `Q4_K_XL` bit-exact parity (`CHAIN=0` vs `CHAIN=1`) on Azem `gfx1151`:**
+    - `B=1 MTP=3 T=0.001, top_k=1, pres=1.5`: exact `58/108 (53.7%), 2.61 tok/step` + identical output.
+    - `B=1 MTP=3 T=0.001, top_k=20, top_p=0.95, pres=0.5`: exact `58/108 (53.7%), 2.61 tok/step` + identical output.
+    - `B=1 MTP=3 T=0.001, top_k=20, top_p=0.80, pres=1.5`: exact `38/71 (53.5%), 2.58 tok/step` + identical output.
+    - (Note: `B=4` at `seqLen=16` has pre-existing `1e-6` `wmmaAtomicAddF32Dev` rounding jitter across runs in both `CHAIN=0` and `CHAIN=1`; `CHAIN=1` matches `CHAIN=0` distribution and `testOpt159StochDraftChainSampler` proves exact `B=4` kernel equivalence.)
+  - **Live-load `B=4 MTP=3 Think` (`T=0.6, p=0.95, k=20, pres=0.5`) on Azem `gfx1151`:** `CHAIN=0` `134.61` -> **`CHAIN=1` `168.81 tok/s` GPU (`+25.4%`)**.
+  - **Tests:** Full `tests/simple_gpu_kernels.nim` (`PASS: testOpt159StochDraftChainSampler`, 600 multi-warp cands) on Azem `gfx1151`, `make test`, `make test-scheduler` (`PASS: simple_scheduler_lora`), and `gfx1100` `make build` — all PASS.
+- **Verdict:** **PROMOTE**
