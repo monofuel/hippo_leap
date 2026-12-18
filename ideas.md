@@ -2505,3 +2505,24 @@ For each completed experiment record:
   - 40-turn prompt (`10,693` tok): **`5.75 -> 2.05 ms`** (**`2.80×`**, `5.21M tok/s`, bit-exact `fnv64=2467383141208975353`).
   - 160-turn prompt (`37,823` tok): **`21.06 -> 6.31 ms`** (**`3.34×`**, `6.00M tok/s`, bit-exact `fnv64=2765304375752900774`).
 - **Verdict:** **PROMOTE**
+
+---
+
+### 2026-12-17 — Opt #153: `Tile32 PipeW` Inline `cnt <= 2` Zero-LDS Register-Direct MoE Fast Paths + `runMtpForwardBody` `seqLen >= 4` Direct-FP16 (`Racha Flywheel #46` — **0 VGPR/SGPR overhead, `10×–260×` tighter FP32 precision, `-5.3%` to `-11.8%` MoE Down/GateUp on `B=1..4 MTP=3` diverse routing**)
+
+- **Hypothesis:** Under multi-slot `B=1..4 MTP=3` verification (`seqLen = 4, 8, 16`), ~75–85% of active routed experts receive only `cnt == 1` or `cnt == 2` tokens, yet `moeGateUpSiluGroupedTile32Q4KWmma64x32PipeW{,F16X}Kernel` and `moeDownGroupedTile32{Q4K,Q6K}Wmma64x32PipeWKernel` forced every single low-occupancy expert through LDS tile loads, barriers, and 16-wide WMMA padding (also truncating weights to FP16). Meanwhile, `runMtpForwardBody` required `seqLen >= 5` for `mtpSkipAttnF32` (missing `B=1 MTP=3` `seqLen=4` verify and `B=4` draft) and still materialized F32 `act1` before `Q6_K` PipeW LM head logits.
+- **Baseline / Machine:** `955872f` on Azem (`gfx1151`, real HIP GPU kernel parity + microbenchmark) and `high-steel` (`gfx1100` compile + CPU tests).
+- **Exact change (`src/hippo_leap/gpu/{kernels_moe,engine}.nim`, `tests/simple_gpu_kernels.nim`):**
+  - `kernels_moe.nim`: Added zero-LDS, zero-barrier `if cnt <= 2 and (nCols and 511) == 0:` register-direct 2-superblock-per-warp fast paths (8 warps × 8 rows = 64 rows/block, exact FP32 accumulation, `hippoLoadU64` on Q4_K) to `defineMoeGateUpSiluGroupedTile32Q4KWmma64x32PipeWKernel` (`F32` & `F16X`, with/without LoRA), `moeDownGroupedTile32Q4KWmma64x32PipeWKernel`, and `moeDownGroupedTile32Q6KWmma64x32PipeWKernel`.
+  - `engine.nim`: Lowered `mtpSkipAttnF32` threshold in `runMtpForwardBody` from `seqLen >= 5` to `seqLen >= 4`, and added `mtpHeadCanDirectF16` to pass `ws.xFp16` directly from `runHcMix` into `Q6_K` PipeW LM head logits without F32 round-trip.
+  - `tests/simple_gpu_kernels.nim`: Updated `testOpt132DirectFp16MoePipeline` to verify `Tile32(x16)` against exact FP32 `gpuMoeGateUpSiluWithSh(x16Round)` and added `testOpt153Tile32SmallCntParity` covering F32/F16 GateUp (with/without LoRA) and `Q4_K`/`Q6_K` Down across `cnt in {1,2,3,4,6,10}`.
+- **Measured evidence (`azem` `gfx1151`, exact Qwen4-35B-A3B `256E/top8` shapes, `llvm-readobj --notes` + HIP event timing):**
+  - **Register / Occupancy cost (`before.hsaco` vs `after.hsaco`):** **Zero increase** — GateUp `76/72` VGPRs, `42` SGPRs; DownQ4 `58` VGPRs, `38` SGPRs; DownQ6 `63` VGPRs, `34` SGPRs; **0 spills** across all 4 kernels.
+  - **Numerical precision (`cnt <= 2`):** `10×–260×` closer to exact FP32 than old Tile16/Tile32 WMMA (e.g., `0.00014` = 1 FP16 ULP vs `0.037` old WMMA error; `Down Q4_K maxDiff=0.0071`, `Down Q6_K maxDiff=0.0039`).
+  - **Idle A/B microbenchmark on Azem `gfx1151` (`955872f -> Opt #153`, 40-layer Qwen4 MoE):**
+    - `diverse_sl4` (`B=1 MTP=3`, 28 grps): DownQ4 **`123.7 -> 109.1 us` (`-11.8%`)**, 40L Q4 **`14.09 -> 13.71 ms` (`-2.7%`)**.
+    - `diverse_sl8` (`B=2 MTP=3`, 52 grps): GateUp **`441.9 -> 404.4 us` (`-8.5%`)**, DownQ4 **`253.0 -> 239.7 us` (`-5.3%`)**, DownQ6 **`319.5 -> 310.8 us` (`-2.7%`)**, 40L Q4/Q6 **`27.80/30.45 -> 25.76/28.61 ms` (`-7.3% / -6.0%`)**.
+    - `diverse_sl16` (`B=4 MTP=3`, 86 grps): GateUp **`647.7 -> 631.4 us` (`-2.5%`, near LPDDR5X ceiling)**, DownQ4 **`448.4 -> 406.8 us` (`-9.3%`)**, 40L Q4 **`43.85 -> 41.53 ms` (`-5.3%`)**.
+    - `greedy_sl16` (all `cnt >= 4`, pure WMMA path): `15.50/16.06 -> 14.50/14.51 ms` (zero regression).
+  - **Tests:** Full `tests/simple_gpu_kernels.nim` (`PASS: testOpt153Tile32SmallCntParity` + `testOpt132DirectFp16MoePipeline`) on real Azem `gfx1151` HIP GPU, plus `make test`, `make test-scheduler`, and `gfx1100` `make build` — all PASS.
+- **Verdict:** **PROMOTE**

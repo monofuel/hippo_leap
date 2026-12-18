@@ -6465,7 +6465,7 @@ proc runMtpForwardBody(engine: var HippoEngine, hp: HParams, hInPtr: pointer,
                             xFp16Precomputed = x16Ready)
     return
 
-  let mtpSkipAttnF32 = isBatch and (not useDevPos) and seqLen >= 5 and seqLen <= 32 and
+  let mtpSkipAttnF32 = isBatch and (not useDevPos) and seqLen >= 4 and seqLen <= 32 and
                        hp.hcLowRank == 256 and lw.hcAttnUp.qType == GgmlTypeQ4K and
                        hp.headDim <= GpuBlockSize and
                        engine.ws.xFp16.devPtr != nil and
@@ -6524,14 +6524,23 @@ proc runMtpForwardBody(engine: var HippoEngine, hp: HParams, hInPtr: pointer,
                                engine.ws.scratch0.devPtr, engine.ws.hcInject.devPtr,
                                mtp.hcHeadNorm.devPtr, hc, hp.nEmb, seqLen, hp.rmsEps, stream,
                                outFp16 = mtpHeadXnFp16)
-    runHcMix(engine, engine.ws.hcState.devPtr, mtp.hcHeadNorm, emptyMat,
-             mtp.hcHeadDown, emptyMat, mtp.hcHeadUp,
-             hp, seqLen, wantInject = false, xnPrecomputed = true, xnIsFp16 = mtpHeadXnFp16)
     let stochDraftEnv = getEnv("HIPPO_LEAP_STOCHASTIC_DRAFT_Q3", "").strip().toLowerAscii()
     let allowQ3Logits = stochDraftEnv in ["1", "true", "on", "yes"]
     let useQ3DraftLogits = (not useDraftArgmax) and allowQ3Logits and canDraftLmHeadLogits() and
                            engine.weights.draftOutputBuf.devPtr != nil and
                            engine.ws.scratch0.sizeBytes >= draftLmHeadBatchScratchBytes(hp.nVocab, seqLen)
+    let mtpHeadCanDirectF16 = (seqLen >= 4 and seqLen <= 32) and
+                              (not useDraftArgmax) and (not useQ3DraftLogits) and
+                              canLinearQ6KPipeWLogitsFp16X(engine.weights.outputWeight, seqLen) and
+                              hp.hcLowRank == 256 and mtp.hcHeadUp.qType == GgmlTypeQ4K and
+                              engine.ws.xFp16.devPtr != nil and
+                              engine.ws.xFp16.sizeBytes >= seqLen * hp.nEmb * sizeof(uint16)
+    let mtpHeadX16Ready = runHcMix(engine, engine.ws.hcState.devPtr, mtp.hcHeadNorm, emptyMat,
+                                   mtp.hcHeadDown, emptyMat, mtp.hcHeadUp,
+                                   hp, seqLen, wantInject = false, xnPrecomputed = true,
+                                   xnIsFp16 = mtpHeadXnFp16,
+                                   xFp16Out = (if mtpHeadCanDirectF16: engine.ws.xFp16.devPtr else: nil),
+                                   skipF32Out = mtpHeadCanDirectF16)
     if seqLen == 1:
       let marginPtr = cast[pointer](cast[uint](engine.ws.argmaxResult.devPtr) + uint(sizeof(cint)))
       if useDraftArgmax and engine.weights.draftOutputBuf.devPtr != nil:
@@ -6563,6 +6572,10 @@ proc runMtpForwardBody(engine: var HippoEngine, hp: HParams, hInPtr: pointer,
                                            engine.weights.draftOutputBuf.devPtr,
                                            hp.nEmb, hp.nVocab, seqLen, engine.weights.draftOutputBits,
                                            stream)
+      elif mtpHeadCanDirectF16 and mtpHeadX16Ready:
+        gpuLinear(engine.ws.act0.devPtr, engine.ws.xFp16.devPtr, engine.weights.outputWeight,
+                  seqLen, stream, xIsFp16 = true)
+        gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, seqLen, stream)
       else:
         gpuLinear(engine.ws.act0.devPtr, engine.ws.act1.devPtr, engine.weights.outputWeight, seqLen, stream)
         gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, seqLen, stream)
