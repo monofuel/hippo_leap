@@ -2547,3 +2547,25 @@ For each completed experiment record:
   - **Register usage (`llvm-readobj --notes`):** `GateUpFusedVec4`: 18 VGPRs, 0 spills; `GroupedMetaGateUpFusedVec4`: 51 VGPRs, 0 spills; `GroupedMetaDownFusedVec8`: 50 VGPRs, 0 spills.
   - **Tests:** Full `tests/simple_gpu_kernels.nim` (`PASS: testOpt154FusedMoeLoraKernels`) on real Azem `gfx1151` HIP GPU, `make test`, `make test-scheduler`, and `gfx1100` `make build` — all PASS.
 - **Verdict:** **PROMOTE**
+
+---
+
+### 2026-12-17 — Opt #155: `Q4_S32` Register-Direct WMMA Draft LM Head Enabled by Default for Lossless Stochastic & Greedy MTP Drafting (`Racha Flywheel #46` — **`1.49×–2.10×` faster MTP Draft LM Head on Azem `gfx1151`, saving `2.2–4.75 ms` every `MTP=3` step with `98.3%–98.7%` exact `Q6_K` overlap**)
+
+- **Hypothesis:** Every live stochastic `MTP=3` step on Azem `:1235` (`T=0.6` thinking / `T=0.7` non-thinking) read the full `417.2 MB` `Q6_K` `output.weight` **3 times** during Phase A drafting (`1,252 MB` DRAM reads/step = `~6.7–9.0 ms/step`) because `Q3_S32` (`3`-bit, 8 levels) lost acceptance at `T=1.0` (`63.0% -> 51.5%`) and remained opt-in, leaving the allocated `222.5 MB` `draftOutputBuf` unused on stochastic traffic. Upgrading the draft LM head to **4-bit `Q4_S32`** (16-level Lloyd-Max uniform mid-riser `stepMult = 0.3352`, bias `-7.5`, exact IEEE FP16 `0x600F` unpack via single aligned `hippoLoadU64` in `DraftReg128`, `286.1 MB` built on GPU in `29 ms`) cuts logit RMSE by **`2.36×`** vs `Q3_S32` (`0.1066 -> 0.0453` on real V12 `output.weight`), achieves **`98.25%–98.73%` theoretical acceptance overlap** with exact `Q6_K` across `T=0.6`, `T=0.7`, and `T=1.0`, and preserves 100% lossless target distribution via Phase B exact `Q6_K` rejection sampling.
+- **Baseline / Machine:** `51f2435` on Azem (`gfx1151`, real `[248,320 × 2048]` Qwen4 LM head A/B + full GPU kernel parity suite) and `high-steel` (`gfx1100` build + CPU tests + real V12 `output.weight` accuracy measurement).
+- **Exact change (`src/hippo_leap/gpu/{wmma_dev_helpers.hpp,kernels_quant.nim,engine.nim}`, `tests/simple_gpu_kernels.nim`):**
+  - `wmma_dev_helpers.hpp`: Added `draftUnpackQ4ToFrag16Dev` (exact 16-nibble IEEE FP16 `0x6000`/`0x600F` register unpack, simpler than Q3 with zero cross-word bit straddling).
+  - `kernels_quant.nim`: Added `DraftQ4ChunkBytes = 576` (`SIMPLE`) and `DraftReg128Q4GrpBytes = 2304` (`HIP`, `256 B` FP16 scales + `2 × 1024 B` 8B-aligned `uint64` nibbles); extended `canBuildDraftLmHead`, `draftLmHeadBytes`, `quantizeToDraftLmHeadKernel` (`0.3352` Lloyd-Max 4-bit), parameterized `defineDraftLmHeadReg128_{256T,128T2R}Kernel` by `bitWidth: static int` (`2|3|4`), and wired `bits == 4` into `gpuDraftLmHeadArgmax`, `gpuDraftLmHeadArgmaxBatch`, `gpuDraftLmHeadLogitsAndArgmaxBatch`, and `SIMPLE` fallbacks.
+  - `engine.nim`: Switched `DraftLmHeadDefaultBits` from `3` to `4` (supporting `HIPPO_LEAP_DRAFT_LM_HEAD_BITS=0|2|3|4`) and enabled `useDraftLogits` by default in `runMtpForwardBody` whenever `draftOutputBits >= 4` (opt-out via `HIPPO_LEAP_STOCHASTIC_DRAFT_Q4=0`). Discrete GPUs retain the `1 GiB` VRAM headroom guard (`DraftLmHeadDiscreteHeadroomBytes`).
+  - `tests/simple_gpu_kernels.nim`: Added `testOpt155DraftLmHeadQ4S32` verifying `Q4_S32` quantize, argmax, batched argmax, and fused logits+argmax across `seqLen in [1, 4, 6]` and non-multiple-of-128 `NRows=300` against exact `Q6_K` and `Q3_S32`.
+- **Measured evidence:**
+  - **Real V12 `output.weight` (`[248,320 × 2048]` `Q6_K`) accuracy & theoretical speculative overlap:**
+    - Logit RMSE vs `Q6_K`: `Q3_S32 = 0.1066` -> **`Q4_S32 = 0.0453` (`2.36×` lower error)**.
+    - Single-token overlap `E[sum min(p, q)]`: Think `T=0.6` **`98.25%`** (vs `95.39%` Q3), NoThink `T=0.7` **`98.73%`** (vs `96.70%`), HighT `T=1.0` **`98.05%`** (vs `95.97%`).
+  - **Azem `gfx1151` `[248,320 × 2048]` LM Head A/B (2 rounds, `Q4_S32` build time `29.3 ms`):**
+    - `seqLen=1` (`B=1 MTP=3` draft): `Q6_K+argmax` `2.22–2.90 ms` -> **`Q4_S32 fused` `1.40–1.49 ms` (`1.49×–2.07×`, saves `2.19–4.50 ms/step` across 3 drafts)**.
+    - `seqLen=4` (`B=4 MTP=3` draft): `Q6_K+argmax` `2.99–3.02 ms` -> **`Q4_S32 fused` `1.43–1.50 ms` (`1.99×–2.10×`, saves `4.47–4.75 ms/step` across 3 drafts)**.
+    - `seqLen=8` (`B=8 MTP=3` draft): `Q6_K+argmax` `2.99–3.11 ms` -> **`Q4_S32 fused` `1.56–1.66 ms` (`1.80×–2.00×`, saves `3.98–4.67 ms/step` across 3 drafts)**.
+  - **Tests:** Full `tests/simple_gpu_kernels.nim` (`PASS: testOpt155DraftLmHeadQ4S32`) on real Azem `gfx1151` HIP GPU, `make test`, `make test-scheduler`, and `gfx1100` `make build` — all PASS.
+- **Verdict:** **PROMOTE**

@@ -206,4 +206,27 @@ static __device__ __forceinline__ void draftUnpackQ2ToFrag16Dev(void* fragPtr, u
   #undef UNPACK_DR2
 }
 
+static __device__ __forceinline__ void draftUnpackQ4ToFrag16Dev(void* fragPtr, unsigned int a, unsigned int b, unsigned short dBits) {
+  unsigned int dPair = (unsigned int)dBits | ((unsigned int)dBits << 16);
+  __half2 scale = *reinterpret_cast<__half2*>(&dPair);
+  unsigned int b519 = 0x600F600Fu;
+  __half2 bias = *reinterpret_cast<__half2*>(&b519);
+  unsigned int* dst = reinterpret_cast<unsigned int*>(fragPtr);
+  #define UNPACK_DR4(val, idx) do { \
+    unsigned int bits = (((val) & 0x000F000Fu) << 1) | 0x60006000u; \
+    __half2 h = *reinterpret_cast<__half2*>(&bits); \
+    __half2 r = __hmul2(__hsub2(h, bias), scale); \
+    dst[idx] = *reinterpret_cast<unsigned int*>(&r); \
+  } while(0)
+  UNPACK_DR4(a, 0);
+  UNPACK_DR4(a >> 4, 1);
+  UNPACK_DR4(a >> 8, 2);
+  UNPACK_DR4(a >> 12, 3);
+  UNPACK_DR4(b, 4);
+  UNPACK_DR4(b >> 4, 5);
+  UNPACK_DR4(b >> 8, 6);
+  UNPACK_DR4(b >> 12, 7);
+  #undef UNPACK_DR4
+}
+
 #endif

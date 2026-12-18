@@ -15818,6 +15818,117 @@ proc testOpt154FusedMoeLoraKernels(stream: HippoStream) =
                 "opt154 GrpMeta Down atomic mismatch r=" & $rank & " got=" & $gotV & " exp=" & $expected
   echo "PASS: testOpt154FusedMoeLoraKernels"
 
+proc testOpt155DraftLmHeadQ4S32(stream: HippoStream) =
+  ## Verify Opt #155 Q4_S32 Register-Direct WMMA Draft LM Head (quantize, argmax, batched logits+argmax) vs exact Q6_K and Q3_S32.
+  const
+    NRows = 300   # exercises non-multiple-of-128 tail padding!
+    NCols = 2048
+    SeqLen = 6    # exercises both 128T2R (sl=1,4) and 256T (sl=6)
+  let rowBytesQ6 = (NCols div 256) * 210
+  var q6Data = newSeq[uint8](NRows * rowBytesQ6)
+  for r in 0 ..< NRows:
+    for b in 0 ..< (NCols div 256):
+      let o = r * rowBytesQ6 + b * 210
+      for i in 0 ..< 192: q6Data[o + i] = uint8((r * 17 + b * 11 + i * 7 + 3) and 0xFF)
+      for i in 192 ..< 208: q6Data[o + i] = cast[uint8](int8(((r * 5 + b * 3 + i) mod 15) - 7))
+      let d16 = quant.floatToHalf(0.012'f32 + float32((r + b) mod 5) * 0.002'f32)
+      q6Data[o + 208] = uint8(d16 and 0xFF'u16)
+      q6Data[o + 209] = uint8(d16 shr 8)
+
+  var wQ6 = GpuQuantMatrix(
+    buf: uploadGpuBuf(addr q6Data[0], q6Data.len, stream),
+    nRows: NRows, nCols: NCols, qType: GgmlTypeQ6K, sliceBytes: NRows * rowBytesQ6,
+  )
+  doAssert canBuildDraftLmHead(wQ6, 4)
+  doAssert canBuildDraftLmHead(wQ6, 3)
+  var draftQ4 = allocGpuBuf(int(draftLmHeadBytes(NRows, NCols, 4)))
+  var draftQ3 = allocGpuBuf(int(draftLmHeadBytes(NRows, NCols, 3)))
+  var xH = newSeq[float32](SeqLen * NCols)
+  for t in 0 ..< SeqLen:
+    for c in 0 ..< NCols:
+      xH[t * NCols + c] = float32(((t * 31 + c * 13 + 7) mod 29) - 14) * 0.03'f32
+  var xB = uploadGpuBuf(addr xH[0], xH.len * sizeof(float32), stream)
+  var refLogitsB = allocGpuBuf(SeqLen * NRows * sizeof(float32))
+  var q4LogitsB = allocGpuBuf(SeqLen * NRows * sizeof(float32))
+  var q3LogitsB = allocGpuBuf(SeqLen * NRows * sizeof(float32))
+  var scratchB = allocGpuBuf(draftLmHeadBatchScratchBytes(NRows, SeqLen))
+  var resB = allocGpuBuf(SeqLen * sizeof(cint))
+  var marB = allocGpuBuf(SeqLen * sizeof(cfloat))
+  defer:
+    freeGpuBuf(wQ6.buf); freeGpuBuf(draftQ4); freeGpuBuf(draftQ3); freeGpuBuf(xB)
+    freeGpuBuf(refLogitsB); freeGpuBuf(q4LogitsB); freeGpuBuf(q3LogitsB)
+    freeGpuBuf(scratchB); freeGpuBuf(resB); freeGpuBuf(marB)
+
+  gpuQuantizeDraftLmHead(draftQ4.devPtr, wQ6, 4, stream)
+  gpuQuantizeDraftLmHead(draftQ3.devPtr, wQ6, 3, stream)
+  gpuLinear(refLogitsB.devPtr, xB.devPtr, wQ6, SeqLen, stream)
+
+  for sl in [1, 4, 6]:
+    gpuDraftLmHeadLogitsAndArgmaxBatch(q4LogitsB.devPtr, resB.devPtr, scratchB.devPtr,
+                                       xB.devPtr, draftQ4.devPtr, NCols, NRows, sl, 4, stream,
+                                       marginOut = marB.devPtr)
+    gpuDraftLmHeadLogitsAndArgmaxBatch(q3LogitsB.devPtr, resB.devPtr, scratchB.devPtr,
+                                       xB.devPtr, draftQ3.devPtr, NCols, NRows, sl, 3, stream)
+    # Re-run Q4 into resB/marB so we check Q4 argmax & margin consistency with q4LogitsB.
+    gpuDraftLmHeadLogitsAndArgmaxBatch(q4LogitsB.devPtr, resB.devPtr, scratchB.devPtr,
+                                       xB.devPtr, draftQ4.devPtr, NCols, NRows, sl, 4, stream,
+                                       marginOut = marB.devPtr)
+    hippoStreamSynchronize(stream)
+
+    var refH = newSeq[float32](sl * NRows)
+    var q4H = newSeq[float32](sl * NRows)
+    var q3H = newSeq[float32](sl * NRows)
+    var resH = newSeq[cint](sl)
+    var marH = newSeq[cfloat](sl)
+    hippoMemcpy(addr refH[0], refLogitsB.devPtr, refH.len * sizeof(float32), HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr q4H[0], q4LogitsB.devPtr, q4H.len * sizeof(float32), HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr q3H[0], q3LogitsB.devPtr, q3H.len * sizeof(float32), HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr resH[0], resB.devPtr, sl * sizeof(cint), HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr marH[0], marB.devPtr, sl * sizeof(cfloat), HippoMemcpyDeviceToHost)
+
+    var sqErr4 = 0.0'f64
+    var sqErr3 = 0.0'f64
+    for t in 0 ..< sl:
+      var best1 = -1e30'f32
+      var best2 = -1e30'f32
+      var bestIdx = -1
+      for r in 0 ..< NRows:
+        let v4 = q4H[t * NRows + r]
+        let v3 = q3H[t * NRows + r]
+        let vr = refH[t * NRows + r]
+        sqErr4 += float64(v4 - vr) * float64(v4 - vr)
+        sqErr3 += float64(v3 - vr) * float64(v3 - vr)
+        if v4 > best1:
+          best2 = best1; best1 = v4; bestIdx = r
+        elif v4 > best2:
+          best2 = v4
+      doAssert int(resH[t]) == bestIdx,
+        "opt155 Q4 argmax mismatch sl=" & $sl & " t=" & $t & " got=" & $resH[t] & " exp=" & $bestIdx
+      doAssert abs(marH[t] - (best1 - best2)) <= 1e-4'f32,
+        "opt155 Q4 margin mismatch sl=" & $sl & " t=" & $t
+
+    let rmse4 = math.sqrt(sqErr4 / float64(sl * NRows))
+    let rmse3 = math.sqrt(sqErr3 / float64(sl * NRows))
+    doAssert rmse4 < rmse3 * 0.65,
+      "opt155 Q4_S32 RMSE should be much smaller than Q3_S32: rmse4=" & $rmse4 & " rmse3=" & $rmse3
+
+    # Verify argmax-only entrypoints (seqLen=1 and batched) match logits argmax bit-for-bit.
+    var argOnlyB = allocGpuBuf(sl * sizeof(cint))
+    defer: freeGpuBuf(argOnlyB)
+    if sl == 1:
+      gpuDraftLmHeadArgmax(argOnlyB.devPtr, scratchB.devPtr, xB.devPtr, draftQ4.devPtr,
+                           NCols, NRows, 4, stream)
+    else:
+      gpuDraftLmHeadArgmaxBatch(argOnlyB.devPtr, scratchB.devPtr, xB.devPtr, draftQ4.devPtr,
+                                NCols, NRows, sl, 4, stream)
+    hippoStreamSynchronize(stream)
+    var argOnlyH = newSeq[cint](sl)
+    hippoMemcpy(addr argOnlyH[0], argOnlyB.devPtr, sl * sizeof(cint), HippoMemcpyDeviceToHost)
+    for t in 0 ..< sl:
+      doAssert argOnlyH[t] == resH[t],
+        "opt155 Q4 argmax-only mismatch sl=" & $sl & " t=" & $t
+  echo "PASS: testOpt155DraftLmHeadQ4S32"
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -15932,6 +16043,7 @@ proc main() =
   testOpt151AdaptiveCandidatesAndDraftLogits(stream)
   testOpt153Tile32SmallCntParity(stream)
   testOpt154FusedMoeLoraKernels(stream)
+  testOpt155DraftLmHeadQ4S32(stream)
 
 when isMainModule:
   main()

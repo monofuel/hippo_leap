@@ -61,7 +61,7 @@ const
   VramHeadroomMinBytes = 256'i64 * 1024'i64 * 1024'i64
   DraftLmHeadDiscreteHeadroomBytes = 1024'i64 * 1024'i64 * 1024'i64
   DraftLmHeadMinVocab = 32768
-  DraftLmHeadDefaultBits = 3
+  DraftLmHeadDefaultBits = 4
   MtpEarlyStopDefaultMinProb = 0.85'f32
   MaxMtpVerifyGraphLen = 8
   MaxPrefixCheckpoints* = 512
@@ -1181,6 +1181,8 @@ proc ensureDraftLmHead(engine: var HippoEngine, hp: HParams) =
       bits = 2
     elif envBits == "3":
       bits = 3
+    elif envBits == "4":
+      bits = 4
     else:
       return
   let outMat = engine.weights.outputWeight
@@ -6524,13 +6526,18 @@ proc runMtpForwardBody(engine: var HippoEngine, hp: HParams, hInPtr: pointer,
                                engine.ws.scratch0.devPtr, engine.ws.hcInject.devPtr,
                                mtp.hcHeadNorm.devPtr, hc, hp.nEmb, seqLen, hp.rmsEps, stream,
                                outFp16 = mtpHeadXnFp16)
-    let stochDraftEnv = getEnv("HIPPO_LEAP_STOCHASTIC_DRAFT_Q3", "").strip().toLowerAscii()
-    let allowQ3Logits = stochDraftEnv in ["1", "true", "on", "yes"]
-    let useQ3DraftLogits = (not useDraftArgmax) and allowQ3Logits and canDraftLmHeadLogits() and
-                           engine.weights.draftOutputBuf.devPtr != nil and
-                           engine.ws.scratch0.sizeBytes >= draftLmHeadBatchScratchBytes(hp.nVocab, seqLen)
+    let stochQ4Env = getEnv("HIPPO_LEAP_STOCHASTIC_DRAFT_Q4", "").strip().toLowerAscii()
+    let stochQ3Env = getEnv("HIPPO_LEAP_STOCHASTIC_DRAFT_Q3", "").strip().toLowerAscii()
+    let allowDraftLogits =
+      if engine.weights.draftOutputBits >= 4:
+        stochQ4Env notin ["0", "false", "off", "no"]
+      else:
+        stochQ3Env in ["1", "true", "on", "yes"]
+    let useDraftLogits = (not useDraftArgmax) and allowDraftLogits and canDraftLmHeadLogits() and
+                         engine.weights.draftOutputBuf.devPtr != nil and
+                         engine.ws.scratch0.sizeBytes >= draftLmHeadBatchScratchBytes(hp.nVocab, seqLen)
     let mtpHeadCanDirectF16 = (seqLen >= 4 and seqLen <= 32) and
-                              (not useDraftArgmax) and (not useQ3DraftLogits) and
+                              (not useDraftArgmax) and (not useDraftLogits) and
                               canLinearQ6KPipeWLogitsFp16X(engine.weights.outputWeight, seqLen) and
                               hp.hcLowRank == 256 and mtp.hcHeadUp.qType == GgmlTypeQ4K and
                               engine.ws.xFp16.devPtr != nil and
@@ -6548,7 +6555,7 @@ proc runMtpForwardBody(engine: var HippoEngine, hp: HParams, hInPtr: pointer,
                              engine.ws.act1.devPtr, engine.weights.draftOutputBuf.devPtr,
                              hp.nEmb, hp.nVocab, engine.weights.draftOutputBits, stream,
                              marginOut = marginPtr)
-      elif useQ3DraftLogits:
+      elif useDraftLogits:
         gpuDraftLmHeadLogitsAndArgmaxBatch(engine.ws.act0.devPtr, engine.ws.argmaxResult.devPtr,
                                            engine.ws.scratch0.devPtr, engine.ws.act1.devPtr,
                                            engine.weights.draftOutputBuf.devPtr,
@@ -6566,7 +6573,7 @@ proc runMtpForwardBody(engine: var HippoEngine, hp: HParams, hInPtr: pointer,
                                   engine.ws.act1.devPtr, engine.weights.draftOutputBuf.devPtr,
                                   hp.nEmb, hp.nVocab, seqLen, engine.weights.draftOutputBits,
                                   stream, marginOut = marginPtr)
-      elif useQ3DraftLogits:
+      elif useDraftLogits:
         gpuDraftLmHeadLogitsAndArgmaxBatch(engine.ws.act0.devPtr, engine.ws.argmaxResult.devPtr,
                                            engine.ws.scratch0.devPtr, engine.ws.act1.devPtr,
                                            engine.weights.draftOutputBuf.devPtr,
