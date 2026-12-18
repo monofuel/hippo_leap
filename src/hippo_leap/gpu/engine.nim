@@ -5362,10 +5362,10 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                              hp.nExpertsUsed, seqLen, stream,
                              dGateUp = guDeltaPtr, dShGateUp = shGuDeltaPtr)
     if useTile4Down:
-      # Opt #142: When routed moeDown LoRA is active, add weighted deltas non-atomically directly into
-      # Tile4 pairOut before reduction so fused HC combine+norm stays enabled across all 38 middle layers.
+      # Opt #142/#164: Add routed moeDown LoRA and shared shDown LoRA non-atomically directly into
+      # Tile4 pairOut before reduction so fused HC combine+norm stays enabled across all 40 layers!
       let usePairOutMoeDown = hasMoeDown and (moeDownBank.outDim and 3) == 0
-      let downHcXn = if hasShDown or (hasMoeDown and not usePairOutMoeDown): nil else: hcXnOut
+      let downHcXn = if hasMoeDown and not usePairOutMoeDown: nil else: hcXnOut
       gpuMoeDownGroupedTile4PairsWithSh(engine.ws.scratch1.devPtr, engine.ws.moeInter.devPtr,
                                         engine.ws.moeWeights.devPtr, grpMetaPtr,
                                         lw.moeDownExps, lw.moeShDown, hp.nExpertsUsed, seqLen, stream,
@@ -5383,6 +5383,19 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                                      metaStride = 6, maxGroups = tile4MaxGroups,
                                      moeDownBank.scale, interIsFp16 = useTile4InterF16,
                                      dstIsPairOut = true, stream = stream)
+      if hasShDown:
+        ensureGpuBuf(engine.ws.loraTmp, seqLen * shDownLora.rank * sizeof(float32))
+        gpuLoraAddWeightedSlot(engine.ws.scratch1.devPtr, engine.ws.loraTmp.devPtr,
+                               engine.ws.moeInter.devPtr,
+                               shDownLora.a.devPtr, shDownLora.bT.devPtr,
+                               engine.ws.moeWeights.devPtr,
+                               shDownLora.inDim, shDownLora.outDim, shDownLora.rank,
+                               slotIdx = hp.nExpertsUsed,
+                               slotStride = hp.nExpertsUsed + 1,
+                               weightStride = hp.nExpertsUsed + 1,
+                               seqLen = seqLen, scale = shDownLora.scale,
+                               interIsFp16 = useTile4InterF16, dstIsPairOut = true,
+                               stream = stream)
       gpuMoeReduceTile4WithSh(engine.ws.scratch0.devPtr, engine.ws.scratch1.devPtr,
                               lw.moeDownExps.nRows, hp.nExpertsUsed, seqLen, stream,
                               hcXnOut = downHcXn, hcResHc = hcResOut,
@@ -5403,18 +5416,6 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                                      interSlotStride = hp.nExpertsUsed + 1,
                                      metaStride = 6, maxGroups = tile4MaxGroups,
                                      moeDownBank.scale, interIsFp16 = useTile4InterF16, stream = stream)
-      if hasShDown:
-        ensureGpuBuf(engine.ws.loraTmp, seqLen * shDownLora.rank * sizeof(float32))
-        gpuLoraAddWeightedSlot(engine.ws.scratch0.devPtr, engine.ws.loraTmp.devPtr,
-                               engine.ws.moeInter.devPtr,
-                               shDownLora.a.devPtr, shDownLora.bT.devPtr,
-                               engine.ws.moeWeights.devPtr,
-                               shDownLora.inDim, shDownLora.outDim, shDownLora.rank,
-                               slotIdx = hp.nExpertsUsed,
-                               slotStride = hp.nExpertsUsed + 1,
-                               weightStride = hp.nExpertsUsed + 1,
-                               seqLen = seqLen, scale = shDownLora.scale,
-                               interIsFp16 = useTile4InterF16, stream = stream)
     else:
       gpuMoeDownSumWithSh(engine.ws.scratch0.devPtr, engine.ws.moeInter.devPtr,
                           engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
@@ -6192,7 +6193,7 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
       let lmCanPipeWF16 = (not lmCanBatchArgmax) and
                           canLinearQ6KPipeWLogitsFp16X(engine.weights.outputWeight, logitsSeq)
       let lmCanDirectF16 = (lmCanBatchArgmax or lmCanPipeWF16) and
-                           logitsSeq >= 4 and logitsSeq <= 32 and hp.hcLowRank == 256 and
+                           logitsSeq >= 2 and logitsSeq <= 32 and hp.hcLowRank == 256 and
                            engine.weights.outputHcUp.qType == GgmlTypeQ4K and
                            engine.ws.xFp16.devPtr != nil and
                            engine.ws.xFp16.sizeBytes >= logitsSeq * hp.nEmb * sizeof(uint16)

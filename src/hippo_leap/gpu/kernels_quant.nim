@@ -8885,7 +8885,7 @@ proc gpuLinear*(dst, x: pointer, w: GpuQuantMatrix, seqLen: int,
       when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
         when declared(wmmaFdot2Dev):
           if xIsFp16 and seqLen >= 2 and seqLen <= 4 and (not outIsFp16) and
-             w.nRows >= 512 and w.nRows <= 16384 and w.nCols >= 1024 and (w.nCols and 255) == 0:
+             w.nRows >= 512 and w.nCols >= 1024 and (w.nCols and 255) == 0:
             let g4 = newDim3(((w.nRows + 7) div 8).uint32)
             var sl = seqLen.cint
             hippoLaunchKernel(linearQ6K2Row4WF16XKernel, gridDim = g4, blockDim = newDim3(128'u32),
@@ -14197,10 +14197,11 @@ proc canLinearPipeWFp16X*(w: GpuQuantMatrix, seqLen: int): bool =
     false
 
 proc canLinearQ6KPipeWLogitsFp16X*(w: GpuQuantMatrix, seqLen: int): bool =
-  ## Return true when gpuLinear uses PipeW FP16-X for Q6_K LM Head logits (seqLen 5..32, or 4 on <32-CU GPUs).
+  ## Return true when gpuLinear uses PipeW FP16-X for Q6_K LM Head logits (seqLen 2..4 via Opt #162/#164 zero-barrier PipeW fdot2, or 5..32 via WMMA).
   when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+    let minSl = when declared(wmmaFdot2Dev): 2 else: 5
     w.qType == GgmlTypeQ6K and (w.nCols and 255) == 0 and
-      ((seqLen >= 5 and seqLen <= 32 and w.nRows >= 512 and w.nCols >= 1024) or
+      ((seqLen >= minSl and seqLen <= 32 and w.nRows >= 512 and w.nCols >= 1024) or
        (seqLen == 4 and w.nRows >= 32768 and getCachedQuantCuCount() < 32))
   else:
     discard w; discard seqLen

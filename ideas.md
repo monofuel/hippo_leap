@@ -2740,3 +2740,34 @@ For each completed experiment record:
   - **Tests:** Full 17.0k-line `tests/simple_gpu_kernels.nim` (`PASS: testOpt163MoeTile4PipeWFdot2` + all 162 prior tests) on `cieldalaes` (`gfx1103`), `make test`, `make test-scheduler`, and `gfx1100` `make build` — ALL PASS.
 - **Verdict:** **PROMOTE**
 - **Next candidate (Opt #164):** Zero-barrier `PipeW fdot2` `Q6_K` LM Head (`417.2 MB`, `seqLen 2..4`) for both live stochastic logits (unlocking Azem `40` CU & High Steel `96` CU which currently fall back to FP32 `Tile4`!) and greedy argmax, plus `shDown` `dstIsPairOut = true` (re-enabling 40× fused `moeReduceTile4HcCombineGroupedRmsNorm2048F16Kernel` when `lora-r20-085` is active!) and vectorized `fdot2` + `u64` vec4 Trunk LoRA (`r=32`).
+
+---
+
+### 2026-12-18 — Opt #164: `Q6_K` LM Head `PipeW fdot2` Logits on All GPUs (`seqLen 2..4`, `1.52×`) + `shDown` `dstIsPairOut` Fused HC Combine + `fdot2` LoRA Stage A (`Racha Flywheel #46` + `#53`)
+
+- **Hypothesis:** Three concrete remaining bottlenecks on live V12 `B=1 MTP=3` (`lora-r20-085:0.85` + stochastic `T=0.6`):
+  1. `canLinearQ6KPipeWLogitsFp16X` gated out GPUs with `>= 32` CUs (Azem `40` CU & High Steel `96` CU!) AND `seqLen in 2..3`, forcing `outputWeight` (`248,320 × 2048`, `417.2 MB`) to fall back to FP32 `Tile4` (`50.2 GB/s`) during live stochastic `B=1` verify instead of our zero-barrier `PipeW fdot2` 4-warp kernel (`76.4 GB/s = 100%` roofline, **`1.52×`**!).
+  2. When `hasShDown` (`lora-r20-085` shared-expert down LoRA) was active in `runMoeFfn` (`seqLen in 2..4`), `downHcXn` was forced to `nil`, disabling Opt #109/#161 fused `moeReduceTile4HcCombineGroupedRmsNorm2048F16Kernel` across all **40 layers** (`+40` extra kernel launches + `+40` `scratch0` global R+W passes per step!). Writing `shDown` LoRA directly into `pairOut` (`dstIsPairOut = true`) before reduction re-enables fused HC combine+norm across all 40 layers.
+  3. `loraATileDotBody` (`xIsFp16`) unpacked FP16 via scalar `hippoHalfToFloat` instead of hardware `wmmaFdot2Dev`.
+  *(Also tested and **rejected** in microbench: `PipeW_Fdot2_8W` greedy LM Head argmax at `seqLen = 4` (`6.002 ms` vs `Wmma64x16` `5.662 ms`, `0.94×`) and `loraB4Vec4Kernel` 4-col/thread Stage B (`4.571 ms` vs `Tile8` `3.085 ms`, `0.67×`, halved grid blocks and doubled VGPRs).)*
+- **Baseline / Machine:** `df698c6` (Opt #163) on `cieldalaes` (`gfx1103`, 75 GB/s peak LPDDR5X, local NVMe V12 `racha-qwen4-35b-a3b-v12-base-Q4_K_XL.gguf` + `lora-r20-085:0.85`); `high-steel` (`gfx1100` release build + `make test` + `make test-scheduler`).
+- **Exact change (`src/hippo_leap/gpu/{kernels_quant,kernels_lora,engine}.nim`, `tests/simple_gpu_kernels.nim`):**
+  - `kernels_quant.nim`: Lifted `w.nRows <= 16384` cap on `linearQ6K2Row4WF16XKernel` (`w.nRows >= 512`, covering `248,320`-row `outputWeight`) and opened `canLinearQ6KPipeWLogitsFp16X` to `seqLen in 2..4` on all HIP GPUs with `wmmaFdot2Dev`.
+  - `kernels_lora.nim`: Upgraded FP16-`x` `loraATileDotBody` to `wmmaFdot2Dev` on raw `u64` FP16 loads; added `dstIsPairOut = false` (`dstSlotStride`, `dstSlotOff`) to `gpuLoraAddWeightedSlot` across `loraProjectBAddWeightedWmma64x16Kernel`, `loraProjectBAddWeightedTile8F16Kernel`, and `loraProjectBAddWeightedF16Kernel`.
+  - `engine.nim`: Opened `lmCanDirectF16` to `logitsSeq >= 2` and moved `hasShDown` `gpuLoraAddWeightedSlot(..., dstIsPairOut = true)` into `pairOut` (`scratch1`) ahead of `gpuMoeReduceTile4WithSh`, removing `hasShDown` from the `downHcXn = nil` guard so all 40 layers run fused `moeReduceTile4HcCombineGroupedRmsNorm2048F16Kernel` under `lora-r20-085`.
+  - `tests/simple_gpu_kernels.nim`: Added `testOpt164LmHeadFdot2AndShDownPairOut` verifying `Q6_K` LM Head `PipeW fdot2` (`seqLen in 2..4`) and `shDown` `dstIsPairOut = true` + `gpuMoeReduceTile4WithSh` parity across `seqLen in 2..4`.
+- **Measured evidence (`cieldalaes` `gfx1103`, 75 GB/s peak):**
+  - **HIP-graphed `Q6_K` LM Head (`417.2 MB`) microbenchmark:**
+    - `seqLen = 3`: `BASE_F32_Tile4` `8.305 ms (50.2 GB/s)` -> **`PipeW_Fdot2_4W` `5.462 ms (76.4 GB/s = 100% roofline, 1.52×, -2.843 ms!)`** (`maxDiff = 0.0055`).
+    - `seqLen = 4`: `PipeW_Fdot2_4W` **`5.706 ms (73.1 GB/s, maxDiff = 8e-5)`** beats `Wmma64x16` (`5.787 ms`) AND fixes the `>= 32`-CU Azem/High Steel fallback (`50.2 GB/s -> 73+ GB/s`).
+  - **End-to-end V12 NVMe `B=1 MTP=3 q8_0` (`df698c6` -> Opt #164):**
+    - `Coding Think BASE`: `36.39 / 38.67` -> **`36.72 ± 0.04 Wall / 38.80 ± 0.04 GPU tok/s`**.
+    - `Coding Think +lora-r20-085:0.85`: `33.14 / 35.32` -> **`36.89 ± 0.02 Wall / 39.40 ± 0.02 GPU tok/s`** (**`+11.3% Wall / +11.6% GPU`** vs Opt #163; **`+15.0% / +15.5%`** vs `f6865c4`!).
+    - `English Think +lora-r20-085:0.85`: `35.30 / 38.08` -> **`35.39 ± 0.01 Wall / 37.94 ± 0.01 GPU tok/s`**.
+    - `Coding NoThink BASE`: `38.57 / 41.18` -> **`42.12 ± 0.02 Wall / 44.98 ± 0.02 GPU tok/s`** (**new `cieldalaes` record!**).
+    - **Live Stochastic baseline (`T=0.6, top_p=0.95, top_k=20, pres=0.5, seed=42`, `+lora-r20-085:0.85`):** `Coding Think` **`29.80 Wall / 31.39 GPU`** (`71/165 = 43.0%` accept, `2.95` drafts/step, `72.3 ms/step`), `English Think` **`33.16 Wall / 35.38 GPU`** (`78/145 = 53.8%` accept, `2.96` drafts/step, `73.3 ms/step`).
+  - **Tests:** Full 17.1k-line `tests/simple_gpu_kernels.nim` (`PASS: testOpt164LmHeadFdot2AndShDownPairOut` + all 163 prior tests) on `cieldalaes` (`gfx1103`), `make test`, `make test-scheduler`, and `gfx1100` `make build` — ALL PASS.
+- **Verdict:** **PROMOTE**
+- **Next candidate (Opt #165):**
+  1. **Lossless Stochastic `B=1` `MtpEarlyStop` (`forwardMtpStepTimed`):** Live stochastic `B=1` currently drafts `2.95` drafts/step (`72.3 ms/step`, `43%` accept) vs greedy `2.06` drafts/step (`61.9 ms/step`, `70%` accept) because `forwardMtpStepTimed` (stochastic) is completely missing `MtpEarlyStop` + `verifyLen in 2..verifyMax` graph capture! Adding confidence-based early-stop (`cumProb` from `qDist` / raw logit margin, swept across thresholds for max lossless tok/s) cuts ~1 unnecessary draft + shrinks `verifyLen` on uncertain tokens across all live `B=1` stochastic traffic (High Steel Turbo + Azem!).
+  2. **Fast `seqLen = 5..8` (`MTP = 4..5` + `B = 2, MTP = 3`) `Tile4 PipeW fdot2` MoE+Sh** so high-acceptance coding streaks can draft `4..5` tokens without falling off the `Tile32 WMMA` cliff (`+11.1 ms/step` jump measured on `cieldalaes`!).
