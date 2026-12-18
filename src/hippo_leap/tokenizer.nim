@@ -537,7 +537,7 @@ proc preTokenizeBpe*(text: string, maxDigits = 1, includeMarks = true): seq[stri
     result.add(text[starts[i] ..< starts[nextIdx]])
     i = nextIdx
 
-proc tokenizeBpeChunk(v: Vocab, chunk: string): seq[int32] =
+proc tokenizeBpeChunk(v: Vocab, chunk: string, pairKey: var string): seq[int32] =
   ## Run O(M log M) priority-queue BPE merging on a single pre-tokenized chunk.
   if chunk.len == 0:
     return @[]
@@ -562,8 +562,11 @@ proc tokenizeBpeChunk(v: Vocab, chunk: string): seq[int32] =
     let lIdx = leftVal
     let rIdx = rightVal
     if lIdx >= 0 and rIdx >= 0 and nodes[lIdx].alive and nodes[rIdx].alive:
-      let key = nodes[lIdx].piece & " " & nodes[rIdx].piece
-      let rank = v.mergeRank.getOrDefault(key, -1)
+      pairKey.setLen(0)
+      pairKey.add(nodes[lIdx].piece)
+      pairKey.add(' ')
+      pairKey.add(nodes[rIdx].piece)
+      let rank = v.mergeRank.getOrDefault(pairKey, -1)
       if rank >= 0:
         heap.push(BpeMergeItem(
           rank: rank,
@@ -606,24 +609,36 @@ proc tokenizeBpeChunk(v: Vocab, chunk: string): seq[int32] =
         result.add(v.unkId)
     idx = nodes[idx].next
 
-proc tokenizeBpe(v: Vocab, text: string): seq[int32] =
-  ## Tokenize text with byte-level BPE pre-tokenization and per-chunk memoization.
+proc tokenizeBpeAppend(v: Vocab, text: string,
+                       cache: var Table[string, seq[int32]],
+                       pairKey: var string,
+                       outTokens: var seq[int32]) =
+  ## Tokenize text with byte-level BPE pre-tokenization and shared cross-span memoization.
   if text.len == 0:
-    return @[]
+    return
 
   let isLlamaBpe = v.preType == "llama3" or v.preType == "llama-bpe"
   let maxDigits = if isLlamaBpe: 3 else: 1
   let includeMarks = not isLlamaBpe
   let chunks = preTokenizeBpe(text, maxDigits = maxDigits, includeMarks = includeMarks)
 
-  var cache = initTable[string, seq[int32]](min(max(chunks.len, 16), 4096))
   for chunk in chunks:
-    if cache.hasKey(chunk):
-      result.add(cache[chunk])
+    let existing = cache.mgetOrPut(chunk, @[])
+    if existing.len > 0:
+      outTokens.add(existing)
     else:
-      let ids = tokenizeBpeChunk(v, chunk)
+      let ids = tokenizeBpeChunk(v, chunk, pairKey)
       cache[chunk] = ids
-      result.add(ids)
+      outTokens.add(ids)
+
+proc tokenizeBpe(v: Vocab, text: string): seq[int32] =
+  ## Tokenize text with byte-level BPE pre-tokenization and per-chunk memoization.
+  if text.len == 0:
+    return @[]
+  var cache = initTable[string, seq[int32]](min(max(text.len div 8, 16), 4096))
+  var pairKey = newStringOfCap(64)
+  result = newSeqOfCap[int32](text.len div 3)
+  tokenizeBpeAppend(v, text, cache, pairKey, result)
 
 proc tokenize*(v: Vocab, text: string, addSpecial = true): seq[int32] =
   ## Tokenize text, dispatching between SPM and BPE based on model type.
@@ -658,30 +673,42 @@ proc tokenizeWithSpecial*(v: Vocab, text: string, addSpecial = true): seq[int32]
     if tok.len > 0:
       byFirstByte[int(byte(tok[0]))].add(idx)
 
-  var outTokens: seq[int32] = @[]
+  var outTokens = newSeqOfCap[int32](max(16, text.len div 3))
+  let isGpt2 = v.modelType == "gpt2"
+  var bpeCache: Table[string, seq[int32]]
+  var pairKey: string
+  if isGpt2:
+    bpeCache = initTable[string, seq[int32]](min(max(text.len div 8, 64), 4096))
+    pairKey = newStringOfCap(64)
   var spanStart = 0
   var pos = 0
   while pos < text.len:
-    let candidates = byFirstByte[int(byte(text[pos]))]
-    var matchedTok = ""
-    if candidates.len > 0:
-      for idx in candidates:
-        let tok = specials[idx]
-        if pos + tok.len <= text.len and
-           text.continuesWith(tok, pos):
-          matchedTok = tok
+    let b = int(byte(text[pos]))
+    var matchedIdx = -1
+    if byFirstByte[b].len > 0:
+      for idx in byFirstByte[b]:
+        let tokLen = specials[idx].len
+        if pos + tokLen <= text.len and
+           text.continuesWith(specials[idx], pos):
+          matchedIdx = idx
           break
-    if matchedTok.len > 0:
+    if matchedIdx >= 0:
       if pos > spanStart:
-        outTokens.add(tokenizeRaw(v, text[spanStart ..< pos]))
-      outTokens.add(int32(v.tokenToId[matchedTok]))
-      pos += matchedTok.len
+        if isGpt2:
+          tokenizeBpeAppend(v, text[spanStart ..< pos], bpeCache, pairKey, outTokens)
+        else:
+          outTokens.add(tokenizeRaw(v, text[spanStart ..< pos]))
+      outTokens.add(int32(v.tokenToId[specials[matchedIdx]]))
+      pos += specials[matchedIdx].len
       spanStart = pos
     else:
       inc pos
 
   if spanStart < text.len:
-    outTokens.add(tokenizeRaw(v, text[spanStart ..< text.len]))
+    if isGpt2:
+      tokenizeBpeAppend(v, text[spanStart ..< text.len], bpeCache, pairKey, outTokens)
+    else:
+      outTokens.add(tokenizeRaw(v, text[spanStart ..< text.len]))
 
   if addSpecial and v.addBos and v.bosId >= 0:
     outTokens.insert(v.bosId, 0)

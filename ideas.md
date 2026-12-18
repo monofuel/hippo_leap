@@ -2494,3 +2494,14 @@ For each completed experiment record:
   - **Tests:** `make test` (`testIncrementalDetokenizeParity`: 8,192 tok in `0.30 ms`), `make test-scheduler` (32 swaps + cancellations + affinity + 16-row Kanban #51 penalty parity), and `gfx1100` `make build` — all PASS.
 - **Verdict:** **PROMOTE**
 - **Next candidate:** Opt #153 — GPU kernel batch (`Tile32 PipeW WMMA` GateUp + Q4_K/Q6_K Down inline `cnt <= 2` zero-LDS register-direct fast path + `runMtpForwardBody` `seqLen >= 4` direct-FP16), ready to verify & benchmark on real GPU once `cieldalaes` wakes up or Azem `:1236` finishes.
+
+---
+
+### 2026-12-17 — Opt #152b: `3.34×` Faster Multi-Turn Qwen4 Prompt Tokenization (`6.0M tok/s`, bit-exact FNV64 parity)
+
+- **Hypothesis:** `tokenizeWithSpecial` rebuilt and discarded a fresh `bpeCache` table on every `<|im_start|>`/`<|im_end|>`/`<think>`/`<tool_call>` span (hundreds of times on multi-turn Hermes prompts), copied `byFirstByte[b]` by value on every prompt byte, and heap-allocated a new `"left right"` string key on every BPE merge check.
+- **Exact change (`src/hippo_leap/tokenizer.nim`):** Added `tokenizeBpeAppend` sharing one cross-span `bpeCache` and reusable `pairKey` buffer across all special-token spans in `tokenizeWithSpecial`, eliminated the per-byte `byFirstByte` seq copy, and pre-sized `outTokens`.
+- **Measured evidence (`high-steel` CPU-capped, real 248k Qwen4 V12 GGUF vocab):**
+  - 40-turn prompt (`10,693` tok): **`5.75 -> 2.05 ms`** (**`2.80×`**, `5.21M tok/s`, bit-exact `fnv64=2467383141208975353`).
+  - 160-turn prompt (`37,823` tok): **`21.06 -> 6.31 ms`** (**`3.34×`**, `6.00M tok/s`, bit-exact `fnv64=2765304375752900774`).
+- **Verdict:** **PROMOTE**
