@@ -614,7 +614,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
   defineLoraProjectBExtWmma64x16Kernel(loraProjectBWriteStridedWmma64x16Kernel, true)
   defineLoraProjectBExtWmma64x16Kernel(loraProjectBAddWeightedWmma64x16Kernel, false)
 
-when HippoRuntime == "HIP" and declared(hippoLoadU64):
+when HippoWarpSize >= 32 and declared(hippoLoadU64):
   const
     LoraTileBMaxRank = 64
 
@@ -1462,7 +1462,7 @@ proc gpuLoraWriteGateUpPair*(outGateUp, tmp, x, aG, bTG, aU, bTU: pointer,
   var xF16C = cint(if xIsFp16: 1 else: 0)
   var scGC = cfloat(scaleG); var scUC = cfloat(scaleU)
 
-  when HippoRuntime == "HIP" and declared(hippoLoadU64):
+  when HippoWarpSize >= 32 and declared(hippoLoadU64):
     if seqLen >= 2 and (inDim and 7) == 0:
       if seqLen <= 8:
         hippoLaunchKernel(loraProjectDualATile8F16Kernel,
@@ -1479,7 +1479,7 @@ proc gpuLoraWriteGateUpPair*(outGateUp, tmp, x, aG, bTG, aU, bTU: pointer,
                         gridDim = newDim3(gridAX, seqLen.uint32),
                         blockDim = blk, stream = stream,
                         args = hippoArgs(tmpGP, tmpUP, xP, aGP, aUP, inC, rGC, rUC, seqC, xF16C))
-    when declared(hippoWmmaF32_16x16x16_f16):
+    when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       if seqLen >= 6 and outDim >= 256 and effRG > 0 and effRU > 0:
         let gW = newDim3(uint32((outDim + 63) div 64), uint32((seqLen + 15) div 16))
         var nilW: pointer = nil
@@ -1606,7 +1606,7 @@ proc gpuLoraAddDual*(y0, y1, tmp, x, a0, bT0, a1, bT1: pointer,
   var yF16C = cint(if yIsFp16: 1 else: 0)
   var sc0C = cfloat(scale0); var sc1C = cfloat(scale1)
 
-  when HippoRuntime == "HIP" and declared(hippoLoadU64):
+  when HippoWarpSize >= 32 and declared(hippoLoadU64):
     if seqLen >= 2 and (inDim and 7) == 0:
       if seqLen <= 8:
         hippoLaunchKernel(loraProjectDualATile8F16Kernel,
@@ -1652,7 +1652,7 @@ proc gpuLoraAddDual*(y0, y1, tmp, x, a0, bT0, a1, bT1: pointer,
                             gridDim = g1, blockDim = newDim3(128'u32), stream = stream,
                             args = hippoArgs(y1P, tmp1P, bT1P, out1C, r1C, seqC, sc1C))
       return
-  when HippoRuntime == "HIP" and declared(hippoLoadU64):
+  when HippoWarpSize >= 32 and declared(hippoLoadU64):
     if seqLen >= 2 and max(effR0, effR1) <= LoraTileBMaxRank:
       let b0 = if effR0 > 0: (outDim0 + GpuBlockSize - 1) div GpuBlockSize else: 0
       let b1 = if effR1 > 0: (outDim1 + GpuBlockSize - 1) div GpuBlockSize else: 0
@@ -1875,7 +1875,7 @@ proc gpuLoraAddTriple*(y0, y1, y2, tmp, x, a0, bT0, a1, bT1, a2, bT2: pointer,
   var xF16C = cint(if xIsFp16: 1 else: 0)
   var sc0C = cfloat(scale0); var sc1C = cfloat(scale1); var sc2C = cfloat(scale2)
 
-  when HippoRuntime == "HIP" and declared(hippoLoadU64):
+  when HippoWarpSize >= 32 and declared(hippoLoadU64):
     if seqLen >= 2 and (inDim and 7) == 0:
       if seqLen <= 8:
         hippoLaunchKernel(loraProjectTripleATile8F16Kernel,
@@ -1916,7 +1916,7 @@ proc gpuLoraAddTriple*(y0, y1, y2, tmp, x, a0, bT0, a1, bT1, a2, bT2: pointer,
                           blockDim = newDim3(128'u32), stream = stream,
                           args = hippoArgs(y2P, tmp2P, bT2P, out2C, r2C, seqC, sc2C))
       return
-  when HippoRuntime == "HIP" and declared(hippoLoadU64):
+  when HippoWarpSize >= 32 and declared(hippoLoadU64):
     if seqLen >= 2 and max(max(effR0, effR1), effR2) <= LoraTileBMaxRank:
       let b0 = if effR0 > 0: (outDim0 + GpuBlockSize - 1) div GpuBlockSize else: 0
       let b1 = if effR1 > 0: (outDim1 + GpuBlockSize - 1) div GpuBlockSize else: 0
@@ -1949,7 +1949,7 @@ proc gpuLoraAddQuad*(y0, y1, y2, y3, tmp, x, a0, bT0, a1, bT1, a2, bT2, a3, bT3:
   let totalR = effR0 + effR1 + effR2 + effR3
   if totalR <= 0 or seqLen <= 0:
     return
-  when HippoRuntime == "HIP" and declared(hippoLoadU64):
+  when HippoWarpSize >= 32 and declared(hippoLoadU64):
     let maxR = max(max(effR0, effR1), max(effR2, effR3))
     if seqLen >= 2 and seqLen < 32 and (inDim and 7) == 0 and maxR <= LoraTileBMaxRank:
       let blk = newDim3(GpuBlockSize.uint32)
@@ -2155,7 +2155,7 @@ proc gpuLoraAddWeightedSlot*(y, tmp, inter, aBuf, bTBuf, weights: pointer,
   var seqC = cint(seqLen); var f16C = cint(if interIsFp16: 1 else: 0)
   var scC = cfloat(scale)
 
-  when HippoRuntime == "HIP" and declared(hippoLoadU64):
+  when HippoWarpSize >= 32 and declared(hippoLoadU64):
     if seqLen >= 2 and (inDim and 7) == 0:
       if seqLen <= 8:
         hippoLaunchKernel(loraProjectASlotTile8F16Kernel,
@@ -2172,7 +2172,7 @@ proc gpuLoraAddWeightedSlot*(y, tmp, inter, aBuf, bTBuf, weights: pointer,
                         gridDim = newDim3(gridAX, seqLen.uint32),
                         blockDim = blk, stream = stream,
                         args = hippoArgs(tmpP, interP, aP, inC, rC, slotC, sStrideC, seqC, f16C))
-    when declared(hippoWmmaF32_16x16x16_f16):
+    when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
       if seqLen >= 6 and outDim >= 256:
         let gW = newDim3(uint32((outDim + 63) div 64), uint32((seqLen + 15) div 16))
         var outOffC = cint(if dstIsPairOut: slotIdx * outDim else: 0)

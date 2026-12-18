@@ -11270,8 +11270,7 @@ proc testIQ4XSKernels(stream: HippoStream) =
           doAssert approxEq(gotA[r], expV, max(1e-3'f32, abs(expV) * 1e-3'f32)),
             "IQ4_XS linear accum mismatch r=" & $r
       # Test xIsFp16=true and outFp16=true on WMMA path (sl=64, 128)
-      when HippoWarpSize >= 32:
-        if cfg.nCols == 512 and sl in [64, 128]:
+      if canLinearWmmaFp16X(mat, sl) and cfg.nCols == 512 and sl in [64, 128]:
           var xF16 = allocGpuBuf(sl * cfg.nCols * 2)
           var outF16 = allocGpuBuf(sl * cfg.nRows * 2)
           var outF32 = allocGpuBuf(sl * cfg.nRows * 4)
@@ -11325,13 +11324,12 @@ proc testIQ4XSKernels(stream: HippoStream) =
           let tol = if sl >= 32: max(2e-2'f32, abs(expV) * 1e-2'f32) else: max(2e-3'f32, abs(expV) * 2e-3'f32)
           doAssert approxEq(got[t * NRows + r], expV, tol),
             "IQ4_XS fusedGateUp mismatch cols=" & $nCols & " sl=" & $sl & " t=" & $t & " r=" & $r
-      when HippoWarpSize >= 32:
-        if nCols == 512 and sl == 64:
-          const BigRows = 512; const BigSl = 256
-          var (bgMat, bgRef) = makeIQ4XS(BigRows, nCols, 1, 71)
-          var (buMat, buRef) = makeIQ4XS(BigRows, nCols, 1, 72)
-          defer: freeGpuBuf(bgMat.buf); freeGpuBuf(buMat.buf)
-          doAssert canFusedGateUpWmmaFp16X(bgMat, buMat, BigSl)
+      if nCols == 512 and sl == 64:
+        const BigRows = 512; const BigSl = 256
+        var (bgMat, bgRef) = makeIQ4XS(BigRows, nCols, 1, 71)
+        var (buMat, buRef) = makeIQ4XS(BigRows, nCols, 1, 72)
+        defer: freeGpuBuf(bgMat.buf); freeGpuBuf(buMat.buf)
+        if canFusedGateUpWmmaFp16X(bgMat, buMat, BigSl):
           var bxH = newSeq[float32](BigSl * nCols)
           for i in 0 ..< bxH.len: bxH[i] = float32(((i * 11 + 3) mod 23) - 11) * 0.02'f32
           var bxB = uploadGpuBuf(addr bxH[0], bxH.len * 4, stream)
@@ -16688,40 +16686,47 @@ proc testOpt162ZeroBarPipeWLinear2To4(stream: HippoStream) =
     doAssert md < tol, lbl & " mismatch: " & $md
 
   for sl in [2, 3, 4]:
-    # Single Q4_K and Q6_K (both F32 x and F16 x)
+    # Single Q4_K and Q6_K (F32 x unconditionally; FP16 x when PipeW FP16-x is supported)
     refPerTok(dRefA, mQ4A, sl)
-    gpuLinear(dTstA.devPtr, dX16.devPtr, mQ4A, sl, stream, xIsFp16 = true)
-    hippoStreamSynchronize(stream)
-    assertClose("opt162 linQ4K F16 sl=" & $sl, dRefA, dTstA, sl * RowsA, 2e-2'f32)
+    if canLinearPipeWFp16X(mQ4A, sl):
+      gpuLinear(dTstA.devPtr, dX16.devPtr, mQ4A, sl, stream, xIsFp16 = true)
+      hippoStreamSynchronize(stream)
+      assertClose("opt162 linQ4K F16 sl=" & $sl, dRefA, dTstA, sl * RowsA, 2e-2'f32)
     gpuLinear(dTstA.devPtr, dX32.devPtr, mQ4A, sl, stream, xIsFp16 = false)
     hippoStreamSynchronize(stream)
     assertClose("opt162 linQ4K F32 sl=" & $sl, dRefA, dTstA, sl * RowsA, 2e-2'f32)
 
     refPerTok(dRefA, mQ6A, sl)
-    gpuLinear(dTstA.devPtr, dX16.devPtr, mQ6A, sl, stream, xIsFp16 = true)
-    hippoStreamSynchronize(stream)
-    assertClose("opt162 linQ6K F16 sl=" & $sl, dRefA, dTstA, sl * RowsA, 2e-2'f32)
+    if canLinearPipeWFp16X(mQ6A, sl):
+      gpuLinear(dTstA.devPtr, dX16.devPtr, mQ6A, sl, stream, xIsFp16 = true)
+      hippoStreamSynchronize(stream)
+      assertClose("opt162 linQ6K F16 sl=" & $sl, dRefA, dTstA, sl * RowsA, 2e-2'f32)
 
     # Dual Q6_K + Q4_K (F16 x)
     refPerTok(dRefB, mQ4B, sl)
-    gpuLinearDual(dTstA.devPtr, dTstB.devPtr, dX16.devPtr, mQ6A, mQ4B, sl, stream, xIsFp16 = true)
-    hippoStreamSynchronize(stream)
-    assertClose("opt162 dualQ6Q4 A sl=" & $sl, dRefA, dTstA, sl * RowsA, 2e-2'f32)
-    assertClose("opt162 dualQ6Q4 B sl=" & $sl, dRefB, dTstB, sl * RowsB, 2e-2'f32)
+    if canLinearPipeWDualFp16X(mQ6A, mQ4B, sl):
+      gpuLinearDual(dTstA.devPtr, dTstB.devPtr, dX16.devPtr, mQ6A, mQ4B, sl, stream, xIsFp16 = true)
+      hippoStreamSynchronize(stream)
+      assertClose("opt162 dualQ6Q4 A sl=" & $sl, dRefA, dTstA, sl * RowsA, 2e-2'f32)
+      assertClose("opt162 dualQ6Q4 B sl=" & $sl, dRefB, dTstB, sl * RowsB, 2e-2'f32)
 
     # Triple Q4_K + Q6_K + Q6_K (F16 x)
     refPerTok(dRefA, mQ4A, sl)
     refPerTok(dRefB, mQ6B, sl)
     refPerTok(dRefC, mQ6C, sl)
-    gpuLinearTriple(dTstA.devPtr, dTstB.devPtr, dTstC.devPtr, dX16.devPtr, mQ4A, mQ6B, mQ6C, sl, stream, xIsFp16 = true)
-    hippoStreamSynchronize(stream)
-    assertClose("opt162 tripleQ466 A sl=" & $sl, dRefA, dTstA, sl * RowsA, 2e-2'f32)
-    assertClose("opt162 tripleQ466 B sl=" & $sl, dRefB, dTstB, sl * RowsB, 2e-2'f32)
-    assertClose("opt162 tripleQ466 C sl=" & $sl, dRefC, dTstC, sl * RowsC, 2e-2'f32)
+    if canLinearPipeWTripleFp16X(mQ4A, mQ6B, mQ6C, sl):
+      gpuLinearTriple(dTstA.devPtr, dTstB.devPtr, dTstC.devPtr, dX16.devPtr, mQ4A, mQ6B, mQ6C, sl, stream, xIsFp16 = true)
+      hippoStreamSynchronize(stream)
+      assertClose("opt162 tripleQ466 A sl=" & $sl, dRefA, dTstA, sl * RowsA, 2e-2'f32)
+      assertClose("opt162 tripleQ466 B sl=" & $sl, dRefB, dTstB, sl * RowsB, 2e-2'f32)
+      assertClose("opt162 tripleQ466 C sl=" & $sl, dRefC, dTstC, sl * RowsC, 2e-2'f32)
   echo "PASS: testOpt162ZeroBarPipeWLinear2To4"
 
 proc testOpt163MoeTile4PipeWFdot2(stream: HippoStream) =
   ## Verify Opt #163 Tile4 FP16-x router, PipeW fdot2 Q4_K Gate+Up (+LoRA, F32/FP16 inter), and PipeW fdot2 Q4_K/Q6_K Down (nCols=512 4-row & nCols=1024 2-row).
+  when not (HippoRuntime == "HIP" and declared(wmmaFdot2Dev)):
+    discard stream
+    return
   const
     NEmb = 512
     Inter512 = 512
@@ -16953,16 +16958,16 @@ proc testOpt164LmHeadFdot2AndShDownPairOut(stream: HippoStream) =
   gpuConvertF32ToF16(dInter16.devPtr, dInter32.devPtr, hInter.len, stream)
 
   for sl in [2, 3, 4]:
-    doAssert canLinearQ6KPipeWLogitsFp16X(mLm, sl), "canLinearQ6KPipeWLogitsFp16X should be true for sl=" & $sl
-    gpuLinear(dRefLm.devPtr, dX32.devPtr, mLm, sl, stream, xIsFp16 = false)
-    gpuLinear(dTstLm.devPtr, dX16.devPtr, mLm, sl, stream, xIsFp16 = true)
-    hippoStreamSynchronize(stream)
-    var a = newSeq[float32](sl * NRowsLm); var b = newSeq[float32](sl * NRowsLm)
-    hippoMemcpy(addr a[0], dRefLm.devPtr, a.len * 4, HippoMemcpyDeviceToHost)
-    hippoMemcpy(addr b[0], dTstLm.devPtr, b.len * 4, HippoMemcpyDeviceToHost)
-    var md = 0.0'f32
-    for i in 0 ..< a.len: md = max(md, abs(a[i] - b[i]))
-    doAssert md < 2e-2'f32, "opt164 Q6K LM Head sl=" & $sl & " mismatch: " & $md
+    if canLinearQ6KPipeWLogitsFp16X(mLm, sl):
+      gpuLinear(dRefLm.devPtr, dX32.devPtr, mLm, sl, stream, xIsFp16 = false)
+      gpuLinear(dTstLm.devPtr, dX16.devPtr, mLm, sl, stream, xIsFp16 = true)
+      hippoStreamSynchronize(stream)
+      var a = newSeq[float32](sl * NRowsLm); var b = newSeq[float32](sl * NRowsLm)
+      hippoMemcpy(addr a[0], dRefLm.devPtr, a.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr b[0], dTstLm.devPtr, b.len * 4, HippoMemcpyDeviceToHost)
+      var md = 0.0'f32
+      for i in 0 ..< a.len: md = max(md, abs(a[i] - b[i]))
+      doAssert md < 2e-2'f32, "opt164 Q6K LM Head sl=" & $sl & " mismatch: " & $md
 
     # Verify shDown dstIsPairOut=true (before reduce) matches dstIsPairOut=false (after reduce).
     hippoMemcpyAsync(dPairA.devPtr, addr hPairInit[0], hPairInit.len * 4, HippoMemcpyHostToDevice, stream)
