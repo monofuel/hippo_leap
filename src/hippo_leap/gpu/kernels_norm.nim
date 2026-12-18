@@ -1277,9 +1277,11 @@ proc logitSelectCutoffBatchKernel(
 proc extractLogitCandidatesPerRowKernel(
   countsOut, idsOut: ptr int32, valsOut: ptr cfloat,
   logits: ptr cfloat, argmaxIds: ptr cint,
-  chosenDeltas: ptr cfloat, nVocab, maxOut: cint
+  chosenDeltas: ptr cfloat, nVocab, maxOut,
+  baseCount, tailStart: cint
 ) {.hippoGlobal.} =
-  ## Opt #156: Vectorized F32x4 compaction of all (id, logit) pairs within per-row chosenDeltas[tok] of row max.
+  ## Opt #156/#166: Vectorized F32x4 compaction of all (id, logit) pairs within per-row chosenDeltas[tok] of row max.
+  ## Maps optional shortlist row indices >= baseCount to tailStart + (idx - baseCount).
   let tok = cint(blockIdx.y)
   let delta = cast[ptr UncheckedArray[cfloat]](chosenDeltas)[tok]
   if delta < 0.0'f32:
@@ -1299,7 +1301,8 @@ proc extractLogitCandidatesPerRowKernel(
     if v >= cutoff:
       let slot = hippoAtomicAdd(addr counts[tok], 1'i32)
       if slot < maxOut:
-        outIds[outBase + slot] = int32(idx)
+        let mappedId = if idx >= baseCount: tailStart + (idx - baseCount) else: idx
+        outIds[outBase + slot] = int32(mappedId)
         outVals[outBase + slot] = v
 
   if (nVocab and 3'i32) == 0'i32:
@@ -1331,7 +1334,8 @@ proc gpuExtractAdaptiveCandidatesBatch*(
   countsOut, idsOut, valsOut, chosenDeltasOut, totalZOut,
   histBuf, blockZBuf, wantMinsBuf, extraDeltasBuf, maxDeltasBuf, invTempsBuf,
   logits, argmaxIds: pointer,
-  nVocab, seqLen, maxOut: int, stream: HippoStream
+  nVocab, seqLen, maxOut: int, stream: HippoStream,
+  baseCount = 0, tailStart = 0
 ) =
   ## Single-shot adaptive GPU logit candidate compaction with per-row non-overflowing cutoffs and exact Z.
   hippoMemsetAsync(histBuf, 0, seqLen * LogitHistBins * sizeof(int32), stream)
@@ -1340,6 +1344,8 @@ proc gpuExtractAdaptiveCandidatesBatch*(
   var cdPtr = chosenDeltasOut; var tzPtr = totalZOut
   var cPtr = countsOut; var iPtr = idsOut; var vPtr = valsOut
   var nv = nVocab.cint; var mo = maxOut.cint
+  var bc = (if baseCount > 0: baseCount else: nVocab).cint
+  var ts = (if tailStart > 0: tailStart else: nVocab).cint
 
   let gridScan = newDim3(LogitFilterBlocks.uint32, seqLen.uint32)
   let blkScan = newDim3(GpuBlockSize.uint32)
@@ -1348,7 +1354,7 @@ proc gpuExtractAdaptiveCandidatesBatch*(
   hippoLaunchKernel(logitSelectCutoffBatchKernel, gridDim = newDim3(seqLen.uint32), blockDim = newDim3(1'u32),
                     stream = stream, args = hippoArgs(cPtr, cdPtr, tzPtr, hPtr, bzPtr, wmPtr, edPtr, mdPtr, itPtr, mo))
   hippoLaunchKernel(extractLogitCandidatesPerRowKernel, gridDim = gridScan, blockDim = blkScan,
-                    stream = stream, args = hippoArgs(cPtr, iPtr, vPtr, lPtr, aPtr, cdPtr, nv, mo))
+                    stream = stream, args = hippoArgs(cPtr, iPtr, vPtr, lPtr, aPtr, cdPtr, nv, mo, bc, ts))
 
 proc convertF32ToF16Vec4Kernel(dstF16: ptr uint64, srcF32: ptr cfloat, nVec4: cint) {.hippoGlobal.} =
   ## Vectorized float4 -> packed uint64 (4x FP16) conversion for prefill WMMA activation reuse.
@@ -1440,9 +1446,10 @@ proc mtpSampleDraftFromCandsBatchKernel(
   candVals, candChosenDelta, candTotalZ, candMaxDelta, candInvTemp: ptr cfloat,
   seenBitset: ptr uint32,
   paramsBuf, randUBuf: ptr cfloat,
-  nVocab, bitsetWords, maxCandOut, maxDistOut, kDraft, draftIdx: cint
+  nVocab, bitsetWords, maxCandOut, maxDistOut, kDraft, draftIdx,
+  baseCount, tailStart: cint
 ) {.hippoGlobal.} =
-  ## Opt #159: In-graph GPU stochastic (or mixed greedy) MTP draft sampler over adaptive candidates + GPU seenBitset.
+  ## Opt #159/#166: In-graph GPU stochastic (or mixed greedy) MTP draft sampler over adaptive candidates + GPU seenBitset.
   ## Computes exact penalized top-K / min-P / top-P distribution, samples next draft token, advances tokenIdBuf & batchPosBuf.
   var sId {.hippoShared.}: array[1024, int32]
   var sVal {.hippoShared.}: array[1024, cfloat]
@@ -1475,9 +1482,12 @@ proc mtpSampleDraftFromCandsBatchKernel(
   let draftSlotIdx = j * kDraft + draftIdx
   let distBase = draftSlotIdx * maxDistOut
 
+  template mapArgmax(rawId: cint): cint =
+    if rawId >= baseCount: tailStart + (rawId - baseCount) else: rawId
+
   if temp <= 0.0'f32:
     if tid == 0'i32:
-      let tok = cast[ptr UncheckedArray[cint]](argmaxBuf)[j]
+      let tok = mapArgmax(cast[ptr UncheckedArray[cint]](argmaxBuf)[j])
       dOutArr[draftSlotIdx] = tok
       tokArr[j] = tok
       posArr[j] = posArr[j] + 1'i32
@@ -1488,7 +1498,7 @@ proc mtpSampleDraftFromCandsBatchKernel(
 
   if ovArr[j] != 0'i32:
     if tid == 0'i32:
-      let tok = cast[ptr UncheckedArray[cint]](argmaxBuf)[j]
+      let tok = mapArgmax(cast[ptr UncheckedArray[cint]](argmaxBuf)[j])
       dOutArr[draftSlotIdx] = tok
       tokArr[j] = tok
       posArr[j] = posArr[j] + 1'i32
@@ -1500,7 +1510,7 @@ proc mtpSampleDraftFromCandsBatchKernel(
   if cnt <= 0'i32 or cnt > maxCandOut or cnt > 1024'i32 or maxD < 0.0'f32:
     if tid == 0'i32:
       ovArr[j] = 1'i32
-      let tok = cast[ptr UncheckedArray[cint]](argmaxBuf)[j]
+      let tok = mapArgmax(cast[ptr UncheckedArray[cint]](argmaxBuf)[j])
       dOutArr[draftSlotIdx] = tok
       tokArr[j] = tok
       posArr[j] = posArr[j] + 1'i32
@@ -1618,7 +1628,7 @@ proc mtpSampleDraftFromCandsBatchKernel(
   if not (reachedMax or exactTopK or exactTopP):
     if tid == 0'i32:
       ovArr[j] = 1'i32
-      let tok = cast[ptr UncheckedArray[cint]](argmaxBuf)[j]
+      let tok = mapArgmax(cast[ptr UncheckedArray[cint]](argmaxBuf)[j])
       dOutArr[draftSlotIdx] = tok
       tokArr[j] = tok
       posArr[j] = posArr[j] + 1'i32
@@ -1662,7 +1672,7 @@ proc mtpSampleDraftFromCandsBatchKernel(
   if validCount <= 0'i32 or (topK > maxDistOut):
     if tid == 0'i32:
       ovArr[j] = 1'i32
-      let tok = cast[ptr UncheckedArray[cint]](argmaxBuf)[j]
+      let tok = mapArgmax(cast[ptr UncheckedArray[cint]](argmaxBuf)[j])
       dOutArr[draftSlotIdx] = tok
       tokArr[j] = tok
       posArr[j] = posArr[j] + 1'i32
@@ -1673,7 +1683,7 @@ proc mtpSampleDraftFromCandsBatchKernel(
   if topK <= 0'i32 and (not wantTopP) and validCount > maxDistOut:
     if tid == 0'i32:
       ovArr[j] = 1'i32
-      let tok = cast[ptr UncheckedArray[cint]](argmaxBuf)[j]
+      let tok = mapArgmax(cast[ptr UncheckedArray[cint]](argmaxBuf)[j])
       dOutArr[draftSlotIdx] = tok
       tokArr[j] = tok
       posArr[j] = posArr[j] + 1'i32
@@ -1753,7 +1763,7 @@ proc mtpSampleDraftFromCandsBatchKernel(
     var keepCount = sStatus[2]
     if keepCount <= 0'i32:
       ovArr[j] = 1'i32
-      let tok = cast[ptr UncheckedArray[cint]](argmaxBuf)[j]
+      let tok = mapArgmax(cast[ptr UncheckedArray[cint]](argmaxBuf)[j])
       dOutArr[draftSlotIdx] = tok
       tokArr[j] = tok
       posArr[j] = posArr[j] + 1'i32
@@ -1761,7 +1771,7 @@ proc mtpSampleDraftFromCandsBatchKernel(
       return
     if topK <= 0'i32 and wantTopP and sScalarF[3] < topP and validCount > keepCount:
       ovArr[j] = 1'i32
-      let tok = cast[ptr UncheckedArray[cint]](argmaxBuf)[j]
+      let tok = mapArgmax(cast[ptr UncheckedArray[cint]](argmaxBuf)[j])
       dOutArr[draftSlotIdx] = tok
       tokArr[j] = tok
       posArr[j] = posArr[j] + 1'i32
@@ -1843,7 +1853,7 @@ proc gpuMtpSampleDraftFromCandsBatch*(
   candCounts, candIds, candVals, candChosenDelta, candTotalZ, candMaxDelta, candInvTemp: pointer,
   seenBitset, paramsBuf, randUBuf: pointer,
   nVocab, bitsetWords, maxCandOut, maxDistOut, batchSize, kDraft, draftIdx: int,
-  stream: HippoStream
+  stream: HippoStream, baseCount = 0, tailStart = 0
 ) =
   ## Sample one stochastic/mixed MTP draft step across B slots directly on GPU and advance tokenIdBuf/batchPosBuf.
   if batchSize <= 0:
@@ -1855,10 +1865,12 @@ proc gpuMtpSampleDraftFromCandsBatch*(
   var bs = seenBitset; var pr = paramsBuf; var ru = randUBuf
   var nv = nVocab.cint; var bw = bitsetWords.cint; var mco = maxCandOut.cint
   var mdo = maxDistOut.cint; var kd = kDraft.cint; var di = draftIdx.cint
+  var bc = (if baseCount > 0: baseCount else: nVocab).cint
+  var ts = (if tailStart > 0: tailStart else: nVocab).cint
   hippoLaunchKernel(mtpSampleDraftFromCandsBatchKernel,
                     gridDim = newDim3(uint32(batchSize)),
                     blockDim = newDim3(GpuBlockSize.uint32),
                     stream = stream,
                     args = hippoArgs(tb, pb, sb, ab, db, dco, dio, dpo, ov,
                                      cc, ci, cv, cd, tz, md, it, bs, pr, ru,
-                                     nv, bw, mco, mdo, kd, di))
+                                     nv, bw, mco, mdo, kd, di, bc, ts))

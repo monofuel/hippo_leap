@@ -12365,8 +12365,10 @@ proc draftLmHeadBytes*(nRows, nCols, bits: int): int64 =
     int64(nRows) * int64(nCols div DraftChunkElems) * int64(chunkBytes)
 
 proc quantizeToDraftLmHeadKernel(dstData, srcData: ptr uint8,
-                                 nCols, nRows, srcQType, bits: cint) {.hippoGlobal.} =
+                                 nCols, nRows, srcQType, bits,
+                                 baseCount, tailStart: cint) {.hippoGlobal.} =
   ## Quantize one 256-elem weight superblock per block (8 groups of 32) into packed draft LM head layout.
+  ## Supports optional lossless BPE shortlist mapping: row >= baseCount reads srcRow = tailStart + (row - baseCount).
   var sVal {.hippoShared.}: array[256, cfloat]
   var sQ {.hippoShared.}: array[256, uint8]
   let row = cint(blockIdx.x)
@@ -12405,10 +12407,11 @@ proc quantizeToDraftLmHeadKernel(dstData, srcData: ptr uint8,
       return
   let src = cast[ptr UncheckedArray[uint8]](srcData)
   let nBlocks256 = nCols div 256'i32
+  let srcRow = if row >= baseCount: tailStart + (row - baseCount) else: row
 
   var val = 0.0'f32
   if srcQType == GgmlTypeQ6K.cint:
-    let bs = (int64(row) * int64(nBlocks256) + int64(blk256)) * 210'i64
+    let bs = (int64(srcRow) * int64(nBlocks256) + int64(blk256)) * 210'i64
     let half = tid shr 7'i32
     let r = tid and 127'i32
     let quad = r shr 5'i32
@@ -12425,11 +12428,11 @@ proc quantizeToDraftLmHeadKernel(dstData, srcData: ptr uint8,
   elif srcQType == GgmlTypeQ8_0.cint:
     let g = tid shr 5'i32
     let l = tid and 31'i32
-    let bs = (int64(row) * int64(nCols div 32'i32) + int64(blk256 * 8'i32 + g)) * 34'i64
+    let bs = (int64(srcRow) * int64(nCols div 32'i32) + int64(blk256 * 8'i32 + g)) * 34'i64
     let dScale = hippoHalfToFloat(uint16(src[bs]) or (uint16(src[bs + 1'i64]) shl 8))
     val = dScale * cfloat(cast[int8](src[bs + 2'i64 + int64(l)]))
   elif srcQType == GgmlTypeQ4K.cint:
-    let bs = (int64(row) * int64(nBlocks256) + int64(blk256)) * 144'i64
+    let bs = (int64(srcRow) * int64(nBlocks256) + int64(blk256)) * 144'i64
     let grp = tid shr 6'i32
     let hiHalf = (tid shr 5'i32) and 1'i32
     let l = tid and 31'i32
@@ -12442,7 +12445,7 @@ proc quantizeToDraftLmHeadKernel(dstData, srcData: ptr uint8,
     let qNib = if hiHalf == 0'i32: qByte and 0x0F'u8 else: qByte shr 4'u8
     val = dAll * cfloat(sc) * cfloat(qNib) - dMin * cfloat(mn)
   elif srcQType == GgmlTypeQ5K.cint:
-    let bs = (int64(row) * int64(nBlocks256) + int64(blk256)) * 176'i64
+    let bs = (int64(srcRow) * int64(nBlocks256) + int64(blk256)) * 176'i64
     let grp = tid shr 6'i32
     let hiHalf = (tid shr 5'i32) and 1'i32
     let l = tid and 31'i32
@@ -12457,7 +12460,7 @@ proc quantizeToDraftLmHeadKernel(dstData, srcData: ptr uint8,
     let qNib = if hiHalf == 0'i32: qByte and 0x0F'u8 else: qByte shr 4'u8
     val = dAll * cfloat(sc) * cfloat(qNib or (qhBit shl 4'u8)) - dMin * cfloat(mn)
   elif srcQType == GgmlTypeBF16.cint:
-    let bs = (int64(row) * int64(nCols) + int64(blk256 * 256'i32 + tid)) * 2'i64
+    let bs = (int64(srcRow) * int64(nCols) + int64(blk256 * 256'i32 + tid)) * 2'i64
     let u = uint32(src[bs]) or (uint32(src[bs + 1'i64]) shl 8)
     val = cast[cfloat](u shl 16'u32)
 
@@ -12763,8 +12766,9 @@ else:
 
 proc draftArgmaxFinalizeKernel(resultOut: ptr cint, marginOut: ptr cfloat,
                                partVal, partVal2: ptr cfloat,
-                               partIdx: ptr cint, nBlocks: cint) {.hippoGlobal.} =
-  ## Reduce per-block (val, val2, idx) pairs into resultOut[0] and optional marginOut[0] = top1 - top2.
+                               partIdx: ptr cint, nBlocks,
+                               baseCount, tailStart: cint) {.hippoGlobal.} =
+  ## Reduce per-block (val, val2, idx) pairs into resultOut[0] (mapped via optional shortlist) and marginOut[0].
   var sVal {.hippoShared.}: array[GpuBlockSize, cfloat]
   var sVal2 {.hippoShared.}: array[GpuBlockSize, cfloat]
   var sIdx {.hippoShared.}: array[GpuBlockSize, cint]
@@ -12805,26 +12809,33 @@ proc draftArgmaxFinalizeKernel(resultOut: ptr cint, marginOut: ptr cfloat,
     hippoSyncthreads()
     stride = stride shr 1'i32
   if tid == 0'i32:
-    cast[ptr UncheckedArray[cint]](resultOut)[0] = sIdx[0]
+    let bestRow = sIdx[0]
+    let mappedId = if bestRow >= baseCount: tailStart + (bestRow - baseCount) else: bestRow
+    cast[ptr UncheckedArray[cint]](resultOut)[0] = mappedId
     if marginOut != nil:
       cast[ptr UncheckedArray[cfloat]](marginOut)[0] = sVal[0] - sVal2[0]
 
 proc gpuQuantizeDraftLmHead*(dstBuf: pointer, mat: GpuQuantMatrix,
-                             bits: int, stream: HippoStream) =
-  ## Quantize an on-GPU outputWeight matrix into packed Q2/Q3 draft LM head format.
+                             bits: int, stream: HippoStream,
+                             draftRows = 0, baseCount = 0, tailStart = 0) =
+  ## Quantize an on-GPU outputWeight matrix (or lossless BPE shortlist subset) into packed Q2/Q3/Q4 draft LM head format.
   if not canBuildDraftLmHead(mat, bits):
     raise newException(ValueError, "unsupported matrix or bitwidth for draft LM head")
+  let effRows = if draftRows > 0: draftRows else: mat.nRows
+  let effBase = if baseCount > 0: baseCount else: effRows
+  let effTail = if tailStart > 0: tailStart else: effRows
   let gridRows = when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
-    ((mat.nRows + DraftReg128RowsPerBlock - 1) div DraftReg128RowsPerBlock) * DraftReg128RowsPerBlock
+    ((effRows + DraftReg128RowsPerBlock - 1) div DraftReg128RowsPerBlock) * DraftReg128RowsPerBlock
   else:
-    mat.nRows
+    effRows
   let grid = newDim3(uint32(gridRows), uint32(mat.nCols div 256))
   let blk = newDim3(256'u32)
   var dPtr = dstBuf; var sPtr = mat.buf.devPtr
-  var nc = mat.nCols.cint; var nr = mat.nRows.cint
+  var nc = mat.nCols.cint; var nr = effRows.cint
   var qt = mat.qType.cint; var b = bits.cint
+  var bc = effBase.cint; var ts = effTail.cint
   hippoLaunchKernel(quantizeToDraftLmHeadKernel, gridDim = grid, blockDim = blk, stream = stream,
-                    args = hippoArgs(dPtr, sPtr, nc, nr, qt, b))
+                    args = hippoArgs(dPtr, sPtr, nc, nr, qt, b, bc, ts))
 
 const
   DraftBatchRowsPerBlock* = 16
@@ -13576,8 +13587,9 @@ else:
 
 proc draftArgmaxFinalizeBatchKernel(resultOut: ptr cint, marginOut: ptr cfloat,
                                     partVal, partVal2: ptr cfloat,
-                                    partIdx: ptr cint, nBlocks: cint) {.hippoGlobal.} =
-  ## Reduce per-block (val, val2, idx) triples into resultOut[tok] and optional marginOut[tok].
+                                    partIdx: ptr cint, nBlocks,
+                                    baseCount, tailStart: cint) {.hippoGlobal.} =
+  ## Reduce per-block (val, val2, idx) triples into resultOut[tok] (mapped via optional shortlist) and marginOut[tok].
   var sVal {.hippoShared.}: array[GpuBlockSize, cfloat]
   var sVal2 {.hippoShared.}: array[GpuBlockSize, cfloat]
   var sIdx {.hippoShared.}: array[GpuBlockSize, cint]
@@ -13620,14 +13632,17 @@ proc draftArgmaxFinalizeBatchKernel(resultOut: ptr cint, marginOut: ptr cfloat,
     hippoSyncthreads()
     stride = stride shr 1'i32
   if tid == 0'i32:
-    cast[ptr UncheckedArray[cint]](resultOut)[tok] = sIdx[0]
+    let bestRow = sIdx[0]
+    let mappedId = if bestRow >= baseCount: tailStart + (bestRow - baseCount) else: bestRow
+    cast[ptr UncheckedArray[cint]](resultOut)[tok] = mappedId
     if marginOut != nil:
       cast[ptr UncheckedArray[cfloat]](marginOut)[tok] = sVal[0] - sVal2[0]
 
 proc gpuDraftLmHeadArgmax*(resultOut, scratchBuf, x, draftW: pointer,
                            nCols, nRows, bits: int, stream: HippoStream,
-                           marginOut: pointer = nil) =
-  ## Run fused Q2/Q3 Draft LM Head GEMV + top-2 argmax using scratchBuf (>= 3*aligned(nBlocks*4)).
+                           marginOut: pointer = nil,
+                           baseCount = 0, tailStart = 0) =
+  ## Run fused Q2/Q3/Q4 Draft LM Head GEMV + top-2 argmax using scratchBuf (>= 3*aligned(nBlocks*4)).
   let rowsPerBlk = when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
     DraftReg128RowsPerBlock
   else:
@@ -13669,9 +13684,11 @@ proc gpuDraftLmHeadArgmax*(resultOut, scratchBuf, x, draftW: pointer,
                       blockDim = newDim3(1'u32), stream = stream,
                       args = hippoArgs(pv, pv2, pi, xp, wp, nc, nr, b))
   var ro = resultOut; var mo = marginOut
+  var bc = (if baseCount > 0: baseCount else: nRows).cint
+  var ts = (if tailStart > 0: tailStart else: nRows).cint
   hippoLaunchKernel(draftArgmaxFinalizeKernel, gridDim = newDim3(1'u32),
                     blockDim = newDim3(GpuBlockSize.uint32), stream = stream,
-                    args = hippoArgs(ro, mo, pv, pv2, pi, nb))
+                    args = hippoArgs(ro, mo, pv, pv2, pi, nb, bc, ts))
 
 proc draftLmHeadBatchScratchBytes*(nRows, seqLen: int): int =
   ## Return required scratch bytes for gpuDraftLmHeadArgmaxBatch.
@@ -13685,8 +13702,9 @@ proc draftLmHeadBatchScratchBytes*(nRows, seqLen: int): int =
 
 proc gpuDraftLmHeadArgmaxBatch*(resultOut, scratchBuf, x, draftW: pointer,
                                 nCols, nRows, seqLen, bits: int, stream: HippoStream,
-                                marginOut: pointer = nil) =
-  ## Run batched fused Q2/Q3 Draft LM Head + per-token top-2 argmax.
+                                marginOut: pointer = nil,
+                                baseCount = 0, tailStart = 0) =
+  ## Run batched fused Q2/Q3/Q4 Draft LM Head + per-token top-2 argmax.
   let rowsPerBlk = when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
     DraftReg128RowsPerBlock
   else:
@@ -13743,9 +13761,11 @@ proc gpuDraftLmHeadArgmaxBatch*(resultOut, scratchBuf, x, draftW: pointer,
                       blockDim = newDim3(1'u32), stream = stream,
                       args = hippoArgs(pv, pv2, pi, loNil, xp, wp, nc, nr, sl, nb, b))
   var ro = resultOut; var mo = marginOut
+  var bc = (if baseCount > 0: baseCount else: nRows).cint
+  var ts = (if tailStart > 0: tailStart else: nRows).cint
   hippoLaunchKernel(draftArgmaxFinalizeBatchKernel, gridDim = newDim3(uint32(seqLen)),
                     blockDim = newDim3(GpuBlockSize.uint32), stream = stream,
-                    args = hippoArgs(ro, mo, pv, pv2, pi, nb))
+                    args = hippoArgs(ro, mo, pv, pv2, pi, nb, bc, ts))
 
 proc canDraftLmHeadLogits*(): bool {.inline.} =
   ## Return true when fused Q2/Q3 draft LM head logits + argmax kernels are available on this runtime.
@@ -13802,9 +13822,10 @@ proc gpuDraftLmHeadLogitsAndArgmaxBatch*(logitsOut, resultOut, scratchBuf, x, dr
                       blockDim = newDim3(1'u32), stream = stream,
                       args = hippoArgs(pv, pv2, pi, lo, xp, wp, nc, nr, sl, nb, b))
   var ro = resultOut; var mo = marginOut
+  var bc = nRows.cint; var ts = nRows.cint
   hippoLaunchKernel(draftArgmaxFinalizeBatchKernel, gridDim = newDim3(uint32(seqLen)),
                     blockDim = newDim3(GpuBlockSize.uint32), stream = stream,
-                    args = hippoArgs(ro, mo, pv, pv2, pi, nb))
+                    args = hippoArgs(ro, mo, pv, pv2, pi, nb, bc, ts))
 
 const
   LmHeadQ6KArgmaxRowsPerBlock* = 64

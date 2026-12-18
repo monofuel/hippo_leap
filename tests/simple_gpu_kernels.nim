@@ -17112,6 +17112,195 @@ proc testOpt165MoeTile4PipeWSeq5To8(stream: HippoStream) =
         "Opt #165 Q6_K sl=" & $sl & " mismatch: " & $md & " / " & $mr
   echo "PASS: testOpt165MoeTile4PipeWSeq5To8"
 
+proc testOpt166DraftLmHeadShortlist(stream: HippoStream) =
+  ## Verify Opt #166 lossless BPE shortlist Q4_S32 draft LM head quantization, mapped argmax, candidate compaction, and GPU draft sampler.
+  const
+    NRows = 400
+    BaseCount = 128
+    TailStart = 360
+    TailCount = NRows - TailStart # 40
+    DVocab = BaseCount + TailCount # 168 (non-multiple of 128, multiple of 4)
+    NCols = 1024
+    SeqLen = 2
+    MaxCand = 64
+  let rowBytesQ6 = (NCols div 256) * 210
+  var q6Data = newSeq[uint8](NRows * rowBytesQ6)
+  for r in 0 ..< NRows:
+    for b in 0 ..< (NCols div 256):
+      let o = r * rowBytesQ6 + b * 210
+      for i in 0 ..< 192: q6Data[o + i] = uint8((r * 19 + b * 13 + i * 5 + 1) and 0xFF)
+      for i in 192 ..< 208: q6Data[o + i] = cast[uint8](int8(((r * 7 + b * 3 + i) mod 13) - 6))
+      let d16 = quant.floatToHalf(0.015'f32 + float32((r + b) mod 5) * 0.002'f32)
+      q6Data[o + 208] = uint8(d16 and 0xFF'u16)
+      q6Data[o + 209] = uint8(d16 shr 8)
+  # Make row 45 strongly positive for x[0] and tail row 385 strongly positive for x[1] (and tail row 386 close second).
+  for b in 0 ..< (NCols div 256):
+    # Row 45: all positive weights (+31 * +8)
+    let o45 = 45 * rowBytesQ6 + b * 210
+    for i in 0 ..< 192: q6Data[o45 + i] = 0xFF'u8
+    for i in 192 ..< 208: q6Data[o45 + i] = cast[uint8](int8(12))
+    let d45 = quant.floatToHalf(0.08'f32)
+    q6Data[o45 + 208] = uint8(d45 and 0xFF'u16); q6Data[o45 + 209] = uint8(d45 shr 8)
+    # Tail row 385: all negative weights (-32 * +12) -> strong winner for negative x[1]
+    let o385 = 385 * rowBytesQ6 + b * 210
+    for i in 0 ..< 192: q6Data[o385 + i] = 0x00'u8
+    for i in 192 ..< 208: q6Data[o385 + i] = cast[uint8](int8(12))
+    let d385 = quant.floatToHalf(0.02'f32)
+    q6Data[o385 + 208] = uint8(d385 and 0xFF'u16); q6Data[o385 + 209] = uint8(d385 shr 8)
+    # Tail row 386: slightly smaller negative weights (~2.0 logit units below 385, well within maxDelta=12)
+    let o386 = 386 * rowBytesQ6 + b * 210
+    for i in 0 ..< 192: q6Data[o386 + i] = 0x00'u8
+    for i in 192 ..< 208: q6Data[o386 + i] = cast[uint8](int8(12))
+    let d386 = quant.floatToHalf(0.0198'f32)
+    q6Data[o386 + 208] = uint8(d386 and 0xFF'u16); q6Data[o386 + 209] = uint8(d386 shr 8)
+
+  var wQ6 = GpuQuantMatrix(
+    buf: uploadGpuBuf(addr q6Data[0], q6Data.len, stream),
+    nRows: NRows, nCols: NCols, qType: GgmlTypeQ6K, sliceBytes: NRows * rowBytesQ6,
+  )
+  var draftFull = allocGpuBuf(int(draftLmHeadBytes(NRows, NCols, 4)))
+  var draftShort = allocGpuBuf(int(draftLmHeadBytes(DVocab, NCols, 4)))
+  var xH = newSeq[float32](SeqLen * NCols)
+  for c in 0 ..< NCols:
+    xH[c] = 0.05'f32
+    xH[NCols + c] = -0.05'f32
+  var xB = uploadGpuBuf(addr xH[0], xH.len * 4, stream)
+  var fullLogitsB = allocGpuBuf(SeqLen * NRows * 4)
+  var shortLogitsB = allocGpuBuf(SeqLen * DVocab * 4)
+  var scratchB = allocGpuBuf(draftLmHeadBatchScratchBytes(NRows, SeqLen))
+  var resB = allocGpuBuf(SeqLen * 4)
+  var marB = allocGpuBuf(SeqLen * 4)
+  var cntB = allocGpuBuf(SeqLen * 4)
+  var idsB = allocGpuBuf(SeqLen * MaxCand * 4)
+  var valsB = allocGpuBuf(SeqLen * MaxCand * 4)
+  var cdB = allocGpuBuf(SeqLen * 4)
+  var tzB = allocGpuBuf(SeqLen * 4)
+  var histB = allocGpuBuf(SeqLen * LogitHistBins * 4)
+  var blkZB = allocGpuBuf(SeqLen * LogitFilterBlocks * 4)
+  var wmH = @[16'i32, 16'i32]
+  var edH = @[8.0'f32, 8.0'f32]
+  var mdH = @[12.0'f32, 12.0'f32]
+  var itH = @[0.0'f32, 0.0'f32]
+  var wmB = uploadGpuBuf(addr wmH[0], wmH.len * 4, stream)
+  var edB = uploadGpuBuf(addr edH[0], edH.len * 4, stream)
+  var mdB = uploadGpuBuf(addr mdH[0], mdH.len * 4, stream)
+  var itB = uploadGpuBuf(addr itH[0], itH.len * 4, stream)
+  let bitsetWords = (NRows + 31) div 32
+  var seenH = newSeq[uint32](SeqLen * bitsetWords)
+  # Mark tail token 385 as seen in slot 1 to verify presence penalty checks real ID 385 (< NRows=400).
+  seenH[1 * bitsetWords + (385 shr 5)] = 1'u32 shl uint32(385 and 31)
+  var seenB = uploadGpuBuf(addr seenH[0], seenH.len * 4, stream)
+  var tokIdH = @[0'i32, 0'i32]
+  var posH = @[10'i32, 20'i32]
+  var slotH = @[0'i32, 1'i32]
+  var tokIdB = uploadGpuBuf(addr tokIdH[0], 8, stream)
+  var posB = uploadGpuBuf(addr posH[0], 8, stream)
+  var slotB = uploadGpuBuf(addr slotH[0], 8, stream)
+  var draftOutB = allocGpuBuf(SeqLen * 4)
+  var distCntB = allocGpuBuf(SeqLen * 4)
+  var distIdsB = allocGpuBuf(SeqLen * StochDraftMaxDistOut * 4)
+  var distProbsB = allocGpuBuf(SeqLen * StochDraftMaxDistOut * 4)
+  var ovB = allocGpuBuf(SeqLen * 4)
+  # Slot 0: greedy (temp=0), Slot 1: stochastic (temp=0.1, topK=4, presPen=50.0 -> demotes seen 385 below 386!).
+  var paramsH = @[0.0'f32, 1.0'f32, 0.0'f32, 0.0'f32, 0.0'f32,
+                  0.1'f32, 0.95'f32, 12.0'f32, 50.0'f32, 4.0'f32]
+  var randUH = @[0.0'f32, 0.01'f32]
+  var paramsB = uploadGpuBuf(addr paramsH[0], paramsH.len * 4, stream)
+  var randUB = uploadGpuBuf(addr randUH[0], randUH.len * 4, stream)
+  defer:
+    freeGpuBuf(wQ6.buf); freeGpuBuf(draftFull); freeGpuBuf(draftShort); freeGpuBuf(xB)
+    freeGpuBuf(fullLogitsB); freeGpuBuf(shortLogitsB); freeGpuBuf(scratchB); freeGpuBuf(resB); freeGpuBuf(marB)
+    freeGpuBuf(cntB); freeGpuBuf(idsB); freeGpuBuf(valsB); freeGpuBuf(cdB); freeGpuBuf(tzB)
+    freeGpuBuf(histB); freeGpuBuf(blkZB); freeGpuBuf(wmB); freeGpuBuf(edB); freeGpuBuf(mdB); freeGpuBuf(itB)
+    freeGpuBuf(seenB); freeGpuBuf(tokIdB); freeGpuBuf(posB); freeGpuBuf(slotB); freeGpuBuf(draftOutB)
+    freeGpuBuf(distCntB); freeGpuBuf(distIdsB); freeGpuBuf(distProbsB); freeGpuBuf(ovB)
+    freeGpuBuf(paramsB); freeGpuBuf(randUB)
+
+  gpuQuantizeDraftLmHead(draftFull.devPtr, wQ6, 4, stream)
+  gpuQuantizeDraftLmHead(draftShort.devPtr, wQ6, 4, stream,
+                         draftRows = DVocab, baseCount = BaseCount, tailStart = TailStart)
+
+  # 1. Exact logit equivalence between full Q4 and shortlist Q4 across base (0..127) and tail (360..399).
+  gpuDraftLmHeadLogitsAndArgmaxBatch(fullLogitsB.devPtr, resB.devPtr, scratchB.devPtr,
+                                     xB.devPtr, draftFull.devPtr, NCols, NRows, SeqLen, 4, stream)
+  gpuDraftLmHeadLogitsAndArgmaxBatch(shortLogitsB.devPtr, resB.devPtr, scratchB.devPtr,
+                                     xB.devPtr, draftShort.devPtr, NCols, DVocab, SeqLen, 4, stream,
+                                     marginOut = marB.devPtr)
+  hippoStreamSynchronize(stream)
+  var fullH = newSeq[float32](SeqLen * NRows)
+  var shortH = newSeq[float32](SeqLen * DVocab)
+  var rawArgH = newSeq[cint](SeqLen)
+  hippoMemcpy(addr fullH[0], fullLogitsB.devPtr, fullH.len * 4, HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr shortH[0], shortLogitsB.devPtr, shortH.len * 4, HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr rawArgH[0], resB.devPtr, SeqLen * 4, HippoMemcpyDeviceToHost)
+  for t in 0 ..< SeqLen:
+    for r in 0 ..< DVocab:
+      let srcR = if r >= BaseCount: TailStart + (r - BaseCount) else: r
+      let diff = abs(shortH[t * DVocab + r] - fullH[t * NRows + srcR])
+      doAssert diff < 1e-4'f32, "opt166 shortlist logit mismatch t=" & $t & " r=" & $r & " srcR=" & $srcR & " diff=" & $diff
+  # Unmapped argmax must be [45, 128 + (385 - 360) = 153].
+  doAssert int(rawArgH[0]) == 45, "opt166 raw argmax[0] expected 45 got " & $rawArgH[0]
+  doAssert int(rawArgH[1]) == BaseCount + (385 - TailStart), "opt166 raw argmax[1] expected 153 got " & $rawArgH[1]
+
+  # 2. Candidate compaction + GPU draft sampler: mapped IDs and real-ID seenBitset penalty on tail token 385.
+  gpuExtractAdaptiveCandidatesBatch(
+    cntB.devPtr, idsB.devPtr, valsB.devPtr, cdB.devPtr, tzB.devPtr,
+    histB.devPtr, blkZB.devPtr, wmB.devPtr, edB.devPtr, mdB.devPtr, itB.devPtr,
+    shortLogitsB.devPtr, resB.devPtr, DVocab, SeqLen, MaxCand, stream,
+    baseCount = BaseCount, tailStart = TailStart)
+  hippoMemsetAsync(ovB.devPtr, 0, SeqLen * 4, stream)
+  # Swap argmax order so greedy slot 0 sees compact tail index 153 (must map to 385!) and slot 1 runs stochastic with seen 385.
+  var argSwapH = @[cint(BaseCount + (385 - TailStart)), cint(BaseCount + (385 - TailStart))]
+  var argSwapB = uploadGpuBuf(addr argSwapH[0], 8, stream)
+  defer: freeGpuBuf(argSwapB)
+  gpuMtpSampleDraftFromCandsBatch(
+    tokIdB.devPtr, posB.devPtr, slotB.devPtr, argSwapB.devPtr, draftOutB.devPtr,
+    distCntB.devPtr, distIdsB.devPtr, distProbsB.devPtr, ovB.devPtr,
+    cntB.devPtr, idsB.devPtr, valsB.devPtr, cdB.devPtr, tzB.devPtr, mdB.devPtr, itB.devPtr,
+    seenB.devPtr, paramsB.devPtr, randUB.devPtr,
+    NRows, bitsetWords, MaxCand, StochDraftMaxDistOut, SeqLen, 1, 0, stream,
+    baseCount = BaseCount, tailStart = TailStart)
+  hippoStreamSynchronize(stream)
+  var cntH = newSeq[int32](SeqLen)
+  var idsH = newSeq[int32](SeqLen * MaxCand)
+  var draftOutH = newSeq[cint](SeqLen)
+  var ovH = newSeq[int32](SeqLen)
+  hippoMemcpy(addr cntH[0], cntB.devPtr, SeqLen * 4, HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr idsH[0], idsB.devPtr, idsH.len * 4, HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr draftOutH[0], draftOutB.devPtr, SeqLen * 4, HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr ovH[0], ovB.devPtr, SeqLen * 4, HippoMemcpyDeviceToHost)
+  var found385 = false
+  var found386 = false
+  for i in 0 ..< min(int(cntH[1]), MaxCand):
+    let id = idsH[MaxCand + i]
+    doAssert (id >= 0 and id < BaseCount) or (id >= TailStart and id < NRows), "opt166 unmapped id=" & $id
+    if id == 385: found385 = true
+    if id == 386: found386 = true
+  doAssert found385 and found386, "opt166 candidate extraction missing tail tokens 385/386"
+  doAssert ovH[0] == 0 and ovH[1] == 0, "opt166 unexpected overflow"
+  doAssert int(draftOutH[0]) == 385, "opt166 greedy mapArgmax expected 385 got " & $draftOutH[0]
+  doAssert int(draftOutH[1]) == 386, "opt166 stochastic penalized tail expected 386 got " & $draftOutH[1]
+
+  # 3. Direct mapped greedy argmax (seqLen=1 on tail token, seqLen=2 on [base, tail]).
+  let x1Ptr = cast[pointer](cast[uint](xB.devPtr) + uint(NCols * 4))
+  gpuDraftLmHeadArgmax(resB.devPtr, scratchB.devPtr, x1Ptr, draftShort.devPtr,
+                       NCols, DVocab, 4, stream, marginOut = marB.devPtr,
+                       baseCount = BaseCount, tailStart = TailStart)
+  hippoStreamSynchronize(stream)
+  var oneArg: cint
+  hippoMemcpy(addr oneArg, resB.devPtr, 4, HippoMemcpyDeviceToHost)
+  doAssert int(oneArg) == 385, "opt166 seqLen=1 mapped argmax expected 385 got " & $oneArg
+
+  gpuDraftLmHeadArgmaxBatch(resB.devPtr, scratchB.devPtr, xB.devPtr, draftShort.devPtr,
+                            NCols, DVocab, SeqLen, 4, stream, marginOut = marB.devPtr,
+                            baseCount = BaseCount, tailStart = TailStart)
+  hippoStreamSynchronize(stream)
+  var batchArg = newSeq[cint](SeqLen)
+  hippoMemcpy(addr batchArg[0], resB.devPtr, SeqLen * 4, HippoMemcpyDeviceToHost)
+  doAssert int(batchArg[0]) == 45 and int(batchArg[1]) == 385,
+    "opt166 batch mapped argmax expected [45,385] got " & $batchArg
+  echo "PASS: testOpt166DraftLmHeadShortlist"
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -17236,6 +17425,7 @@ proc main() =
   testOpt163MoeTile4PipeWFdot2(stream)
   testOpt164LmHeadFdot2AndShDownPairOut(stream)
   testOpt165MoeTile4PipeWSeq5To8(stream)
+  testOpt166DraftLmHeadShortlist(stream)
 
 when isMainModule:
   main()

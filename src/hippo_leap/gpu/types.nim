@@ -175,6 +175,9 @@ type
     draftOutputBuf*: GpuBuf
     draftOutputBits*: int
     draftOutputChecked*: bool
+    draftVocab*: int
+    draftBaseCount*: int
+    draftTailStart*: int
     tiedOutput*: bool
     # Qwen4 output Hyper-Connections
     outputHcNorm*: GpuBuf
