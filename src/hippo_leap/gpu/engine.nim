@@ -71,8 +71,8 @@ const
   MinCheckpointTokens = 32
   MinCheckpointStepTokens = 64
   PrefillChunkSize* = 1024
-  GpuCandMaxOut = 1024
-  GpuCandMaxBatch = 32
+  GpuCandMaxOut* = 1024
+  GpuCandMaxBatch* = 32
 
 when HippoRuntime == "HIP":
   proc cHipMemGetInfo(freeBytes, totalBytes: ptr csize_t): cint {.
@@ -7223,21 +7223,21 @@ proc forwardMtpStepTimed*(engine: var HippoEngine, hp: HParams,
     hippoEventDestroy(evRollbackEnd)
 
 type
-  AdaptiveCandBatch = object
-    totalRows: int
-    canGpu: bool
-    counts: seq[int32]
-    chosenDeltas: seq[float32]
-    totalZ: seq[float32]
-    maxDeltas: seq[float32]
-    invTemps: seq[float32]
-    ids: seq[int32]
-    vals: seq[float32]
+  AdaptiveCandBatch* = object
+    totalRows*: int
+    canGpu*: bool
+    counts*: seq[int32]
+    chosenDeltas*: seq[float32]
+    totalZ*: seq[float32]
+    maxDeltas*: seq[float32]
+    invTemps*: seq[float32]
+    ids*: seq[int32]
+    vals*: seq[float32]
 
-proc extractAdaptiveCandidatesRaw(engine: var HippoEngine, hp: HParams,
-                                  totalRows: int,
-                                  rowNeedDist: openArray[bool],
-                                  rowSamplings: openArray[SamplingParams]): AdaptiveCandBatch =
+proc extractAdaptiveCandidatesRaw*(engine: var HippoEngine, hp: HParams,
+                                   totalRows: int,
+                                   rowNeedDist: openArray[bool],
+                                   rowSamplings: openArray[SamplingParams]): AdaptiveCandBatch =
   ## Run single-shot adaptive per-row GPU logit histogram + candidate compaction in one sync.
   let stream = engine.ws.stream
   result.totalRows = totalRows
@@ -7306,12 +7306,12 @@ proc tokInExtraSeen(id: int32, extraSeen: openArray[int32]): bool {.inline.} =
       return true
   false
 
-proc buildDistFromAdaptiveRow(engine: HippoEngine, hp: HParams,
-                              batch: AdaptiveCandBatch, r: int,
-                              seenCounts: Table[int32, int],
-                              sampling: SamplingParams,
-                              rowBuf: var seq[float32],
-                              extraSeen: openArray[int32] = []): seq[LogitCandidate] =
+proc buildDistFromAdaptiveRow*(engine: HippoEngine, hp: HParams,
+                               batch: AdaptiveCandBatch, r: int,
+                               seenCounts: Table[int32, int],
+                               sampling: SamplingParams,
+                               rowBuf: var seq[float32],
+                               extraSeen: openArray[int32] = []): seq[LogitCandidate] =
   ## Build an exact normalized distribution for row `r` from pre-extracted GPU candidates,
   ## falling back to a lossless full-row D2H copy only on rare overflow/underflow or repeat_penalty.
   let presPen = sampling.presencePenalty
@@ -7351,11 +7351,11 @@ proc buildDistFromAdaptiveRow(engine: HippoEngine, hp: HParams,
                       batch.totalZ[r] > 0.0'f32 and
                       keptZ >= float64(batch.totalZ[r]) * float64(sampling.topP) + 1e-5
       if reachedMax or exactTopK or exactTopP:
-        if presPen > 0.0'f32 and sampling.minP > 0.0'f32 and sampling.minP < 1.0'f32:
-          let minPFloor = penMax + sampling.temperature * ln(sampling.minP)
+        if presPen > 0.0'f32:
+          let cutFloor = penMax - computeLogitDeltaCutoff(sampling)
           var kept = newSeqOfCap[LogitCandidate](cands.len)
           for c in cands:
-            if c.logit >= minPFloor:
+            if c.logit >= cutFloor:
               kept.add(c)
           if kept.len > 0:
             cands = kept
@@ -8436,6 +8436,183 @@ proc forwardDecodeBatchCandidatesTimed*(engine: var HippoEngine, hp: HParams,
       engine.cachedTokens.add(tokens[i])
   result.gpuMs = hippoEventElapsedTime(engine.ws.benchStartEvt, engine.ws.benchEndEvt)
 
+proc forwardDecodeBatchSampledTimed*(engine: var HippoEngine, hp: HParams,
+                                     slots: openArray[int32],
+                                     tokens: openArray[int32],
+                                     samplings: openArray[SamplingParams],
+                                     seenCounts: openArray[Table[int32, int]],
+                                     rngs: var seq[Rand]): tuple[
+                                       tokens: seq[int32],
+                                       gpuMs: float64] =
+  ## Decode and sample one token per active slot in a single batched pass using lossless adaptive GPU filtering
+  ## (exact presence_penalty, repeat_penalty, min_p, top_k, and top_p parity with full-vocab CPU sampling).
+  let batchSize = tokens.len
+  if batchSize <= 0 or batchSize != slots.len or batchSize != samplings.len or
+     batchSize != seenCounts.len or batchSize != rngs.len or batchSize > GpuMaxBatchSlots:
+    raise newException(ValueError, "invalid batch size for sampled decode: " & $batchSize)
+
+  result.tokens = newSeq[int32](batchSize)
+  var anyMropeOff = false
+  for sl in slots:
+    let s = int(sl)
+    if s >= 0 and s < engine.slotRopePosOffset.len and engine.slotRopePosOffset[s] != 0:
+      anyMropeOff = true
+      break
+  if anyMropeOff:
+    var totMs = 0.0
+    var rowBuf: seq[float32]
+    let stream = engine.ws.stream
+    for i in 0 ..< batchSize:
+      let sl = int(slots[i])
+      flushPendingDeltaNetReplay(engine, hp, slot = sl)
+      let p = engine.kv.slotCurLen[sl]
+      if p >= engine.maxContextLen:
+        raise newException(ValueError, "KV cache full on slot " & $sl)
+      var tokVal = tokens[i]
+      hippoEventRecord(engine.ws.benchStartEvt, stream)
+      hippoMemcpyAsync(engine.ws.tokenIdBuf.devPtr, addr tokVal, sizeof(int32),
+                       HippoMemcpyHostToDevice, stream)
+      if hp.arch == "qwen4exp":
+        pleLookupAndUpload(engine, hp, [tokVal], p, slotIdx = sl)
+      forwardGpuBody(engine, hp, 1, p, useDevPos = false, slotIdx = sl)
+      gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream)
+      hippoEventRecord(engine.ws.benchEndEvt, stream)
+      var nextTok: cint
+      hippoMemcpyAsync(addr nextTok, engine.ws.argmaxResult.devPtr, sizeof(cint),
+                       HippoMemcpyDeviceToHost, stream)
+      if isGreedy(samplings[i]):
+        hippoStreamSynchronize(stream)
+        result.tokens[i] = int32(nextTok)
+      else:
+        let candBatch = extractAdaptiveCandidatesRaw(engine, hp, 1, [true], [samplings[i]])
+        let dist = buildDistFromAdaptiveRow(engine, hp, candBatch, 0, seenCounts[i], samplings[i], rowBuf)
+        result.tokens[i] = sampleFromDistribution(dist, rngs[i])
+      totMs += hippoEventElapsedTime(engine.ws.benchStartEvt, engine.ws.benchEndEvt)
+      engine.kv.slotCurLen[sl] = p + 1
+      engine.slotCachedTokens[sl].add(tokVal)
+      if hp.arch == "qwen4exp":
+        engine.slotPrevTokens[sl].add(tokVal)
+      if sl == 0:
+        engine.kv.curLen = p + 1
+        engine.cachedTokens.add(tokVal)
+        if hp.arch == "qwen4exp":
+          engine.prevTokens.add(tokVal)
+    result.gpuMs = totMs
+    return
+
+  var batchPos = newSeq[cint](batchSize)
+  var batchSlotsC = newSeq[cint](batchSize)
+  var batchRecParityC = newSeq[cint](batchSize)
+  var needDist = newSeq[bool](batchSize)
+  var anyNeedDist = false
+  for i in 0 ..< batchSize:
+    let sl = int(slots[i])
+    if sl < 0 or sl >= engine.nSlots:
+      raise newException(ValueError, "invalid slot index: " & $sl)
+    flushPendingDeltaNetReplay(engine, hp, slot = sl)
+    let p = engine.kv.slotCurLen[sl]
+    if p >= engine.maxContextLen:
+      raise newException(ValueError, "KV cache full on slot " & $sl)
+    batchPos[i] = cint(p)
+    batchSlotsC[i] = cint(sl)
+    batchRecParityC[i] = if sl < engine.ssm.recSlotParity.len: cint(engine.ssm.recSlotParity[sl]) else: 0'i32
+    if not isGreedy(samplings[i]):
+      needDist[i] = true
+      anyNeedDist = true
+
+  let oldScratchPtr = engine.ws.scratch0.devPtr
+  let oldAct0Ptr = engine.ws.act0.devPtr
+  let oldQsaPoolPtr = engine.ws.qsaPoolK.devPtr
+  initWorkspace(engine.ws, hp, batchSize, engine.maxContextLen, nSlots = engine.nSlots)
+  if engine.ws.scratch0.devPtr != oldScratchPtr or engine.ws.act0.devPtr != oldAct0Ptr or
+     engine.ws.qsaPoolK.devPtr != oldQsaPoolPtr:
+    invalidateDecodeGraph(engine)
+
+  let stream = engine.ws.stream
+  let anySparse = batchHasSparseQsa(hp, batchPos)
+  var maxBatchPos = 0
+  if anySparse:
+    for i in 0 ..< batchSize:
+      if int(batchPos[i]) > maxBatchPos: maxBatchPos = int(batchPos[i])
+  let greedyOnly = not anyNeedDist
+  when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
+    let bucketPos = if anySparse: ensureSparseQsaGraphBucket(engine, maxBatchPos + 1) else: 0
+    ensureBatchDecodeGraph(engine, hp, batchSize, useSparse = anySparse, greedyOnly = greedyOnly,
+                           bucketPos = bucketPos)
+
+  hippoEventRecord(engine.ws.benchStartEvt, stream)
+  hippoMemcpyAsync(engine.ws.tokenIdBuf.devPtr, unsafeAddr tokens[0],
+                   batchSize * sizeof(int32), HippoMemcpyHostToDevice, stream)
+  hippoMemcpyAsync(engine.ws.batchPosBuf.devPtr, addr batchPos[0],
+                   batchSize * sizeof(cint), HippoMemcpyHostToDevice, stream)
+  hippoMemcpyAsync(engine.ws.batchSlotBuf.devPtr, addr batchSlotsC[0],
+                   batchSize * sizeof(cint), HippoMemcpyHostToDevice, stream)
+  hippoMemcpyAsync(engine.ws.batchRecParityBuf.devPtr, addr batchRecParityC[0],
+                   batchSize * sizeof(cint), HippoMemcpyHostToDevice, stream)
+  if hp.arch == "qwen4exp":
+    timeOp(pleMs, stream):
+      pleLookupAndUploadBatch(engine, hp, slots, tokens)
+
+  var launchedGraph = false
+  when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
+    if greedyOnly:
+      if anySparse and engine.sparseBatchDecodeGreedyGraphReady[batchSize]:
+        hippoGraphLaunch(engine.sparseBatchDecodeGreedyGraphExec[batchSize], stream)
+        launchedGraph = true
+      elif not anySparse and engine.batchDecodeGreedyGraphReady[batchSize]:
+        hippoGraphLaunch(engine.batchDecodeGreedyGraphExec[batchSize], stream)
+        launchedGraph = true
+    else:
+      if anySparse and engine.sparseBatchDecodeGraphReady[batchSize]:
+        hippoGraphLaunch(engine.sparseBatchDecodeGraphExec[batchSize], stream)
+        launchedGraph = true
+      elif not anySparse and engine.batchDecodeGraphReady[batchSize]:
+        hippoGraphLaunch(engine.batchDecodeGraphExec[batchSize], stream)
+        launchedGraph = true
+  if not launchedGraph:
+    engine.curQsaMaxPos = if anySparse: maxBatchPos + 1 else: 0
+    try:
+      if greedyOnly:
+        forwardGpuBody(engine, hp, batchSize, startPos = 0, useDevPos = false,
+                       allTokenLogits = true, useSparse = anySparse, isBatch = true,
+                       greedyArgmaxOut = engine.ws.argmaxResult.devPtr)
+      else:
+        forwardGpuBody(engine, hp, batchSize, startPos = 0, useDevPos = false,
+                       allTokenLogits = true, useSparse = anySparse, isBatch = true)
+        gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr,
+                       hp.nVocab, batchSize, stream)
+    finally:
+      engine.curQsaMaxPos = 0
+  hippoEventRecord(engine.ws.benchEndEvt, stream)
+
+  var argmaxHost = newSeq[cint](batchSize)
+  hippoMemcpyAsync(addr argmaxHost[0], engine.ws.argmaxResult.devPtr,
+                   batchSize * sizeof(cint), HippoMemcpyDeviceToHost, stream)
+  var candBatch: AdaptiveCandBatch
+  if anyNeedDist:
+    candBatch = extractAdaptiveCandidatesRaw(engine, hp, batchSize, needDist, samplings)
+  else:
+    hippoStreamSynchronize(stream)
+
+  var rowBuf: seq[float32]
+  for i in 0 ..< batchSize:
+    let sl = int(slots[i])
+    if isGreedy(samplings[i]):
+      result.tokens[i] = int32(argmaxHost[i])
+    else:
+      let dist = buildDistFromAdaptiveRow(engine, hp, candBatch, i, seenCounts[i], samplings[i], rowBuf)
+      result.tokens[i] = sampleFromDistribution(dist, rngs[i])
+    engine.kv.slotCurLen[sl] = int(batchPos[i]) + 1
+    engine.slotCachedTokens[sl].add(tokens[i])
+    if hp.arch == "qwen4exp":
+      engine.slotPrevTokens[sl].add(tokens[i])
+    if sl == 0:
+      engine.kv.curLen = engine.kv.slotCurLen[0]
+      if hp.arch == "qwen4exp":
+        engine.prevTokens.add(tokens[i])
+      engine.cachedTokens.add(tokens[i])
+  result.gpuMs = hippoEventElapsedTime(engine.ws.benchStartEvt, engine.ws.benchEndEvt)
+
 when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
   proc ensureBatchMtpDraftGraph(engine: var HippoEngine, hp: HParams, batchSize: int,
                                 useSparse, allGreedy: bool, bucketPos = 0) =
@@ -8617,37 +8794,12 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
         emittedOut[j].add(nt[j])
         seenCounts[j][nt[j]] = seenCounts[j].getOrDefault(nt[j]) + 1
     else:
-      var needCands = newSeq[bool](batchSize)
-      var maxDc = 6.0'f32
-      for j in 0 ..< batchSize:
-        needCands[j] = not isGreedy(samplings[j])
-        if needCands[j]:
-          let dc = computeLogitDeltaCutoff(samplings[j])
-          if dc > maxDc:
-            maxDc = dc
-      let (argmaxIds, cands, stepMs) = forwardDecodeBatchCandidatesTimed(engine, hp, slots, lastTokens,
-                                                                         maxDc, needCands)
+      let (nt, stepMs) = forwardDecodeBatchSampledTimed(engine, hp, slots, lastTokens,
+                                                        samplings, seenCounts, rngs)
       gMs = stepMs
       for j in 0 ..< batchSize:
-        let tok = if isGreedy(samplings[j]):
-          argmaxIds[j]
-        else:
-          let params = samplings[j]
-          var lcands = newSeqOfCap[LogitCandidate](cands[j].len)
-          for pair in cands[j]:
-            var v = pair[1]
-            if (params.presencePenalty != 0.0'f32 or params.repeatPenalty != 1.0'f32) and
-               seenCounts[j].getOrDefault(pair[0]) > 0:
-              if params.repeatPenalty != 1.0'f32 and params.repeatPenalty > 0.0'f32:
-                if v > 0.0'f32: v = v / params.repeatPenalty
-                else: v = v * params.repeatPenalty
-              if params.presencePenalty != 0.0'f32:
-                v -= params.presencePenalty
-            lcands.add(LogitCandidate(id: pair[0], logit: v, prob: 0.0'f32))
-          let dist = buildSampleDistributionFromCands(lcands, params)
-          sampleFromDistribution(dist, rngs[j])
-        emittedOut[j].add(tok)
-        seenCounts[j][tok] = seenCounts[j].getOrDefault(tok) + 1
+        emittedOut[j].add(nt[j])
+        seenCounts[j][nt[j]] = seenCounts[j].getOrDefault(nt[j]) + 1
     if engine.weights.mtp.present:
       var posC = newSeq[cint](batchSize)
       var slC = newSeq[cint](batchSize)

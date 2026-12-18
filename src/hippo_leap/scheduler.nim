@@ -451,20 +451,13 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
       # Collect active slots for one batched GPU decode step.
       var activeIds: seq[int32]
       var activeToks: seq[int32]
-      var needCands: seq[bool]
       var allGreedy = true
-      var maxDeltaCutoff = 0.0'f32
       for s in 0 ..< maxSlots:
         if slots[s].inUse:
           activeIds.add(int32(s))
           activeToks.add(slots[s].curToken)
-          let slotGreedy = isGreedy(slots[s].job.sampling)
-          needCands.add(not slotGreedy)
-          if not slotGreedy:
+          if not isGreedy(slots[s].job.sampling):
             allGreedy = false
-            let dc = computeLogitDeltaCutoff(slots[s].job.sampling)
-            if dc > maxDeltaCutoff:
-              maxDeltaCutoff = dc
 
       if activeIds.len == 0:
         continue
@@ -509,36 +502,25 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
             emittedPerSlot[j] = @[nt[j]]
           stepMs = gMs
         else:
-          let deltaCutoff = max(6.0'f32, maxDeltaCutoff)
+          var samplings = newSeq[SamplingParams](activeIds.len)
+          var seenList = newSeq[Table[int32, int]](activeIds.len)
+          var rngList = newSeq[Rand](activeIds.len)
+          for j, slId in activeIds:
+            let s = int(slId)
+            samplings[j] = slots[s].job.sampling
+            seenList[j] = slots[s].seenCounts
+            rngList[j] = slots[s].rng
           acquire(ctx[].lock)
-          let (argmaxIds, cands, gMs) = try:
-            forwardDecodeBatchCandidatesTimed(ctx[].engine, hp, activeIds, activeToks,
-                                              deltaCutoff, needCands)
+          let (nt, gMs) = try:
+            forwardDecodeBatchSampledTimed(ctx[].engine, hp, activeIds, activeToks,
+                                           samplings, seenList, rngList)
           finally:
             release(ctx[].lock)
           stepMs = gMs
           for j, slId in activeIds:
             let s = int(slId)
-            let tok = if isGreedy(slots[s].job.sampling):
-              argmaxIds[j]
-            else:
-              let params = slots[s].job.sampling
-              var lcands = newSeqOfCap[LogitCandidate](cands[j].len)
-              for pair in cands[j]:
-                var v = pair[1]
-                if (params.presencePenalty != 0.0'f32 or params.repeatPenalty != 1.0'f32) and
-                   slots[s].seenCounts.getOrDefault(pair[0]) > 0:
-                  if params.repeatPenalty != 1.0'f32 and params.repeatPenalty > 0.0'f32:
-                    if v > 0.0'f32:
-                      v = v / params.repeatPenalty
-                    else:
-                      v = v * params.repeatPenalty
-                  if params.presencePenalty != 0.0'f32:
-                    v -= params.presencePenalty
-                lcands.add(LogitCandidate(id: pair[0], logit: v, prob: 0.0'f32))
-              let dist = buildSampleDistributionFromCands(lcands, params)
-              sampleFromDistribution(dist, slots[s].rng)
-            emittedPerSlot[j] = @[tok]
+            slots[s].rng = rngList[j]
+            emittedPerSlot[j] = @[nt[j]]
 
         for j, slId in activeIds:
           let s = int(slId)

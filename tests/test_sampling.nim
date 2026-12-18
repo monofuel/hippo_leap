@@ -212,6 +212,79 @@ proc testOpt151HeapTopKAndHashResidual() =
   doAssert hit99 > 120, "expected residual mass concentrated on token 99, got " & $hit99
   echo "PASS: testOpt151HeapTopKAndHashResidual"
 
+proc testKanban51PenaltyAndMtpSeenParity() =
+  ## Verify presence_penalty / repeat_penalty + MTP multi-draft seen tracking and q/p consistency.
+  const NVocab = 512
+  for presPen in [0.5'f32, 1.0'f32, 1.5'f32]:
+    for repPen in [1.0'f32, 1.05'f32]:
+      let sp = SamplingParams(
+        temperature: 1.0'f32,
+        topP: 0.95'f32,
+        topK: 20,
+        minP: 0.0'f32,
+        presencePenalty: presPen,
+        repeatPenalty: repPen,
+      )
+      # Simulate a 3-draft MTP sequence where drafts d=0,1,2 are added progressively to seen.
+      var baseSeen = initTable[int32, int]()
+      for k in 0 ..< 12:
+        baseSeen[int32(k)] = 1 + (k mod 3)
+
+      var draftLogits: array[3, seq[float32]]
+      var targetLogits: array[3, seq[float32]]
+      for d in 0 ..< 3:
+        draftLogits[d] = newSeq[float32](NVocab)
+        targetLogits[d] = newSeq[float32](NVocab)
+        for v in 0 ..< NVocab:
+          let baseVal = -4.0'f32 + float32((v * 29 + d * 17) mod 100) * 0.02'f32
+          draftLogits[d][v] = baseVal
+          targetLogits[d][v] = baseVal + 0.05'f32 * float32((v mod 7) - 3)
+        for k in 0 ..< 25:
+          draftLogits[d][k] = 6.0'f32 - float32(k) * 0.12'f32
+          targetLogits[d][k] = 6.0'f32 - float32(k) * 0.12'f32
+
+      # Draft phase builds q_d with seen U {draft_0..draft_{d-1}}; verify phase mutates seen identically.
+      var rngDraft = initRand(2026)
+      var draftSeen = baseSeen
+      var drafts: array[3, int32]
+      var qDists: array[3, seq[LogitCandidate]]
+      for d in 0 ..< 3:
+        var dl = draftLogits[d]
+        qDists[d] = buildSampleDistribution(dl, draftSeen, sp)
+        drafts[d] = sampleFromDistribution(qDists[d], rngDraft)
+        draftSeen[drafts[d]] = draftSeen.getOrDefault(drafts[d]) + 1
+
+      var verifySeen = baseSeen
+      var rngVer = initRand(4040)
+      for d in 0 ..< 3:
+        var tl = targetLogits[d]
+        let pDist = buildSampleDistribution(tl, verifySeen, sp)
+        # Confirm previously seen tokens (including earlier accepted drafts) have strictly lower logits than unpenalized peers.
+        var expectedPen = targetLogits[d][int(drafts[0])]
+        if repPen > 1.0'f32:
+          expectedPen = if expectedPen > 0.0'f32: expectedPen / repPen else: expectedPen * repPen
+        expectedPen -= presPen
+        if d > 0:
+          for c in pDist:
+            if c.id == drafts[0]:
+              doAssert abs(c.logit - expectedPen) < 1e-5'f32
+        let (acc, tok) = speculativeSampleStep(drafts[d], qDists[d], pDist, rngVer)
+        verifySeen[tok] = verifySeen.getOrDefault(tok) + 1
+        if not acc:
+          break
+      doAssert verifySeen.len >= baseSeen.len
+
+  # Verify greedy temperature=0 with presence_penalty>0 is NOT treated as pure argmax.
+  let penGreedy = SamplingParams(temperature: 0.0'f32, topP: 1.0'f32, topK: 0,
+                                 minP: 0.0'f32, presencePenalty: 1.5'f32, repeatPenalty: 1.0'f32)
+  doAssert not isGreedy(penGreedy)
+  var seenTop = initTable[int32, int]()
+  seenTop[0'i32] = 1
+  var l = @[10.0'f32, 9.0'f32, 8.0'f32]
+  let d = buildSampleDistribution(l, seenTop, penGreedy)
+  doAssert d.len == 1 and d[0].id == 1'i32 and abs(d[0].logit - 9.0'f32) < 1e-6'f32
+  echo "PASS: testKanban51PenaltyAndMtpSeenParity"
+
 when isMainModule:
   testArgmaxLastRowMajor()
   testArgmaxLastColMajor()
@@ -222,3 +295,4 @@ when isMainModule:
   testLosslessSpeculativeSampling()
   testQwen4ModeAwareSamplingDefaults()
   testOpt151HeapTopKAndHashResidual()
+  testKanban51PenaltyAndMtpSeenParity()

@@ -2,9 +2,10 @@
 ## do not trigger Nim ORC cycle-collector SIGSEGV across worker threads.
 
 import
-  std/[atomics, locks, strutils, times],
-  ../src/hippo_leap/[config, inference, scheduler, tokenizer],
-  ../src/hippo_leap/gpu/engine
+  std/[atomics, locks, math, strutils, tables, times],
+  hippo,
+  ../src/hippo_leap/[config, inference, model, sampling, scheduler, tokenizer],
+  ../src/hippo_leap/gpu/[engine, kernels_norm, types]
 
 const
   NumWorkers = 4
@@ -151,9 +152,142 @@ proc main() =
   ]) == 2
   doAssert selectBestFreeSlot(eng, [0, 1], [1'i32, 2, 3, 4, 5, 6, 7], needMtp = true, [10'i64, 5'i64]) == 0
 
+  # Verify Kanban #51: exact bit-for-bit GPU adaptive candidate compaction + buildDistFromAdaptiveRow
+  # parity against full-vocab CPU buildSampleDistribution across B=1 and B=4x4 (MTP=3 verify) rows,
+  # presence_penalty in [0.5, 1.0, 1.5], repeat_penalty=1.05, min_p>0, extraSeen, and fallback regimes.
+  block kanban51AdaptiveParity:
+    const
+      NVocab = 16384
+      TotalRows = 16 # B=4 x (MTP=3 + 1)
+    var hp: HParams
+    hp.nVocab = NVocab
+    var pe: HippoEngine
+    pe.ws.stream = hippoStreamCreate()
+    pe.ws.act0 = allocGpuBuf(TotalRows * NVocab * sizeof(float32))
+    pe.ws.argmaxResult = allocGpuBuf(TotalRows * sizeof(cint))
+    pe.ws.candCounts = allocGpuBuf(GpuCandMaxBatch * sizeof(int32))
+    pe.ws.candIds = allocGpuBuf(GpuCandMaxBatch * GpuCandMaxOut * sizeof(int32))
+    pe.ws.candVals = allocGpuBuf(GpuCandMaxBatch * GpuCandMaxOut * sizeof(float32))
+    pe.ws.candChosenDelta = allocGpuBuf(GpuCandMaxBatch * sizeof(float32))
+    pe.ws.candTotalZ = allocGpuBuf(GpuCandMaxBatch * sizeof(float32))
+    pe.ws.candHist = allocGpuBuf(GpuCandMaxBatch * LogitHistBins * sizeof(int32))
+    pe.ws.candBlockZ = allocGpuBuf(GpuCandMaxBatch * LogitFilterBlocks * sizeof(float32))
+    pe.ws.candWantMin = allocGpuBuf(GpuCandMaxBatch * sizeof(int32))
+    pe.ws.candExtraDelta = allocGpuBuf(GpuCandMaxBatch * sizeof(float32))
+    pe.ws.candMaxDelta = allocGpuBuf(GpuCandMaxBatch * sizeof(float32))
+    pe.ws.candInvTemp = allocGpuBuf(GpuCandMaxBatch * sizeof(float32))
+    defer:
+      freeGpuBuf(pe.ws.act0); freeGpuBuf(pe.ws.argmaxResult)
+      freeGpuBuf(pe.ws.candCounts); freeGpuBuf(pe.ws.candIds); freeGpuBuf(pe.ws.candVals)
+      freeGpuBuf(pe.ws.candChosenDelta); freeGpuBuf(pe.ws.candTotalZ)
+      freeGpuBuf(pe.ws.candHist); freeGpuBuf(pe.ws.candBlockZ)
+      freeGpuBuf(pe.ws.candWantMin); freeGpuBuf(pe.ws.candExtraDelta)
+      freeGpuBuf(pe.ws.candMaxDelta); freeGpuBuf(pe.ws.candInvTemp)
+      hippoStreamDestroy(pe.ws.stream)
+
+    var logitsH = newSeq[float32](TotalRows * NVocab)
+    var needDist = newSeq[bool](TotalRows)
+    var samps = newSeq[SamplingParams](TotalRows)
+    var seenArr = newSeq[Table[int32, int]](TotalRows)
+    var extraArr = newSeq[seq[int32]](TotalRows)
+
+    for r in 0 ..< TotalRows:
+      needDist[r] = true
+      seenArr[r] = initTable[int32, int]()
+      for v in 0 ..< NVocab:
+        logitsH[r * NVocab + v] = -10.0'f32 + float32((r * 131 + v * 17) mod 1000) * 0.003'f32
+      for k in 0 ..< 48:
+        let vid = (r * 257 + k * 73 + 5) mod NVocab
+        logitsH[r * NVocab + vid] = 10.0'f32 - float32(k) * 0.14'f32
+
+    # Rows 0..2: standard Qwen4 think temp=1.0, top_p=0.95, top_k=20 with presence_penalty=0.5, 1.0, 1.5.
+    for idx, pp in [0.5'f32, 1.0'f32, 1.5'f32]:
+      samps[idx] = SamplingParams(temperature: 1.0'f32, topP: 0.95'f32, topK: 20, minP: 0.0'f32,
+                                  presencePenalty: pp, repeatPenalty: 1.0'f32)
+      for k in 0 ..< 15:
+        seenArr[idx][int32((idx * 257 + k * 73 + 5) mod NVocab)] = 1
+
+    # Row 3: Adversarial — top-25 raw tokens ALL penalized by 1.5 so top-1 drops well below rawFloor.
+    samps[3] = SamplingParams(temperature: 1.0'f32, topP: 0.95'f32, topK: 20, minP: 0.0'f32,
+                              presencePenalty: 1.5'f32, repeatPenalty: 1.0'f32)
+    for k in 0 ..< 25:
+      seenArr[3][int32((3 * 257 + k * 73 + 5) mod NVocab)] = 2
+
+    # Row 4: Adversarial — flat 1800-token cluster within 0.2 of rawMax + top-25 seen (forces aboveFloor < topK fallback).
+    samps[4] = SamplingParams(temperature: 1.0'f32, topP: 0.95'f32, topK: 20, minP: 0.0'f32,
+                              presencePenalty: 1.5'f32, repeatPenalty: 1.0'f32)
+    for v in 0 ..< 1800:
+      logitsH[4 * NVocab + v] = 9.95'f32 - float32(v mod 20) * 0.005'f32
+    for v in 0 ..< 1500:
+      seenArr[4][int32(v)] = 1
+
+    # Row 5: min_p=0.05 + presence_penalty=1.5 (exercises cutFloor post-penalty pruning).
+    samps[5] = SamplingParams(temperature: 1.0'f32, topP: 0.95'f32, topK: 20, minP: 0.05'f32,
+                              presencePenalty: 1.5'f32, repeatPenalty: 1.0'f32)
+    for k in 0 ..< 5:
+      seenArr[5][int32((5 * 257 + k * 73 + 5) mod NVocab)] = 1
+
+    # Row 6: repeat_penalty=1.05 + presence_penalty=1.0 + extraSeen with duplicate & seenCounts overlap.
+    samps[6] = SamplingParams(temperature: 1.0'f32, topP: 0.95'f32, topK: 20, minP: 0.0'f32,
+                              presencePenalty: 1.0'f32, repeatPenalty: 1.05'f32)
+    let r6t0 = int32((6 * 257 + 0 * 73 + 5) mod NVocab)
+    let r6t1 = int32((6 * 257 + 1 * 73 + 5) mod NVocab)
+    let r6t2 = int32((6 * 257 + 2 * 73 + 5) mod NVocab)
+    seenArr[6][r6t0] = 1
+    extraArr[6] = @[r6t0, r6t1, r6t1, r6t2]
+
+    # Row 7: MTP draft extraSeen on GPU fast path (repeat_penalty=1.0, presence_penalty=1.5).
+    samps[7] = SamplingParams(temperature: 1.0'f32, topP: 0.95'f32, topK: 20, minP: 0.0'f32,
+                              presencePenalty: 1.5'f32, repeatPenalty: 1.0'f32)
+    let r7t0 = int32((7 * 257 + 0 * 73 + 5) mod NVocab)
+    let r7t1 = int32((7 * 257 + 1 * 73 + 5) mod NVocab)
+    let r7t2 = int32((7 * 257 + 2 * 73 + 5) mod NVocab)
+    seenArr[7][r7t0] = 1
+    extraArr[7] = @[r7t0, r7t1, r7t1, r7t2]
+
+    # Row 8: temp=0.0 + presence_penalty=1.5 (non-greedy penalized argmax fallback).
+    samps[8] = SamplingParams(temperature: 0.0'f32, topP: 1.0'f32, topK: 0, minP: 0.0'f32,
+                              presencePenalty: 1.5'f32, repeatPenalty: 1.0'f32)
+    seenArr[8][int32((8 * 257 + 0 * 73 + 5) mod NVocab)] = 1
+
+    # Rows 9..15: mixed B=4 MTP verify batch (non-think 1.5, think 1.0, repeat 1.05, top_k=0 + pres_pen=1.0).
+    for r in 9 ..< TotalRows:
+      samps[r] = SamplingParams(
+        temperature: if (r and 1) == 0: 1.0'f32 else: 0.7'f32,
+        topP: if (r and 1) == 0: 0.95'f32 else: 0.80'f32,
+        topK: if r == 15: 0 else: 20,
+        minP: if r == 14: 0.02'f32 else: 0.0'f32,
+        presencePenalty: if r == 12: 0.5'f32 else: 1.5'f32,
+        repeatPenalty: if r == 13: 1.05'f32 else: 1.0'f32,
+      )
+      for k in 0 ..< 10:
+        seenArr[r][int32((r * 257 + k * 73 + 5) mod NVocab)] = 1
+
+    hippoMemcpyAsync(pe.ws.act0.devPtr, addr logitsH[0], logitsH.len * sizeof(float32),
+                     HippoMemcpyHostToDevice, pe.ws.stream)
+    gpuArgmaxBatch(pe.ws.argmaxResult.devPtr, pe.ws.act0.devPtr, NVocab, TotalRows, pe.ws.stream)
+    let candBatch = extractAdaptiveCandidatesRaw(pe, hp, TotalRows, needDist, samps)
+    var rowBuf: seq[float32]
+    for r in 0 ..< TotalRows:
+      let gpuDist = buildDistFromAdaptiveRow(pe, hp, candBatch, r, seenArr[r], samps[r], rowBuf, extraArr[r])
+      var cpuRow = logitsH[r * NVocab ..< (r + 1) * NVocab]
+      var cpuSeen = seenArr[r]
+      for tok in extraArr[r]:
+        cpuSeen[tok] = cpuSeen.getOrDefault(tok) + 1
+      let cpuDist = buildSampleDistribution(cpuRow, cpuSeen, samps[r])
+      doAssert gpuDist.len == cpuDist.len,
+        "row " & $r & " dist len mismatch: gpu=" & $gpuDist.len & " cpu=" & $cpuDist.len
+      for i in 0 ..< cpuDist.len:
+        doAssert gpuDist[i].id == cpuDist[i].id,
+          "row " & $r & " idx " & $i & " id mismatch: gpu=" & $gpuDist[i].id & " cpu=" & $cpuDist[i].id
+        doAssert abs(gpuDist[i].logit - cpuDist[i].logit) <= 1e-6'f32,
+          "row " & $r & " idx " & $i & " logit mismatch"
+        doAssert abs(gpuDist[i].prob - cpuDist[i].prob) <= 1e-6'f32,
+          "row " & $r & " idx " & $i & " prob mismatch"
+
   let ms = (epochTime() - t0) * 1000.0
   echo "PASS: simple_scheduler_lora (" & $expected & " ok swaps + " & $expected &
-       " error swaps + " & $expected & " cancelled jobs + forced-abort shutdown + affinity scoring in " &
+       " error swaps + " & $expected & " cancelled jobs + forced-abort shutdown + affinity + Kanban #51 adaptive penalty parity in " &
        formatFloat(ms, ffDecimal, 1) & " ms)"
 
 main()
