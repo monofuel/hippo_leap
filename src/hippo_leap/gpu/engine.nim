@@ -5299,23 +5299,34 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
       engine.ws.moeRouterDone.devPtr != nil and engine.ws.moeGrpMeta.devPtr != nil and
       canMoeGateUpGroupedTile4WithSh(lw.moeGateExps, lw.moeUpExps, lw.moeShGate, lw.moeShUp,
                                      hp.nExpertsUsed, seqLen)
+    let useTile4X16 = useGroupedTile4 and xFp16Precomputed and
+      engine.ws.xFp16.devPtr != nil and
+      canMoeGateUpGroupedTile4PipeWF16WithSh(lw.moeGateExps, lw.moeUpExps, lw.moeShGate, lw.moeShUp,
+                                             hp.nExpertsUsed, seqLen)
+    let useTile4Down = useGroupedTile4 and
+      canMoeDownGroupedTile4WithSh(lw.moeDownExps, lw.moeShDown, hp.nExpertsUsed, seqLen,
+                                   engine.ws.scratch1.sizeBytes)
+    let useTile4InterF16 = useTile4X16 and useTile4Down and
+      canMoeDownGroupedTile4PipeWF16WithSh(lw.moeDownExps, lw.moeShDown, hp.nExpertsUsed, seqLen,
+                                           engine.ws.scratch1.sizeBytes)
+    let xUse = if useTile4X16: engine.ws.xFp16.devPtr else: xNorm
     let grpMetaPtr = if useGroupedTile4: engine.ws.moeGrpMeta.devPtr else: nil
     gpuMoeRouterTopKWithShGate(engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
-                               engine.ws.scratch1.devPtr, xNorm, lw.moeRouterW,
+                               engine.ws.scratch1.devPtr, xUse, lw.moeRouterW,
                                lw.moeShGateScalar.devPtr, engine.ws.moeRouterDone.devPtr,
                                hp.nExperts, hp.nExpertsUsed, hp.nEmb, seqLen, stream,
-                               grpMeta = grpMetaPtr)
+                               grpMeta = grpMetaPtr, xIsFp16 = useTile4X16)
     let tile4MaxGroups = ((seqLen + 3) div 4) + seqLen * hp.nExpertsUsed
     var guDeltaPtr: pointer = nil
     if hasMoeGu:
       ensureGpuBuf(engine.ws.scratch2, seqLen * hp.nExpertsUsed * moeGuBank.outDim * sizeof(float32))
       ensureGpuBuf(engine.ws.loraTmp, seqLen * hp.nExpertsUsed * moeGuBank.rank * sizeof(float32))
       if useGroupedTile4:
-        gpuMoeLoraGateUpDeltaGroupedMeta(engine.ws.scratch2.devPtr, engine.ws.loraTmp.devPtr, xNorm,
+        gpuMoeLoraGateUpDeltaGroupedMeta(engine.ws.scratch2.devPtr, engine.ws.loraTmp.devPtr, xUse,
                                          moeGuBank.a.devPtr, moeGuBank.bT.devPtr, grpMetaPtr,
                                          moeGuBank.inDim, moeGuBank.outDim, moeGuBank.rank,
                                          hp.nExpertsUsed, metaStride = 6, maxGroups = tile4MaxGroups,
-                                         moeGuBank.scale, xIsFp16 = false, stream = stream)
+                                         moeGuBank.scale, xIsFp16 = useTile4X16, stream = stream)
       else:
         gpuMoeLoraGateUpDelta(engine.ws.scratch2.devPtr, engine.ws.loraTmp.devPtr, xNorm,
                               moeGuBank.a.devPtr, moeGuBank.bT.devPtr, engine.ws.moeIndices.devPtr,
@@ -5329,7 +5340,7 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
       let rG = if hasShGate: shGateLora.rank else: 0
       let rU = if hasShUp: shUpLora.rank else: 0
       ensureGpuBuf(engine.ws.loraTmp, seqLen * (rG + rU) * sizeof(float32))
-      gpuLoraWriteGateUpPair(engine.ws.moeDownBuf.devPtr, engine.ws.loraTmp.devPtr, xNorm,
+      gpuLoraWriteGateUpPair(engine.ws.moeDownBuf.devPtr, engine.ws.loraTmp.devPtr, xUse,
                              (if hasShGate: shGateLora.a.devPtr else: nil),
                              (if hasShGate: shGateLora.bT.devPtr else: nil),
                              (if hasShUp: shUpLora.a.devPtr else: nil),
@@ -5337,28 +5348,28 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                              hp.nEmb, shInter, rG, rU, seqLen,
                              (if hasShGate: shGateLora.scale else: 0.0'f32),
                              (if hasShUp: shUpLora.scale else: 0.0'f32),
-                             xIsFp16 = false, stream = stream)
+                             xIsFp16 = useTile4X16, stream = stream)
       shGuDeltaPtr = engine.ws.moeDownBuf.devPtr
     if useGroupedTile4:
-      gpuMoeGateUpSiluGroupedTile4WithSh(engine.ws.moeInter.devPtr, xNorm, grpMetaPtr,
+      gpuMoeGateUpSiluGroupedTile4WithSh(engine.ws.moeInter.devPtr, xUse, grpMetaPtr,
                                          lw.moeGateExps, lw.moeUpExps, lw.moeShGate, lw.moeShUp,
                                          hp.nExpertsUsed, seqLen, stream,
-                                         dGateUp = guDeltaPtr, dShGateUp = shGuDeltaPtr)
+                                         dGateUp = guDeltaPtr, dShGateUp = shGuDeltaPtr,
+                                         xIsFp16 = useTile4X16, interOutFp16 = useTile4InterF16)
     else:
       gpuMoeGateUpSiluWithSh(engine.ws.moeInter.devPtr, xNorm, engine.ws.moeIndices.devPtr,
                              lw.moeGateExps, lw.moeUpExps, lw.moeShGate, lw.moeShUp,
                              hp.nExpertsUsed, seqLen, stream,
                              dGateUp = guDeltaPtr, dShGateUp = shGuDeltaPtr)
-    if useGroupedTile4 and
-       canMoeDownGroupedTile4WithSh(lw.moeDownExps, lw.moeShDown, hp.nExpertsUsed, seqLen,
-                                    engine.ws.scratch1.sizeBytes):
+    if useTile4Down:
       # Opt #142: When routed moeDown LoRA is active, add weighted deltas non-atomically directly into
       # Tile4 pairOut before reduction so fused HC combine+norm stays enabled across all 38 middle layers.
       let usePairOutMoeDown = hasMoeDown and (moeDownBank.outDim and 3) == 0
       let downHcXn = if hasShDown or (hasMoeDown and not usePairOutMoeDown): nil else: hcXnOut
       gpuMoeDownGroupedTile4PairsWithSh(engine.ws.scratch1.devPtr, engine.ws.moeInter.devPtr,
                                         engine.ws.moeWeights.devPtr, grpMetaPtr,
-                                        lw.moeDownExps, lw.moeShDown, hp.nExpertsUsed, seqLen, stream)
+                                        lw.moeDownExps, lw.moeShDown, hp.nExpertsUsed, seqLen, stream,
+                                        interIsFp16 = useTile4InterF16)
       if usePairOutMoeDown:
         ensureGpuBuf(engine.ws.loraTmp, seqLen * hp.nExpertsUsed * moeDownBank.rank * sizeof(float32))
         gpuMoeLoraDownAddGroupedMeta(engine.ws.scratch1.devPtr, engine.ws.loraTmp.devPtr,
@@ -5370,7 +5381,7 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                                      weightStride = hp.nExpertsUsed + 1,
                                      interSlotStride = hp.nExpertsUsed + 1,
                                      metaStride = 6, maxGroups = tile4MaxGroups,
-                                     moeDownBank.scale, interIsFp16 = false,
+                                     moeDownBank.scale, interIsFp16 = useTile4InterF16,
                                      dstIsPairOut = true, stream = stream)
       gpuMoeReduceTile4WithSh(engine.ws.scratch0.devPtr, engine.ws.scratch1.devPtr,
                               lw.moeDownExps.nRows, hp.nExpertsUsed, seqLen, stream,
@@ -5391,7 +5402,7 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                                      weightStride = hp.nExpertsUsed + 1,
                                      interSlotStride = hp.nExpertsUsed + 1,
                                      metaStride = 6, maxGroups = tile4MaxGroups,
-                                     moeDownBank.scale, interIsFp16 = false, stream = stream)
+                                     moeDownBank.scale, interIsFp16 = useTile4InterF16, stream = stream)
       if hasShDown:
         ensureGpuBuf(engine.ws.loraTmp, seqLen * shDownLora.rank * sizeof(float32))
         gpuLoraAddWeightedSlot(engine.ws.scratch0.devPtr, engine.ws.loraTmp.devPtr,
@@ -5403,7 +5414,7 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                                slotStride = hp.nExpertsUsed + 1,
                                weightStride = hp.nExpertsUsed + 1,
                                seqLen = seqLen, scale = shDownLora.scale,
-                               interIsFp16 = false, stream = stream)
+                               interIsFp16 = useTile4InterF16, stream = stream)
     else:
       gpuMoeDownSumWithSh(engine.ws.scratch0.devPtr, engine.ws.moeInter.devPtr,
                           engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
@@ -6001,11 +6012,18 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
                             lw.moeRouterW.buf.devPtr != nil and engine.ws.moeGrpMeta.devPtr != nil and
                             canFuseMoeWithSh(lw.moeGateExps, lw.moeUpExps, lw.moeDownExps,
                                              lw.moeShGate, lw.moeShUp, lw.moeShDown) and
-                            canLinearF32SmallRowFp16X(lw.moeRouterW, seqLen) and
-                            canMoeGroupedTile16WmmaWithSh(lw.moeGateExps, lw.moeUpExps, lw.moeDownExps,
-                                                          lw.moeShGate, lw.moeShUp, lw.moeShDown,
-                                                          hp.nExperts, hp.nExpertsUsed, seqLen,
-                                                          engine.ws.scratch1.sizeBytes)
+                            ((canLinearF32SmallRowFp16X(lw.moeRouterW, seqLen) and
+                              canMoeGroupedTile16WmmaWithSh(lw.moeGateExps, lw.moeUpExps, lw.moeDownExps,
+                                                            lw.moeShGate, lw.moeShUp, lw.moeShDown,
+                                                            hp.nExperts, hp.nExpertsUsed, seqLen,
+                                                            engine.ws.scratch1.sizeBytes)) or
+                             (seqLen >= 2 and seqLen <= 4 and
+                              lw.moeRouterW.qType == int32(GgmlTypeF32) and
+                              hp.nExperts > 0 and hp.nExperts <= 256 and
+                              engine.ws.moeRouterDone.devPtr != nil and
+                              canMoeGateUpGroupedTile4PipeWF16WithSh(lw.moeGateExps, lw.moeUpExps,
+                                                                     lw.moeShGate, lw.moeShUp,
+                                                                     hp.nExpertsUsed, seqLen)))
       let skipFfnF32Out = batchSkipFfnF32 or
                           (hcX16Ptr != nil and lw.moeRouterW.buf.devPtr != nil and
                           lw.moeShUp.buf.devPtr != nil and lw.moeShGateScalar.devPtr != nil and
@@ -6635,18 +6653,25 @@ proc runMtpForwardBody(engine: var HippoEngine, hp: HParams, hInPtr: pointer,
                              engine.ws.scratch0.devPtr, engine.ws.hcInject.devPtr,
                              lw.hcFfnNorm.devPtr, hc, hp.nEmb, seqLen, hp.rmsEps, stream,
                              outFp16 = mtpFfnXnFp16)
-  let mtpSkipFfnF32 = isBatch and (not useDevPos) and seqLen >= 5 and seqLen <= 32 and
+  let mtpSkipFfnF32 = isBatch and (not useDevPos) and seqLen >= 2 and seqLen <= 32 and
                       hp.hcLowRank == 256 and lw.hcFfnUp.qType == GgmlTypeQ4K and
                       lw.moeRouterW.buf.devPtr != nil and engine.ws.moeGrpMeta.devPtr != nil and
                       engine.ws.xFp16.devPtr != nil and
                       engine.ws.xFp16.sizeBytes >= seqLen * hp.nEmb * sizeof(uint16) and
                       canFuseMoeWithSh(lw.moeGateExps, lw.moeUpExps, lw.moeDownExps,
                                        lw.moeShGate, lw.moeShUp, lw.moeShDown) and
-                      canLinearF32SmallRowFp16X(lw.moeRouterW, seqLen) and
-                      canMoeGroupedTile16WmmaWithSh(lw.moeGateExps, lw.moeUpExps, lw.moeDownExps,
-                                                    lw.moeShGate, lw.moeShUp, lw.moeShDown,
-                                                    hp.nExperts, hp.nExpertsUsed, seqLen,
-                                                    engine.ws.scratch1.sizeBytes)
+                      ((seqLen >= 5 and canLinearF32SmallRowFp16X(lw.moeRouterW, seqLen) and
+                        canMoeGroupedTile16WmmaWithSh(lw.moeGateExps, lw.moeUpExps, lw.moeDownExps,
+                                                      lw.moeShGate, lw.moeShUp, lw.moeShDown,
+                                                      hp.nExperts, hp.nExpertsUsed, seqLen,
+                                                      engine.ws.scratch1.sizeBytes)) or
+                       (seqLen >= 2 and seqLen <= 4 and
+                        lw.moeRouterW.qType == int32(GgmlTypeF32) and
+                        hp.nExperts > 0 and hp.nExperts <= 256 and
+                        engine.ws.moeRouterDone.devPtr != nil and
+                        canMoeGateUpGroupedTile4PipeWF16WithSh(lw.moeGateExps, lw.moeUpExps,
+                                                               lw.moeShGate, lw.moeShUp,
+                                                               hp.nExpertsUsed, seqLen)))
   let mtpFfnX16Ready = runHcMix(engine, engine.ws.hcState.devPtr, lw.hcFfnNorm, lw.hcFfnDownInject,
                                 lw.hcFfnDown, lw.hcFfnInject, lw.hcFfnUp, hp, seqLen,
                                 wantInject = true, xnPrecomputed = true, xnIsFp16 = mtpFfnXnFp16,

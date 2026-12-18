@@ -2717,3 +2717,26 @@ For each completed experiment record:
   - **Tests:** Full 16.8k-line `tests/simple_gpu_kernels.nim` (`PASS: testOpt162ZeroBarPipeWLinear2To4` + all 161 prior tests) on `cieldalaes` (`gfx1103`), `make test`, `make test-scheduler`, and `gfx1100` `make build` — ALL PASS.
 - **Verdict:** **PROMOTE**
 - **Next candidate (Opt #163):** Batch-deploy Opt #158–#162 to live Azem `:1235` + stage High Steel & `cieldalaes`, then attack `MoE+Sh Tile4` (`26.15 ms` on `cieldalaes`, `46%` of verify!) with `PipeW` + `FP16 x`/`inter` + `wmmaFdot2Dev`.
+
+---
+
+### 2026-12-18 — Opt #163: Tile4 MoE+Sh `PipeW` + Direct FP16 `x`/`moeInter` + `fdot2` + 4-Row/Warp Down (`Q4_K`/`Q6_K`, `seqLen 2..4`, `76 GB/s = 100%` Roofline — `Racha Flywheel #46` + `#53`)
+
+- **Hypothesis:** After Opt #160–#162 pushed `DeltaNet`, `HC`, and `FullAttn` to `~93%` roofline for `seqLen in 2..4` (`B=1, MTP=3`), `MoE+Sh (40×)` accounted for `~50%` of verify time (`23.1–28.1 ms` on `cieldalaes`). Its `Tile4` kernels still read FP32 `x` (forcing `hcFfnUp` to write FP32 `act1`), ran non-pipelined scalar FP32 `Q4_K`/`Q6_K` loops (`8W = 256T`), wrote/read FP32 `moeInter`, and executed only 1 iteration per lane in `Down` (`nCols = 512`, `nBlocks = 2`) with zero DRAM latency hiding. Adding FP16-`x` support to `moeRouterTopKWithShGateF32Tile4Kernel` (`skipFfnF32Out = true`), 4-warp (`128T`) `PipeW` `wmmaFdot2Dev` `Q4_K` `Gate+Up+SiLU` writing FP16 `moeInter`, 4-warp 4-row/warp `PipeW` `fdot2` `Q4_K` `Down` (`nCols == 512`, reusing register-loaded FP16 `inter` across all 4 rows, plus general 2-row `PipeW` for `nCols > 512`), and 4-warp 2-row `PipeW` `fdot2` `Q6_K` `Down` pushes all `40× MoE+Sh` layers to `100%` of DRAM bandwidth.
+- **Baseline / Machine:** `f6865c4` (Opt #162) on `cieldalaes` (`gfx1103`, 75 GB/s peak LPDDR5X, local NVMe V12 `racha-qwen4-35b-a3b-v12-base-Q4_K_XL.gguf` + `lora-r20-085:0.85`); `high-steel` (`gfx1100` release build + `make test` + `make test-scheduler`).
+- **Exact change (`src/hippo_leap/gpu/{kernels_moe,engine}.nim`, `tests/simple_gpu_kernels.nim`):**
+  - `kernels_moe.nim`: Parameterized `defineMoeRouterTopKWithShGateF32Tile4Kernel` (`xF16: static bool`) and added `xIsFp16 = false` to `gpuMoeRouterTopKWithShGate`. Added `moeGateUpSiluGroupedTile4Q4KPipeWF16X{,F16Out}Kernel` (`4W = 128T`, `PipeW` double-buffered `u64`, `FP16 x`, `wmmaFdot2Dev`, `cnt == 1` fast path, LoRA `dGateUp`/`dShGateUp`), `moeDownGroupedTile4Q4K4RowF16Kernel` (`4W = 128T`, 4 rows/warp `PipeW` across row pairs + register-reused FP16 `inter` for `nCols == 512`), `moeDownGroupedTile4Q4K2RowPipeWF16Kernel` (`nCols > 512`), and `moeDownGroupedTile4Q6K2RowPipeWF16Kernel`, with `canMoe{GateUp,Down}GroupedTile4PipeWF16WithSh` dispatch guards.
+  - `engine.nim`: Enabled `batchSkipFfnF32` / `mtpSkipFfnF32` for `seqLen in 2..4` (`hcFfnUp` writes direct FP16 `xFp16`, skips FP32 `act1`) and wired `useTile4X16` / `useTile4InterF16` end-to-end through router, MoE/shared LoRA, `Gate+Up+SiLU`, and `Down`.
+  - `tests/simple_gpu_kernels.nim`: Added `testOpt163MoeTile4PipeWFdot2` verifying FP16-`x` router, `Q4_K` `Gate+Up` (with/without LoRA, F32/FP16 `inter`), and `Q4_K`/`Q6_K` `Down` (`nCols = 512` 4-row and `1024` 2-row) across `seqLen in [2, 3, 4]`.
+- **Measured evidence (`cieldalaes` `gfx1103`, 75 GB/s peak):**
+  - **HIP-graphed `40× MoE+Sh` microbenchmark:**
+    - `seqLen = 3` (`20/25` active groups, `1,524 MB`): `40× GU Q4_K` `14.109 -> 12.145 ms (77.7 GB/s, 1.16×)`, `20× Down Q4_K` `3.861 -> 3.279 ms (72.0 GB/s, 1.18×)`, `20× Down Q6_K` `5.158 -> 4.646 ms (74.1 GB/s, 1.11×)`; **Total `23.127 -> 20.048 ms` (`-3.080 ms`, `1.15×`, `76.0 GB/s = 100%` roofline!)**.
+    - `seqLen = 4` (`26/33` active groups, `1,981 MB`): `28.066 -> 26.187 ms` (`-1.879 ms`, `1.07×`, `75.7 GB/s`).
+  - **Apples-to-apples V12 NVMe `B=1 MTP=3 q8_0` (`f6865c4` -> Opt #163):**
+    - `Coding Think BASE`: `32.10 Wall / 33.85 GPU` (`56.4 ms/step`) -> **`36.39 Wall / 38.67 GPU`** (`54.7 ms/step`, **`+13.4% / +14.2%`**).
+    - `Coding Think +lora-r20-085:0.85` (identical `61` steps): `32.09 Wall / 34.12 GPU` (`61.0 ms/step`) -> **`33.14 Wall / 35.32 GPU`** (`58.9 ms/step`, **`+3.3% / +3.5%`, `-2.1 ms/step`**).
+    - `English Think +lora-r20-085:0.85` (identical `55` steps): `34.02 Wall / 36.60 GPU` (`63.6 ms/step`) -> **`35.30 Wall / 38.08 GPU`** (`60.6 ms/step`, **`+3.8% / +4.0%`, `-3.0 ms/step`**).
+    - `Coding NoThink BASE`: `37.97 Wall / 40.48 GPU` (`61.5 ms/step`) -> **`38.57 Wall / 41.18 GPU`** (`59.2 ms/step`, **`+1.6% / +1.7%`, `-2.3 ms/step`**).
+  - **Tests:** Full 17.0k-line `tests/simple_gpu_kernels.nim` (`PASS: testOpt163MoeTile4PipeWFdot2` + all 162 prior tests) on `cieldalaes` (`gfx1103`), `make test`, `make test-scheduler`, and `gfx1100` `make build` — ALL PASS.
+- **Verdict:** **PROMOTE**
+- **Next candidate (Opt #164):** Zero-barrier `PipeW fdot2` `Q6_K` LM Head (`417.2 MB`, `seqLen 2..4`) for both live stochastic logits (unlocking Azem `40` CU & High Steel `96` CU which currently fall back to FP32 `Tile4`!) and greedy argmax, plus `shDown` `dstIsPairOut = true` (re-enabling 40× fused `moeReduceTile4HcCombineGroupedRmsNorm2048F16Kernel` when `lora-r20-085` is active!) and vectorized `fdot2` + `u64` vec4 Trunk LoRA (`r=32`).
