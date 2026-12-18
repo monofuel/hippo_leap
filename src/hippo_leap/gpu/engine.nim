@@ -5132,7 +5132,12 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
 
   if isBatch:
     let dnWantF16 = canLinearPipeWFp16X(lw.ssmOut, seqLen)
+    let dnF16Dst = if dnWantF16 and engine.ws.xFp16.devPtr != nil and
+                      engine.ws.xFp16.sizeBytes >= seqLen * nVHeads * headDim * sizeof(uint16):
+                     engine.ws.xFp16.devPtr
+                   else: nil
     var dnOutIsF16 = false
+    var dnOutPtr = s2
     if batchVerifyLen > 1:
       let pendPtr = if engine.ssm.batchHasPendingReplay: engine.ws.batchPendingReplayBuf.devPtr else: nil
       dnOutIsF16 = gpuDeltaNetStepGatedBatchedMtp(recStPtr, qPtr, kPtr, vPtr,
@@ -5143,7 +5148,10 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                                      snapOut = recSnapPtr, replayBuf = recReplayPtr,
                                      parityBuf = engine.ws.batchRecParityBuf.devPtr,
                                      pendingReplayBuf = pendPtr,
-                                     outIsFp16 = dnWantF16)
+                                     outIsFp16 = dnWantF16,
+                                     outFp16Buf = dnF16Dst)
+      if dnOutIsF16 and dnF16Dst != nil:
+        dnOutPtr = dnF16Dst
     else:
       dnOutIsF16 = gpuDeltaNetStepGatedBatched(recStPtr, qPtr, kPtr, vPtr,
                                   gatePtr, betaPtr, zPtr, lw.ssmNorm.devPtr, s2,
@@ -5153,9 +5161,9 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                                   altState = recAltBatchPtr,
                                   parityBuf = engine.ws.batchRecParityBuf.devPtr,
                                   outIsFp16 = dnWantF16)
-    gpuLinear(s0, s2, lw.ssmOut, seqLen, stream, xIsFp16 = dnOutIsF16)
+    gpuLinear(s0, dnOutPtr, lw.ssmOut, seqLen, stream, xIsFp16 = dnOutIsF16)
     if hasLora:
-      maybeLoraAdd(engine, s0, s2, engine.lora.layers[layerIdx].ssmOut, seqLen, xIsFp16 = dnOutIsF16)
+      maybeLoraAdd(engine, s0, dnOutPtr, engine.lora.layers[layerIdx].ssmOut, seqLen, xIsFp16 = dnOutIsF16)
   elif headDim <= GpuBlockSize and headDim <= 256:
     let dnDirectF16Ptr = if canLinearWmmaFp16X(lw.ssmOut, seqLen) and
                             engine.ws.xFp16.devPtr != nil and

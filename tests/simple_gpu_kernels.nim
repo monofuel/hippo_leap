@@ -16272,6 +16272,141 @@ proc testOpt159StochDraftChainSampler(stream: HippoStream) =
       extra.add(refTok)
   echo "PASS: testOpt159StochDraftChainSampler"
 
+proc testOpt160DeltaNetV4Split(stream: HippoStream) =
+  ## Verify Opt #160A V-split 4-warp DeltaNet (128 blocks x 128T) matches 512T reference across lazy replay, parity, and FP16/FP32 output.
+  const
+    NSlots = 4
+    Batch = 2
+    VLen = 4
+    NKHeads = 2
+    NVHeads = 4
+    HeadDim = 128
+    RecElems = NVHeads * HeadDim * HeadDim
+    QStride = NKHeads * HeadDim
+    VStride = NVHeads * HeadDim
+    RepStepStride = ((QStride + VStride + 2 * NVHeads + 3) and (not 3))
+    RepSlotElems = 8 * RepStepStride
+    Eps = 1e-6'f32
+  let totTok = Batch * VLen
+
+  var stateInit = newSeq[float32](NSlots * RecElems)
+  var snapInit = newSeq[float32](NSlots * RecElems)
+  var repInit = newSeq[float32](NSlots * RepSlotElems)
+  for i in 0 ..< stateInit.len:
+    stateInit[i] = float32(((i * 19 + 5) mod 61) - 30) * 0.008'f32
+    snapInit[i] = float32(((i * 23 + 7) mod 59) - 29) * 0.008'f32
+  for s in 0 ..< NSlots:
+    for ps in 0 ..< 2:
+      let sb = s * RepSlotElems + ps * RepStepStride
+      for i in 0 ..< QStride:
+        repInit[sb + i] = float32(((i * 13 + ps * 7 + s) mod 31) - 15) * 0.02'f32
+      for i in 0 ..< VStride:
+        repInit[sb + QStride + i] = float32(((i * 17 + ps * 11 + s) mod 37) - 18) * 0.02'f32
+      for h in 0 ..< NVHeads:
+        repInit[sb + QStride + VStride + h] = -0.18'f32 - 0.03'f32 * float32(h + ps)
+        repInit[sb + QStride + VStride + NVHeads + h] = 0.25'f32 + 0.04'f32 * float32(h)
+
+  var qH = newSeq[float32](totTok * QStride)
+  var kH = newSeq[float32](totTok * QStride)
+  var vH = newSeq[float32](totTok * VStride)
+  var zH = newSeq[float32](totTok * VStride)
+  var gH = newSeq[float32](totTok * NVHeads)
+  var bH = newSeq[float32](totTok * NVHeads)
+  var nwH = newSeq[float32](HeadDim)
+  for i in 0 ..< qH.len: qH[i] = float32((i * 11 + 3) mod 29 - 14) * 0.02'f32
+  for i in 0 ..< kH.len: kH[i] = float32((i * 17 + 1) mod 31 - 15) * 0.02'f32
+  for i in 0 ..< vH.len: vH[i] = float32((i * 23 + 7) mod 37 - 18) * 0.02'f32
+  for i in 0 ..< zH.len: zH[i] = float32((i * 7 + 5) mod 41 - 20) * 0.05'f32
+  for i in 0 ..< gH.len: gH[i] = -0.15'f32 - float32(i mod 5) * 0.04'f32
+  for i in 0 ..< bH.len: bH[i] = 0.22'f32 + float32(i mod 4) * 0.06'f32
+  for i in 0 ..< HeadDim: nwH[i] = 0.85'f32 + float32(i mod 11) * 0.02'f32
+
+  var slotH = [1'i32, 3'i32]
+  var parH = [0'i32, 1'i32]
+  var pendH = [0'i32, 2'i32]
+
+  var dQ = uploadGpuBuf(addr qH[0], qH.len * 4, stream)
+  var dK = uploadGpuBuf(addr kH[0], kH.len * 4, stream)
+  var dV = uploadGpuBuf(addr vH[0], vH.len * 4, stream)
+  var dZ = uploadGpuBuf(addr zH[0], zH.len * 4, stream)
+  var dG = uploadGpuBuf(addr gH[0], gH.len * 4, stream)
+  var dB = uploadGpuBuf(addr bH[0], bH.len * 4, stream)
+  var dNw = uploadGpuBuf(addr nwH[0], nwH.len * 4, stream)
+  var dSlot = uploadGpuBuf(addr slotH[0], sizeof(slotH), stream)
+  var dPar = uploadGpuBuf(addr parH[0], sizeof(parH), stream)
+  var dPend = uploadGpuBuf(addr pendH[0], sizeof(pendH), stream)
+
+  var dStRef = uploadGpuBuf(addr stateInit[0], stateInit.len * 4, stream)
+  var dSnRef = uploadGpuBuf(addr snapInit[0], snapInit.len * 4, stream)
+  var dRepRef = uploadGpuBuf(addr repInit[0], repInit.len * 4, stream)
+  var dOutRef = allocGpuBuf(totTok * VStride * 4)
+
+  var dStV4 = uploadGpuBuf(addr stateInit[0], stateInit.len * 4, stream)
+  var dSnV4 = uploadGpuBuf(addr snapInit[0], snapInit.len * 4, stream)
+  var dRepV4 = uploadGpuBuf(addr repInit[0], repInit.len * 4, stream)
+  var dOutV4Raw = allocGpuBuf(totTok * VStride * 4)
+  var dOutV4F16 = allocGpuBuf(totTok * VStride * 2)
+  defer:
+    freeGpuBuf(dQ); freeGpuBuf(dK); freeGpuBuf(dV); freeGpuBuf(dZ)
+    freeGpuBuf(dG); freeGpuBuf(dB); freeGpuBuf(dNw)
+    freeGpuBuf(dSlot); freeGpuBuf(dPar); freeGpuBuf(dPend)
+    freeGpuBuf(dStRef); freeGpuBuf(dSnRef); freeGpuBuf(dRepRef); freeGpuBuf(dOutRef)
+    freeGpuBuf(dStV4); freeGpuBuf(dSnV4); freeGpuBuf(dRepV4)
+    freeGpuBuf(dOutV4Raw); freeGpuBuf(dOutV4F16)
+
+  # Reference: 512T FP16 path (outIsFp16=true, outFp16Buf=nil).
+  let refIs16 = gpuDeltaNetStepGatedBatchedMtp(
+    dStRef.devPtr, dQ.devPtr, dK.devPtr, dV.devPtr, dG.devPtr, dB.devPtr,
+    dZ.devPtr, dNw.devPtr, dOutRef.devPtr, dSlot.devPtr,
+    RecElems.int64, RepSlotElems.int64, NKHeads, NVHeads, HeadDim, HeadDim,
+    Batch, VLen, 4, Eps, true, stream, snapOut = dSnRef.devPtr, replayBuf = dRepRef.devPtr,
+    parityBuf = dPar.devPtr, pendingReplayBuf = dPend.devPtr, outIsFp16 = true, outFp16Buf = nil)
+  # Candidate: Opt #160A V4_128T FP16 path (outIsFp16=true, outFp16Buf=dOutV4F16).
+  let v4Is16 = gpuDeltaNetStepGatedBatchedMtp(
+    dStV4.devPtr, dQ.devPtr, dK.devPtr, dV.devPtr, dG.devPtr, dB.devPtr,
+    dZ.devPtr, dNw.devPtr, dOutV4Raw.devPtr, dSlot.devPtr,
+    RecElems.int64, RepSlotElems.int64, NKHeads, NVHeads, HeadDim, HeadDim,
+    Batch, VLen, 4, Eps, true, stream, snapOut = dSnV4.devPtr, replayBuf = dRepV4.devPtr,
+    parityBuf = dPar.devPtr, pendingReplayBuf = dPend.devPtr, outIsFp16 = true, outFp16Buf = dOutV4F16.devPtr)
+  hippoStreamSynchronize(stream)
+
+  when HippoWarpSize >= 32:
+    doAssert refIs16 and v4Is16
+    var ref16 = newSeq[uint16](totTok * VStride)
+    var v416 = newSeq[uint16](totTok * VStride)
+    hippoMemcpy(addr ref16[0], dOutRef.devPtr, ref16.len * 2, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr v416[0], dOutV4F16.devPtr, v416.len * 2, HippoMemcpyDeviceToHost)
+    var maxOutDiff = 0.0'f32
+    for i in 0 ..< ref16.len:
+      let d = abs(quant.halfToFloat(ref16[i]) - quant.halfToFloat(v416[i]))
+      if d > maxOutDiff: maxOutDiff = d
+    doAssert maxOutDiff < 2e-3'f32, "opt160 V4 FP16 out mismatch: " & $maxOutDiff
+
+    var stRefH = newSeq[float32](stateInit.len)
+    var stV4H = newSeq[float32](stateInit.len)
+    var snRefH = newSeq[float32](snapInit.len)
+    var snV4H = newSeq[float32](snapInit.len)
+    var repRefH = newSeq[float32](repInit.len)
+    var repV4H = newSeq[float32](repInit.len)
+    hippoMemcpy(addr stRefH[0], dStRef.devPtr, stRefH.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr stV4H[0], dStV4.devPtr, stV4H.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr snRefH[0], dSnRef.devPtr, snRefH.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr snV4H[0], dSnV4.devPtr, snV4H.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr repRefH[0], dRepRef.devPtr, repRefH.len * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr repV4H[0], dRepV4.devPtr, repV4H.len * 4, HippoMemcpyDeviceToHost)
+    var maxStDiff = 0.0'f32
+    for i in 0 ..< stRefH.len:
+      maxStDiff = max(maxStDiff, abs(stRefH[i] - stV4H[i]))
+      maxStDiff = max(maxStDiff, abs(snRefH[i] - snV4H[i]))
+    doAssert maxStDiff < 1e-4'f32, "opt160 V4 state/snap mismatch: " & $maxStDiff
+    var maxRepDiff = 0.0'f32
+    for i in 0 ..< repRefH.len:
+      maxRepDiff = max(maxRepDiff, abs(repRefH[i] - repV4H[i]))
+    doAssert maxRepDiff < 1e-6'f32, "opt160 V4 replay buffer mismatch: " & $maxRepDiff
+  else:
+    discard refIs16; discard v4Is16
+  echo "PASS: testOpt160DeltaNetV4Split"
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -16390,6 +16525,7 @@ proc main() =
   testOpt156FastArgmaxAndAdaptiveExtract(stream)
   testOpt158MtpAdvanceDraftBatch(stream)
   testOpt159StochDraftChainSampler(stream)
+  testOpt160DeltaNetV4Split(stream)
 
 when isMainModule:
   main()

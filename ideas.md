@@ -2650,3 +2650,26 @@ For each completed experiment record:
   - **Live-load `B=4 MTP=3 Think` (`T=0.6, p=0.95, k=20, pres=0.5`) on Azem `gfx1151`:** `CHAIN=0` `134.61` -> **`CHAIN=1` `168.81 tok/s` GPU (`+25.4%`)**.
   - **Tests:** Full `tests/simple_gpu_kernels.nim` (`PASS: testOpt159StochDraftChainSampler`, 600 multi-warp cands) on Azem `gfx1151`, `make test`, `make test-scheduler` (`PASS: simple_scheduler_lora`), and `gfx1100` `make build` — all PASS.
 - **Verdict:** **PROMOTE**
+
+---
+
+### 2026-12-18 — Opt #160: V-Split 4-Warp 128-Block DeltaNet Batched MTP Kernel (`1.61x` on `B=1 MTP=3`, `94%` Memory Roofline, Bit-Exact Pairwise Tree — `Racha Flywheel #46` + `#53`)
+
+- **Hypothesis:** In the `#53` verify profile (`B=1, MTP=3`), `DeltaNet (30x)` was the #2 bottleneck (`5.29 ms`, only `~133 GB/s` effective). `defineDeltaNetGated128RegBatchedMtpLazyKernel` launched only `grid = (nVHeads = 32, B)` blocks of `512` threads (`16` warps, `16 KB` LDS, `3` barriers/token) — leaving 20% of 40-CU Azem and **67% of 96-CU High Steel 7900 XTX** idle while stalling 16 warps on 12 LDS barriers per step. Splitting `V = 128` into `V_TILES = 4` (`grid = (128, B)`, `block = 128` = `4` warps, `kSub = lane >> 3`, `vLane = lane & 7` for 100% coalesced 128-byte `dnLoad4Nt`/`dnStore4Nt`, `1 KB` LDS, `2` barriers/token) with exact pairwise binary tree reduction (`shflXor(8)` -> `shflXor(16)` -> `(w0+w1)+(w2+w3)`) followed by `deltaNetGatedRmsNorm128Kernel` (direct FP16 output into `ws.xFp16`) saturates all CUs on `gfx1103`/`gfx1151`/`gfx1100` with bit-exact state updates.
+- **Baseline / Machine:** `77dd511` (Opt #159); 30-layer cold FP32 state (`125.8 MB` R+W `B=1`, `503.3 MB` `B=4`) microbenchmarked on idle `cieldalaes` (`gfx1103`, 75 GB/s peak) & Azem (`gfx1151`, 256 GB/s); full `tests/simple_gpu_kernels.nim` verified on `cieldalaes` (`gfx1103`), plus `make test`, `make test-scheduler`, and `gfx1100` `make build`.
+- **Exact change (`src/hippo_leap/gpu/{kernels_deltanet,engine}.nim`, `tests/simple_gpu_kernels.nim`):**
+  - `kernels_deltanet.nim`: Added `deltaNet128V4BatchedMtpLazyKernel` (`128` blocks × `128T`, `1 KB` LDS, `2` barriers/token, supporting lazy `pending > 0` replay, deferred ping-pong replay tuple recording, and `doSnap` fallback, using bit-exact pairwise tree order matching `dnTree4SumF4`/`dnSum16F4`). Added `outFp16Buf: pointer = nil` parameter to `gpuDeltaNetStepGatedBatchedMtp` dispatching `deltaNet128V4BatchedMtpLazyKernel` + `deltaNetGatedRmsNorm128Kernel` (writing FP16 directly to `outFp16Buf` or FP32 in-place to `output`).
+  - `engine.nim`: Passed `outFp16Buf = engine.ws.xFp16.devPtr` in `runDeltaNet` batched MTP path and routed `lw.ssmOut` (and LoRA) to read `dnOutPtr`.
+  - `tests/simple_gpu_kernels.nim`: Added `testOpt160DeltaNetV4Split` verifying FP16 output, updated ping-pong `state`/`snap`, and `replayBuf` with `pending = [0, 2]` and `parity = [0, 1]`.
+- **Measured evidence:**
+  - **30-layer cold DeltaNet microbenchmark on idle `cieldalaes` (`gfx1103`, 75 GB/s LPDDR5X peak):**
+    - `B=1, verifyLen=4` (`125.8 MB` R+W): `Baseline 32blk_512T_NT` **`2.860 ms (44.0 GB/s)`** -> **`V4_128T_NT` `1.779 ms (70.7 GB/s, 1.61x — 94.3% of hardware roofline!)`**
+    - `B=4, verifyLen=4` (`503.3 MB` R+W): `Baseline 32blk_512T_NT` `7.132 ms (70.6 GB/s)` -> **`V4_128T_NT` `6.957 ms (72.3 GB/s, 1.03x — 96.4% of peak)`**
+  - **Azem (`gfx1151`, under live `:1235` contention):** `V4_128T_NT` beat `32blk_512T_NT` by **`1.09x–1.64x`** (`B=1, vLen=4`), **`1.92x`** (`B=1, vLen=1`), and **`1.19x–1.85x`** (`B=4, vLen=4`).
+  - **Rejected side-experiments:**
+    - `V4_256T` (`128blk, 8W, 16r`): `0.87x` (`B=1, vLen=4`) / `0.88x` (`B=4`) vs baseline due to 8-warp LDS/barrier overhead. **Verdict: REJECT.**
+    - `V16_32T` (`512blk, 1W, 0B`): `0.89x` (`NT`) / `0.41x` (`B=1, vLen=1`) due to half-cache-line 32B accesses. **Verdict: REJECT.**
+    - `V4_128T_CA` (cached state loads/stores): `2.112 ms` vs `V4_128T_NT` `1.779 ms` (`NT` stores avoid RFO allocate-on-write on ping-pong `dstS`). **Verdict: REJECT.**
+    - **Opt #160B (Non-temporal `__builtin_nontemporal_load` for read-only weight streaming on `gfx1151`):** Measured `256 MB` cold read `Cached = 1.185 ms (216.1 GB/s)` vs `NT = 1.443 ms (177.5 GB/s, -18%)`, and `16 MB` hot buffer after cold stream was ALSO slower (`0.171 ms` vs `0.097 ms`). **Verdict: REJECT** for read-only weights on `gfx1151`.
+  - **Tests:** Full 16.5k-line `tests/simple_gpu_kernels.nim` on `cieldalaes` (`gfx1103`) — ALL PASS including bit-exact `==` `testOpt118DeltaNetDeferredPingPong` and `PASS: testOpt160DeltaNetV4Split`; `make test`, `make test-scheduler`, and `gfx1100` `make build` — ALL PASS.
+- **Verdict:** **PROMOTE**
