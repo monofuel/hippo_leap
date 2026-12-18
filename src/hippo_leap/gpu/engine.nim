@@ -8440,7 +8440,7 @@ proc forwardDecodeBatchSampledTimed*(engine: var HippoEngine, hp: HParams,
                                      slots: openArray[int32],
                                      tokens: openArray[int32],
                                      samplings: openArray[SamplingParams],
-                                     seenCounts: openArray[Table[int32, int]],
+                                     seenCounts: openArray[ptr Table[int32, int]],
                                      rngs: var seq[Rand]): tuple[
                                        tokens: seq[int32],
                                        gpuMs: float64] =
@@ -8485,7 +8485,7 @@ proc forwardDecodeBatchSampledTimed*(engine: var HippoEngine, hp: HParams,
         result.tokens[i] = int32(nextTok)
       else:
         let candBatch = extractAdaptiveCandidatesRaw(engine, hp, 1, [true], [samplings[i]])
-        let dist = buildDistFromAdaptiveRow(engine, hp, candBatch, 0, seenCounts[i], samplings[i], rowBuf)
+        let dist = buildDistFromAdaptiveRow(engine, hp, candBatch, 0, seenCounts[i][], samplings[i], rowBuf)
         result.tokens[i] = sampleFromDistribution(dist, rngs[i])
       totMs += hippoEventElapsedTime(engine.ws.benchStartEvt, engine.ws.benchEndEvt)
       engine.kv.slotCurLen[sl] = p + 1
@@ -8600,7 +8600,7 @@ proc forwardDecodeBatchSampledTimed*(engine: var HippoEngine, hp: HParams,
     if isGreedy(samplings[i]):
       result.tokens[i] = int32(argmaxHost[i])
     else:
-      let dist = buildDistFromAdaptiveRow(engine, hp, candBatch, i, seenCounts[i], samplings[i], rowBuf)
+      let dist = buildDistFromAdaptiveRow(engine, hp, candBatch, i, seenCounts[i][], samplings[i], rowBuf)
       result.tokens[i] = sampleFromDistribution(dist, rngs[i])
     engine.kv.slotCurLen[sl] = int(batchPos[i]) + 1
     engine.slotCachedTokens[sl].add(tokens[i])
@@ -8725,7 +8725,7 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
                                maxEmits: openArray[int],
                                stopTokenIds: openArray[int32],
                                samplings: openArray[SamplingParams],
-                               seenCounts: var seq[Table[int32, int]],
+                               seenCounts: openArray[ptr Table[int32, int]],
                                rngs: var seq[Rand],
                                emittedOut: var seq[seq[int32]],
                                acceptedOut, draftedOut: var seq[int],
@@ -8753,10 +8753,10 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
         forwardMtpStepTimed(engine, hp, lastTokens[j], nDrafts, maxEmits[j], stopTokenIds,
                             emittedOut[j], acceptedOut[j], draftedOut[j], gMs32, slot = sl)
         for tok in emittedOut[j]:
-          seenCounts[j][tok] = seenCounts[j].getOrDefault(tok) + 1
+          seenCounts[j][][tok] = seenCounts[j][].getOrDefault(tok) + 1
       else:
         forwardMtpStepStochasticTimed(engine, hp, lastTokens[j], nDrafts, maxEmits[j], stopTokenIds,
-                                      seenCounts[j], samplings[j], rngs[j],
+                                      seenCounts[j][], samplings[j], rngs[j],
                                       emittedOut[j], acceptedOut[j], draftedOut[j], gMs32, slot = sl)
       totMs += float64(gMs32)
     gpuMs = totMs
@@ -8792,14 +8792,14 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
       gMs = stepMs
       for j in 0 ..< batchSize:
         emittedOut[j].add(nt[j])
-        seenCounts[j][nt[j]] = seenCounts[j].getOrDefault(nt[j]) + 1
+        seenCounts[j][][nt[j]] = seenCounts[j][].getOrDefault(nt[j]) + 1
     else:
       let (nt, stepMs) = forwardDecodeBatchSampledTimed(engine, hp, slots, lastTokens,
                                                         samplings, seenCounts, rngs)
       gMs = stepMs
       for j in 0 ..< batchSize:
         emittedOut[j].add(nt[j])
-        seenCounts[j][nt[j]] = seenCounts[j].getOrDefault(nt[j]) + 1
+        seenCounts[j][][nt[j]] = seenCounts[j][].getOrDefault(nt[j]) + 1
     if engine.weights.mtp.present:
       var posC = newSeq[cint](batchSize)
       var slC = newSeq[cint](batchSize)
@@ -8991,7 +8991,7 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
           int32(argmaxDraftHost[j])
         else:
           let qDist = buildDistFromAdaptiveRow(
-            engine, hp, candBatch, j, seenCounts[j], samplings[j], draftRowBuf,
+            engine, hp, candBatch, j, seenCounts[j][], samplings[j], draftRowBuf,
             draftAdded[j].toOpenArray(0, draftAddedLen[j] - 1))
           draftDists[j][d] = qDist
           let t = sampleFromDistribution(qDist, rngs[j])
@@ -9136,7 +9136,7 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
       while nAcc < slotDraftCap and int32(targetPreds[base + nAcc]) == drafts[j][nAcc]:
         let tok = drafts[j][nAcc]
         emittedOut[j].add(tok)
-        seenCounts[j][tok] = seenCounts[j].getOrDefault(tok) + 1
+        seenCounts[j][][tok] = seenCounts[j][].getOrDefault(tok) + 1
         inc nAcc
         if tok in stopTokenIds:
           hitStop = true
@@ -9144,17 +9144,17 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
       if not hitStop:
         let bonusTok = int32(targetPreds[base + nAcc])
         emittedOut[j].add(bonusTok)
-        seenCounts[j][bonusTok] = seenCounts[j].getOrDefault(bonusTok) + 1
+        seenCounts[j][][bonusTok] = seenCounts[j][].getOrDefault(bonusTok) + 1
     else:
       let sp = samplings[j]
       var rejected = false
       var hitStop = false
       for v in 0 ..< slotDraftCap:
         let r = base + v
-        let pDist = buildDistFromAdaptiveRow(engine, hp, verifyCandBatch, r, seenCounts[j], sp, rawVerifyRow)
+        let pDist = buildDistFromAdaptiveRow(engine, hp, verifyCandBatch, r, seenCounts[j][], sp, rawVerifyRow)
         let (acc, tok) = speculativeSampleStep(drafts[j][v], draftDists[j][v], pDist, rngs[j])
         emittedOut[j].add(tok)
-        seenCounts[j][tok] = seenCounts[j].getOrDefault(tok) + 1
+        seenCounts[j][][tok] = seenCounts[j][].getOrDefault(tok) + 1
         if acc:
           inc nAcc
           if tok in stopTokenIds:
@@ -9165,10 +9165,10 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
           break
       if not rejected and not hitStop:
         let r = base + nAcc
-        let bonusDist = buildDistFromAdaptiveRow(engine, hp, verifyCandBatch, r, seenCounts[j], sp, rawVerifyRow)
+        let bonusDist = buildDistFromAdaptiveRow(engine, hp, verifyCandBatch, r, seenCounts[j][], sp, rawVerifyRow)
         let bonusTok = sampleFromDistribution(bonusDist, rngs[j])
         emittedOut[j].add(bonusTok)
-        seenCounts[j][bonusTok] = seenCounts[j].getOrDefault(bonusTok) + 1
+        seenCounts[j][][bonusTok] = seenCounts[j][].getOrDefault(bonusTok) + 1
 
     acceptedOut[j] = nAcc
     nAccs[j] = nAcc

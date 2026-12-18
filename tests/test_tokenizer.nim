@@ -209,10 +209,69 @@ proc testQwen4ChatTemplate() =
   let posNyc = formatted.find("<|im_start|>tool\nNYC: 70F\n<|im_end|>\n")
   doAssert posSeattle >= 0 and posNyc > posSeattle
 
+proc testIncrementalDetokenizeParity() =
+  ## Verify O(1) incremental detokenizeAppend matches full detokenize for GPT-2 BPE (including split UTF-8) and SPM.
+  var vGpt2: Vocab
+  vGpt2.modelType = "gpt2"
+  vGpt2.bosId = 0'i32
+  vGpt2.stopTokenIds = @[1'i32]
+  # GPT-2 byte-to-unicode pieces: space=U+0120 (0xC4 0xA0), newline=U+010A (0xC4 0x8A),
+  # and hippo emoji UTF-8 bytes 0xF0 0x9F 0xA6 0x9B split across two tokens:
+  # 0xF0 -> U+00F0 (\xC3\xB0), 0x9F -> U+0141 (\xC5\x81), 0xA6 -> U+00A6 (\xC2\xA6), 0x9B -> U+013D (\xC4\xBD).
+  vGpt2.tokens = @[
+    TokenData(text: "<|bos|>"),
+    TokenData(text: "<|im_end|>"),
+    TokenData(text: "Hello"),
+    TokenData(text: "\xC4\xA0world"),
+    TokenData(text: "\xC4\x8A"),
+    TokenData(text: "\xC3\xB0\xC5\x81"),
+    TokenData(text: "\xC2\xA6\xC4\xBD"),
+    TokenData(text: "<|endoftext|>"),
+  ]
+  let seqGpt2 = @[0'i32, 2, 3, 5, 6, 4, 7, 1]
+  var incGpt2 = ""
+  for i in 0 ..< seqGpt2.len:
+    vGpt2.detokenizeAppend(seqGpt2.toOpenArray(i, i), incGpt2)
+  let fullGpt2 = vGpt2.detokenize(seqGpt2)
+  doAssert incGpt2 == fullGpt2
+  doAssert incGpt2 == "Hello world\xF0\x9F\xA6\x9B\n"
+
+  var vSpm: Vocab
+  vSpm.modelType = "llama"
+  vSpm.bosId = 0'i32
+  vSpm.stopTokenIds = @[1'i32]
+  vSpm.tokens = @[
+    TokenData(text: "<s>"),
+    TokenData(text: "</s>"),
+    TokenData(text: "\xE2\x96\x81Hello"),
+    TokenData(text: "\xE2\x96\x81Nim"),
+    TokenData(text: "<0x0A>"),
+  ]
+  let seqSpm = @[0'i32, 2, 3, 4, 1]
+  var incSpm = ""
+  for i in 0 ..< seqSpm.len:
+    vSpm.detokenizeAppend(seqSpm.toOpenArray(i, i), incSpm)
+  doAssert incSpm == vSpm.detokenize(seqSpm)
+  doAssert incSpm == " Hello Nim\n"
+
+  # Speed check: 8,192 incremental single-token appends must stay under 25ms.
+  var longToks = newSeq[int32](8192)
+  for i in 0 ..< longToks.len:
+    longToks[i] = if (i and 1) == 0: 2'i32 else: 3'i32
+  let t0 = epochTime()
+  var longOut = ""
+  for i in 0 ..< longToks.len:
+    vGpt2.detokenizeAppend(longToks.toOpenArray(i, i), longOut)
+  let elapsedMs = (epochTime() - t0) * 1000.0
+  doAssert longOut == vGpt2.detokenize(longToks)
+  doAssert elapsedMs < 25.0, "incremental 8192-tok detokenize too slow: " & $elapsedMs & "ms"
+  echo "[OK] testIncrementalDetokenizeParity (8192 tok in " & formatFloat(elapsedMs, ffDecimal, 2) & " ms)"
+
 when isMainModule:
   testPreTokenizeBpe()
   testDynamicSpecialTokensAndSpeed()
   testQwen4ChatTemplate()
+  testIncrementalDetokenizeParity()
   testLoadVocab()
   testTokenizeRoundtrip()
   testTokenizeWithBos()

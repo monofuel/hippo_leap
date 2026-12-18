@@ -116,17 +116,20 @@ proc buildByteToUnicode(): array[256, string] =
       result[b] = s
       inc n
 
-proc buildUnicodeToByte(table: array[256, string]): Table[Rune, byte] =
-  ## Build the inverse mapping from GPT-2 unicode characters back to raw bytes.
-  result = initTable[Rune, byte](512)
+proc buildUnicodeToByteArr(table: array[256, string]): array[324, int16] =
+  ## Build a flat O(1) lookup table from GPT-2 unicode codepoint (0..323) back to raw byte (or -1).
+  for i in 0 ..< result.len:
+    result[i] = -1'i16
   for b in 0..255:
     var r: Rune
     fastRuneAt(table[b], 0, r, false)
-    result[r] = byte(b)
+    let code = int(r)
+    if code >= 0 and code < result.len:
+      result[code] = int16(b)
 
 let
   byteToUnicode = buildByteToUnicode()
-  unicodeToByte = buildUnicodeToByte(byteToUnicode)
+  unicodeToByteArr = buildUnicodeToByteArr(byteToUnicode)
 
 proc `<`(a, b: Bigram): bool =
   ## Order SPM bigrams by highest score first (stored negated), breaking ties left-to-right.
@@ -693,9 +696,9 @@ proc tokenToPiece*(v: Vocab, id: int32): string =
     return ""
   result = v.tokens[idx].text
 
-proc detokenize*(v: Vocab, tokens: seq[int32]): string =
-  ## Convert a sequence of token IDs back to UTF-8 text, omitting stop and pipe-delimited control tokens.
-  result = ""
+proc detokenizeAppend*(v: Vocab, tokens: openArray[int32], dst: var string) =
+  ## Incrementally decode token IDs and append their UTF-8 bytes to dst (O(tokens.len) with O(1) GPT-2 byte lookup).
+  let isGpt2 = v.modelType == "gpt2"
   for t in tokens:
     if t in v.stopTokenIds or (v.bosId >= 0 and t == v.bosId):
       continue
@@ -708,21 +711,31 @@ proc detokenize*(v: Vocab, tokens: seq[int32]): string =
       let hex = piece[3..4]
       try:
         let b = parseHexInt(hex)
-        result.add(char(b))
+        dst.add(char(b))
+        continue
       except ValueError:
-        result.add(piece)
+        discard
+    if isGpt2:
+      for r in piece.runes:
+        let code = int(r)
+        if code >= 0 and code < unicodeToByteArr.len:
+          let mapped = unicodeToByteArr[code]
+          if mapped >= 0'i16:
+            dst.add(char(mapped))
+          else:
+            dst.add(r)
+        else:
+          dst.add(r)
     else:
-      result.add(piece)
-  if v.modelType == "gpt2":
-    var decoded = ""
-    for r in result.runes:
-      if unicodeToByte.hasKey(r):
-        decoded.add(char(unicodeToByte[r]))
+      if piece.contains("\xE2\x96\x81"):
+        dst.add(piece.replace("\xE2\x96\x81", " "))
       else:
-        decoded.add(r)
-    result = decoded
-  else:
-    result = result.replace("\xE2\x96\x81", " ")
+        dst.add(piece)
+
+proc detokenize*(v: Vocab, tokens: openArray[int32]): string =
+  ## Convert a sequence of token IDs back to UTF-8 text, omitting stop and pipe-delimited control tokens.
+  result = newStringOfCap(tokens.len * 4)
+  v.detokenizeAppend(tokens, result)
 
 proc isQwen4Template*(v: Vocab): bool =
   ## Return true when the vocabulary uses Qwen4's reasoning-effort ChatML template.

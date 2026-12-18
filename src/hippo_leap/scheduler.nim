@@ -45,6 +45,8 @@ type
     maxGen: int
     cachedPromptTokens: int
     generated: seq[int32]
+    decodedText: string
+    detokenizedTokCount: int
     emittedTextLen: int
     seenCounts: Table[int32, int]
     rng: Rand
@@ -98,11 +100,14 @@ proc finishJob(job: BatchJob, res: GenerateResult, errMsg = "") =
   release(job.lock)
 
 proc emitSlotDelta(vocab: Vocab, slot: var ActiveSlot, flushAll = false) =
-  ## Detokenize newly generated complete UTF-8 text and push to the slot's job.
-  let fullNow = vocab.detokenize(slot.generated)
-  let safeLen = if flushAll: fullNow.len else: completeUtf8PrefixLen(fullNow)
+  ## Incrementally detokenize newly generated tokens and push complete UTF-8 deltas to the slot's job.
+  if slot.detokenizedTokCount < slot.generated.len:
+    vocab.detokenizeAppend(slot.generated.toOpenArray(slot.detokenizedTokCount, slot.generated.len - 1),
+                           slot.decodedText)
+    slot.detokenizedTokCount = slot.generated.len
+  let safeLen = if flushAll: slot.decodedText.len else: completeUtf8PrefixLen(slot.decodedText)
   if safeLen > slot.emittedTextLen:
-    let delta = fullNow[slot.emittedTextLen ..< safeLen]
+    let delta = slot.decodedText[slot.emittedTextLen ..< safeLen]
     slot.emittedTextLen = safeLen
     pushDelta(slot.job, delta)
 
@@ -399,9 +404,8 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
           let hitStop = tok0 in ctx[].vocab.stopTokenIds
           if hitStop or maxGen <= 1:
             emitSlotDelta(ctx[].vocab, slots[s], flushAll = true)
-            let genText = ctx[].vocab.detokenize(slots[s].generated)
             let res = GenerateResult(
-              text: genText,
+              text: slots[s].decodedText,
               promptTokens: job.promptTokens.len,
               cachedPromptTokens: cachedToks,
               completionTokens: slots[s].generated.len,
@@ -429,8 +433,13 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
       for s in 0 ..< maxSlots:
         if slots[s].inUse and (abortSlots or jobCancelled(slots[s].job)):
           let job = slots[s].job
+          if slots[s].detokenizedTokCount < slots[s].generated.len:
+            ctx[].vocab.detokenizeAppend(
+              slots[s].generated.toOpenArray(slots[s].detokenizedTokCount, slots[s].generated.len - 1),
+              slots[s].decodedText)
+            slots[s].detokenizedTokCount = slots[s].generated.len
           let res = GenerateResult(
-            text: ctx[].vocab.detokenize(slots[s].generated),
+            text: slots[s].decodedText,
             promptTokens: job.promptTokens.len,
             cachedPromptTokens: slots[s].cachedPromptTokens,
             completionTokens: slots[s].generated.len,
@@ -471,25 +480,24 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
         if useMtp:
           var maxEmits = newSeq[int](activeIds.len)
           var samplings = newSeq[SamplingParams](activeIds.len)
-          var seenList = newSeq[Table[int32, int]](activeIds.len)
+          var seenPtrs = newSeq[ptr Table[int32, int]](activeIds.len)
           var rngList = newSeq[Rand](activeIds.len)
           for j, slId in activeIds:
             let s = int(slId)
             maxEmits[j] = max(slots[s].maxGen - slots[s].generated.len, 1)
             samplings[j] = slots[s].job.sampling
-            seenList[j] = slots[s].seenCounts
+            seenPtrs[j] = addr slots[s].seenCounts
             rngList[j] = slots[s].rng
           acquire(ctx[].lock)
           try:
             forwardMtpStepBatchTimed(ctx[].engine, hp, activeIds, activeToks,
                                      mtpDrafts, maxEmits, ctx[].vocab.stopTokenIds,
-                                     samplings, seenList, rngList,
+                                     samplings, seenPtrs, rngList,
                                      emittedPerSlot, accPerSlot, draftPerSlot, stepMs)
           finally:
             release(ctx[].lock)
           for j, slId in activeIds:
             let s = int(slId)
-            slots[s].seenCounts = seenList[j]
             slots[s].rng = rngList[j]
           didMtpStep = true
         elif allGreedy:
@@ -503,17 +511,17 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
           stepMs = gMs
         else:
           var samplings = newSeq[SamplingParams](activeIds.len)
-          var seenList = newSeq[Table[int32, int]](activeIds.len)
+          var seenPtrs = newSeq[ptr Table[int32, int]](activeIds.len)
           var rngList = newSeq[Rand](activeIds.len)
           for j, slId in activeIds:
             let s = int(slId)
             samplings[j] = slots[s].job.sampling
-            seenList[j] = slots[s].seenCounts
+            seenPtrs[j] = addr slots[s].seenCounts
             rngList[j] = slots[s].rng
           acquire(ctx[].lock)
           let (nt, gMs) = try:
             forwardDecodeBatchSampledTimed(ctx[].engine, hp, activeIds, activeToks,
-                                           samplings, seenList, rngList)
+                                           samplings, seenPtrs, rngList)
           finally:
             release(ctx[].lock)
           stepMs = gMs
@@ -544,10 +552,9 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
               break
           if hitStop or hitLen:
             emitSlotDelta(ctx[].vocab, slots[s], flushAll = true)
-            let genText = ctx[].vocab.detokenize(slots[s].generated)
             let job = slots[s].job
             let res = GenerateResult(
-              text: genText,
+              text: slots[s].decodedText,
               promptTokens: job.promptTokens.len,
               cachedPromptTokens: slots[s].cachedPromptTokens,
               completionTokens: slots[s].generated.len,

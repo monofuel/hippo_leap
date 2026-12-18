@@ -414,13 +414,17 @@ proc generateFromTokens(ctx: var InferenceContext, promptTokens: seq[int32],
   var generated: seq[int32]
   generated.add(nextToken)
 
+  var decodedText = ""
+  var detokenizedTokCount = 0
   var emittedTextLen = 0
   template emitDeltaIfNeeded(flushAll: bool = false) =
     if onToken != nil:
-      let fullNow = ctx.vocab.detokenize(generated)
-      let safeLen = if flushAll: fullNow.len else: completeUtf8PrefixLen(fullNow)
+      if detokenizedTokCount < generated.len:
+        ctx.vocab.detokenizeAppend(generated.toOpenArray(detokenizedTokCount, generated.len - 1), decodedText)
+        detokenizedTokCount = generated.len
+      let safeLen = if flushAll: decodedText.len else: completeUtf8PrefixLen(decodedText)
       if safeLen > emittedTextLen:
-        let delta = fullNow[emittedTextLen ..< safeLen]
+        let delta = decodedText[emittedTextLen ..< safeLen]
         emittedTextLen = safeLen
         onToken(delta)
 
@@ -507,9 +511,12 @@ proc generateFromTokens(ctx: var InferenceContext, promptTokens: seq[int32],
 
   if not hitCancel:
     emitDeltaIfNeeded(flushAll = true)
+  if detokenizedTokCount < generated.len:
+    ctx.vocab.detokenizeAppend(generated.toOpenArray(detokenizedTokCount, generated.len - 1), decodedText)
+    detokenizedTokCount = generated.len
 
   let t1 = epochTime()
-  let outText = ctx.vocab.detokenize(generated)
+  let outText = decodedText
   let finishReason = if hitCancel: "cancelled"
                      elif hitStop: "stop"
                      else: "length"
@@ -639,7 +646,7 @@ when UseHippoEngine:
         var activeToks: seq[int32]
         var activeMaxEmits: seq[int]
         var activeSamplings: seq[SamplingParams]
-        var activeSeen: seq[Table[int32, int]]
+        var activeSeen: seq[ptr Table[int32, int]]
         var activeRngs: seq[Rand]
         for b in 0 ..< batchSize:
           if slotActive[b]:
@@ -647,7 +654,7 @@ when UseHippoEngine:
             activeToks.add(curToks[b])
             activeMaxEmits.add(max(maxTokens - slotGen[b].len, 1))
             activeSamplings.add(samplings[b])
-            activeSeen.add(seenList[b])
+            activeSeen.add(addr seenList[b])
             activeRngs.add(rngList[b])
         if activeIds.len == 0:
           break
@@ -660,7 +667,6 @@ when UseHippoEngine:
         totalGpuMs += stepMs
         for j, slId in activeIds:
           let b = int(slId)
-          seenList[b] = activeSeen[j]
           rngList[b] = activeRngs[j]
           if draftOut[j] > 0:
             inc totalMtpSteps

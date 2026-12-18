@@ -2472,4 +2472,24 @@ For each completed experiment record:
   - **`B=1 MTP=3` Greedy (`T=0.0`):** GPU **`31.65 -> 31.96 ± 0.01 tok/s`** (**`+1.0%`**, bit-exact `69/107` = `64.5%` accept and exact char-for-char output parity).
   - **Tests:** Full `tests/simple_gpu_kernels.nim` (`testOpt151AdaptiveCandidatesAndDraftLogits`) on real `gfx1103` HIP GPU, `make test` (`testOpt151HeapTopKAndHashResidual`), and `make test-scheduler` — all PASS.
 - **Verdict:** **PROMOTE**
-- **Next candidate:** Opt #152 — Adaptive early-stop for stochastic MTP (stop drafting when cumulative draft entropy/confidence drops, matching greedy `MtpEarlyStopDefaultMinProb` savings on `B=1`/`B=4` thinking/non-thinking) + direct-FP16 `runMtpForwardBody` LM Head (`seqLen=4`) + remaining live V12 prefill LoRA overhead (`shGate+shUp` fusion / `moeDown` Stage-A).
+- **Next candidate:** Opt #152 — Eliminate `O(N^2)` streaming detokenization and per-step `seenCounts` deep copies on the GPU scheduler thread during long 8k–16k `<think>` traces; then Opt #153 GPU kernel batch (`Tile32 PipeW WMMA` GateUp/Down inline `cnt <= 2` register-direct fast path + `runMtpForwardBody` `seqLen >= 4` direct-FP16).
+
+---
+
+### 2026-12-17 — Opt #152: `O(1)` Incremental Streaming Detokenization, Flat GPT-2 Byte LUT, & Zero-Copy `seenCounts` Pointer Passing (`Racha Flywheel #46` — **`3,405×` faster scheduler CPU hot-loop across `B=4` × `6.4k`-tok turns: `2,428.8 -> 0.71 ms`, saving `2.43 s` / `~0.76 ms/step` off the GPU worker thread**)
+
+- **Hypothesis:** Auditing the continuous-batching GPU worker thread (`scheduler.nim`) and single-stream path (`inference.nim`) on long `8k–16k`-token `<think>` turns (`local-max` / `Wayfolk` / `coworld`) exposed two quadratic/per-step CPU stalls running synchronously between GPU MTP steps:
+  1. **`O(N^2)` full-history detokenization:** `emitSlotDelta` (`scheduler.nim`) and `emitDeltaIfNeeded` (`inference.nim`) called `vocab.detokenize(generated)` over the entire generated sequence on every decode step, doing `Table[Rune, byte]` hash lookups across every character emitted so far (plus a redundant final `detokenize` on finish).
+  2. **2× per-step `Table[int32, int]` deep-copies:** `scheduler.nim` copied every active slot's `seenCounts` table (~128–256 KB/slot on long turns) into `seenList` before `forwardMtpStepBatchTimed` / `forwardDecodeBatchSampledTimed` and copied it back after every step (~0.5–1.0 MB heap churn per 40 ms step).
+- **Baseline / Machine:** `759de33` on `high-steel` (CPU-capped `nice -n 19 taskset -c 0-3`).
+- **Exact change (`src/hippo_leap/{tokenizer,scheduler,inference}.nim`, `src/hippo_leap/gpu/engine.nim`, `tests/test_tokenizer.nim`):**
+  - `tokenizer.nim`: Replaced `Table[Rune, byte]` hash lookup with flat `array[324, int16]` `unicodeToByteArr` and added `detokenizeAppend*(v: Vocab, tokens: openArray[int32], dst: var string)` (`O(tokens.len)` with `detokenize` delegating to it).
+  - `scheduler.nim` & `inference.nim`: Added incremental `decodedText: string` + `detokenizedTokCount: int` state on `ActiveSlot` and `generateTokens`, so `emitSlotDelta` / `emitDeltaIfNeeded` only decode the 1–4 newly emitted tokens per step and reuse `decodedText` on completion/cancel.
+  - `engine.nim`, `scheduler.nim`, `inference.nim`: Changed `forwardMtpStepBatchTimed` and `forwardDecodeBatchSampledTimed` to accept `openArray[ptr Table[int32, int]]` (`addr slots[s].seenCounts`), eliminating both per-step `Table` deep-copies.
+  - `tests/test_tokenizer.nim`: Added `testIncrementalDetokenizeParity` verifying exact byte-for-byte parity on GPT-2 BPE (including split multi-byte UTF-8 emoji tokens, control/stop tokens), SentencePiece (`\xE2\x96\x81`, `<0x0A>`), and 8,192-token incremental speed (`0.30 ms`).
+- **Measured evidence (`high-steel` CPU-capped, `-d:release -d:useMalloc`, same-process A/B `B=4 × 3,200` steps = `6,400` tok/slot with `3,200`-entry `seenCounts`):**
+  - **Old (`O(N^2)` detokenize + 2× `Table` copy):** **`2,428.8 ms`** (`0.759 ms/step`, scaling linearly to `~1.5+ ms/step` at `12k–16k` tokens).
+  - **New (Opt #152 `O(1)` `detokenizeAppend` + `ptr Table`):** **`0.71 ms`** (`0.00022 ms/step`, **`3,405×`** faster, `2.43 s` saved directly off the GPU worker thread, exact byte-for-byte output parity).
+  - **Tests:** `make test` (`testIncrementalDetokenizeParity`: 8,192 tok in `0.30 ms`), `make test-scheduler` (32 swaps + cancellations + affinity + 16-row Kanban #51 penalty parity), and `gfx1100` `make build` — all PASS.
+- **Verdict:** **PROMOTE**
+- **Next candidate:** Opt #153 — GPU kernel batch (`Tile32 PipeW WMMA` GateUp + Q4_K/Q6_K Down inline `cnt <= 2` zero-LDS register-direct fast path + `runMtpForwardBody` `seqLen >= 4` direct-FP16), ready to verify & benchmark on real GPU once `cieldalaes` wakes up or Azem `:1236` finishes.
