@@ -30,11 +30,11 @@ type
 
 const
   MinNegLogProbWindow = 20.0'f32
-  Qwen4ThinkTemp = 1.0'f32
+  Qwen4ThinkTemp = 0.6'f32
   Qwen4ThinkTopP = 0.95'f32
   Qwen4ThinkTopK = 20
   Qwen4ThinkMinP = 0.0'f32
-  Qwen4ThinkPresencePenalty = 0.0'f32
+  Qwen4ThinkPresencePenalty = 0.5'f32
   Qwen4ThinkRepeatPenalty = 1.0'f32
   Qwen4NoThinkTemp = 0.7'f32
   Qwen4NoThinkTopP = 0.80'f32

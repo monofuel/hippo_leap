@@ -140,18 +140,18 @@ proc testQwen4ModeAwareSamplingDefaults() =
   doAssert isGreedy(llamaDef)
   doAssert llamaDef.temperature == 0.0'f32 and llamaDef.topP == 1.0'f32 and llamaDef.topK == 0
 
-  # Qwen4 thinking mode defaults: temp=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0, repeat_penalty=1.0.
+  # Qwen4 thinking mode defaults (Kanban #51): temp=0.6, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.5, repeat_penalty=1.0.
   let q4Think = resolveSamplingParams(empty, noOverrides, "qwen4exp", thinkingEnabled = true)
-  doAssert abs(q4Think.temperature - 1.0'f32) < 1e-6'f32
+  doAssert abs(q4Think.temperature - 0.6'f32) < 1e-6'f32
   doAssert abs(q4Think.topP - 0.95'f32) < 1e-6'f32
   doAssert q4Think.topK == 20
   doAssert abs(q4Think.minP - 0.0'f32) < 1e-6'f32
-  doAssert abs(q4Think.presencePenalty - 0.0'f32) < 1e-6'f32
+  doAssert abs(q4Think.presencePenalty - 0.5'f32) < 1e-6'f32
   doAssert abs(q4Think.repeatPenalty - 1.0'f32) < 1e-6'f32
   doAssert not isGreedy(q4Think)
 
   let logDef = formatSamplingLog(q4Think, noOverrides, "qwen4exp", thinkingEnabled = true)
-  doAssert "temp=1.00(def)" in logDef and "pres_pen=0.00(def)" in logDef
+  doAssert "temp=0.60(def)" in logDef and "pres_pen=0.50(def)" in logDef
 
   # Qwen4 non-thinking mode defaults: temp=0.7, top_p=0.80, top_k=20, min_p=0.0, presence_penalty=1.5, repeat_penalty=1.0.
   let q4NoThink = resolveSamplingParams(empty, noOverrides, "qwen4exp", thinkingEnabled = false)

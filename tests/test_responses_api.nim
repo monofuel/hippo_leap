@@ -333,10 +333,10 @@ proc testQwen4DefaultSamplingResolution() =
   }))
   doAssert not bareChat.samplingOverrides.hasTemperature
   let sThink = resolveRequestSampling(bareChat.sampling, bareChat.samplingOverrides, "qwen4exp", bareChat.chatOpts)
-  doAssert abs(sThink.temperature - 1.0'f32) < 1e-6'f32
+  doAssert abs(sThink.temperature - 0.6'f32) < 1e-6'f32
   doAssert abs(sThink.topP - 0.95'f32) < 1e-6'f32
   doAssert sThink.topK == 20
-  doAssert abs(sThink.presencePenalty - 0.0'f32) < 1e-6'f32
+  doAssert abs(sThink.presencePenalty - 0.5'f32) < 1e-6'f32
   doAssert abs(sThink.repeatPenalty - 1.0'f32) < 1e-6'f32
 
   # 2. Non-thinking via reasoning_effort="off" or enable_thinking=false -> non-thinking defaults.
@@ -373,16 +373,28 @@ proc testQwen4DefaultSamplingResolution() =
   doAssert abs(sOv.repeatPenalty - 1.15'f32) < 1e-6'f32
   doAssert sOv.seed == some(42'i64)
 
-  # 4. Explicit temperature=0 in thinking mode overrides temperature to 0 (greedy since thinking pres_pen=0.0).
+  # 4. Explicit temperature=0 in thinking mode overrides temperature to 0 while keeping default pres_pen=0.5;
+  # passing both temperature=0 and presence_penalty=0 produces pure greedy argmax.
   let zeroTemp = parseChatCompletionRequest($(%*{
     "model": "qwen4",
     "temperature": 0,
     "messages": [{"role": "user", "content": "hi"}],
   }))
   let sZero = resolveRequestSampling(zeroTemp.sampling, zeroTemp.samplingOverrides, "qwen4exp", zeroTemp.chatOpts)
-  doAssert isGreedy(sZero)
+  doAssert not isGreedy(sZero)
+  doAssert abs(sZero.temperature - 0.0'f32) < 1e-6'f32
+  doAssert abs(sZero.presencePenalty - 0.5'f32) < 1e-6'f32
   let zeroLog = formatSamplingLog(sZero, zeroTemp.samplingOverrides, "qwen4exp", thinkingEnabled = true)
-  doAssert "temp=0.00(cli)" in zeroLog and "pres_pen=0.00(def)" in zeroLog
+  doAssert "temp=0.00(cli)" in zeroLog and "pres_pen=0.50(def)" in zeroLog
+
+  let pureGreedy = parseChatCompletionRequest($(%*{
+    "model": "qwen4",
+    "temperature": 0,
+    "presence_penalty": 0,
+    "messages": [{"role": "user", "content": "hi"}],
+  }))
+  let sPureGreedy = resolveRequestSampling(pureGreedy.sampling, pureGreedy.samplingOverrides, "qwen4exp", pureGreedy.chatOpts)
+  doAssert isGreedy(sPureGreedy)
 
 proc testReasoningTokenCountingAndTelemetry() =
   ## Verify reasoning token counting across think spans and usage details serialization on both APIs.
