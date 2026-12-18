@@ -16611,6 +16611,115 @@ proc testOpt161HcFdot2Tile4(stream: HippoStream) =
   doAssert maxRedD < 3e-3'f32, "opt161 Tile4 fused HC FP16 xn mismatch: " & $maxRedD
   echo "PASS: testOpt161HcFdot2Tile4"
 
+proc testOpt162ZeroBarPipeWLinear2To4(stream: HippoStream) =
+  ## Verify Opt #162 Zero-Barrier PipeW 4W fdot2 single/dual/triple Q4_K & Q6_K linear (F32 & FP16 x) for seqLen 2..4.
+  const
+    NCols = 2048
+    NBlk = NCols div 256
+    RowsA = 520
+    RowsB = 516
+    RowsC = 512
+    Q4BytesA = RowsA * NBlk * 144
+    Q6BytesA = RowsA * NBlk * 210
+    Q4BytesB = RowsB * NBlk * 144
+    Q6BytesB = RowsB * NBlk * 210
+    Q6BytesC = RowsC * NBlk * 210
+
+  var rng = 0x73E1F2A9'u32
+  proc nextU32(): uint32 =
+    rng = rng xor (rng shl 13); rng = rng xor (rng shr 17); rng = rng xor (rng shl 5); rng
+
+  proc makeQ4(rows: int): seq[uint8] =
+    result = newSeq[uint8](rows * NBlk * 144)
+    for b in 0 ..< rows * NBlk:
+      let o = b * 144
+      result[o] = 0x19'u8; result[o + 1] = 0x18'u8
+      result[o + 2] = 0x19'u8; result[o + 3] = 0x14'u8
+      for i in 4 ..< 144: result[o + i] = uint8(nextU32() and 0xFF'u32)
+
+  proc makeQ6(rows: int): seq[uint8] =
+    result = newSeq[uint8](rows * NBlk * 210)
+    for b in 0 ..< rows * NBlk:
+      let o = b * 210
+      for i in 0 ..< 208: result[o + i] = uint8(nextU32() and 0xFF'u32)
+      result[o + 208] = 0xF0'u8; result[o + 209] = 0x0C'u8
+
+  var hQ4A = makeQ4(RowsA); var hQ6A = makeQ6(RowsA)
+  var hQ4B = makeQ4(RowsB); var hQ6B = makeQ6(RowsB); var hQ6C = makeQ6(RowsC)
+  var hX = newSeq[float32](4 * NCols)
+  for i in 0 ..< hX.len: hX[i] = (float32(nextU32() and 1023'u32) / 512.0'f32) - 1.0'f32
+
+  var dQ4A = uploadGpuBuf(addr hQ4A[0], Q4BytesA, stream)
+  var dQ6A = uploadGpuBuf(addr hQ6A[0], Q6BytesA, stream)
+  var dQ4B = uploadGpuBuf(addr hQ4B[0], Q4BytesB, stream)
+  var dQ6B = uploadGpuBuf(addr hQ6B[0], Q6BytesB, stream)
+  var dQ6C = uploadGpuBuf(addr hQ6C[0], Q6BytesC, stream)
+  var dX32 = uploadGpuBuf(addr hX[0], hX.len * 4, stream)
+  var dX16 = allocGpuBuf(4 * NCols * 2)
+  var dRefA = allocGpuBuf(4 * RowsA * 4); var dTstA = allocGpuBuf(4 * RowsA * 4)
+  var dRefB = allocGpuBuf(4 * RowsB * 4); var dTstB = allocGpuBuf(4 * RowsB * 4)
+  var dRefC = allocGpuBuf(4 * RowsC * 4); var dTstC = allocGpuBuf(4 * RowsC * 4)
+  defer:
+    freeGpuBuf(dQ4A); freeGpuBuf(dQ6A); freeGpuBuf(dQ4B); freeGpuBuf(dQ6B); freeGpuBuf(dQ6C)
+    freeGpuBuf(dX32); freeGpuBuf(dX16)
+    freeGpuBuf(dRefA); freeGpuBuf(dTstA); freeGpuBuf(dRefB); freeGpuBuf(dTstB)
+    freeGpuBuf(dRefC); freeGpuBuf(dTstC)
+
+  gpuConvertF32ToF16(dX16.devPtr, dX32.devPtr, 4 * NCols, stream)
+  let mQ4A = GpuQuantMatrix(buf: dQ4A, qType: GgmlTypeQ4K, nRows: RowsA, nCols: NCols)
+  let mQ6A = GpuQuantMatrix(buf: dQ6A, qType: GgmlTypeQ6K, nRows: RowsA, nCols: NCols)
+  let mQ4B = GpuQuantMatrix(buf: dQ4B, qType: GgmlTypeQ4K, nRows: RowsB, nCols: NCols)
+  let mQ6B = GpuQuantMatrix(buf: dQ6B, qType: GgmlTypeQ6K, nRows: RowsB, nCols: NCols)
+  let mQ6C = GpuQuantMatrix(buf: dQ6C, qType: GgmlTypeQ6K, nRows: RowsC, nCols: NCols)
+
+  # Reference via seqLen=1 per-token decode (exact FP32 reference).
+  proc refPerTok(dstG: GpuBuf, m: GpuQuantMatrix, sl: int) =
+    for t in 0 ..< sl:
+      let dp = cast[pointer](cast[uint](dstG.devPtr) + uint(t * m.nRows * 4))
+      let xp = cast[pointer](cast[uint](dX32.devPtr) + uint(t * NCols * 4))
+      gpuLinear(dp, xp, m, 1, stream)
+
+  proc assertClose(lbl: string, rG, tG: GpuBuf, n: int, tol: float32) =
+    var a = newSeq[float32](n); var b = newSeq[float32](n)
+    hippoMemcpy(addr a[0], rG.devPtr, n * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr b[0], tG.devPtr, n * 4, HippoMemcpyDeviceToHost)
+    var md = 0.0'f32
+    for i in 0 ..< n: md = max(md, abs(a[i] - b[i]))
+    doAssert md < tol, lbl & " mismatch: " & $md
+
+  for sl in [2, 3, 4]:
+    # Single Q4_K and Q6_K (both F32 x and F16 x)
+    refPerTok(dRefA, mQ4A, sl)
+    gpuLinear(dTstA.devPtr, dX16.devPtr, mQ4A, sl, stream, xIsFp16 = true)
+    hippoStreamSynchronize(stream)
+    assertClose("opt162 linQ4K F16 sl=" & $sl, dRefA, dTstA, sl * RowsA, 2e-2'f32)
+    gpuLinear(dTstA.devPtr, dX32.devPtr, mQ4A, sl, stream, xIsFp16 = false)
+    hippoStreamSynchronize(stream)
+    assertClose("opt162 linQ4K F32 sl=" & $sl, dRefA, dTstA, sl * RowsA, 2e-2'f32)
+
+    refPerTok(dRefA, mQ6A, sl)
+    gpuLinear(dTstA.devPtr, dX16.devPtr, mQ6A, sl, stream, xIsFp16 = true)
+    hippoStreamSynchronize(stream)
+    assertClose("opt162 linQ6K F16 sl=" & $sl, dRefA, dTstA, sl * RowsA, 2e-2'f32)
+
+    # Dual Q6_K + Q4_K (F16 x)
+    refPerTok(dRefB, mQ4B, sl)
+    gpuLinearDual(dTstA.devPtr, dTstB.devPtr, dX16.devPtr, mQ6A, mQ4B, sl, stream, xIsFp16 = true)
+    hippoStreamSynchronize(stream)
+    assertClose("opt162 dualQ6Q4 A sl=" & $sl, dRefA, dTstA, sl * RowsA, 2e-2'f32)
+    assertClose("opt162 dualQ6Q4 B sl=" & $sl, dRefB, dTstB, sl * RowsB, 2e-2'f32)
+
+    # Triple Q4_K + Q6_K + Q6_K (F16 x)
+    refPerTok(dRefA, mQ4A, sl)
+    refPerTok(dRefB, mQ6B, sl)
+    refPerTok(dRefC, mQ6C, sl)
+    gpuLinearTriple(dTstA.devPtr, dTstB.devPtr, dTstC.devPtr, dX16.devPtr, mQ4A, mQ6B, mQ6C, sl, stream, xIsFp16 = true)
+    hippoStreamSynchronize(stream)
+    assertClose("opt162 tripleQ466 A sl=" & $sl, dRefA, dTstA, sl * RowsA, 2e-2'f32)
+    assertClose("opt162 tripleQ466 B sl=" & $sl, dRefB, dTstB, sl * RowsB, 2e-2'f32)
+    assertClose("opt162 tripleQ466 C sl=" & $sl, dRefC, dTstC, sl * RowsC, 2e-2'f32)
+  echo "PASS: testOpt162ZeroBarPipeWLinear2To4"
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -16731,6 +16840,7 @@ proc main() =
   testOpt159StochDraftChainSampler(stream)
   testOpt160DeltaNetV4Split(stream)
   testOpt161HcFdot2Tile4(stream)
+  testOpt162ZeroBarPipeWLinear2To4(stream)
 
 when isMainModule:
   main()

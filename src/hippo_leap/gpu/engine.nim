@@ -3838,7 +3838,7 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                         engine.ws.hcScratch.devPtr != nil and
                         (seqLen * hp.indexerNHead * hp.indexerHeadSize * sizeof(float32)) <= engine.ws.hcScratch.sizeBytes
       let idxQPtr = if canFuseIdxQ: engine.ws.hcScratch.devPtr else: s3
-      let batchAttnUseF16 = xFp16Precomputed and seqLen >= 4 and seqLen <= 32 and
+      let batchAttnUseF16 = xFp16Precomputed and seqLen >= 2 and seqLen <= 32 and
                             engine.ws.xFp16.devPtr != nil and
                             engine.ws.xFp16.sizeBytes >= seqLen * hp.nEmb * sizeof(uint16) and
                             canLinearPipeWTripleFp16X(lw.wq, lw.wk, lw.wv, seqLen)
@@ -3907,7 +3907,7 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                                 engine.maxContextLen, maxPools, hp.indexerTopK, seqLen,
                                 hp.rmsEps, hp.ropeFreqBase, stream)
         if not canFuseIdxQ:
-          let idxQSpF16 = xFp16Precomputed and seqLen >= 4 and seqLen <= 32 and
+          let idxQSpF16 = xFp16Precomputed and seqLen >= 2 and seqLen <= 32 and
                           engine.ws.xFp16.devPtr != nil and
                           engine.ws.xFp16.sizeBytes >= seqLen * hp.nEmb * sizeof(uint16) and
                           canLinearBf16SmallRowFp16X(lw.indexerQProj, seqLen)
@@ -4060,7 +4060,7 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                       engine.ws.hcScratch.devPtr != nil and
                       (seqLen * hp.indexerNHead * hp.indexerHeadSize * sizeof(float32)) <= engine.ws.hcScratch.sizeBytes
     let idxQPtr = if canFuseIdxQ: engine.ws.hcScratch.devPtr else: s3
-    let devPosAttnUseF16 = xFp16Precomputed and seqLen >= 4 and seqLen <= 32 and
+    let devPosAttnUseF16 = xFp16Precomputed and seqLen >= 2 and seqLen <= 32 and
                            engine.ws.xFp16.devPtr != nil and
                            engine.ws.xFp16.sizeBytes >= seqLen * hp.nEmb * sizeof(uint16) and
                            canLinearPipeWTripleFp16X(lw.wq, lw.wk, lw.wv, seqLen)
@@ -4165,7 +4165,7 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
   let (mSec0, mSec1, mSec2) = mropeSections(hp)
 
   let smallSeqPipeWF16 = (not useDevPos) and (not useMrope) and xFp16Precomputed and
-                         seqLen == 4 and canFuseQkv and
+                         seqLen >= 2 and seqLen <= 4 and canFuseQkv and
                          engine.ws.xFp16.devPtr != nil and
                          engine.ws.xFp16.sizeBytes >= seqLen * hp.nEmb * sizeof(uint16) and
                          canLinearPipeWTripleFp16X(lw.wq, lw.wk, lw.wv, seqLen)
@@ -4831,7 +4831,7 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
       xF16 = engine.ws.xFp16.devPtr
       if not xFp16Precomputed:
         gpuConvertF32ToF16(xF16, xNorm, seqLen * hp.nEmb, stream)
-  elif (isBatch or seqLen == 4) and xFp16Precomputed and seqLen >= 4 and seqLen <= 32 and
+  elif (isBatch or (seqLen >= 2 and seqLen <= 4)) and xFp16Precomputed and seqLen >= 2 and seqLen <= 32 and
        engine.ws.xFp16.devPtr != nil and
        engine.ws.xFp16.sizeBytes >= seqLen * hp.nEmb * sizeof(uint16):
     xF16 = engine.ws.xFp16.devPtr
@@ -5871,11 +5871,11 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
                         engine.ws.xFp16.sizeBytes >= seqLen * hp.nEmb * sizeof(uint16):
                        engine.ws.xFp16.devPtr
                      else: nil
-      let singleSlotCanPipeW = (not isBatch) and seqLen == 4 and
+      let singleSlotCanPipeW = (not isBatch) and seqLen >= 2 and seqLen <= 4 and
                                (useDevPos or (not engine.activeChunkHasMrope and
                                               (slotIdx >= engine.slotRopePosOffset.len or
                                                engine.slotRopePosOffset[slotIdx] == 0)))
-      let canBatchPipeWX16 = ((isBatch and (not useDevPos) and seqLen >= 4) or singleSlotCanPipeW) and
+      let canBatchPipeWX16 = ((isBatch and (not useDevPos) and seqLen >= 2) or singleSlotCanPipeW) and
                              seqLen <= 32 and hp.hcLowRank == 256 and
                              engine.ws.xFp16.devPtr != nil and
                              engine.ws.xFp16.sizeBytes >= seqLen * hp.nEmb * sizeof(uint16)
