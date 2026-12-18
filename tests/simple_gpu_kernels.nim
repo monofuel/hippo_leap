@@ -17301,6 +17301,95 @@ proc testOpt166DraftLmHeadShortlist(stream: HippoStream) =
     "opt166 batch mapped argmax expected [45,385] got " & $batchArg
   echo "PASS: testOpt166DraftLmHeadShortlist"
 
+proc testOpt167FlatGridQuadAndTripleLora(stream: HippoStream) =
+  ## Verify Opt #167 flat-grid Dual/Triple/Quad LoRA (wqkv+ssmGate+alpha+beta) vs individual gpuLoraAdd.
+  const
+    InDim = 512
+    Out0 = 1024
+    Out1 = 512
+    Out2 = 32
+    Out3 = 32
+    R0 = 32
+    R1 = 16
+    R2 = 32
+    R3 = 16
+  for sl in [2, 4, 8, 12]:
+    var xH = newSeq[float32](sl * InDim)
+    var x16H = newSeq[uint16](sl * InDim)
+    for i in 0 ..< xH.len:
+      xH[i] = float32(((i * 17 + sl * 7) mod 29) - 14) * 0.04'f32
+      x16H[i] = quant.floatToHalf(xH[i])
+    proc mkMat(rows, cols, seed: int): seq[uint16] =
+      result = newSeq[uint16](rows * cols)
+      for i in 0 ..< result.len:
+        result[i] = quant.floatToHalf(float32(((i * 13 + seed * 31) mod 23) - 11) * 0.02'f32)
+    var a0H = mkMat(R0, InDim, 1); var b0H = mkMat(R0, Out0, 2)
+    var a1H = mkMat(R1, InDim, 3); var b1H = mkMat(R1, Out1, 4)
+    var a2H = mkMat(R2, InDim, 5); var b2H = mkMat(R2, Out2, 6)
+    var a3H = mkMat(R3, InDim, 7); var b3H = mkMat(R3, Out3, 8)
+    var y0Init = newSeq[float32](sl * Out0); var y1Init = newSeq[float32](sl * Out1)
+    var y2Init = newSeq[float32](sl * Out2); var y3Init = newSeq[float32](sl * Out3)
+    for i in 0 ..< y0Init.len: y0Init[i] = float32((i mod 17) - 8) * 0.1'f32
+    for i in 0 ..< y1Init.len: y1Init[i] = float32((i mod 13) - 6) * 0.1'f32
+    for i in 0 ..< y2Init.len: y2Init[i] = float32((i mod 11) - 5) * 0.1'f32
+    for i in 0 ..< y3Init.len: y3Init[i] = float32((i mod 9) - 4) * 0.1'f32
+
+    var dX16 = uploadGpuBuf(addr x16H[0], x16H.len * 2, stream)
+    var dA0 = uploadGpuBuf(addr a0H[0], a0H.len * 2, stream); var dB0 = uploadGpuBuf(addr b0H[0], b0H.len * 2, stream)
+    var dA1 = uploadGpuBuf(addr a1H[0], a1H.len * 2, stream); var dB1 = uploadGpuBuf(addr b1H[0], b1H.len * 2, stream)
+    var dA2 = uploadGpuBuf(addr a2H[0], a2H.len * 2, stream); var dB2 = uploadGpuBuf(addr b2H[0], b2H.len * 2, stream)
+    var dA3 = uploadGpuBuf(addr a3H[0], a3H.len * 2, stream); var dB3 = uploadGpuBuf(addr b3H[0], b3H.len * 2, stream)
+    var dTmp = allocGpuBuf(sl * (R0 + R1 + R2 + R3) * 4)
+    var dY0Ref = uploadGpuBuf(addr y0Init[0], y0Init.len * 4, stream)
+    var dY1Ref = uploadGpuBuf(addr y1Init[0], y1Init.len * 4, stream)
+    var dY2Ref = uploadGpuBuf(addr y2Init[0], y2Init.len * 4, stream)
+    var dY3Ref = uploadGpuBuf(addr y3Init[0], y3Init.len * 4, stream)
+    var dY0Q = uploadGpuBuf(addr y0Init[0], y0Init.len * 4, stream)
+    var dY1Q = uploadGpuBuf(addr y1Init[0], y1Init.len * 4, stream)
+    var dY2Q = uploadGpuBuf(addr y2Init[0], y2Init.len * 4, stream)
+    var dY3Q = uploadGpuBuf(addr y3Init[0], y3Init.len * 4, stream)
+    var dY0T = uploadGpuBuf(addr y0Init[0], y0Init.len * 4, stream)
+    var dY1T = uploadGpuBuf(addr y1Init[0], y1Init.len * 4, stream)
+    var dY2T = uploadGpuBuf(addr y2Init[0], y2Init.len * 4, stream)
+    defer:
+      freeGpuBuf(dX16); freeGpuBuf(dA0); freeGpuBuf(dB0); freeGpuBuf(dA1); freeGpuBuf(dB1)
+      freeGpuBuf(dA2); freeGpuBuf(dB2); freeGpuBuf(dA3); freeGpuBuf(dB3); freeGpuBuf(dTmp)
+      freeGpuBuf(dY0Ref); freeGpuBuf(dY1Ref); freeGpuBuf(dY2Ref); freeGpuBuf(dY3Ref)
+      freeGpuBuf(dY0Q); freeGpuBuf(dY1Q); freeGpuBuf(dY2Q); freeGpuBuf(dY3Q)
+      freeGpuBuf(dY0T); freeGpuBuf(dY1T); freeGpuBuf(dY2T)
+
+    gpuLoraAdd(dY0Ref.devPtr, dTmp.devPtr, dX16.devPtr, dA0.devPtr, dB0.devPtr, InDim, Out0, R0, sl, 0.85'f32, stream, xIsFp16 = true)
+    gpuLoraAdd(dY1Ref.devPtr, dTmp.devPtr, dX16.devPtr, dA1.devPtr, dB1.devPtr, InDim, Out1, R1, sl, 0.75'f32, stream, xIsFp16 = true)
+    gpuLoraAdd(dY2Ref.devPtr, dTmp.devPtr, dX16.devPtr, dA2.devPtr, dB2.devPtr, InDim, Out2, R2, sl, 0.65'f32, stream, xIsFp16 = true)
+    gpuLoraAdd(dY3Ref.devPtr, dTmp.devPtr, dX16.devPtr, dA3.devPtr, dB3.devPtr, InDim, Out3, R3, sl, 0.55'f32, stream, xIsFp16 = true)
+
+    gpuLoraAddQuad(dY0Q.devPtr, dY1Q.devPtr, dY2Q.devPtr, dY3Q.devPtr, dTmp.devPtr, dX16.devPtr,
+                   dA0.devPtr, dB0.devPtr, dA1.devPtr, dB1.devPtr, dA2.devPtr, dB2.devPtr, dA3.devPtr, dB3.devPtr,
+                   InDim, Out0, Out1, Out2, Out3, R0, R1, R2, R3, sl, 0.85'f32, 0.75'f32, 0.65'f32, 0.55'f32,
+                   xIsFp16 = true, stream = stream)
+    gpuLoraAddTriple(dY0T.devPtr, dY1T.devPtr, dY2T.devPtr, dTmp.devPtr, dX16.devPtr,
+                     dA0.devPtr, dB0.devPtr, dA1.devPtr, dB1.devPtr, dA2.devPtr, dB2.devPtr,
+                     InDim, Out0, Out1, Out2, R0, R1, R2, sl, 0.85'f32, 0.75'f32, 0.65'f32,
+                     xIsFp16 = true, stream = stream)
+    hippoStreamSynchronize(stream)
+
+    proc checkBuf(refB, tstB: GpuBuf, n: int, tag: string) =
+      var a = newSeq[float32](n); var b = newSeq[float32](n)
+      hippoMemcpy(addr a[0], refB.devPtr, n * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr b[0], tstB.devPtr, n * 4, HippoMemcpyDeviceToHost)
+      var md = 0.0'f32
+      for i in 0 ..< n: md = max(md, abs(a[i] - b[i]))
+      doAssert md < 5e-4'f32, "opt167 " & tag & " mismatch: " & $md
+
+    checkBuf(dY0Ref, dY0Q, sl * Out0, "quad y0 sl=" & $sl)
+    checkBuf(dY1Ref, dY1Q, sl * Out1, "quad y1 sl=" & $sl)
+    checkBuf(dY2Ref, dY2Q, sl * Out2, "quad y2 sl=" & $sl)
+    checkBuf(dY3Ref, dY3Q, sl * Out3, "quad y3 sl=" & $sl)
+    checkBuf(dY0Ref, dY0T, sl * Out0, "triple y0 sl=" & $sl)
+    checkBuf(dY1Ref, dY1T, sl * Out1, "triple y1 sl=" & $sl)
+    checkBuf(dY2Ref, dY2T, sl * Out2, "triple y2 sl=" & $sl)
+  echo "PASS: testOpt167FlatGridQuadAndTripleLora"
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -17426,6 +17515,7 @@ proc main() =
   testOpt164LmHeadFdot2AndShDownPairOut(stream)
   testOpt165MoeTile4PipeWSeq5To8(stream)
   testOpt166DraftLmHeadShortlist(stream)
+  testOpt167FlatGridQuadAndTripleLora(stream)
 
 when isMainModule:
   main()

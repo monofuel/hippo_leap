@@ -2831,3 +2831,21 @@ For each completed experiment record:
   1. **Kanban `#51` Part 2:** Add OpenAI `frequency_penalty` + lightweight `DRY` n-gram loop breaker (`dry_multiplier`, `dry_base=1.75`, `dry_allowed_length=2`, `dry_penalty_last_n=512`, default OFF) with exact CPU/GPU/MTP parity so Flywheel can A/B tune against `<think>` loops on `:1236`.
   2. **Opt #167:** `256T` Flat-Grid `gpuLoraAddQuad` for DeltaNet (`wqkv+ssmGate+alpha+beta`, `-60` launches/step, `1.11×` already microbench-proven) + flat-grid Stage B for `Dual`/`Triple` (eliminating `50%–94%` wasted blocks).
   3. **Batch rollout** of Opt `#166` + Kanban `#51` Part 2 + Opt `#167` to Azem `:1235` + High Steel + `cieldalaes`!
+
+---
+
+### 2026-12-18 — Opt #167: Flat-Grid `Dual`/`Triple`/`Quad` Stage-B LoRA + 2-Launch `gpuLoraAddQuad` for DeltaNet (`-60` Launches/Step, `1.11×` DeltaNet LoRA, Zero Empty Blocks) (`Racha Flywheel #46` + `#53`)
+
+- **Hypothesis:**
+  - Under `lora-r20-085` (`r=32` trunk+shared + `r=8` routed MoE), each of Qwen4's 30 DeltaNet layers previously executed 4 LoRA launches (`gpuLoraAddDual` for `wqkv [8192]` + `ssmGate [4096]`, then a second `gpuLoraAddDual` for `ssmAlpha [32]` + `ssmBeta [32]` = `120` launches/step), while 3D `(maxOut/256, tiles, 2/3)` Stage-B grids wasted **50% empty blocks** on `ssmGate` (`4096` vs `8192`) and **62.5% empty blocks** (`60/96` blocks) on FullAttn `Triple` (`wq=8192, wk=512, wv=512`).
+  - Combining all four DeltaNet projections (`wqkv, ssmGate, ssmAlpha, ssmBeta`) into a single 2-launch `gpuLoraAddQuad` (`loraProjectQuadATile{8,16}F16Kernel` with Opt #164 `fdot2` + flat-grid `loraProjectQuadBAddTile8F16Kernel`, computing raw `alpha`/`beta` directly into `gatePtr`/`betaPtr` ahead of in-place `gpuDeltaNetGate`) and converting `Dual`/`Triple` Stage-B `Tile8` kernels to 1D flat block grids (`blk0 + blk1 [+ blk2 [+ blk3]]`) eliminates 60 kernel launches/step and 100% of empty Stage-B blocks.
+- **Baseline / Machine:** `cccebc4` (Opt #166 + Kanban #51 Part 2) on `cieldalaes` (`gfx1103`, `tests/simple_gpu_kernels.nim` + HIP-graphed `bench_opt166_lora_fast.nim`); `high-steel` (`gfx1100` release build + `make test` + `make test-scheduler`).
+- **Exact change (`src/hippo_leap/gpu/{kernels_lora,engine}.nim`, `tests/simple_gpu_kernels.nim`):**
+  - `kernels_lora.nim`: Added `loraProjectQuadATile{8,16}F16Kernel`, flat-grid `loraProjectQuadBAddTile8F16Kernel`, and `gpuLoraAddQuad*`; converted `loraProjectDualBAddTile8F16Kernel` and `loraProjectTripleBAddTile8F16Kernel` to 1D flat block grids (`blk0`, `blk01`) with zero empty blocks.
+  - `engine.nim`: Added `maybeLoraAddQuad` and wired it into both batched (`isBatch`) and single-stream (`canFuseConv`) `canDualQkvZ` paths of `runDeltaNet` when `hasSsmBaLora` and `seqLen in 2..31` (writing raw `alpha`/`beta` into `gatePtr`/`betaPtr`, running 2-launch `maybeLoraAddQuad`, then in-place `gpuDeltaNetGate`).
+  - `tests/simple_gpu_kernels.nim`: Added `testOpt167FlatGridQuadAndTripleLora` verifying `gpuLoraAddQuad` and flat-grid `gpuLoraAddTriple` against individual `gpuLoraAdd` across `seqLen in [2, 4, 8, 12]` with asymmetric output dims (`1024, 512, 32, 32`) and ranks (`32, 16, 32, 16`).
+- **Measured evidence:**
+  - **HIP-graphed `30× DeltaNet LoRA` (`sl=4`, `r=32`, `cieldalaes` `gfx1103`):** `2× Dual` `1.506 ms` -> **`Flat-Grid Quad` `1.355 ms` (`1.11×`, `-0.151 ms/step`, `-60` launches/step)**; FullAttn `Triple` Stage-B blocks reduced **`96 -> 36` (`2.67×` fewer blocks)**.
+  - **End-to-end parity (`cieldalaes` V12 `+lora-r20-085` `CodingThink STOCH MTP=3`):** Exact identical acceptance (`108/206 = 52.4%`, `2.30 tok/step`, `83` steps; wall-clock timing deferred while ComfyUI renders on `cieldalaes`).
+  - **Tests:** Full 17.5k-line `tests/simple_gpu_kernels.nim` (`PASS: testOpt167FlatGridQuadAndTripleLora` + all 166 prior tests) on `cieldalaes` (`gfx1103`), `make test`, `make test-scheduler`, and `gfx1100` `make build` — ALL PASS.
+- **Verdict:** **PROMOTE** (pushed cleanly; will ride into the next batched `:1235` rollout).
