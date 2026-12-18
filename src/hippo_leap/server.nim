@@ -66,6 +66,19 @@ proc formatDisplayUrl(address: string, port: int): string =
     return &"http://[{address}]:{port}/"
   &"http://{address}:{port}/"
 
+proc createHttpServer*(handler: RequestHandler,
+                       logHandler: LogHandler = nil,
+                       workerThreads = DefaultServerWorkerThreads,
+                       maxBodyLen = DefaultMaxBodyLen,
+                       maxHeadersLen = DefaultMaxHeadersLen): Server =
+  ## Create the Mummy HTTP server with raised body and header limits for 262k contexts and base64 vision payloads.
+  newServer(handler,
+            logHandler = logHandler,
+            workerThreads = workerThreads,
+            maxHeadersLen = maxHeadersLen,
+            maxBodyLen = maxBodyLen,
+            tcpNoDelay = true)
+
 proc runServer*(cfg: ServerConfig) =
   ## Start the mummy HTTP server with OpenAI-compatible Chat, Responses, and LoRA routes.
   initServerState()
@@ -190,8 +203,8 @@ proc runServer*(cfg: ServerConfig) =
   router.post("/v1/loras/unload", unloadLoraHandler)
   router.notFoundHandler = notFoundHandler
 
-  let server = newServer(router, workerThreads = 8, tcpNoDelay = true)
+  let server = createHttpServer(router.toHandler())
   let url = formatDisplayUrl(cfg.address, cfg.port)
-  echo &"Starting server at {url} (listening on {cfg.address}:{cfg.port})"
+  echo &"Starting server at {url} (listening on {cfg.address}:{cfg.port}, max_body_mb={DefaultMaxBodyLen div (1024 * 1024)}, max_headers_kb={DefaultMaxHeadersLen div 1024})"
   stdout.flushFile()
   server.serve(Port(cfg.port), address = cfg.address)
