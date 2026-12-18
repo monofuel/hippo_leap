@@ -11,8 +11,13 @@ type
     topK*: int
     minP*: float32
     presencePenalty*: float32
+    frequencyPenalty*: float32
     repeatPenalty*: float32
     penaltyLastN*: int
+    dryMultiplier*: float32
+    dryBase*: float32
+    dryAllowedLength*: int
+    dryPenaltyLastN*: int
     seed*: Option[int64]
 
   SamplingOverrides* = object
@@ -21,8 +26,13 @@ type
     hasTopK*: bool
     hasMinP*: bool
     hasPresencePenalty*: bool
+    hasFrequencyPenalty*: bool
     hasRepeatPenalty*: bool
     hasPenaltyLastN*: bool
+    hasDryMultiplier*: bool
+    hasDryBase*: bool
+    hasDryAllowedLength*: bool
+    hasDryPenaltyLastN*: bool
     hasSeed*: bool
 
   PenaltyTracker* = object
@@ -30,6 +40,9 @@ type
     history*: seq[int32]
     head*: int
     lastN*: int
+    dryHistory*: seq[int32]
+    dryHead*: int
+    dryLastN*: int
 
   LogitCandidate* = object
     id*: int32
@@ -38,6 +51,10 @@ type
 
 const
   MinNegLogProbWindow = 20.0'f32
+  DefaultDryBase* = 1.75'f32
+  DefaultDryAllowedLength* = 2
+  DefaultDryPenaltyLastN* = 512
+  DryMaxExponent = 32
   Qwen4ThinkTemp = 0.6'f32
   Qwen4ThinkTopP = 0.95'f32
   Qwen4ThinkTopK = 20
@@ -59,7 +76,12 @@ proc defaultSamplingParams*(): SamplingParams =
     topK: 0,
     minP: 0.0'f32,
     presencePenalty: 0.0'f32,
+    frequencyPenalty: 0.0'f32,
     repeatPenalty: 1.0'f32,
+    dryMultiplier: 0.0'f32,
+    dryBase: DefaultDryBase,
+    dryAllowedLength: DefaultDryAllowedLength,
+    dryPenaltyLastN: DefaultDryPenaltyLastN,
     seed: none(int64),
   )
 
@@ -72,7 +94,12 @@ proc defaultQwen4SamplingParams*(thinkingEnabled: bool): SamplingParams =
       topK: Qwen4ThinkTopK,
       minP: Qwen4ThinkMinP,
       presencePenalty: Qwen4ThinkPresencePenalty,
+      frequencyPenalty: 0.0'f32,
       repeatPenalty: Qwen4ThinkRepeatPenalty,
+      dryMultiplier: 0.0'f32,
+      dryBase: DefaultDryBase,
+      dryAllowedLength: DefaultDryAllowedLength,
+      dryPenaltyLastN: DefaultDryPenaltyLastN,
       seed: none(int64),
     )
   else:
@@ -82,7 +109,12 @@ proc defaultQwen4SamplingParams*(thinkingEnabled: bool): SamplingParams =
       topK: Qwen4NoThinkTopK,
       minP: Qwen4NoThinkMinP,
       presencePenalty: Qwen4NoThinkPresencePenalty,
+      frequencyPenalty: 0.0'f32,
       repeatPenalty: Qwen4NoThinkRepeatPenalty,
+      dryMultiplier: 0.0'f32,
+      dryBase: DefaultDryBase,
+      dryAllowedLength: DefaultDryAllowedLength,
+      dryPenaltyLastN: DefaultDryPenaltyLastN,
       seed: none(int64),
     )
 
@@ -103,24 +135,42 @@ proc resolveSamplingParams*(parsed: SamplingParams, overrides: SamplingOverrides
     result.minP = parsed.minP
   if overrides.hasPresencePenalty:
     result.presencePenalty = parsed.presencePenalty
+  if overrides.hasFrequencyPenalty:
+    result.frequencyPenalty = parsed.frequencyPenalty
   if overrides.hasRepeatPenalty:
     result.repeatPenalty = parsed.repeatPenalty
   if overrides.hasPenaltyLastN:
     result.penaltyLastN = max(0, parsed.penaltyLastN)
+  if overrides.hasDryMultiplier:
+    result.dryMultiplier = max(0.0'f32, parsed.dryMultiplier)
+  if overrides.hasDryBase:
+    result.dryBase = max(1.0'f32, parsed.dryBase)
+  if overrides.hasDryAllowedLength:
+    result.dryAllowedLength = max(1, parsed.dryAllowedLength)
+  if overrides.hasDryPenaltyLastN:
+    result.dryPenaltyLastN = max(0, parsed.dryPenaltyLastN)
   if overrides.hasSeed:
     result.seed = parsed.seed
 
-proc initPenaltyTracker*(lastN = 0): PenaltyTracker =
-  ## Create a token penalty tracker (lastN == 0 tracks full generated history; lastN > 0 uses a sliding window).
+proc initPenaltyTracker*(lastN = 0, dryLastN = -1): PenaltyTracker =
+  ## Create a token penalty tracker (lastN == 0 tracks full history; dryLastN < 0 disables DRY history).
   PenaltyTracker(
     counts: initTable[int32, int](),
     history: @[],
     head: 0,
     lastN: max(0, lastN),
+    dryHistory: @[],
+    dryHead: 0,
+    dryLastN: dryLastN,
   )
 
+proc initPenaltyTracker*(params: SamplingParams): PenaltyTracker =
+  ## Create a token penalty tracker configured for params (zero DRY overhead when dryMultiplier <= 0).
+  let dryN = if params.dryMultiplier > 0.0'f32: max(0, params.dryPenaltyLastN) else: -1
+  initPenaltyTracker(lastN = params.penaltyLastN, dryLastN = dryN)
+
 proc recordToken*(tracker: var PenaltyTracker, tok: int32) {.inline.} =
-  ## Record one generated token into the penalty tracker, evicting the oldest token when lastN > 0.
+  ## Record one generated token into the penalty tracker and optional DRY ring buffer.
   tracker.counts[tok] = tracker.counts.getOrDefault(tok) + 1
   if tracker.lastN > 0:
     if tracker.history.len < tracker.lastN:
@@ -134,43 +184,112 @@ proc recordToken*(tracker: var PenaltyTracker, tok: int32) {.inline.} =
         tracker.counts.del(oldTok)
       else:
         tracker.counts[oldTok] = prev - 1
+  if tracker.dryLastN >= 0:
+    if tracker.dryLastN == 0:
+      tracker.dryHistory.add(tok)
+    elif tracker.dryHistory.len < tracker.dryLastN:
+      tracker.dryHistory.add(tok)
+    else:
+      tracker.dryHistory[tracker.dryHead] = tok
+      tracker.dryHead = (tracker.dryHead + 1) mod tracker.dryLastN
 
-proc isTokenPenalized*(tracker: PenaltyTracker, tok: int32,
-                       extraSeen: openArray[int32] = []): bool {.inline.} =
-  ## Return true when tok is present in the effective penalty window after tentatively appending extraSeen.
+proc tokenCount*(tracker: PenaltyTracker, tok: int32,
+                 extraSeen: openArray[int32] = []): int {.inline.} =
+  ## Return the exact occurrence count of tok in the effective penalty window after tentatively appending extraSeen.
   if extraSeen.len == 0:
-    return tracker.counts.getOrDefault(tok) > 0
+    return tracker.counts.getOrDefault(tok)
   if tracker.lastN <= 0:
-    if tracker.counts.getOrDefault(tok) > 0:
-      return true
+    result = tracker.counts.getOrDefault(tok)
     for e in extraSeen:
       if e == tok:
-        return true
-    return false
+        inc result
+    return result
   if extraSeen.len >= tracker.lastN:
     let startIdx = extraSeen.len - tracker.lastN
     for i in startIdx ..< extraSeen.len:
       if extraSeen[i] == tok:
-        return true
-    return false
-  for e in extraSeen:
-    if e == tok:
-      return true
-  var eff = tracker.counts.getOrDefault(tok)
-  if eff <= 0:
-    return false
+        inc result
+    return result
+  result = tracker.counts.getOrDefault(tok)
   let dropCount = tracker.history.len + extraSeen.len - tracker.lastN
-  if dropCount > 0:
+  if dropCount > 0 and result > 0:
     for di in 0 ..< dropCount:
       if tracker.history[(tracker.head + di) mod tracker.lastN] == tok:
-        dec eff
-        if eff <= 0:
-          return false
-  eff > 0
+        dec result
+        if result <= 0:
+          result = 0
+          break
+  for e in extraSeen:
+    if e == tok:
+      inc result
+
+proc isTokenPenalized*(tracker: PenaltyTracker, tok: int32,
+                       extraSeen: openArray[int32] = []): bool {.inline.} =
+  ## Return true when tok is present in the effective penalty window after tentatively appending extraSeen.
+  tokenCount(tracker, tok, extraSeen) > 0
+
+proc computeDryPenalties*(tracker: PenaltyTracker, params: SamplingParams,
+                          extraSeen: openArray[int32] = []): Table[int32, float32] =
+  ## Compute DRY (Don't Repeat Yourself) n-gram repetition penalties for candidate next tokens.
+  ## Penalizes only tokens that extend a suffix matching an earlier occurrence of length >= dryAllowedLength.
+  if params.dryMultiplier <= 0.0'f32:
+    return
+  let allowLen = max(1, params.dryAllowedLength)
+  let histLen = tracker.dryHistory.len
+  let totalAvail = histLen + extraSeen.len
+  if totalAvail < allowLen + 1:
+    return
+  let limit = if params.dryPenaltyLastN > 0: min(totalAvail, params.dryPenaltyLastN) else: totalAvail
+  if limit < allowLen + 1:
+    return
+
+  var seqToks = newSeq[int32](limit)
+  let skipTotal = totalAvail - limit
+  var writeIdx = 0
+  if skipTotal < histLen:
+    let startHist = skipTotal
+    let baseHead = if tracker.dryLastN > 0 and histLen == tracker.dryLastN: tracker.dryHead else: 0
+    for i in startHist ..< histLen:
+      let ringIdx = if baseHead > 0: (baseHead + i) mod tracker.dryLastN else: i
+      seqToks[writeIdx] = tracker.dryHistory[ringIdx]
+      inc writeIdx
+    for e in extraSeen:
+      seqToks[writeIdx] = e
+      inc writeIdx
+  else:
+    let startExtra = skipTotal - histLen
+    for i in startExtra ..< extraSeen.len:
+      seqToks[writeIdx] = extraSeen[i]
+      inc writeIdx
+
+  let n = seqToks.len
+  let lastTok = seqToks[n - 1]
+  var maxMatchLen = initTable[int32, int]()
+  for pos in countdown(n - 2, 0):
+    if seqToks[pos] != lastTok:
+      continue
+    var mLen = 1
+    while mLen <= pos and (n - 1 - mLen) >= 0 and seqToks[pos - mLen] == seqToks[n - 1 - mLen]:
+      inc mLen
+    if mLen >= allowLen:
+      let nextTok = seqToks[pos + 1]
+      let prev = maxMatchLen.getOrDefault(nextTok)
+      if mLen > prev:
+        maxMatchLen[nextTok] = mLen
+
+  if maxMatchLen.len == 0:
+    return
+  let base = max(1.0'f32, params.dryBase)
+  result = initTable[int32, float32](nextPowerOfTwo(max(4, maxMatchLen.len * 2)))
+  for tok, mLen in maxMatchLen.pairs:
+    let expVal = min(mLen - allowLen, DryMaxExponent)
+    result[tok] = params.dryMultiplier * pow(base, float32(expVal))
 
 proc isGreedy*(p: SamplingParams): bool =
   ## Return true when sampling reduces to pure argmax with no temperature or repetition penalties.
-  p.temperature <= 0.0'f32 and p.presencePenalty == 0.0'f32 and p.repeatPenalty == 1.0'f32
+  p.temperature <= 0.0'f32 and p.presencePenalty == 0.0'f32 and
+    p.frequencyPenalty == 0.0'f32 and p.repeatPenalty == 1.0'f32 and
+    p.dryMultiplier <= 0.0'f32
 
 proc formatSamplingLog*(resolved: SamplingParams, overrides: SamplingOverrides,
                         arch: string, thinkingEnabled: bool): string =
@@ -185,8 +304,18 @@ proc formatSamplingLog*(resolved: SamplingParams, overrides: SamplingOverrides,
     " min_p=" & formatFloat(resolved.minP, ffDecimal, 2) & "(" & srcTag(overrides.hasMinP) & ")" &
     " pres_pen=" & formatFloat(resolved.presencePenalty, ffDecimal, 2) & "(" & srcTag(overrides.hasPresencePenalty) & ")" &
     " rep_pen=" & formatFloat(resolved.repeatPenalty, ffDecimal, 2) & "(" & srcTag(overrides.hasRepeatPenalty) & ")"
+  if resolved.frequencyPenalty != 0.0'f32 or overrides.hasFrequencyPenalty:
+    result.add(" freq_pen=" & formatFloat(resolved.frequencyPenalty, ffDecimal, 2) &
+               "(" & srcTag(overrides.hasFrequencyPenalty) & ")")
   if resolved.penaltyLastN > 0 or overrides.hasPenaltyLastN:
     result.add(" pen_last_n=" & $resolved.penaltyLastN & "(" & srcTag(overrides.hasPenaltyLastN) & ")")
+  if resolved.dryMultiplier > 0.0'f32 or overrides.hasDryMultiplier or overrides.hasDryBase or
+     overrides.hasDryAllowedLength or overrides.hasDryPenaltyLastN:
+    result.add(" dry=" & formatFloat(resolved.dryMultiplier, ffDecimal, 2) &
+               "(" & srcTag(overrides.hasDryMultiplier) & ")" &
+               "/" & formatFloat(resolved.dryBase, ffDecimal, 2) &
+               "/" & $resolved.dryAllowedLength &
+               "/" & $resolved.dryPenaltyLastN)
   if resolved.seed.isSome:
     result.add(" seed=" & $resolved.seed.get & "(" & srcTag(overrides.hasSeed) & ")")
 
@@ -345,10 +474,11 @@ proc buildSampleDistributionFromCands*(cands: var seq[LogitCandidate],
     cands[i].prob = float32(float64(cands[i].prob) * invFinal)
   cands
 
-proc applyTokenPenalty(logits: var openArray[float32], tokId: int32, params: SamplingParams) {.inline.} =
-  ## Apply repeat and presence penalties to one token logit in place.
+proc applyTokenPenalty(logits: var openArray[float32], tokId: int32, count: int,
+                       params: SamplingParams) {.inline.} =
+  ## Apply repeat, presence, and frequency penalties to one token logit in place.
   let idx = int(tokId)
-  if idx < 0 or idx >= logits.len:
+  if idx < 0 or idx >= logits.len or count <= 0:
     return
   var val = logits[idx]
   if params.repeatPenalty != 1.0'f32 and params.repeatPenalty > 0.0'f32:
@@ -358,21 +488,25 @@ proc applyTokenPenalty(logits: var openArray[float32], tokId: int32, params: Sam
       val = val * params.repeatPenalty
   if params.presencePenalty != 0.0'f32:
     val -= params.presencePenalty
+  if params.frequencyPenalty != 0.0'f32:
+    val -= params.frequencyPenalty * float32(count)
   logits[idx] = val
 
 proc buildSampleDistribution*(logits: var openArray[float32], tracker: PenaltyTracker,
                               params: SamplingParams,
                               extraSeen: openArray[int32] = []): seq[LogitCandidate] =
-  ## Apply penalties (including optional sliding-window penaltyLastN + tentative extraSeen),
+  ## Apply penalties (repeat, presence, frequency, sliding-window penaltyLastN, DRY n-gram + tentative extraSeen),
   ## min-p, top-k, top-p, and temperature to logits in place and return a normalized distribution.
   let nVocab = logits.len
   if nVocab == 0:
     raise newException(ValueError, "empty logits vector")
 
-  if params.presencePenalty != 0.0'f32 or params.repeatPenalty != 1.0'f32:
+  if params.presencePenalty != 0.0'f32 or params.frequencyPenalty != 0.0'f32 or params.repeatPenalty != 1.0'f32:
     for tokId, count in tracker.counts.pairs:
-      if count > 0 and tracker.isTokenPenalized(tokId, extraSeen):
-        applyTokenPenalty(logits, tokId, params)
+      if count > 0:
+        let effCnt = tracker.tokenCount(tokId, extraSeen)
+        if effCnt > 0:
+          applyTokenPenalty(logits, tokId, effCnt, params)
     for ei in 0 ..< extraSeen.len:
       let tokId = extraSeen[ei]
       if tracker.counts.getOrDefault(tokId) > 0:
@@ -382,8 +516,17 @@ proc buildSampleDistribution*(logits: var openArray[float32], tracker: PenaltyTr
         if extraSeen[prev] == tokId:
           dup = true
           break
-      if not dup and tracker.isTokenPenalized(tokId, extraSeen):
-        applyTokenPenalty(logits, tokId, params)
+      if not dup:
+        let effCnt = tracker.tokenCount(tokId, extraSeen)
+        if effCnt > 0:
+          applyTokenPenalty(logits, tokId, effCnt, params)
+
+  if params.dryMultiplier > 0.0'f32:
+    let dryPens = computeDryPenalties(tracker, params, extraSeen)
+    for tokId, pen in dryPens.pairs:
+      let idx = int(tokId)
+      if idx >= 0 and idx < nVocab:
+        logits[idx] -= pen
 
   var maxIdx = 0
   var maxVal = logits[0]
@@ -406,7 +549,8 @@ proc buildSampleDistribution*(logits: var openArray[float32], tracker: PenaltyTr
 proc buildSampleDistribution*(logits: var openArray[float32], seenCounts: Table[int32, int],
                               params: SamplingParams): seq[LogitCandidate] =
   ## Apply penalties from a plain seenCounts table and return a normalized distribution.
-  let tracker = PenaltyTracker(counts: seenCounts, history: @[], head: 0, lastN: 0)
+  let tracker = PenaltyTracker(counts: seenCounts, history: @[], head: 0, lastN: 0,
+                               dryHistory: @[], dryHead: 0, dryLastN: -1)
   buildSampleDistribution(logits, tracker, params)
 
 proc sampleFromDistribution*(dist: openArray[LogitCandidate], rng: var Rand): int32 =

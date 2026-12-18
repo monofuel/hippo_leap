@@ -421,6 +421,35 @@ proc testQwen4DefaultSamplingResolution() =
   doAssert negChat.samplingOverrides.hasPenaltyLastN
   doAssert resolveRequestSampling(negChat.sampling, negChat.samplingOverrides, "qwen4exp", negChat.chatOpts, defaultPenaltyLastN = 128).penaltyLastN == 0
 
+  # 6. OpenAI frequency_penalty + DRY n-gram loop breaker fields across Chat Completions and Responses API.
+  let dryChat = parseChatCompletionRequest($(%*{
+    "model": "qwen4",
+    "frequency_penalty": 0.25,
+    "dry_multiplier": 0.8,
+    "dry_base": 1.8,
+    "dry_allowed_length": 3,
+    "dry_penalty_last_n": 256,
+    "messages": [{"role": "user", "content": "hi"}],
+  }))
+  let sDryChat = resolveRequestSampling(dryChat.sampling, dryChat.samplingOverrides, "qwen4exp", dryChat.chatOpts)
+  doAssert abs(sDryChat.frequencyPenalty - 0.25'f32) < 1e-6'f32
+  doAssert abs(sDryChat.dryMultiplier - 0.8'f32) < 1e-6'f32
+  doAssert abs(sDryChat.dryBase - 1.8'f32) < 1e-6'f32
+  doAssert sDryChat.dryAllowedLength == 3 and sDryChat.dryPenaltyLastN == 256
+
+  let dryResp = parseResponseRequest($(%*{
+    "model": "qwen4",
+    "input": "hello",
+    "frequency_penalty": 0.15,
+    "dry_multiplier": 0.5,
+  }))
+  let sDryResp = resolveRequestSampling(dryResp.sampling, dryResp.samplingOverrides, "qwen4exp", dryResp.chatOpts)
+  doAssert abs(sDryResp.frequencyPenalty - 0.15'f32) < 1e-6'f32
+  doAssert abs(sDryResp.dryMultiplier - 0.5'f32) < 1e-6'f32
+  doAssert abs(sDryResp.dryBase - DefaultDryBase) < 1e-6'f32
+  doAssert sDryResp.dryAllowedLength == DefaultDryAllowedLength
+  doAssert sDryResp.dryPenaltyLastN == DefaultDryPenaltyLastN
+
 proc testReasoningTokenCountingAndTelemetry() =
   ## Verify reasoning token counting across think spans and usage details serialization on both APIs.
   # 1. Special-token vocab (like Qwen4 / DeepSeek with dedicated <think> and </think> token IDs).

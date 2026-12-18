@@ -309,6 +309,52 @@ proc main() =
       doAssert abs(gpuWinDist[i].logit - cpuWinDist[i].logit) <= 1e-6'f32
       doAssert abs(gpuWinDist[i].prob - cpuWinDist[i].prob) <= 1e-6'f32
 
+    # Verify Kanban #51 Part 2: GPU adaptive compaction + buildDistFromAdaptiveRow parity under
+    # frequency_penalty + strong DRY loop penalty (including hammering raw top-1 below rawFloor!).
+    var spDry = SamplingParams(
+      temperature: 0.6'f32, topP: 0.95'f32, topK: 20, minP: 0.0'f32,
+      presencePenalty: 0.5'f32, frequencyPenalty: 0.35'f32, repeatPenalty: 1.0'f32,
+      penaltyLastN: 16, dryMultiplier: 0.8'f32, dryBase: 1.75'f32,
+      dryAllowedLength: 2, dryPenaltyLastN: 64,
+    )
+    let rDry = 4
+    let dryTop0 = int32((rDry * 257 + 0 * 73 + 5) mod NVocab)
+    let dryTop1 = int32((rDry * 257 + 1 * 73 + 5) mod NVocab)
+    # Seed a clean 8-token loop where extraSeen completes the suffix matching right before dryTop0,
+    # and repeat dryTop1 3x to exercise frequency_penalty alongside DRY + MTP extraSeen!
+    var trLoopGpu = initPenaltyTracker(spDry)
+    for _ in 0 ..< 3:
+      trLoopGpu.recordToken(dryTop1)
+    trLoopGpu.recordToken(dryTop0)
+    for k in 1 ..< 8:
+      trLoopGpu.recordToken(int32(3100 + k))
+    trLoopGpu.recordToken(dryTop0)
+    for k in 1 ..< 6:
+      trLoopGpu.recordToken(int32(3100 + k))
+    let gpuExtraDry = @[int32(3106), int32(3107)] # completes 7-token suffix -> dryTop0 gets 0.8 * 1.75^5 ≈ 13.1!
+
+    let nRowsTest = samps.len
+    var dryNeed = newSeq[bool](nRowsTest)
+    var drySamps = newSeq[SamplingParams](nRowsTest)
+    for r in 0 ..< nRowsTest:
+      dryNeed[r] = (r == rDry)
+      drySamps[r] = spDry
+    let dryCandBatch = extractAdaptiveCandidatesRaw(pe, hp, nRowsTest, dryNeed, drySamps)
+    doAssert dryCandBatch.canGpu
+    let gpuDryDist = buildDistFromAdaptiveRow(pe, hp, dryCandBatch, rDry, trLoopGpu, spDry, rowBuf, gpuExtraDry)
+    var cpuDryRow = logitsH[rDry * NVocab ..< (rDry + 1) * NVocab]
+    var trLoopCopy = trLoopGpu
+    for tok in gpuExtraDry:
+      trLoopCopy.recordToken(tok)
+    let cpuDryDist = buildSampleDistribution(cpuDryRow, trLoopCopy, spDry)
+    doAssert gpuDryDist.len == cpuDryDist.len and gpuDryDist.len > 0
+    doAssert gpuDryDist[0].id != dryTop0, "DRY should demote looping raw top-1 token dryTop0"
+    for i in 0 ..< cpuDryDist.len:
+      doAssert gpuDryDist[i].id == cpuDryDist[i].id,
+        "DRY+freq GPU/CPU id mismatch idx=" & $i & " gpu=" & $gpuDryDist[i].id & " cpu=" & $cpuDryDist[i].id
+      doAssert abs(gpuDryDist[i].logit - cpuDryDist[i].logit) <= 1e-5'f32
+      doAssert abs(gpuDryDist[i].prob - cpuDryDist[i].prob) <= 1e-5'f32
+
   let ms = (epochTime() - t0) * 1000.0
   echo "PASS: simple_scheduler_lora (" & $expected & " ok swaps + " & $expected &
        " error swaps + " & $expected & " cancelled jobs + forced-abort shutdown + affinity + Kanban #51 adaptive penalty parity in " &

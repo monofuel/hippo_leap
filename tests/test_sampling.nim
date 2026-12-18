@@ -349,6 +349,120 @@ proc testPenaltyLastNSlidingWindowAndMtpParity() =
   doAssert "pen_last_n=0(cli)" in formatSamplingLog(ovZero, explicitZeroOv, "qwen4exp", true)
   echo "PASS: testPenaltyLastNSlidingWindowAndMtpParity"
 
+proc testFrequencyPenaltyAndDryLoopBreaker() =
+  ## Verify OpenAI frequency_penalty scaling, DRY n-gram loop breaker, sliding-window wrap, and MTP extraSeen parity.
+  # 1. frequency_penalty scales linearly with count in window + extraSeen and matches mutated tracker bit-for-bit.
+  var trFreq = initPenaltyTracker(lastN = 4, dryLastN = -1)
+  for tok in [10'i32, 20, 10, 10]:
+    trFreq.recordToken(tok)
+  doAssert trFreq.tokenCount(10'i32) == 3
+  doAssert trFreq.tokenCount(20'i32) == 1
+  doAssert trFreq.tokenCount(10'i32, [30'i32]) == 2 # oldest 10 slid out of lastN=4
+  doAssert trFreq.tokenCount(10'i32, [30'i32, 10'i32]) == 3 # oldest 10 & 20 slid out, new 10 added
+  doAssert trFreq.tokenCount(20'i32, [30'i32, 10'i32]) == 0
+
+  var freqLogits = newSeq[float32](64)
+  for i in 0 ..< 64: freqLogits[i] = 0.0'f32
+  freqLogits[10] = 5.0'f32
+  freqLogits[20] = 4.5'f32
+  freqLogits[30] = 4.2'f32
+  let spFreq = SamplingParams(temperature: 0.0'f32, topP: 1.0'f32, topK: 0, minP: 0.0'f32,
+                              presencePenalty: 0.0'f32, frequencyPenalty: 0.4'f32,
+                              repeatPenalty: 1.0'f32, penaltyLastN: 4)
+  doAssert not isGreedy(spFreq)
+  # token 10 count=3 -> 5.0 - 1.2 = 3.8; token 20 count=1 -> 4.5 - 0.4 = 4.1; token 30 count=0 -> 4.2 (winner!)
+  let dFreq = buildSampleDistribution(freqLogits, trFreq, spFreq)
+  doAssert dFreq.len == 1 and dFreq[0].id == 30'i32
+  doAssert abs(freqLogits[10] - 3.8'f32) < 1e-6'f32
+  doAssert abs(freqLogits[20] - 4.1'f32) < 1e-6'f32
+
+  # 2. DRY leaves single repeated code tokens untouched (allowed_length=2) while exponentially crushing verbatim loops.
+  var spDry = defaultSamplingParams()
+  spDry.temperature = 0.6'f32
+  spDry.topP = 0.95'f32
+  spDry.topK = 20
+  spDry.dryMultiplier = 0.8'f32
+  spDry.dryBase = 1.75'f32
+  spDry.dryAllowedLength = 2
+  spDry.dryPenaltyLastN = 64
+
+  # Single repeated keyword (tok 5 = "let") without 2-token suffix match -> ZERO DRY penalty!
+  var trCode = initPenaltyTracker(spDry)
+  for tok in [5'i32, 11, 12, 5, 13, 14, 5]:
+    trCode.recordToken(tok)
+  let penCode = computeDryPenalties(trCode, spDry)
+  doAssert penCode.len == 0, "DRY must leave single repeated tokens untouched at allowed_length=2"
+
+  # Verbatim 4-token loop [1, 2, 3, 4, 1, 2, 3, 4] -> suffix [1, 2, 3, 4] has matchLen=4 -> next tok 1 gets 0.8 * 1.75^(4-2)!
+  var trLoop = initPenaltyTracker(spDry)
+  for tok in [1'i32, 2, 3, 4, 1, 2, 3, 4]:
+    trLoop.recordToken(tok)
+  let penLoop = computeDryPenalties(trLoop, spDry)
+  doAssert penLoop.hasKey(1'i32)
+  let expectedLoopPen = 0.8'f32 * 1.75'f32 * 1.75'f32
+  doAssert abs(penLoop[1'i32] - expectedLoopPen) < 1e-5'f32,
+    "DRY loop penalty mismatch: got=" & $penLoop[1'i32] & " exp=" & $expectedLoopPen
+  doAssert not penLoop.hasKey(2'i32)
+
+  # 3. Ring-buffer wrap + MTP extraSeen exact bit-for-bit parity (DRY + frequency_penalty + presence_penalty).
+  var spCombo = spDry
+  spCombo.presencePenalty = 0.5'f32
+  spCombo.frequencyPenalty = 0.25'f32
+  spCombo.penaltyLastN = 8
+  spCombo.dryPenaltyLastN = 10
+  var trRing = initPenaltyTracker(spCombo)
+  let histSeq = @[9'i32, 8, 7, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 6]
+  let extras = @[
+    newSeq[int32](),
+    @[1'i32],
+    @[1'i32, 2],
+    @[1'i32, 2, 3],
+  ]
+  for stepIdx, tok in histSeq:
+    trRing.recordToken(tok)
+    for extra in extras:
+      var trCopy = trRing
+      for e in extra:
+        trCopy.recordToken(e)
+      var lA = newSeq[float32](32)
+      for i in 0 ..< 32:
+        lA[i] = float32(((i * 11 + stepIdx * 7) mod 23) - 5) * 0.2'f32
+      var lB = lA
+      let dA = buildSampleDistribution(lA, trRing, spCombo, extra)
+      let dB = buildSampleDistribution(lB, trCopy, spCombo)
+      doAssert dA.len == dB.len
+      for i in 0 ..< dA.len:
+        doAssert dA[i].id == dB[i].id
+        doAssert abs(dA[i].logit - dB[i].logit) <= 1e-6'f32
+        doAssert abs(dA[i].prob - dB[i].prob) <= 1e-6'f32
+
+  # 4. Defaults are OFF/neutral and overrides + formatSamplingLog work cleanly.
+  let defQwen = resolveSamplingParams(defaultSamplingParams(), SamplingOverrides(), "qwen4exp", true)
+  doAssert defQwen.frequencyPenalty == 0.0'f32
+  doAssert defQwen.dryMultiplier == 0.0'f32
+  doAssert defQwen.dryBase == DefaultDryBase
+  doAssert defQwen.dryAllowedLength == DefaultDryAllowedLength
+  doAssert defQwen.dryPenaltyLastN == DefaultDryPenaltyLastN
+  doAssert "freq_pen" notin formatSamplingLog(defQwen, SamplingOverrides(), "qwen4exp", true)
+  doAssert "dry=" notin formatSamplingLog(defQwen, SamplingOverrides(), "qwen4exp", true)
+
+  var parsedDry = defaultSamplingParams()
+  parsedDry.frequencyPenalty = 0.2'f32
+  parsedDry.dryMultiplier = 0.8'f32
+  parsedDry.dryBase = 1.75'f32
+  parsedDry.dryAllowedLength = 3
+  parsedDry.dryPenaltyLastN = 256
+  let ovDry = SamplingOverrides(hasFrequencyPenalty: true, hasDryMultiplier: true,
+                                hasDryBase: true, hasDryAllowedLength: true, hasDryPenaltyLastN: true)
+  let resDry = resolveSamplingParams(parsedDry, ovDry, "qwen4exp", true)
+  doAssert abs(resDry.frequencyPenalty - 0.2'f32) < 1e-6'f32
+  doAssert abs(resDry.dryMultiplier - 0.8'f32) < 1e-6'f32
+  doAssert resDry.dryAllowedLength == 3 and resDry.dryPenaltyLastN == 256
+  let logStr = formatSamplingLog(resDry, ovDry, "qwen4exp", true)
+  doAssert "freq_pen=0.20(cli)" in logStr
+  doAssert "dry=0.80(cli)/1.75/3/256" in logStr
+  echo "PASS: testFrequencyPenaltyAndDryLoopBreaker"
+
 when isMainModule:
   testArgmaxLastRowMajor()
   testArgmaxLastColMajor()
@@ -361,3 +475,4 @@ when isMainModule:
   testOpt151HeapTopKAndHashResidual()
   testKanban51PenaltyAndMtpSeenParity()
   testPenaltyLastNSlidingWindowAndMtpParity()
+  testFrequencyPenaltyAndDryLoopBreaker()

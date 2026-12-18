@@ -260,6 +260,9 @@ proc parseSamplingParams(root: JsonNode): tuple[params: SamplingParams, override
   if root.hasKey("presence_penalty") and root["presence_penalty"].kind in {JInt, JFloat}:
     result.params.presencePenalty = float32(root["presence_penalty"].getFloat())
     result.overrides.hasPresencePenalty = true
+  if root.hasKey("frequency_penalty") and root["frequency_penalty"].kind in {JInt, JFloat}:
+    result.params.frequencyPenalty = float32(root["frequency_penalty"].getFloat())
+    result.overrides.hasFrequencyPenalty = true
   if root.hasKey("repeat_penalty") and root["repeat_penalty"].kind in {JInt, JFloat}:
     result.params.repeatPenalty = float32(root["repeat_penalty"].getFloat())
     result.overrides.hasRepeatPenalty = true
@@ -272,6 +275,18 @@ proc parseSamplingParams(root: JsonNode): tuple[params: SamplingParams, override
   elif root.hasKey("repeat_last_n") and root["repeat_last_n"].kind == JInt:
     result.params.penaltyLastN = max(0, root["repeat_last_n"].getInt())
     result.overrides.hasPenaltyLastN = true
+  if root.hasKey("dry_multiplier") and root["dry_multiplier"].kind in {JInt, JFloat}:
+    result.params.dryMultiplier = max(0.0'f32, float32(root["dry_multiplier"].getFloat()))
+    result.overrides.hasDryMultiplier = true
+  if root.hasKey("dry_base") and root["dry_base"].kind in {JInt, JFloat}:
+    result.params.dryBase = max(1.0'f32, float32(root["dry_base"].getFloat()))
+    result.overrides.hasDryBase = true
+  if root.hasKey("dry_allowed_length") and root["dry_allowed_length"].kind == JInt:
+    result.params.dryAllowedLength = max(1, root["dry_allowed_length"].getInt())
+    result.overrides.hasDryAllowedLength = true
+  if root.hasKey("dry_penalty_last_n") and root["dry_penalty_last_n"].kind == JInt:
+    result.params.dryPenaltyLastN = max(0, root["dry_penalty_last_n"].getInt())
+    result.overrides.hasDryPenaltyLastN = true
   if root.hasKey("seed") and root["seed"].kind == JInt:
     result.params.seed = some(int64(root["seed"].getBiggestInt()))
     result.overrides.hasSeed = true

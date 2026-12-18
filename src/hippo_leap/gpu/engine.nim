@@ -7638,14 +7638,20 @@ proc prepareAdaptiveCandidatesParams*(engine: var HippoEngine,
     if not rowNeedDist[r]:
       continue
     let sp = rowSamplings[r]
-    if sp.temperature > 0.0'f32 and sp.repeatPenalty == 1.0'f32 and sp.presencePenalty >= 0.0'f32:
+    if sp.temperature > 0.0'f32 and sp.repeatPenalty == 1.0'f32 and
+       sp.presencePenalty >= 0.0'f32 and sp.frequencyPenalty >= 0.0'f32 and
+       sp.dryMultiplier >= 0.0'f32:
       anyGpu = true
       let baseCutoff = computeLogitDeltaCutoff(sp)
       let presPen = sp.presencePenalty
-      wantMins[r] = if sp.topK > 0: int32(sp.topK) else: 0'i32
-      extraDeltas[r] = presPen
-      maxDeltas[r] = baseCutoff + presPen
-      invTemps[r] = if sp.topK <= 0 and presPen == 0.0'f32 and
+      let freqPad = if sp.frequencyPenalty > 0.0'f32: min(sp.frequencyPenalty * 8.0'f32, 6.0'f32) else: 0.0'f32
+      let dryPad = if sp.dryMultiplier > 0.0'f32: min(sp.dryMultiplier * 4.0'f32, 6.0'f32) else: 0.0'f32
+      let extraPad = presPen + freqPad + dryPad
+      let hasVarPen = sp.frequencyPenalty > 0.0'f32 or sp.dryMultiplier > 0.0'f32
+      wantMins[r] = if sp.topK > 0: int32(sp.topK + (if hasVarPen: 8 else: 0)) else: 0'i32
+      extraDeltas[r] = extraPad
+      maxDeltas[r] = baseCutoff + extraPad
+      invTemps[r] = if sp.topK <= 0 and presPen == 0.0'f32 and (not hasVarPen) and
                        sp.topP > 0.0'f32 and sp.topP < 1.0'f32:
                       1.0'f32 / sp.temperature
                     else:
@@ -7709,6 +7715,9 @@ proc buildDistFromAdaptiveRow*(engine: HippoEngine, hp: HParams,
   ## Build an exact normalized distribution for row `r` from pre-extracted GPU candidates,
   ## falling back to a lossless full-row D2H copy only on rare overflow/underflow or repeat_penalty.
   let presPen = sampling.presencePenalty
+  let freqPen = sampling.frequencyPenalty
+  let dryMult = sampling.dryMultiplier
+  let anyPen = presPen > 0.0'f32 or freqPen > 0.0'f32 or dryMult > 0.0'f32
   if batch.canGpu and batch.maxDeltas[r] >= 0.0'f32:
     let cnt = int(batch.counts[r])
     if cnt > 0 and cnt <= GpuCandMaxOut:
@@ -7721,6 +7730,8 @@ proc buildDistFromAdaptiveRow*(engine: HippoEngine, hp: HParams,
       let chosenD = batch.chosenDeltas[r]
       let rawFloor = rawMax - chosenD
       let invT = batch.invTemps[r]
+      let dryPens = if dryMult > 0.0'f32: computeDryPenalties(tracker, sampling, extraSeen)
+                    else: initTable[int32, float32]()
       var cands = newSeq[LogitCandidate](cnt)
       var aboveFloor = 0
       var penMax = -1e30'f32
@@ -7728,8 +7739,17 @@ proc buildDistFromAdaptiveRow*(engine: HippoEngine, hp: HParams,
       for i in 0 ..< cnt:
         let id = batch.ids[off + i]
         var v = batch.vals[off + i]
-        if presPen > 0.0'f32 and tracker.isTokenPenalized(id, extraSeen):
-          v -= presPen
+        if presPen > 0.0'f32 or freqPen > 0.0'f32:
+          let occ = tracker.tokenCount(id, extraSeen)
+          if occ > 0:
+            if presPen > 0.0'f32:
+              v -= presPen
+            if freqPen > 0.0'f32:
+              v -= freqPen * float32(occ)
+        if dryPens.len > 0:
+          let dp = dryPens.getOrDefault(id)
+          if dp > 0.0'f32:
+            v -= dp
         if v > penMax:
           penMax = v
         if v >= rawFloor:
@@ -7738,22 +7758,23 @@ proc buildDistFromAdaptiveRow*(engine: HippoEngine, hp: HParams,
           keptZ += math.exp(float64((v - rawMax) * invT))
         cands[i] = LogitCandidate(id: id, logit: v, prob: 0.0'f32)
 
-      let reachedMax = chosenD >= batch.maxDeltas[r] - 1e-4'f32
+      let cutDelta = computeLogitDeltaCutoff(sampling)
+      let exactCutoff = (rawFloor <= penMax - cutDelta + 1e-4'f32)
       let exactTopK = sampling.topK > 0 and aboveFloor >= sampling.topK
-      let exactTopP = sampling.topK <= 0 and presPen == 0.0'f32 and
+      let exactTopP = sampling.topK <= 0 and (not anyPen) and
                       sampling.topP > 0.0'f32 and sampling.topP < 1.0'f32 and
                       batch.totalZ[r] > 0.0'f32 and
                       keptZ >= float64(batch.totalZ[r]) * float64(sampling.topP) + 1e-5
-      if reachedMax or exactTopK or exactTopP:
-        if presPen > 0.0'f32:
-          let cutFloor = penMax - computeLogitDeltaCutoff(sampling)
+      if exactCutoff or exactTopK or exactTopP:
+        if anyPen:
+          let cutFloor = penMax - cutDelta
           var kept = newSeqOfCap[LogitCandidate](cands.len)
           for c in cands:
             if c.logit >= cutFloor:
               kept.add(c)
           if kept.len > 0:
             cands = kept
-        let ovSum = if exactTopP and (not reachedMax): float64(batch.totalZ[r]) else: 0.0'f64
+        let ovSum = if exactTopP and (not exactCutoff): float64(batch.totalZ[r]) else: 0.0'f64
         return buildSampleDistributionFromCands(cands, sampling, overrideSumProb = ovSum)
 
   if rowBuf.len != hp.nVocab:
@@ -7783,7 +7804,8 @@ proc buildDistFromAdaptiveRow*(engine: HippoEngine, hp: HParams,
                                rowBuf: var seq[float32],
                                extraSeen: openArray[int32] = []): seq[LogitCandidate] =
   ## Convenience overload accepting a plain seenCounts table (unbounded window).
-  let tracker = PenaltyTracker(counts: seenCounts, history: @[], head: 0, lastN: 0)
+  let tracker = PenaltyTracker(counts: seenCounts, history: @[], head: 0, lastN: 0,
+                               dryHistory: @[], dryHead: 0, dryLastN: -1)
   buildDistFromAdaptiveRow(engine, hp, batch, r, tracker, sampling, rowBuf, extraSeen)
 
 proc extractBatchDistributionsFromGpu(engine: var HippoEngine, hp: HParams,
@@ -9681,7 +9703,8 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
         let sp = samplings[j]
         if not isGreedy(sp):
           if not (sp.temperature > 0.0'f32 and sp.repeatPenalty == 1.0'f32 and
-                  sp.presencePenalty >= 0.0'f32 and sp.penaltyLastN == 0 and
+                  sp.presencePenalty >= 0.0'f32 and sp.frequencyPenalty == 0.0'f32 and
+                  sp.dryMultiplier <= 0.0'f32 and sp.penaltyLastN == 0 and
                   sp.topK <= StochDraftMaxDistOut):
             stochOk = false
             break

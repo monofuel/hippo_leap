@@ -141,12 +141,42 @@ proc cmdBench*(args: seq[string]) =
         echo "Error: --presence-penalty requires a float"
         quit(1)
       sampling.presencePenalty = parseFloat(args[i]).float32
+    of "--frequency-penalty":
+      inc i
+      if i >= args.len:
+        echo "Error: --frequency-penalty requires a float"
+        quit(1)
+      sampling.frequencyPenalty = parseFloat(args[i]).float32
     of "--penalty-last-n":
       inc i
       if i >= args.len:
         echo "Error: --penalty-last-n requires an integer"
         quit(1)
       sampling.penaltyLastN = max(0, parseInt(args[i]))
+    of "--dry-multiplier":
+      inc i
+      if i >= args.len:
+        echo "Error: --dry-multiplier requires a float"
+        quit(1)
+      sampling.dryMultiplier = max(0.0'f32, parseFloat(args[i]).float32)
+    of "--dry-base":
+      inc i
+      if i >= args.len:
+        echo "Error: --dry-base requires a float"
+        quit(1)
+      sampling.dryBase = max(1.0'f32, parseFloat(args[i]).float32)
+    of "--dry-allowed-length":
+      inc i
+      if i >= args.len:
+        echo "Error: --dry-allowed-length requires an integer"
+        quit(1)
+      sampling.dryAllowedLength = max(1, parseInt(args[i]))
+    of "--dry-penalty-last-n":
+      inc i
+      if i >= args.len:
+        echo "Error: --dry-penalty-last-n requires an integer"
+        quit(1)
+      sampling.dryPenaltyLastN = max(0, parseInt(args[i]))
     of "--seed":
       inc i
       if i >= args.len:
