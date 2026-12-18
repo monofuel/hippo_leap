@@ -2569,3 +2569,23 @@ For each completed experiment record:
     - `seqLen=8` (`B=8 MTP=3` draft): `Q6_K+argmax` `2.99–3.11 ms` -> **`Q4_S32 fused` `1.56–1.66 ms` (`1.80×–2.00×`, saves `3.98–4.67 ms/step` across 3 drafts)**.
   - **Tests:** Full `tests/simple_gpu_kernels.nim` (`PASS: testOpt155DraftLmHeadQ4S32`) on real Azem `gfx1151` HIP GPU, `make test`, `make test-scheduler`, and `gfx1100` `make build` — all PASS.
 - **Verdict:** **PROMOTE**
+
+---
+
+### 2026-12-18 — Opt #156: Multi-Block `F32x4` Argmax (`10×–56×` faster), Zero-Contention Vectorized Adaptive Compaction, & Pinned Zero-Alloc Host Transfer (`Racha Flywheel #46` — **saves `0.50–0.65 ms` every stochastic `B=1..4 MTP=3` verify + `~0.11 ms` across 3 drafts, `3.6×–10.9×` faster logit post-processing**)
+
+- **Hypothesis:** Profiling stochastic logit post-processing on Azem `gfx1151` (`nVocab = 248,320`) exposed two severe bottlenecks running on 100% of live Azem `:1235` and High Steel Turbo traffic:
+  1. `gpuArgmax` (`seqLen=1`) launched **1 single block** and `gpuArgmaxBatch` (`seqLen=4..16`) launched only `4–16` blocks using scalar 1-float loads (`2–32 GB/s`), burning **`471–602 us` (`~0.55 ms`)** on every single `MTP=0` decode and `MTP=3` stochastic verify step!
+  2. `logitHistAndZBatchKernel` executed `hippoAtomicAdd(addr sHist[b], 1)` on **every single one of `248,320` tokens** (32-way serialized LDS atomic contention on `sHist[63]`) with scalar loads and ran an unconditional `sZ` reduction even when `invT == 0` (100% of live `top_k=20` requests); `extractLogitCandidatesPerRowKernel` used scalar loads; and `extractAdaptiveCandidatesRaw` allocated 5 unpinned heap `seq`s per call (`4×/step` = 20 allocs + 36 DMA calls/step).
+- **Baseline / Machine:** `4bc669f` (Opt #155) on Azem (`gfx1151`, real `[seqLen × 248,320]` A/B microbenchmark + full `tests/simple_gpu_kernels.nim` GPU parity) and `high-steel` (`gfx1100` compile + `make test` + `make test-scheduler`).
+- **Exact change (`src/hippo_leap/gpu/{kernels_norm,types,engine}.nim`, `tests/simple_gpu_kernels.nim`):**
+  - `kernels_norm.nim`: Added 2-stage 64-block `hippoLoadF32x4` + wave32 `hippoShflXor` `argmaxVec4{,Top2}Stage1Kernel` & `argmax{,Top2}Stage2Kernel` (`ArgmaxBlocks = 64`, exact lowest-index tie-breaking & top1-top2 margin) dispatched automatically when `scratchBuf != nil and nElems >= 8192 and (nElems and 3) == 0`. Upgraded `logitHistAndZBatchKernel` to `hippoLoadF32x4`, skipping `sHist` atomics for `d > maxD + 1e-4`, register-reducing `bin 63` via `hippoShflXor`, and skipping `sZ` LDS/barrier/global writes when `invT <= 0.0`. Moved `countsOut[tok] = 0` into `logitSelectCutoffBatchKernel` (`-1` `hippoMemsetAsync`/call) and vectorized `extractLogitCandidatesPerRowKernel` with `hippoLoadF32x4` + 4-way fast-skip.
+  - `types.nim` & `engine.nim`: Added `argmaxPartBuf` (`24 KB`) and `candHostPinned` (`257 KB` persistent pinned `PinnedHostBuf`) to `GpuWorkspace`; wired `scratchBuf = engine.ws.argmaxPartBuf.devPtr` across all 27 `gpuArgmax`/`gpuArgmaxBatch` callsites (including all captured HIP Graphs); converted `AdaptiveCandBatch` + `extractAdaptiveCandidatesRaw` to zero-alloc pinned host staging.
+  - `tests/simple_gpu_kernels.nim`: Added `testOpt156FastArgmaxAndAdaptiveExtract` verifying exact lowest-index ties, `marginOut`, and all 4 adaptive extraction regimes (`topK=20`, `pres=0.5/1.5`, `invT > 0` `totalZ`, and `maxD > 23.5` bin-63).
+- **Measured evidence (`azem` `gfx1151`, 2 rounds, `nVocab = 248,320`, `topK = 20`, `pres = 0.5`, `maxD = 12.5`):**
+  - `seqLen=1`: `argmax` **`521–575 -> 10.3–19.0 us` (`27×–56×`)**, `adaptiveExtract` **`58–75 -> 39–47 us`**, sum **`596–633 -> 58 us` (`10.3×–10.9×`)**.
+  - `seqLen=4` (`B=1 MTP=3` verify): `argmax` **`471–541 -> 25.6 us` (`18.4×–21.1×`)**, `adaptiveExtract` **`102–110 -> 66–77 us`**, sum **`572–651 -> 91–102 us` (`5.6×–7.1×`)**.
+  - `seqLen=8` (`B=2 MTP=3` verify): `argmax` **`499–558 -> 31.4–31.9 us` (`15.9×–17.5×`)**, `adaptiveExtract` **`145–158 -> 90–92 us`**, sum **`657–703 -> 122–124 us` (`5.3×–5.8×`)**.
+  - `seqLen=16` (`B=4 MTP=3` verify): `argmax` **`508–602 -> 53.4–55.7 us` (`9.1×–11.3×`)**, `adaptiveExtract` **`278–293 -> 154–193 us`**, sum **`786–894 -> 210–246 us` (`3.6×–3.8×`)**.
+  - **Tests:** Full `tests/simple_gpu_kernels.nim` (`PASS: testOpt156FastArgmaxAndAdaptiveExtract`) on real Azem `gfx1151` HIP GPU, `make test`, `make test-scheduler` (`PASS: simple_scheduler_lora`), and `gfx1100` `make build` — all PASS.
+- **Verdict:** **PROMOTE**

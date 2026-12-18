@@ -15929,6 +15929,146 @@ proc testOpt155DraftLmHeadQ4S32(stream: HippoStream) =
         "opt155 Q4 argmax-only mismatch sl=" & $sl & " t=" & $t
   echo "PASS: testOpt155DraftLmHeadQ4S32"
 
+proc testOpt156FastArgmaxAndAdaptiveExtract(stream: HippoStream) =
+  ## Verify Opt #156 multi-block F32x4 argmax (+ tie-breaking & margin) and vectorized zero-contention adaptive extraction.
+  const
+    NVocab = 65536
+    Batch = 6
+    MaxOut = 512
+
+  var logitsH = newSeq[float32](Batch * NVocab)
+  var cpuArgmax = newSeq[cint](Batch)
+  var cpuMargin = newSeq[float32](Batch)
+  for r in 0 ..< Batch:
+    var b1 = -1e38'f32
+    var b2 = -1e38'f32
+    var bi = 0'i32
+    for i in 0 ..< NVocab:
+      var v = float32(((uint32(i) * 2654435761'u32 + uint32(r * 131)) shr 24) and 255'u32) * 0.04'f32 - 18.0'f32
+      if (i mod 4096) == (r * 37 + 19):
+        v = 8.0'f32 + float32((i div 4096) mod 9) * 0.65'f32
+      logitsH[r * NVocab + i] = v
+    # Row 0: normal top1/top2; Row 1: exact tie at 2 indices (lowest index must win, margin == 0.0)
+    if r == 1:
+      logitsH[r * NVocab + 12345] = 19.25'f32
+      logitsH[r * NVocab + 54321] = 19.25'f32
+    elif r == 2:
+      # Wide range to exercise bin 63 (d >= 23.5)
+      logitsH[r * NVocab + 777] = 14.5'f32
+      logitsH[r * NVocab + 999] = 12.0'f32
+      logitsH[r * NVocab + 2048] = -10.0'f32
+    else:
+      logitsH[r * NVocab + (r * 3331 + 17)] = 16.5'f32 + float32(r) * 0.3'f32
+      logitsH[r * NVocab + (r * 3331 + 29)] = 15.1'f32 + float32(r) * 0.2'f32
+    for i in 0 ..< NVocab:
+      let v = logitsH[r * NVocab + i]
+      if v > b1:
+        b2 = b1
+        b1 = v
+        bi = cint(i)
+      elif v > b2:
+        b2 = v
+    cpuArgmax[r] = bi
+    cpuMargin[r] = b1 - b2
+
+  var logitsB = uploadGpuBuf(addr logitsH[0], logitsH.len * sizeof(float32), stream)
+  var scratchB = allocGpuBuf(argmaxScratchBytes(Batch))
+  var resBatchB = allocGpuBuf(Batch * sizeof(cint))
+  var resOneB = allocGpuBuf(sizeof(cint))
+  var marginOneB = allocGpuBuf(sizeof(float32))
+  var countsB = allocGpuBuf(Batch * sizeof(int32))
+  var idsB = allocGpuBuf(Batch * MaxOut * sizeof(int32))
+  var valsB = allocGpuBuf(Batch * MaxOut * sizeof(float32))
+  var chosenB = allocGpuBuf(Batch * sizeof(float32))
+  var totZB = allocGpuBuf(Batch * sizeof(float32))
+  var histB = allocGpuBuf(Batch * LogitHistBins * sizeof(int32))
+  var blkZB = allocGpuBuf(Batch * LogitFilterBlocks * sizeof(float32))
+  var wantMinH = @[20'i32, 20'i32, 0'i32, 0'i32, 20'i32, 0'i32]
+  var extraDH = @[0.5'f32, 1.5'f32, 0.0'f32, 0.0'f32, 0.5'f32, 0.0'f32]
+  var maxDH = @[12.5'f32, 15.5'f32, 28.0'f32, 20.0'f32, -1.0'f32, 14.0'f32]
+  var invTH = @[0.0'f32, 0.0'f32, 0.5'f32, 1.0'f32, 0.0'f32, 0.8'f32]
+  var wantMinB = uploadGpuBuf(addr wantMinH[0], Batch * sizeof(int32), stream)
+  var extraDB = uploadGpuBuf(addr extraDH[0], Batch * sizeof(float32), stream)
+  var maxDB = uploadGpuBuf(addr maxDH[0], Batch * sizeof(float32), stream)
+  var invTB = uploadGpuBuf(addr invTH[0], Batch * sizeof(float32), stream)
+  defer:
+    freeGpuBuf(logitsB); freeGpuBuf(scratchB); freeGpuBuf(resBatchB)
+    freeGpuBuf(resOneB); freeGpuBuf(marginOneB)
+    freeGpuBuf(countsB); freeGpuBuf(idsB); freeGpuBuf(valsB)
+    freeGpuBuf(chosenB); freeGpuBuf(totZB); freeGpuBuf(histB); freeGpuBuf(blkZB)
+    freeGpuBuf(wantMinB); freeGpuBuf(extraDB); freeGpuBuf(maxDB); freeGpuBuf(invTB)
+
+  # 1. Verify single-row gpuArgmax with scratchBuf (including exact tie on row 1 and marginOut)
+  for r in [0, 1, 2]:
+    let rowPtr = cast[pointer](cast[uint](logitsB.devPtr) + uint(r * NVocab * sizeof(float32)))
+    gpuArgmax(resOneB.devPtr, rowPtr, NVocab, stream,
+              marginOut = marginOneB.devPtr, scratchBuf = scratchB.devPtr)
+    hippoStreamSynchronize(stream)
+    var gotIdx: cint
+    var gotM: float32
+    hippoMemcpy(addr gotIdx, resOneB.devPtr, sizeof(cint), HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr gotM, marginOneB.devPtr, sizeof(float32), HippoMemcpyDeviceToHost)
+    doAssert gotIdx == cpuArgmax[r], "opt156 gpuArgmax mismatch r=" & $r & " got=" & $gotIdx & " exp=" & $cpuArgmax[r]
+    doAssert abs(gotM - cpuMargin[r]) <= 1e-5'f32,
+      "opt156 gpuArgmax margin mismatch r=" & $r & " got=" & $gotM & " exp=" & $cpuMargin[r]
+
+  # 2. Verify batched gpuArgmaxBatch with scratchBuf across all 6 rows
+  gpuArgmaxBatch(resBatchB.devPtr, logitsB.devPtr, NVocab, Batch, stream, scratchBuf = scratchB.devPtr)
+  hippoStreamSynchronize(stream)
+  var gotBatch = newSeq[cint](Batch)
+  hippoMemcpy(addr gotBatch[0], resBatchB.devPtr, Batch * sizeof(cint), HippoMemcpyDeviceToHost)
+  for r in 0 ..< Batch:
+    doAssert gotBatch[r] == cpuArgmax[r],
+      "opt156 gpuArgmaxBatch mismatch r=" & $r & " got=" & $gotBatch[r] & " exp=" & $cpuArgmax[r]
+
+  # 3. Verify vectorized zero-contention gpuExtractAdaptiveCandidatesBatch across all 6 rows
+  gpuExtractAdaptiveCandidatesBatch(
+    countsB.devPtr, idsB.devPtr, valsB.devPtr, chosenB.devPtr, totZB.devPtr,
+    histB.devPtr, blkZB.devPtr, wantMinB.devPtr, extraDB.devPtr, maxDB.devPtr, invTB.devPtr,
+    logitsB.devPtr, resBatchB.devPtr, NVocab, Batch, MaxOut, stream)
+  hippoStreamSynchronize(stream)
+
+  var gotCounts = newSeq[int32](Batch)
+  var gotChosen = newSeq[float32](Batch)
+  var gotTotZ = newSeq[float32](Batch)
+  var gotIds = newSeq[int32](Batch * MaxOut)
+  var gotVals = newSeq[float32](Batch * MaxOut)
+  hippoMemcpy(addr gotCounts[0], countsB.devPtr, Batch * sizeof(int32), HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr gotChosen[0], chosenB.devPtr, Batch * sizeof(float32), HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr gotTotZ[0], totZB.devPtr, Batch * sizeof(float32), HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr gotIds[0], idsB.devPtr, Batch * MaxOut * sizeof(int32), HippoMemcpyDeviceToHost)
+  hippoMemcpy(addr gotVals[0], valsB.devPtr, Batch * MaxOut * sizeof(float32), HippoMemcpyDeviceToHost)
+
+  for r in 0 ..< Batch:
+    if maxDH[r] < 0.0'f32:
+      doAssert gotCounts[r] == 0'i32 and gotChosen[r] < 0.0'f32
+      continue
+    let rawMax = logitsH[r * NVocab + int(cpuArgmax[r])]
+    let cut = rawMax - gotChosen[r]
+    var expCount = 0
+    var expZ = 0.0'f64
+    for i in 0 ..< NVocab:
+      let v = logitsH[r * NVocab + i]
+      if v >= cut:
+        inc expCount
+      let d = max(0.0'f32, rawMax - v)
+      if invTH[r] > 0.0'f32 and d <= 30.0'f32:
+        expZ += math.exp(float64(-d * invTH[r]))
+    doAssert int(gotCounts[r]) == expCount,
+      "opt156 adaptive count mismatch r=" & $r & " got=" & $gotCounts[r] & " exp=" & $expCount
+    doAssert expCount <= MaxOut, "opt156 adaptive overflowed MaxOut r=" & $r & " cnt=" & $expCount
+    if invTH[r] > 0.0'f32:
+      let relZ = abs(float64(gotTotZ[r]) - expZ) / max(1.0, expZ)
+      doAssert relZ <= 1e-4, "opt156 totalZ mismatch r=" & $r & " got=" & $gotTotZ[r] & " exp=" & $expZ
+    else:
+      doAssert gotTotZ[r] == 0.0'f32, "opt156 expected zero totalZ when invT==0 r=" & $r
+    for k in 0 ..< expCount:
+      let tid = gotIds[r * MaxOut + k]
+      let tv = gotVals[r * MaxOut + k]
+      doAssert tid >= 0 and tid < NVocab.int32 and tv == logitsH[r * NVocab + int(tid)] and tv >= cut
+
+  echo "PASS: testOpt156FastArgmaxAndAdaptiveExtract"
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -16044,6 +16184,7 @@ proc main() =
   testOpt153Tile32SmallCntParity(stream)
   testOpt154FusedMoeLoraKernels(stream)
   testOpt155DraftLmHeadQ4S32(stream)
+  testOpt156FastArgmaxAndAdaptiveExtract(stream)
 
 when isMainModule:
   main()

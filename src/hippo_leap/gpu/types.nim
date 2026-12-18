@@ -294,6 +294,7 @@ type
     rollbackSlotIdsBuf*: GpuBuf
     rollbackSnapIdxBuf*: GpuBuf
     argmaxResult*: GpuBuf
+    argmaxPartBuf*: GpuBuf
     candCounts*: GpuBuf
     candIds*: GpuBuf
     candVals*: GpuBuf
@@ -305,6 +306,7 @@ type
     candInvTemp*: GpuBuf
     candChosenDelta*: GpuBuf
     candTotalZ*: GpuBuf
+    candHostPinned*: PinnedHostBuf
     visionEmbsBuf*: GpuBuf
     visionEmbMapBuf*: GpuBuf
     mropePosBuf*: GpuBuf

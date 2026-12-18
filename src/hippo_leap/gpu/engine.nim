@@ -877,6 +877,7 @@ proc initWorkspace(ws: var GpuWorkspace, hp: HParams, maxSeqLen, maxContextLen: 
   ensureGpuBuf(ws.rollbackSlotIdsBuf, GpuMaxBatchSlots * sizeof(cint))
   ensureGpuBuf(ws.rollbackSnapIdxBuf, GpuMaxBatchSlots * sizeof(cint))
   ensureGpuBuf(ws.argmaxResult, 2 * batchMetaElems * sizeof(cint))
+  ensureGpuBuf(ws.argmaxPartBuf, argmaxScratchBytes(max(batchMetaElems, GpuCandMaxBatch)))
   ensureGpuBuf(ws.candCounts, GpuCandMaxBatch * sizeof(int32))
   ensureGpuBuf(ws.candIds, GpuCandMaxBatch * GpuCandMaxOut * sizeof(int32))
   ensureGpuBuf(ws.candVals, GpuCandMaxBatch * GpuCandMaxOut * sizeof(float32))
@@ -6077,11 +6078,13 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
           gpuLinear(engine.ws.act0.devPtr, engine.ws.xFp16.devPtr, engine.weights.outputWeight,
                     logitsSeq, stream, xIsFp16 = true)
           if greedyArgmaxOut != nil:
-            gpuArgmaxBatch(greedyArgmaxOut, engine.ws.act0.devPtr, hp.nVocab, logitsSeq, stream)
+            gpuArgmaxBatch(greedyArgmaxOut, engine.ws.act0.devPtr, hp.nVocab, logitsSeq, stream,
+                           scratchBuf = engine.ws.argmaxPartBuf.devPtr)
         else:
           gpuLinear(engine.ws.act0.devPtr, engine.ws.act1.devPtr, engine.weights.outputWeight, logitsSeq, stream)
           if greedyArgmaxOut != nil:
-            gpuArgmaxBatch(greedyArgmaxOut, engine.ws.act0.devPtr, hp.nVocab, logitsSeq, stream)
+            gpuArgmaxBatch(greedyArgmaxOut, engine.ws.act0.devPtr, hp.nVocab, logitsSeq, stream,
+                           scratchBuf = engine.ws.argmaxPartBuf.devPtr)
 
     when defined(profileHippo):
       let isProfTarget =
@@ -6207,7 +6210,8 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
       else:
         gpuLinear(engine.ws.act0.devPtr, engine.ws.act1.devPtr, engine.weights.outputWeight, logitsSeq, stream)
         if greedyArgmaxOut != nil:
-          gpuArgmaxBatch(greedyArgmaxOut, engine.ws.act0.devPtr, hp.nVocab, logitsSeq, stream)
+          gpuArgmaxBatch(greedyArgmaxOut, engine.ws.act0.devPtr, hp.nVocab, logitsSeq, stream,
+                         scratchBuf = engine.ws.argmaxPartBuf.devPtr)
 
   when defined(profileHippo):
     if seqLen == 1:
@@ -6294,7 +6298,8 @@ proc forwardDecodeTokenTimed*(engine: var HippoEngine, hp: HParams,
           hippoStreamSynchronize(stream)
           hippoStreamBeginCapture(stream)
           forwardGpuBody(engine, hp, 1, 0, useDevPos = true, useSparse = false)
-          gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream)
+          gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream,
+                    scratchBuf = engine.ws.argmaxPartBuf.devPtr)
           let graph = hippoStreamEndCapture(stream)
           engine.decodeGraphExec = hippoGraphInstantiate(graph)
           hippoGraphDestroy(graph)
@@ -6307,7 +6312,8 @@ proc forwardDecodeTokenTimed*(engine: var HippoEngine, hp: HParams,
             hippoStreamSynchronize(stream)
             hippoStreamBeginCapture(stream)
             forwardGpuBody(engine, hp, 1, 0, useDevPos = true, useSparse = true)
-            gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream)
+            gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream,
+                      scratchBuf = engine.ws.argmaxPartBuf.devPtr)
             let graph = hippoStreamEndCapture(stream)
             engine.sparseDecodeGraphExec = hippoGraphInstantiate(graph)
             hippoGraphDestroy(graph)
@@ -6341,7 +6347,8 @@ proc forwardDecodeTokenTimed*(engine: var HippoEngine, hp: HParams,
   let toks = [tokVal]
   hippoEventRecord(engine.ws.benchStartEvt, stream)
   forwardTokensGpu(engine, hp, toks, startPos)
-  gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream)
+  gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream,
+            scratchBuf = engine.ws.argmaxPartBuf.devPtr)
   hippoEventRecord(engine.ws.benchEndEvt, stream)
   var nextTok: cint
   hippoMemcpyAsync(addr nextTok, engine.ws.argmaxResult.devPtr,
@@ -6372,7 +6379,8 @@ proc forwardDecodeTokenLogitsTimed*(engine: var HippoEngine, hp: HParams,
           hippoStreamSynchronize(stream)
           hippoStreamBeginCapture(stream)
           forwardGpuBody(engine, hp, 1, 0, useDevPos = true, useSparse = false)
-          gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream)
+          gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream,
+                    scratchBuf = engine.ws.argmaxPartBuf.devPtr)
           let graph = hippoStreamEndCapture(stream)
           engine.decodeGraphExec = hippoGraphInstantiate(graph)
           hippoGraphDestroy(graph)
@@ -6385,7 +6393,8 @@ proc forwardDecodeTokenLogitsTimed*(engine: var HippoEngine, hp: HParams,
             hippoStreamSynchronize(stream)
             hippoStreamBeginCapture(stream)
             forwardGpuBody(engine, hp, 1, 0, useDevPos = true, useSparse = true)
-            gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream)
+            gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream,
+                      scratchBuf = engine.ws.argmaxPartBuf.devPtr)
             let graph = hippoStreamEndCapture(stream)
             engine.sparseDecodeGraphExec = hippoGraphInstantiate(graph)
             hippoGraphDestroy(graph)
@@ -6564,7 +6573,7 @@ proc runMtpForwardBody(engine: var HippoEngine, hp: HParams, hInPtr: pointer,
       else:
         gpuLinear(engine.ws.act0.devPtr, engine.ws.act1.devPtr, engine.weights.outputWeight, 1, stream)
         gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream,
-                  marginOut = marginPtr)
+                  marginOut = marginPtr, scratchBuf = engine.ws.argmaxPartBuf.devPtr)
     else:
       if useDraftArgmax and engine.weights.draftOutputBuf.devPtr != nil and
          engine.ws.act0.sizeBytes >= draftLmHeadBatchScratchBytes(hp.nVocab, seqLen):
@@ -6582,10 +6591,12 @@ proc runMtpForwardBody(engine: var HippoEngine, hp: HParams, hInPtr: pointer,
       elif mtpHeadCanDirectF16 and mtpHeadX16Ready:
         gpuLinear(engine.ws.act0.devPtr, engine.ws.xFp16.devPtr, engine.weights.outputWeight,
                   seqLen, stream, xIsFp16 = true)
-        gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, seqLen, stream)
+        gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, seqLen, stream,
+                       scratchBuf = engine.ws.argmaxPartBuf.devPtr)
       else:
         gpuLinear(engine.ws.act0.devPtr, engine.ws.act1.devPtr, engine.weights.outputWeight, seqLen, stream)
-        gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, seqLen, stream)
+        gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, seqLen, stream,
+                       scratchBuf = engine.ws.argmaxPartBuf.devPtr)
   else:
     gpuHcCombine(engine.ws.hcState.devPtr, engine.ws.scratch0.devPtr,
                  engine.ws.hcInject.devPtr, hc, hp.nEmb, seqLen, stream)
@@ -6828,7 +6839,8 @@ when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHi
           forwardGpuBody(engine, hp, verifyLen, 0, useDevPos = true,
                          allTokenLogits = true, saveSsmSnap = true, useSparse = false)
           gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr,
-                         hp.nVocab, verifyLen, stream)
+                         hp.nVocab, verifyLen, stream,
+                         scratchBuf = engine.ws.argmaxPartBuf.devPtr)
           let vGraph = hippoStreamEndCapture(stream)
           engine.mtpVerifyGraphExec[p][verifyLen] = hippoGraphInstantiate(vGraph)
           hippoGraphDestroy(vGraph)
@@ -6840,7 +6852,8 @@ when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHi
           forwardGpuBody(engine, hp, verifyLen, 0, useDevPos = true,
                          allTokenLogits = true, saveSsmSnap = true, useSparse = true)
           gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr,
-                         hp.nVocab, verifyLen, stream)
+                         hp.nVocab, verifyLen, stream,
+                         scratchBuf = engine.ws.argmaxPartBuf.devPtr)
           let vGraph = hippoStreamEndCapture(stream)
           engine.sparseMtpVerifyGraphExec[p][verifyLen] = hippoGraphInstantiate(vGraph)
           hippoGraphDestroy(vGraph)
@@ -6902,7 +6915,8 @@ proc forwardMtpStepTimed*(engine: var HippoEngine, hp: HParams,
     if hp.arch == "qwen4exp":
       pleLookupAndUpload(engine, hp, [tokVal], startPos, slotIdx = slot)
     forwardGpuBody(engine, hp, 1, startPos, useDevPos = false, slotIdx = slot)
-    gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream)
+    gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream,
+              scratchBuf = engine.ws.argmaxPartBuf.devPtr)
     hippoEventRecord(engine.ws.benchEndEvt, stream)
     var nextTok: cint
     hippoMemcpyAsync(addr nextTok, engine.ws.argmaxResult.devPtr,
@@ -7242,32 +7256,62 @@ proc forwardMtpStepTimed*(engine: var HippoEngine, hp: HParams,
     hippoEventDestroy(evVerifyEnd)
     hippoEventDestroy(evRollbackEnd)
 
+const
+  CandHostOffWantMin = 0
+  CandHostOffExtraDelta = GpuCandMaxBatch * sizeof(int32)
+  CandHostOffMaxDelta = CandHostOffExtraDelta + GpuCandMaxBatch * sizeof(float32)
+  CandHostOffInvTemp = CandHostOffMaxDelta + GpuCandMaxBatch * sizeof(float32)
+  CandHostOffCounts = CandHostOffInvTemp + GpuCandMaxBatch * sizeof(float32)
+  CandHostOffChosenDelta = CandHostOffCounts + GpuCandMaxBatch * sizeof(int32)
+  CandHostOffTotalZ = CandHostOffChosenDelta + GpuCandMaxBatch * sizeof(float32)
+  CandHostOffIds = ((CandHostOffTotalZ + GpuCandMaxBatch * sizeof(float32) + 255) div 256) * 256
+  CandHostOffVals = CandHostOffIds + GpuCandMaxBatch * GpuCandMaxOut * sizeof(int32)
+  CandHostTotalBytes = CandHostOffVals + GpuCandMaxBatch * GpuCandMaxOut * sizeof(float32)
+
 type
   AdaptiveCandBatch* = object
     totalRows*: int
     canGpu*: bool
-    counts*: seq[int32]
-    chosenDeltas*: seq[float32]
-    totalZ*: seq[float32]
-    maxDeltas*: seq[float32]
-    invTemps*: seq[float32]
-    ids*: seq[int32]
-    vals*: seq[float32]
+    counts*: ptr UncheckedArray[int32]
+    chosenDeltas*: ptr UncheckedArray[float32]
+    totalZ*: ptr UncheckedArray[float32]
+    maxDeltas*: ptr UncheckedArray[float32]
+    invTemps*: ptr UncheckedArray[float32]
+    ids*: ptr UncheckedArray[int32]
+    vals*: ptr UncheckedArray[float32]
 
 proc extractAdaptiveCandidatesRaw*(engine: var HippoEngine, hp: HParams,
                                    totalRows: int,
                                    rowNeedDist: openArray[bool],
                                    rowSamplings: openArray[SamplingParams]): AdaptiveCandBatch =
-  ## Run single-shot adaptive per-row GPU logit histogram + candidate compaction in one sync.
+  ## Run single-shot adaptive per-row GPU logit histogram + candidate compaction into pinned zero-alloc host staging.
   let stream = engine.ws.stream
   result.totalRows = totalRows
-  result.maxDeltas = newSeq[float32](totalRows)
-  result.invTemps = newSeq[float32](totalRows)
-  var wantMins = newSeq[int32](totalRows)
-  var extraDeltas = newSeq[float32](totalRows)
+  if totalRows <= 0 or totalRows > GpuCandMaxBatch:
+    result.canGpu = false
+    hippoStreamSynchronize(stream)
+    return
+  if engine.ws.candHostPinned.hostPtr == nil or engine.ws.candHostPinned.sizeBytes < CandHostTotalBytes:
+    engine.ws.candHostPinned = allocPinnedHostBuf(CandHostTotalBytes, mapped = false)
+  let baseAddr = cast[uint](engine.ws.candHostPinned.hostPtr)
+  let wantMins = cast[ptr UncheckedArray[int32]](baseAddr + uint(CandHostOffWantMin))
+  let extraDeltas = cast[ptr UncheckedArray[float32]](baseAddr + uint(CandHostOffExtraDelta))
+  let maxDeltas = cast[ptr UncheckedArray[float32]](baseAddr + uint(CandHostOffMaxDelta))
+  let invTemps = cast[ptr UncheckedArray[float32]](baseAddr + uint(CandHostOffInvTemp))
+  result.counts = cast[ptr UncheckedArray[int32]](baseAddr + uint(CandHostOffCounts))
+  result.chosenDeltas = cast[ptr UncheckedArray[float32]](baseAddr + uint(CandHostOffChosenDelta))
+  result.totalZ = cast[ptr UncheckedArray[float32]](baseAddr + uint(CandHostOffTotalZ))
+  result.maxDeltas = maxDeltas
+  result.invTemps = invTemps
+  result.ids = cast[ptr UncheckedArray[int32]](baseAddr + uint(CandHostOffIds))
+  result.vals = cast[ptr UncheckedArray[float32]](baseAddr + uint(CandHostOffVals))
+
   var anyGpu = false
   for r in 0 ..< totalRows:
-    result.maxDeltas[r] = -1.0'f32
+    wantMins[r] = 0'i32
+    extraDeltas[r] = 0.0'f32
+    maxDeltas[r] = -1.0'f32
+    invTemps[r] = 0.0'f32
     if not rowNeedDist[r]:
       continue
     let sp = rowSamplings[r]
@@ -7277,22 +7321,22 @@ proc extractAdaptiveCandidatesRaw*(engine: var HippoEngine, hp: HParams,
       let presPen = sp.presencePenalty
       wantMins[r] = if sp.topK > 0: int32(sp.topK) else: 0'i32
       extraDeltas[r] = presPen
-      result.maxDeltas[r] = baseCutoff + presPen
-      result.invTemps[r] = if sp.topK <= 0 and presPen == 0.0'f32 and
-                              sp.topP > 0.0'f32 and sp.topP < 1.0'f32:
-                             1.0'f32 / sp.temperature
-                           else:
-                             0.0'f32
+      maxDeltas[r] = baseCutoff + presPen
+      invTemps[r] = if sp.topK <= 0 and presPen == 0.0'f32 and
+                       sp.topP > 0.0'f32 and sp.topP < 1.0'f32:
+                      1.0'f32 / sp.temperature
+                    else:
+                      0.0'f32
 
-  result.canGpu = anyGpu and totalRows <= GpuCandMaxBatch
+  result.canGpu = anyGpu
   if result.canGpu:
-    hippoMemcpyAsync(engine.ws.candWantMin.devPtr, addr wantMins[0],
+    hippoMemcpyAsync(engine.ws.candWantMin.devPtr, wantMins,
                      totalRows * sizeof(int32), HippoMemcpyHostToDevice, stream)
-    hippoMemcpyAsync(engine.ws.candExtraDelta.devPtr, addr extraDeltas[0],
+    hippoMemcpyAsync(engine.ws.candExtraDelta.devPtr, extraDeltas,
                      totalRows * sizeof(float32), HippoMemcpyHostToDevice, stream)
-    hippoMemcpyAsync(engine.ws.candMaxDelta.devPtr, addr result.maxDeltas[0],
+    hippoMemcpyAsync(engine.ws.candMaxDelta.devPtr, maxDeltas,
                      totalRows * sizeof(float32), HippoMemcpyHostToDevice, stream)
-    hippoMemcpyAsync(engine.ws.candInvTemp.devPtr, addr result.invTemps[0],
+    hippoMemcpyAsync(engine.ws.candInvTemp.devPtr, invTemps,
                      totalRows * sizeof(float32), HippoMemcpyHostToDevice, stream)
     gpuExtractAdaptiveCandidatesBatch(
       engine.ws.candCounts.devPtr, engine.ws.candIds.devPtr, engine.ws.candVals.devPtr,
@@ -7302,20 +7346,15 @@ proc extractAdaptiveCandidatesRaw*(engine: var HippoEngine, hp: HParams,
       engine.ws.candMaxDelta.devPtr, engine.ws.candInvTemp.devPtr,
       engine.ws.act0.devPtr, engine.ws.argmaxResult.devPtr,
       hp.nVocab, totalRows, GpuCandMaxOut, stream)
-    result.counts = newSeq[int32](totalRows)
-    result.chosenDeltas = newSeq[float32](totalRows)
-    result.totalZ = newSeq[float32](totalRows)
-    result.ids = newSeq[int32](totalRows * GpuCandMaxOut)
-    result.vals = newSeq[float32](totalRows * GpuCandMaxOut)
-    hippoMemcpyAsync(addr result.counts[0], engine.ws.candCounts.devPtr,
+    hippoMemcpyAsync(result.counts, engine.ws.candCounts.devPtr,
                      totalRows * sizeof(int32), HippoMemcpyDeviceToHost, stream)
-    hippoMemcpyAsync(addr result.chosenDeltas[0], engine.ws.candChosenDelta.devPtr,
+    hippoMemcpyAsync(result.chosenDeltas, engine.ws.candChosenDelta.devPtr,
                      totalRows * sizeof(float32), HippoMemcpyDeviceToHost, stream)
-    hippoMemcpyAsync(addr result.totalZ[0], engine.ws.candTotalZ.devPtr,
+    hippoMemcpyAsync(result.totalZ, engine.ws.candTotalZ.devPtr,
                      totalRows * sizeof(float32), HippoMemcpyDeviceToHost, stream)
-    hippoMemcpyAsync(addr result.ids[0], engine.ws.candIds.devPtr,
+    hippoMemcpyAsync(result.ids, engine.ws.candIds.devPtr,
                      totalRows * GpuCandMaxOut * sizeof(int32), HippoMemcpyDeviceToHost, stream)
-    hippoMemcpyAsync(addr result.vals[0], engine.ws.candVals.devPtr,
+    hippoMemcpyAsync(result.vals, engine.ws.candVals.devPtr,
                      totalRows * GpuCandMaxOut * sizeof(float32), HippoMemcpyDeviceToHost, stream)
   hippoStreamSynchronize(stream)
 
@@ -7430,7 +7469,8 @@ proc forwardDecodeTokenSampledTimed*(engine: var HippoEngine, hp: HParams,
           hippoStreamSynchronize(stream)
           hippoStreamBeginCapture(stream)
           forwardGpuBody(engine, hp, 1, 0, useDevPos = true, useSparse = false)
-          gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream)
+          gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream,
+                    scratchBuf = engine.ws.argmaxPartBuf.devPtr)
           let graph = hippoStreamEndCapture(stream)
           engine.decodeGraphExec = hippoGraphInstantiate(graph)
           hippoGraphDestroy(graph)
@@ -7443,7 +7483,8 @@ proc forwardDecodeTokenSampledTimed*(engine: var HippoEngine, hp: HParams,
             hippoStreamSynchronize(stream)
             hippoStreamBeginCapture(stream)
             forwardGpuBody(engine, hp, 1, 0, useDevPos = true, useSparse = true)
-            gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream)
+            gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream,
+                      scratchBuf = engine.ws.argmaxPartBuf.devPtr)
             let graph = hippoStreamEndCapture(stream)
             engine.sparseDecodeGraphExec = hippoGraphInstantiate(graph)
             hippoGraphDestroy(graph)
@@ -7473,7 +7514,8 @@ proc forwardDecodeTokenSampledTimed*(engine: var HippoEngine, hp: HParams,
     let toks = [tokVal]
     hippoEventRecord(engine.ws.benchStartEvt, stream)
     forwardTokensGpu(engine, hp, toks, startPos)
-    gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream)
+    gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream,
+              scratchBuf = engine.ws.argmaxPartBuf.devPtr)
     hippoEventRecord(engine.ws.benchEndEvt, stream)
 
   let dists = extractBatchDistributionsFromGpu(engine, hp, 1, tracker, sampling)
@@ -7516,7 +7558,8 @@ proc forwardMtpStepStochasticTimed*(engine: var HippoEngine, hp: HParams,
     if hp.arch == "qwen4exp":
       pleLookupAndUpload(engine, hp, [tokVal], startPos, slotIdx = slot)
     forwardGpuBody(engine, hp, 1, startPos, useDevPos = false, slotIdx = slot)
-    gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream)
+    gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream,
+              scratchBuf = engine.ws.argmaxPartBuf.devPtr)
     let dist = extractBatchDistributionsFromGpu(engine, hp, 1, tracker, sampling)[0]
     hippoEventRecord(engine.ws.benchEndEvt, stream)
     hippoStreamSynchronize(stream)
@@ -7687,7 +7730,8 @@ proc forwardMtpStepStochasticTimed*(engine: var HippoEngine, hp: HParams,
   if not usedVerifyGraph:
     forwardGpuBody(engine, hp, verifyLen, startPos, useDevPos = false,
                    allTokenLogits = true, saveSsmSnap = true, slotIdx = slot)
-    gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, verifyLen, stream)
+    gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, verifyLen, stream,
+                   scratchBuf = engine.ws.argmaxPartBuf.devPtr)
 
   # Phase C: Lossless speculative rejection sampling and exact state commit/rollback.
   var verifyNeed = newSeq[bool](verifyLen)
@@ -8064,7 +8108,8 @@ proc ensureBatchDecodeGraph(engine: var HippoEngine, hp: HParams, batchSize: int
           forwardGpuBody(engine, hp, batchSize, startPos = 0, useDevPos = false,
                          allTokenLogits = true, useSparse = useSparse, isBatch = true)
           gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr,
-                         hp.nVocab, batchSize, stream)
+                         hp.nVocab, batchSize, stream,
+                         scratchBuf = engine.ws.argmaxPartBuf.devPtr)
       finally:
         engine.curQsaMaxPos = 0
       let graph = hippoStreamEndCapture(stream)
@@ -8115,7 +8160,8 @@ proc forwardDecodeBatchGreedyTimed*(engine: var HippoEngine, hp: HParams,
       if hp.arch == "qwen4exp":
         pleLookupAndUpload(engine, hp, [tokVal], p, slotIdx = sl)
       forwardGpuBody(engine, hp, 1, p, useDevPos = false, slotIdx = sl)
-      gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream)
+      gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream,
+                scratchBuf = engine.ws.argmaxPartBuf.devPtr)
       hippoEventRecord(engine.ws.benchEndEvt, stream)
       var nextTok: cint
       hippoMemcpyAsync(addr nextTok, engine.ws.argmaxResult.devPtr, sizeof(cint),
@@ -8259,7 +8305,8 @@ proc forwardDecodeBatchCandidatesTimed*(engine: var HippoEngine, hp: HParams,
       if hp.arch == "qwen4exp":
         pleLookupAndUpload(engine, hp, [tokVal], p, slotIdx = sl)
       forwardGpuBody(engine, hp, 1, p, useDevPos = false, slotIdx = sl)
-      gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream)
+      gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream,
+                scratchBuf = engine.ws.argmaxPartBuf.devPtr)
       hippoEventRecord(engine.ws.benchEndEvt, stream)
       var nextTok: cint
       hippoMemcpyAsync(addr nextTok, engine.ws.argmaxResult.devPtr, sizeof(cint),
@@ -8372,7 +8419,8 @@ proc forwardDecodeBatchCandidatesTimed*(engine: var HippoEngine, hp: HParams,
         forwardGpuBody(engine, hp, batchSize, startPos = 0, useDevPos = false,
                        allTokenLogits = true, useSparse = anySparse, isBatch = true)
         gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr,
-                       hp.nVocab, batchSize, stream)
+                       hp.nVocab, batchSize, stream,
+                       scratchBuf = engine.ws.argmaxPartBuf.devPtr)
     finally:
       engine.curQsaMaxPos = 0
   if anyNeedCands:
@@ -8477,7 +8525,8 @@ proc forwardDecodeBatchSampledTimed*(engine: var HippoEngine, hp: HParams,
       if hp.arch == "qwen4exp":
         pleLookupAndUpload(engine, hp, [tokVal], p, slotIdx = sl)
       forwardGpuBody(engine, hp, 1, p, useDevPos = false, slotIdx = sl)
-      gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream)
+      gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream,
+                scratchBuf = engine.ws.argmaxPartBuf.devPtr)
       hippoEventRecord(engine.ws.benchEndEvt, stream)
       var nextTok: cint
       hippoMemcpyAsync(addr nextTok, engine.ws.argmaxResult.devPtr, sizeof(cint),
@@ -8582,7 +8631,8 @@ proc forwardDecodeBatchSampledTimed*(engine: var HippoEngine, hp: HParams,
         forwardGpuBody(engine, hp, batchSize, startPos = 0, useDevPos = false,
                        allTokenLogits = true, useSparse = anySparse, isBatch = true)
         gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr,
-                       hp.nVocab, batchSize, stream)
+                       hp.nVocab, batchSize, stream,
+                       scratchBuf = engine.ws.argmaxPartBuf.devPtr)
     finally:
       engine.curQsaMaxPos = 0
   hippoEventRecord(engine.ws.benchEndEvt, stream)
@@ -8705,7 +8755,8 @@ when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHi
                        allTokenLogits = true, saveSsmSnap = true, useSparse = useSparse,
                        isBatch = true, batchVerifyLen = verifyLen)
         gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr,
-                       hp.nVocab, totalToks, stream)
+                       hp.nVocab, totalToks, stream,
+                       scratchBuf = engine.ws.argmaxPartBuf.devPtr)
     finally:
       engine.curQsaMaxPos = 0
       engine.ssm.batchHasPendingReplay = savedPending
@@ -9093,7 +9144,8 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
                        allTokenLogits = true, saveSsmSnap = true, useSparse = anySparseVerify,
                        isBatch = true, batchVerifyLen = verifyLen)
         gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr,
-                       hp.nVocab, totalToks, stream)
+                       hp.nVocab, totalToks, stream,
+                       scratchBuf = engine.ws.argmaxPartBuf.devPtr)
     finally:
       engine.curQsaMaxPos = 0
 

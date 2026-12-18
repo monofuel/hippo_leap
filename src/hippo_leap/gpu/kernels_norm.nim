@@ -731,6 +731,184 @@ proc gpuDeinterleaveQGate*(qOut, gateOut, fused: pointer,
   hippoLaunchKernel(deinterleaveQGateKernel, gridDim = grid, blockDim = blk,
                     stream = stream, args = hippoArgs(qPtr, gPtr, fPtr, nh, hd, sl))
 
+const
+  ArgmaxBlocks* = 64
+
+proc argmaxScratchBytes*(seqLen: int): int =
+  ## Return required scratch bytes for multi-block vectorized gpuArgmax / gpuArgmaxBatch.
+  let plane = ((seqLen * ArgmaxBlocks * sizeof(float32) + 255) div 256) * 256
+  3 * plane
+
+when HippoWarpSize >= 32:
+  template defineArgmaxVec4Stage1Kernel(procName: untyped, wantTop2: static bool) =
+    proc procName(
+      partVal, partVal2: ptr cfloat, partIdx: ptr cint,
+      logits: ptr cfloat, n: cint
+    ) {.hippoGlobal.} =
+      ## Opt #156: Multi-block F32x4 vectorized Stage-1 argmax (and optional top-2) with exact lowest-index tie-break.
+      var sVal {.hippoShared.}: array[8, cfloat]
+      when wantTop2:
+        var sVal2 {.hippoShared.}: array[8, cfloat]
+      var sIdx {.hippoShared.}: array[8, cint]
+      let tok = cint(blockIdx.y)
+      let blkId = cint(blockIdx.x)
+      let tid = cint(threadIdx.x)
+      let lane = tid and 31'i32
+      let warpId = tid shr 5'i32
+      let arr = cast[ptr UncheckedArray[cfloat]](logits)
+      let base = int64(tok) * int64(n)
+      let nVec4 = n shr 2'i32
+      let stride = cint(gridDim.x) * GpuBlockSize.cint
+
+      var bv = -1e38'f32
+      when wantTop2:
+        var bv2 = -1e38'f32
+      var bi = 0x7FFFFFFF'i32
+
+      template updElem(idx: cint, v: cfloat) =
+        if v > bv or (v == bv and idx < bi):
+          when wantTop2:
+            bv2 = bv
+          bv = v
+          bi = idx
+        else:
+          when wantTop2:
+            if v > bv2:
+              bv2 = v
+
+      var vi = blkId * GpuBlockSize.cint + tid
+      while vi < nVec4:
+        let idx = vi shl 2'i32
+        var v0, v1, v2, v3: cfloat
+        when declared(hippoLoadF32x4):
+          hippoLoadF32x4(addr arr[base + int64(idx)], v0, v1, v2, v3)
+        else:
+          v0 = arr[base + int64(idx)]
+          v1 = arr[base + int64(idx + 1'i32)]
+          v2 = arr[base + int64(idx + 2'i32)]
+          v3 = arr[base + int64(idx + 3'i32)]
+        updElem(idx, v0)
+        updElem(idx + 1'i32, v1)
+        updElem(idx + 2'i32, v2)
+        updElem(idx + 3'i32, v3)
+        vi = vi + stride
+
+      template shflMerge(mask: static cint) =
+        let ov = hippoShflXor(bv, mask)
+        let oi = hippoShflXor(bi, mask)
+        when wantTop2:
+          let ov2 = hippoShflXor(bv2, mask)
+        if ov > bv or (ov == bv and oi < bi):
+          when wantTop2:
+            let prev = bv
+            bv2 = if prev > ov2: prev else: ov2
+          bv = ov
+          bi = oi
+        else:
+          when wantTop2:
+            if ov > bv2:
+              bv2 = ov
+
+      shflMerge(16'i32); shflMerge(8'i32); shflMerge(4'i32); shflMerge(2'i32); shflMerge(1'i32)
+      if lane == 0'i32:
+        sVal[warpId] = bv
+        when wantTop2:
+          sVal2[warpId] = bv2
+        sIdx[warpId] = bi
+      hippoSyncthreads()
+
+      if warpId == 0'i32:
+        bv = if lane < 8'i32: sVal[lane] else: -1e38'f32
+        when wantTop2:
+          bv2 = if lane < 8'i32: sVal2[lane] else: -1e38'f32
+        bi = if lane < 8'i32: sIdx[lane] else: 0x7FFFFFFF'i32
+        shflMerge(4'i32); shflMerge(2'i32); shflMerge(1'i32)
+        if lane == 0'i32:
+          let outIdx = tok * cint(gridDim.x) + blkId
+          cast[ptr UncheckedArray[cfloat]](partVal)[outIdx] = bv
+          when wantTop2:
+            cast[ptr UncheckedArray[cfloat]](partVal2)[outIdx] = bv2
+          cast[ptr UncheckedArray[cint]](partIdx)[outIdx] = bi
+
+  template defineArgmaxStage2Kernel(procName: untyped, wantTop2: static bool) =
+    proc procName(
+      resultOut: ptr cint, marginOut: ptr cfloat,
+      partVal, partVal2: ptr cfloat, partIdx: ptr cint,
+      nBlocks: cint
+    ) {.hippoGlobal.} =
+      ## Opt #156: Finalize multi-block argmax partials across 64 blocks/row into resultOut (+ optional marginOut).
+      var sVal {.hippoShared.}: array[2, cfloat]
+      when wantTop2:
+        var sVal2 {.hippoShared.}: array[2, cfloat]
+      var sIdx {.hippoShared.}: array[2, cint]
+      let tok = cint(blockIdx.x)
+      let tid = cint(threadIdx.x)
+      let lane = tid and 31'i32
+      let warpId = tid shr 5'i32
+      let base = tok * nBlocks
+      let pv = cast[ptr UncheckedArray[cfloat]](partVal)
+      let pi = cast[ptr UncheckedArray[cint]](partIdx)
+      when wantTop2:
+        let pv2 = cast[ptr UncheckedArray[cfloat]](partVal2)
+
+      var bv = if tid < nBlocks: pv[base + tid] else: -1e38'f32
+      when wantTop2:
+        var bv2 = if tid < nBlocks: pv2[base + tid] else: -1e38'f32
+      var bi = if tid < nBlocks: pi[base + tid] else: 0x7FFFFFFF'i32
+
+      template shflMerge(mask: static cint) =
+        let ov = hippoShflXor(bv, mask)
+        let oi = hippoShflXor(bi, mask)
+        when wantTop2:
+          let ov2 = hippoShflXor(bv2, mask)
+        if ov > bv or (ov == bv and oi < bi):
+          when wantTop2:
+            let prev = bv
+            bv2 = if prev > ov2: prev else: ov2
+          bv = ov
+          bi = oi
+        else:
+          when wantTop2:
+            if ov > bv2:
+              bv2 = ov
+
+      shflMerge(16'i32); shflMerge(8'i32); shflMerge(4'i32); shflMerge(2'i32); shflMerge(1'i32)
+      if lane == 0'i32:
+        sVal[warpId] = bv
+        when wantTop2:
+          sVal2[warpId] = bv2
+        sIdx[warpId] = bi
+      hippoSyncthreads()
+
+      if tid == 0'i32:
+        var f1 = sVal[0]
+        var fi = sIdx[0]
+        when wantTop2:
+          var f2 = sVal2[0]
+        let o1 = sVal[1]
+        let oi = sIdx[1]
+        when wantTop2:
+          let o2 = sVal2[1]
+        if o1 > f1 or (o1 == f1 and oi < fi):
+          when wantTop2:
+            let prev = f1
+            f2 = if prev > o2: prev else: o2
+          f1 = o1
+          fi = oi
+        else:
+          when wantTop2:
+            if o1 > f2:
+              f2 = o1
+        cast[ptr UncheckedArray[cint]](resultOut)[tok] = fi
+        when wantTop2:
+          if marginOut != nil:
+            cast[ptr UncheckedArray[cfloat]](marginOut)[tok] = f1 - f2
+
+  defineArgmaxVec4Stage1Kernel(argmaxVec4Stage1Kernel, false)
+  defineArgmaxVec4Stage1Kernel(argmaxVec4Top2Stage1Kernel, true)
+  defineArgmaxStage2Kernel(argmaxStage2Kernel, false)
+  defineArgmaxStage2Kernel(argmaxTop2Stage2Kernel, true)
+
 proc argmaxKernel(resultOut: ptr cint, marginOut: ptr cfloat, logits: ptr cfloat, n: cint) {.hippoGlobal.} =
   var sVal {.hippoShared.}: array[GpuBlockSize, cfloat]
   var sVal2 {.hippoShared.}: array[GpuBlockSize, cfloat]
@@ -774,8 +952,31 @@ proc argmaxKernel(resultOut: ptr cint, marginOut: ptr cfloat, logits: ptr cfloat
       marginOut[] = sVal[0] - sVal2[0]
 
 proc gpuArgmax*(resultBuf, logits: pointer, nElems: int, stream: HippoStream,
-                marginOut: pointer = nil) =
+                marginOut: pointer = nil, scratchBuf: pointer = nil) =
   ## Compute argmax over logits[0 ..< nElems] into resultBuf[0] (and optional top1-top2 margin) on GPU.
+  when HippoWarpSize >= 32:
+    if scratchBuf != nil and nElems >= 8192 and (nElems and 3) == 0:
+      let plane = ((ArgmaxBlocks * sizeof(float32) + 255) div 256) * 256
+      var pv = scratchBuf
+      var pv2 = cast[pointer](cast[uint](scratchBuf) + uint(plane))
+      var pi = cast[pointer](cast[uint](scratchBuf) + uint(2 * plane))
+      var lPtr = logits; var n = nElems.cint
+      var rPtr = resultBuf; var mPtr = marginOut; var nb = ArgmaxBlocks.cint
+      let g1 = newDim3(ArgmaxBlocks.uint32, 1'u32)
+      let b1 = newDim3(GpuBlockSize.uint32)
+      let g2 = newDim3(1'u32)
+      let b2 = newDim3(ArgmaxBlocks.uint32)
+      if marginOut != nil:
+        hippoLaunchKernel(argmaxVec4Top2Stage1Kernel, gridDim = g1, blockDim = b1,
+                          stream = stream, args = hippoArgs(pv, pv2, pi, lPtr, n))
+        hippoLaunchKernel(argmaxTop2Stage2Kernel, gridDim = g2, blockDim = b2,
+                          stream = stream, args = hippoArgs(rPtr, mPtr, pv, pv2, pi, nb))
+      else:
+        hippoLaunchKernel(argmaxVec4Stage1Kernel, gridDim = g1, blockDim = b1,
+                          stream = stream, args = hippoArgs(pv, pv2, pi, lPtr, n))
+        hippoLaunchKernel(argmaxStage2Kernel, gridDim = g2, blockDim = b2,
+                          stream = stream, args = hippoArgs(rPtr, mPtr, pv, pv2, pi, nb))
+      return
   let grid = newDim3(1'u32)
   let blk = newDim3(GpuBlockSize.uint32)
   var rPtr = resultBuf; var mPtr = marginOut; var lPtr = logits; var n = nElems.cint
@@ -813,8 +1014,26 @@ proc argmaxBatchKernel(resultOut: ptr cint, logits: ptr cfloat, n: cint) {.hippo
   if tid == 0:
     cast[ptr UncheckedArray[cint]](resultOut)[tok] = sIdx[0]
 
-proc gpuArgmaxBatch*(resultBuf, logits: pointer, nElems, seqLen: int, stream: HippoStream) =
+proc gpuArgmaxBatch*(resultBuf, logits: pointer, nElems, seqLen: int, stream: HippoStream,
+                     scratchBuf: pointer = nil) =
   ## Compute argmax for each of seqLen token rows in logits[seqLen, nElems] on GPU.
+  when HippoWarpSize >= 32:
+    if scratchBuf != nil and nElems >= 8192 and (nElems and 3) == 0:
+      let plane = ((seqLen * ArgmaxBlocks * sizeof(float32) + 255) div 256) * 256
+      var pv = scratchBuf
+      var pv2 = cast[pointer](cast[uint](scratchBuf) + uint(plane))
+      var pi = cast[pointer](cast[uint](scratchBuf) + uint(2 * plane))
+      var lPtr = logits; var n = nElems.cint
+      var rPtr = resultBuf; var mNil: pointer = nil; var nb = ArgmaxBlocks.cint
+      hippoLaunchKernel(argmaxVec4Stage1Kernel,
+                        gridDim = newDim3(ArgmaxBlocks.uint32, seqLen.uint32),
+                        blockDim = newDim3(GpuBlockSize.uint32),
+                        stream = stream, args = hippoArgs(pv, pv2, pi, lPtr, n))
+      hippoLaunchKernel(argmaxStage2Kernel,
+                        gridDim = newDim3(seqLen.uint32),
+                        blockDim = newDim3(ArgmaxBlocks.uint32),
+                        stream = stream, args = hippoArgs(rPtr, mNil, pv, pv2, pi, nb))
+      return
   let grid = newDim3(seqLen.uint32)
   let blk = newDim3(GpuBlockSize.uint32)
   var rPtr = resultBuf; var lPtr = logits; var n = nElems.cint
@@ -872,9 +1091,12 @@ proc logitHistAndZBatchKernel(
   logits: ptr cfloat, argmaxIds: ptr cint,
   maxDeltas, invTemps: ptr cfloat, nVocab: cint
 ) {.hippoGlobal.} =
-  ## Build a 64-bin per-row histogram of (rawMax - logit) and optional exp-sum Z in one pass.
+  ## Opt #156: Vectorized F32x4 64-bin per-row histogram (skipping d > maxD & bin-63 register-reduced) + optional Z.
   var sHist {.hippoShared.}: array[LogitHistBins, int32]
-  var sZ {.hippoShared.}: array[GpuBlockSize, cfloat]
+  when HippoWarpSize >= 32:
+    var sZ {.hippoShared.}: array[8, cfloat]
+  else:
+    var sZ {.hippoShared.}: array[GpuBlockSize, cfloat]
   let tok = cint(blockIdx.y)
   let maxD = cast[ptr UncheckedArray[cfloat]](maxDeltas)[tok]
   if maxD < 0.0'f32:
@@ -885,54 +1107,103 @@ proc logitHistAndZBatchKernel(
   hippoSyncthreads()
 
   let invT = cast[ptr UncheckedArray[cfloat]](invTemps)[tok]
+  let histCut = maxD + 1e-4'f32
   let lArr = cast[ptr UncheckedArray[cfloat]](logits)
   let base = int64(tok) * int64(nVocab)
   let bestId = cast[ptr UncheckedArray[cint]](argmaxIds)[tok]
   let rawMax = lArr[base + int64(bestId)]
   let stride = cint(gridDim.x) * GpuBlockSize.cint
   var localZ = 0.0'f32
+  var localBin63 = 0'i32
 
-  var i = cint(blockIdx.x) * GpuBlockSize.cint + tid
-  while i < nVocab:
-    let v = lArr[base + int64(i)]
+  template procElem(v: cfloat) =
     var d = rawMax - v
     if d < 0.0'f32:
       d = 0.0'f32
-    var b: cint
-    if d < 8.0'f32:
-      b = cint(d * 4.0'f32)
-    elif d < 23.5'f32:
-      b = 32'i32 + cint((d - 8.0'f32) * 2.0'f32)
-    else:
-      b = 63'i32
-    discard hippoAtomicAdd(addr sHist[b], 1'i32)
+    if d <= histCut:
+      if d < 8.0'f32:
+        discard hippoAtomicAdd(addr sHist[cint(d * 4.0'f32)], 1'i32)
+      elif d < 23.5'f32:
+        discard hippoAtomicAdd(addr sHist[32'i32 + cint((d - 8.0'f32) * 2.0'f32)], 1'i32)
+      else:
+        localBin63 = localBin63 + 1'i32
     if invT > 0.0'f32 and d <= 30.0'f32:
       localZ = localZ + hippoExpf(-d * invT)
-    i = i + stride
 
-  sZ[tid] = localZ
-  hippoSyncthreads()
-  var rStride = GpuBlockSize.cint shr 1'i32
-  while rStride > 0'i32:
-    if tid < rStride:
-      sZ[tid] = sZ[tid] + sZ[tid + rStride]
+  if (nVocab and 3'i32) == 0'i32:
+    let nVec4 = nVocab shr 2'i32
+    var vi = cint(blockIdx.x) * GpuBlockSize.cint + tid
+    while vi < nVec4:
+      let idx = vi shl 2'i32
+      var v0, v1, v2, v3: cfloat
+      when declared(hippoLoadF32x4):
+        hippoLoadF32x4(addr lArr[base + int64(idx)], v0, v1, v2, v3)
+      else:
+        v0 = lArr[base + int64(idx)]
+        v1 = lArr[base + int64(idx + 1'i32)]
+        v2 = lArr[base + int64(idx + 2'i32)]
+        v3 = lArr[base + int64(idx + 3'i32)]
+      procElem(v0)
+      procElem(v1)
+      procElem(v2)
+      procElem(v3)
+      vi = vi + stride
+  else:
+    var i = cint(blockIdx.x) * GpuBlockSize.cint + tid
+    while i < nVocab:
+      procElem(lArr[base + int64(i)])
+      i = i + stride
+
+  when HippoWarpSize >= 32:
+    let lane = tid and 31'i32
+    let warpId = tid shr 5'i32
+    localBin63 = localBin63 + hippoShflXor(localBin63, 16'i32)
+    localBin63 = localBin63 + hippoShflXor(localBin63, 8'i32)
+    localBin63 = localBin63 + hippoShflXor(localBin63, 4'i32)
+    localBin63 = localBin63 + hippoShflXor(localBin63, 2'i32)
+    localBin63 = localBin63 + hippoShflXor(localBin63, 1'i32)
+    if lane == 0'i32 and localBin63 > 0'i32:
+      discard hippoAtomicAdd(addr sHist[63], localBin63)
+    if invT > 0.0'f32:
+      localZ = warpReduceSum(localZ)
+      if lane == 0'i32:
+        sZ[warpId] = localZ
     hippoSyncthreads()
-    rStride = rStride shr 1'i32
-  if tid == 0'i32:
-    cast[ptr UncheckedArray[cfloat]](blockZOut)[tok * LogitFilterBlocks.cint + cint(blockIdx.x)] = sZ[0]
+    if invT > 0.0'f32 and warpId == 0'i32:
+      var wz = if lane < 8'i32: sZ[lane] else: 0.0'f32
+      wz = warpReduceSum(wz)
+      if lane == 0'i32:
+        cast[ptr UncheckedArray[cfloat]](blockZOut)[tok * LogitFilterBlocks.cint + cint(blockIdx.x)] = wz
+  else:
+    if localBin63 > 0'i32:
+      discard hippoAtomicAdd(addr sHist[63], localBin63)
+    if invT > 0.0'f32:
+      sZ[tid] = localZ
+    hippoSyncthreads()
+    if invT > 0.0'f32:
+      var rStride = GpuBlockSize.cint shr 1'i32
+      while rStride > 0'i32:
+        if tid < rStride:
+          sZ[tid] = sZ[tid] + sZ[tid + rStride]
+        hippoSyncthreads()
+        rStride = rStride shr 1'i32
+      if tid == 0'i32:
+        cast[ptr UncheckedArray[cfloat]](blockZOut)[tok * LogitFilterBlocks.cint + cint(blockIdx.x)] = sZ[0]
+
   if tid < LogitHistBins.cint:
     let cnt = sHist[tid]
     if cnt > 0'i32:
       discard hippoAtomicAdd(addr cast[ptr UncheckedArray[int32]](histOut)[tok * LogitHistBins.cint + tid], cnt)
 
 proc logitSelectCutoffBatchKernel(
-  chosenDeltas, totalZOut: ptr cfloat,
+  countsOut: ptr int32, chosenDeltas, totalZOut: ptr cfloat,
   histIn: ptr int32, blockZIn: ptr cfloat,
-  wantMins: ptr int32, extraDeltas, maxDeltas: ptr cfloat,
+  wantMins: ptr int32, extraDeltas, maxDeltas, invTemps: ptr cfloat,
   maxOut: cint
 ) {.hippoGlobal.} =
-  ## Choose an exact per-row non-overflowing delta cutoff from the 64-bin histogram and reduce totalZ.
+  ## Choose an exact per-row non-overflowing delta cutoff from the 64-bin histogram, reduce totalZ, and zero countsOut.
   let tok = cint(blockIdx.x)
+  cast[ptr UncheckedArray[int32]](countsOut)[tok] = 0'i32
   let maxD = cast[ptr UncheckedArray[cfloat]](maxDeltas)[tok]
   if maxD < 0.0'f32:
     cast[ptr UncheckedArray[cfloat]](chosenDeltas)[tok] = -1.0'f32
@@ -942,10 +1213,12 @@ proc logitSelectCutoffBatchKernel(
   let bzArr = cast[ptr UncheckedArray[cfloat]](blockZIn)
   let hBase = tok * LogitHistBins.cint
   let zBase = tok * LogitFilterBlocks.cint
+  let invT = cast[ptr UncheckedArray[cfloat]](invTemps)[tok]
 
   var totZ = 0.0'f32
-  for b in 0'i32 ..< LogitFilterBlocks.cint:
-    totZ = totZ + bzArr[zBase + b]
+  if invT > 0.0'f32:
+    for b in 0'i32 ..< LogitFilterBlocks.cint:
+      totZ = totZ + bzArr[zBase + b]
   cast[ptr UncheckedArray[cfloat]](totalZOut)[tok] = totZ
 
   var cum {.noinit.}: array[LogitHistBins, int32]
@@ -1006,7 +1279,7 @@ proc extractLogitCandidatesPerRowKernel(
   logits: ptr cfloat, argmaxIds: ptr cint,
   chosenDeltas: ptr cfloat, nVocab, maxOut: cint
 ) {.hippoGlobal.} =
-  ## Compact all (id, logit) pairs within per-row chosenDeltas[tok] of row max into [seqLen, maxOut].
+  ## Opt #156: Vectorized F32x4 compaction of all (id, logit) pairs within per-row chosenDeltas[tok] of row max.
   let tok = cint(blockIdx.y)
   let delta = cast[ptr UncheckedArray[cfloat]](chosenDeltas)[tok]
   if delta < 0.0'f32:
@@ -1022,15 +1295,37 @@ proc extractLogitCandidatesPerRowKernel(
   let outVals = cast[ptr UncheckedArray[cfloat]](valsOut)
   let outBase = tok * maxOut
 
-  var i = tid
-  while i < nVocab:
-    let v = lArr[base + int64(i)]
+  template emitElem(idx: cint, v: cfloat) =
     if v >= cutoff:
       let slot = hippoAtomicAdd(addr counts[tok], 1'i32)
       if slot < maxOut:
-        outIds[outBase + slot] = int32(i)
+        outIds[outBase + slot] = int32(idx)
         outVals[outBase + slot] = v
-    i = i + stride
+
+  if (nVocab and 3'i32) == 0'i32:
+    let nVec4 = nVocab shr 2'i32
+    var vi = tid
+    while vi < nVec4:
+      let idx = vi shl 2'i32
+      var v0, v1, v2, v3: cfloat
+      when declared(hippoLoadF32x4):
+        hippoLoadF32x4(addr lArr[base + int64(idx)], v0, v1, v2, v3)
+      else:
+        v0 = lArr[base + int64(idx)]
+        v1 = lArr[base + int64(idx + 1'i32)]
+        v2 = lArr[base + int64(idx + 2'i32)]
+        v3 = lArr[base + int64(idx + 3'i32)]
+      if v0 >= cutoff or v1 >= cutoff or v2 >= cutoff or v3 >= cutoff:
+        emitElem(idx, v0)
+        emitElem(idx + 1'i32, v1)
+        emitElem(idx + 2'i32, v2)
+        emitElem(idx + 3'i32, v3)
+      vi = vi + stride
+  else:
+    var i = tid
+    while i < nVocab:
+      emitElem(i, lArr[base + int64(i)])
+      i = i + stride
 
 proc gpuExtractAdaptiveCandidatesBatch*(
   countsOut, idsOut, valsOut, chosenDeltasOut, totalZOut,
@@ -1040,7 +1335,6 @@ proc gpuExtractAdaptiveCandidatesBatch*(
 ) =
   ## Single-shot adaptive GPU logit candidate compaction with per-row non-overflowing cutoffs and exact Z.
   hippoMemsetAsync(histBuf, 0, seqLen * LogitHistBins * sizeof(int32), stream)
-  hippoMemsetAsync(countsOut, 0, seqLen * sizeof(int32), stream)
   var hPtr = histBuf; var bzPtr = blockZBuf; var lPtr = logits; var aPtr = argmaxIds
   var wmPtr = wantMinsBuf; var edPtr = extraDeltasBuf; var mdPtr = maxDeltasBuf; var itPtr = invTempsBuf
   var cdPtr = chosenDeltasOut; var tzPtr = totalZOut
@@ -1052,7 +1346,7 @@ proc gpuExtractAdaptiveCandidatesBatch*(
   hippoLaunchKernel(logitHistAndZBatchKernel, gridDim = gridScan, blockDim = blkScan,
                     stream = stream, args = hippoArgs(hPtr, bzPtr, lPtr, aPtr, mdPtr, itPtr, nv))
   hippoLaunchKernel(logitSelectCutoffBatchKernel, gridDim = newDim3(seqLen.uint32), blockDim = newDim3(1'u32),
-                    stream = stream, args = hippoArgs(cdPtr, tzPtr, hPtr, bzPtr, wmPtr, edPtr, mdPtr, mo))
+                    stream = stream, args = hippoArgs(cPtr, cdPtr, tzPtr, hPtr, bzPtr, wmPtr, edPtr, mdPtr, itPtr, mo))
   hippoLaunchKernel(extractLogitCandidatesPerRowKernel, gridDim = gridScan, blockDim = blkScan,
                     stream = stream, args = hippoArgs(cPtr, iPtr, vPtr, lPtr, aPtr, cdPtr, nv, mo))
 
