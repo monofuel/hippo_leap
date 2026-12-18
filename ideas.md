@@ -2606,3 +2606,26 @@ For each completed experiment record:
   - Azem `gfx1151` ROCm 7.2 HIP Graph capture test (`argmax + gpuExtractAdaptiveCandidatesBatch`, `seqLen=4, nVocab=248,320`): **PASS** across mixed enabled/disabled (`maxD = 12.5, -1.0, 15.5`) rows (`85.3 us` graphed single-launch, exact CPU count match on all launches).
   - `make test`, `make test-scheduler` (`PASS: simple_scheduler_lora`), and `gfx1100` `make build` — all PASS.
 - **Verdict:** **PROMOTE**
+
+---
+
+### 2026-12-18 — Opt #158: Unified `B=1` Slot-0 Lazy DeltaNet Rollback, Batched Greedy Draft Chain Graph, Graphed Phase-D Catchup & Async Serve Overlap (`Racha Flywheel #46` + `#53`)
+
+- **Hypothesis:** Kanban `#53` single-stream roofline & `-d:profileMtp` audit on `racha-qwen4-35b-a3b-v12-base-Q4_K_XL.gguf` (`4,416 MB/step` active bytes, `MTP=3` roofline `151–177 tok/s` at `225 GB/s` vs `89.3–105.5 tok/s` GPU measured) exposed four pure-overhead gaps on `B=1` `slot == 0` (the default `bench` slot and primary solo `serve` slot) and batched Phase A/D:
+  1. `forwardMtpStepBatchTimed` routed `(batchSize == 1 and slots[0] == 0)` to the legacy `forwardMtpStep{,Stochastic}Timed` path, which still ran eager `rollbackSsmState` (**100 ungraphed launches + 120 MB FP32 DeltaNet `recState` R+W = `0.80 ms/rejection`**), lacked in-graph verify adaptive candidate extraction, and gated `xFp16Precomputed` on `seqLen == 4` (missing `seqLen = 5, 6` for `MTP=4/5`).
+  2. `batchMtpDraftGraphExec[1..8]` synced to host between every greedy draft (`3` syncs/step) when `HIPPO_LEAP_MTP_MIN_PROB=0` instead of chaining all `kDraft` drafts in one HIP Graph.
+  3. Phase D MTP KV catchup launched `~12` ungraphed kernels/step and ended with an unconditional `hippoStreamSynchronize(stream)`, blocking CPU SSE detokenization/JSON streaming behind Phase D on live `serve`.
+- **Baseline / Machine:** `9034403` on Azem (`gfx1151`, full `tests/simple_gpu_kernels.nim` + real V12 `Q4_K_XL` parity verification across `B=1` greedy, `B=1` stochastic `T=0.6/pres=0.5`, and `B=4` greedy) and `high-steel` (`gfx1100` release build + `make test` + `make test-scheduler`).
+- **Exact change (`src/hippo_leap/gpu/{types,kernels_qwen4,engine}.nim`, `src/hippo_leap/{inference,scheduler}.nim`, `tests/simple_gpu_kernels.nim`):**
+  - `kernels_qwen4.nim`: Added `mtpAdvanceDraftBatchKernel` / `gpuMtpAdvanceDraftBatch` advancing `tokenIdBuf`, `batchPosBuf`, and flat `mtpDraftToks[j * kDraft + d]` across `B` slots on GPU.
+  - `types.nim` & `engine.nim`: Added `catchupHostPinned` (`1 KB` persistent pinned H2D staging for `rollbackSsmStateBatchLazy` + Phase D catchup), `batchMtpDraftChainGraphExec[1..8]` (dense + sparse), and `batchMtpCatchupGraphExec[1..16]`; sized `ws.mtpDraftToks` to `GpuMaxBatchSlots * 16` ints; routed non-vision `B=1, slot == 0` through unified `forwardMtpStepBatchTimed` (enabling lazy in-register DeltaNet rollback, compact Conv4 snapshots, single parity-invariant verify graph with in-graph adaptive extraction, and `seqLen 4..6` `xFp16Precomputed`); added `syncEnd = true` parameter (default `true` for `bench`/callers, `false` in `scheduler.nim` so CPU token streaming overlaps GPU Phase D with zero trailing sync); synced `slotCurLen[0]` on `forwardPrefillLastLogits` non-recurrent shrink.
+  - `inference.nim` & `scheduler.nim`: Routed non-vision `B=1` MTP in `generateFromTokens` through `forwardMtpStepBatchTimed`; passed `syncEnd = false` in `scheduler.nim`.
+  - `tests/simple_gpu_kernels.nim`: Added `testOpt158MtpAdvanceDraftBatch` (`B in [1, 4, 8]`, `K in [3, 4, 5]`).
+- **Measured evidence:**
+  - **Real V12 `Q4_K_XL` bit-exact parity on Azem `gfx1151`:**
+    - `B=1 MTP=3 greedy` (`MIN_PROB=0.85`): exact `78/106` (`73.6%`, `2.62 tok/step`) + identical output.
+    - `B=1 MTP=3 greedy` (`MIN_PROB=0`, `batchMtpDraftChainGraphExec[1]`): exact `28/54` (`51.9%`, `2.47 tok/step`) + identical output.
+    - `B=1 MTP=3 stoch` (`T=0.6, top_p=0.95, top_k=20, pres=0.5, seed=42`): exact `30/49` (`61.2%`, `2.76 tok/step`) + identical output.
+    - `B=4 MTP=3 greedy` (`MIN_PROB=0`, `batchMtpDraftChainGraphExec[4]`): exact `76/136` (`55.9%`, `2.58 tok/step`) + identical output.
+  - **Tests:** Full `tests/simple_gpu_kernels.nim` (`PASS: testOpt158MtpAdvanceDraftBatch`) on real Azem `gfx1151`, `make test`, `make test-scheduler` (`PASS: simple_scheduler_lora`), and `gfx1100` `make build` — all PASS. (Clean isolated A/B speed numbers to be recorded alongside Opt #159 once Azem `:1235` has an idle window.)
+- **Verdict:** **PROMOTE**

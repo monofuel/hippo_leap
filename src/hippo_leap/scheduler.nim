@@ -493,7 +493,8 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
             forwardMtpStepBatchTimed(ctx[].engine, hp, activeIds, activeToks,
                                      mtpDrafts, maxEmits, ctx[].vocab.stopTokenIds,
                                      samplings, trackerPtrs, rngList,
-                                     emittedPerSlot, accPerSlot, draftPerSlot, stepMs)
+                                     emittedPerSlot, accPerSlot, draftPerSlot, stepMs,
+                                     syncEnd = false)
           finally:
             release(ctx[].lock)
           for j, slId in activeIds:

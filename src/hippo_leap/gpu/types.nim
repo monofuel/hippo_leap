@@ -307,6 +307,7 @@ type
     candChosenDelta*: GpuBuf
     candTotalZ*: GpuBuf
     candHostPinned*: PinnedHostBuf
+    catchupHostPinned*: PinnedHostBuf
     visionEmbsBuf*: GpuBuf
     visionEmbMapBuf*: GpuBuf
     mropePosBuf*: GpuBuf

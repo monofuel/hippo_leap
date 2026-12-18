@@ -16069,6 +16069,41 @@ proc testOpt156FastArgmaxAndAdaptiveExtract(stream: HippoStream) =
 
   echo "PASS: testOpt156FastArgmaxAndAdaptiveExtract"
 
+proc testOpt158MtpAdvanceDraftBatch(stream: HippoStream) =
+  ## Verify gpuMtpAdvanceDraftBatch records argmax tokens into flat [B, kDraft], updates tokenIdBuf, and increments batchPosBuf.
+  for (B, K) in [(1, 3), (4, 3), (4, 5), (8, 4)]:
+    var initToks = newSeq[cint](B)
+    var initPos = newSeq[cint](B)
+    for j in 0 ..< B:
+      initToks[j] = cint(100 + j)
+      initPos[j] = cint(50 + j * 17)
+    let dTok = uploadGpuBuf(addr initToks[0], B * sizeof(cint), stream)
+    let dPos = uploadGpuBuf(addr initPos[0], B * sizeof(cint), stream)
+    let dArg = allocGpuBuf(B * sizeof(cint))
+    let dOut = allocGpuBuf(B * K * sizeof(cint))
+    var expected = newSeq[cint](B * K)
+    for d in 0 ..< K:
+      var stepArg = newSeq[cint](B)
+      for j in 0 ..< B:
+        let tok = cint(1000 + j * 31 + d * 7)
+        stepArg[j] = tok
+        expected[j * K + d] = tok
+      hippoMemcpyAsync(dArg.devPtr, addr stepArg[0], B * sizeof(cint), HippoMemcpyHostToDevice, stream)
+      gpuMtpAdvanceDraftBatch(dTok.devPtr, dPos.devPtr, dArg.devPtr, dOut.devPtr, B, K, d, stream)
+    hippoStreamSynchronize(stream)
+    var gotOut = newSeq[cint](B * K)
+    var gotTok = newSeq[cint](B)
+    var gotPos = newSeq[cint](B)
+    hippoMemcpy(addr gotOut[0], dOut.devPtr, B * K * sizeof(cint), HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr gotTok[0], dTok.devPtr, B * sizeof(cint), HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr gotPos[0], dPos.devPtr, B * sizeof(cint), HippoMemcpyDeviceToHost)
+    for i in 0 ..< B * K:
+      doAssert gotOut[i] == expected[i], "opt158 draftOut mismatch at i=" & $i
+    for j in 0 ..< B:
+      doAssert gotTok[j] == expected[j * K + (K - 1)], "opt158 tokenIdBuf mismatch at j=" & $j
+      doAssert gotPos[j] == initPos[j] + cint(K), "opt158 batchPosBuf mismatch at j=" & $j
+  echo "PASS: testOpt158MtpAdvanceDraftBatch"
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -16185,6 +16220,7 @@ proc main() =
   testOpt154FusedMoeLoraKernels(stream)
   testOpt155DraftLmHeadQ4S32(stream)
   testOpt156FastArgmaxAndAdaptiveExtract(stream)
+  testOpt158MtpAdvanceDraftBatch(stream)
 
 when isMainModule:
   main()

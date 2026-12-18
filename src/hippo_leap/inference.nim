@@ -440,11 +440,27 @@ proc generateFromTokens(ctx: var InferenceContext, promptTokens: seq[int32],
   when UseHippoEngine:
     if useMtp:
       var emitted: seq[int32]
+      let hasVisionMrope = vision.embeddings.len > 0 or vision.ropePosOffset != 0 or
+        (ctx.engine.slotRopePosOffset.len > 0 and ctx.engine.slotRopePosOffset[0] != 0)
       while generated.len < maxGen and not hitStop and not hitCancel:
         var stepMs: float32
         var stepAcc, stepDrafted: int
         let remaining = maxGen - generated.len
-        if greedy:
+        if not hasVisionMrope:
+          var emittedBatch: seq[seq[int32]]
+          var accBatch, draftBatch: seq[int]
+          var stepMs64 = 0.0
+          var rngs = @[rng]
+          let trackers = [addr penalty]
+          forwardMtpStepBatchTimed(ctx.engine, hp, [0'i32], [nextToken], mtpDrafts,
+                                   [remaining], ctx.vocab.stopTokenIds, [sampling],
+                                   trackers, rngs, emittedBatch, accBatch, draftBatch, stepMs64)
+          rng = rngs[0]
+          emitted = emittedBatch[0]
+          stepAcc = accBatch[0]
+          stepDrafted = draftBatch[0]
+          stepMs = float32(stepMs64)
+        elif greedy:
           forwardMtpStepTimed(ctx.engine, hp, nextToken, mtpDrafts, remaining,
                               ctx.vocab.stopTokenIds, emitted, stepAcc, stepDrafted, stepMs)
         else:

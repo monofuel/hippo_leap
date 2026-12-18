@@ -11251,6 +11251,28 @@ proc gpuMtpAdvanceDraft*(tokenIdBuf, posBuf, argmaxBuf, draftOutBuf: pointer,
   hippoLaunchKernel(mtpAdvanceDraftKernel, gridDim = newDim3(1'u32), blockDim = newDim3(1'u32),
                     stream = stream, args = hippoArgs(tb, pb, ab, db, di))
 
+proc mtpAdvanceDraftBatchKernel(tokenIdBuf, batchPosBuf, argmaxBuf, draftOutBuf: ptr cint,
+                                batchSize, kDraft, draftIdx: cint) {.hippoGlobal.} =
+  ## Chain one batched MTP greedy draft step on GPU: record argmax tokens, update tokenIdBuf, increment batchPosBuf.
+  let j = cint(threadIdx.x)
+  if blockIdx.x == 0'u32 and j < batchSize:
+    let tok = cast[ptr UncheckedArray[cint]](argmaxBuf)[j]
+    cast[ptr UncheckedArray[cint]](draftOutBuf)[j * kDraft + draftIdx] = tok
+    cast[ptr UncheckedArray[cint]](tokenIdBuf)[j] = tok
+    let posArr = cast[ptr UncheckedArray[cint]](batchPosBuf)
+    posArr[j] = posArr[j] + 1'i32
+
+proc gpuMtpAdvanceDraftBatch*(tokenIdBuf, batchPosBuf, argmaxBuf, draftOutBuf: pointer,
+                              batchSize, kDraft, draftIdx: int, stream: HippoStream) =
+  ## Advance batched MTP draft tokens and positions on GPU so all kDraft greedy drafts execute in one HIP Graph.
+  if batchSize <= 0:
+    return
+  var tb = tokenIdBuf; var pb = batchPosBuf; var ab = argmaxBuf; var db = draftOutBuf
+  var bs = batchSize.cint; var kd = kDraft.cint; var di = draftIdx.cint
+  let blk = max(1, min(batchSize, 64))
+  hippoLaunchKernel(mtpAdvanceDraftBatchKernel, gridDim = newDim3(1'u32), blockDim = newDim3(uint32(blk)),
+                    stream = stream, args = hippoArgs(tb, pb, ab, db, bs, kd, di))
+
 proc prepAttnQkvIdxBatchedKernel(qOut, gateOut, qSrc, qNormW: ptr cfloat,
                                  kCache, vCache: ptr uint16, kSrc, vSrc, kNormW: ptr cfloat,
                                  idxKCache: ptr cfloat, idxKPool: ptr uint16, idxKSrc, idxKNormW: ptr cfloat,
