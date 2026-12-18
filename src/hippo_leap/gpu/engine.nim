@@ -3470,15 +3470,25 @@ proc canUseFp16HcXn(hp: HParams, wDownInject, wDown, wInject, wUp: GpuQuantMatri
     let hcDim = hc * hp.nEmb
     if hp.nEmb != 2048 or hc <= 0 or hc > 4 or lr != 256 or (hcDim and 255) != 0:
       return false
+    let isTinyFdot2 =
+      when declared(wmmaFdot2Dev):
+        seqLen >= 2 and seqLen <= 4
+      else:
+        false
     let isSmallBatch = seqLen >= 5 and seqLen <= 32
     let isPrefill = seqLen >= 128
-    if not isSmallBatch and not isPrefill:
+    if not isTinyFdot2 and not isSmallBatch and not isPrefill:
       return false
     let hasFused = wDownInject.buf.devPtr != nil
     let qDown = if hasFused: wDownInject.qType else: wDown.qType
     let sepInj = not hasFused
     let effWantInj = wantInject and (hasFused or wInject.buf.devPtr != nil)
     let qInj = if effWantInj and sepInj: wInject.qType else: qDown
+    if isTinyFdot2:
+      if wUp.qType != GgmlTypeQ4K or (lr and 1) != 0:
+        return false
+      return (qDown == GgmlTypeQ4K and qInj == GgmlTypeQ4K) or
+             (qDown == GgmlTypeQ6K and qInj in [GgmlTypeQ4K, GgmlTypeQ6K])
     if isSmallBatch:
       if wUp.qType != GgmlTypeQ4K or qInj != GgmlTypeQ4K or qDown notin [GgmlTypeQ4K, GgmlTypeQ6K]:
         return false
@@ -3530,9 +3540,10 @@ proc runHcMix(engine: var HippoEngine, hcStatePtr: pointer,
     if wDownInject.qType == GgmlTypeBF16 and not useFp16Xn:
       gpuHcDownInjectSiluBf16(s2, injPtr, xn, wDownInject.buf.devPtr,
                               hcDim, lr, hc, wDownInject.nRows, seqLen, stream)
-    elif (useFp16Xn or not gpuHcDownInjectSiluQuant(s2, injPtr, xn, wDownInject.buf.devPtr, nil,
-                                                    wDownInject.qType, wDownInject.qType,
-                                                    hcDim, lr, hc, seqLen, wantInject, false, stream)) and
+    elif (not gpuHcDownInjectSiluQuant(s2, injPtr, xn, wDownInject.buf.devPtr, nil,
+                                       wDownInject.qType, wDownInject.qType,
+                                       hcDim, lr, hc, seqLen, wantInject, false, stream,
+                                       xnIsFp16 = useFp16Xn)) and
          not gpuHcDownInjectSiluPrefillWmma(s2, injPtr, s1, xn, wDownInject.buf.devPtr, nil,
                                             wDownInject.qType, wDownInject.qType,
                                             hcDim, lr, hc, seqLen, engine.ws.scratch1.sizeBytes,
@@ -3547,11 +3558,11 @@ proc runHcMix(engine: var HippoEngine, hcStatePtr: pointer,
       if wantInject and wInject.buf.devPtr != nil:
         gpuLinear(s1, xn, wInject, seqLen, stream)
         gpuHcScaleSiluSplit(s1, injPtr, s1, 0, hc, seqLen, stream)
-    elif (useFp16Xn or not gpuHcDownInjectSiluQuant(s2, injPtr, xn, wDown.buf.devPtr, wInject.buf.devPtr,
-                                                    wDown.qType, wInject.qType,
-                                                    hcDim, lr, hc, seqLen,
-                                                    wantInject and wInject.buf.devPtr != nil,
-                                                    true, stream)) and
+    elif (not gpuHcDownInjectSiluQuant(s2, injPtr, xn, wDown.buf.devPtr, wInject.buf.devPtr,
+                                       wDown.qType, wInject.qType,
+                                       hcDim, lr, hc, seqLen,
+                                       wantInject and wInject.buf.devPtr != nil,
+                                       true, stream, xnIsFp16 = useFp16Xn)) and
          not gpuHcDownInjectSiluPrefillWmma(s2, injPtr, s1, xn, wDown.buf.devPtr, wInject.buf.devPtr,
                                             wDown.qType, wInject.qType,
                                             hcDim, lr, hc, seqLen, engine.ws.scratch1.sizeBytes,
@@ -5242,7 +5253,7 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                xFp16Precomputed = false, wantOutFp16 = false,
                hcXnOut: pointer = nil, hcResOut: pointer = nil, hcResIn: pointer = nil,
                hcInject: pointer = nil, hcNormW: pointer = nil,
-               hcCombinedOut: ptr bool = nil): bool {.discardable.} =
+               hcCombinedOut: ptr bool = nil, hcXnFp16 = false): bool {.discardable.} =
   ## Execute fused GPU MoE + optional shared expert FFN (and optional fused BF16 HC combine+norm) from act1 into scratch0; returns true if scratch0 is FP16.
   let stream = engine.ws.stream
   let xNorm = engine.ws.act1.devPtr
@@ -5367,7 +5378,8 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                               hcInject = hcInject, hcNormW = hcNormW,
                               hcMult = (if downHcXn != nil: hp.hcMult else: 0),
                               hcEps = hp.rmsEps,
-                              hcCombinedOut = hcCombinedOut)
+                              hcCombinedOut = hcCombinedOut,
+                              hcXnFp16 = hcXnFp16)
       if hasMoeDown and not usePairOutMoeDown:
         ensureGpuBuf(engine.ws.loraTmp, seqLen * hp.nExpertsUsed * moeDownBank.rank * sizeof(float32))
         gpuMoeLoraDownAddGroupedMeta(engine.ws.scratch0.devPtr, engine.ws.loraTmp.devPtr,
@@ -5576,7 +5588,8 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                             hcInject = hcInject, hcNormW = hcNormW,
                             hcMult = (if downHcXn != nil: hp.hcMult else: 0),
                             hcEps = hp.rmsEps,
-                            hcCombinedOut = hcCombinedOut)
+                            hcCombinedOut = hcCombinedOut,
+                            hcXnFp16 = hcXnFp16)
     if hasMoeDown and not usePairOutMoeDown:
       ensureGpuBuf(engine.ws.loraTmp, seqLen * hp.nExpertsUsed * moeDownBank.rank * sizeof(float32))
       gpuMoeLoraDownAddGroupedMeta(engine.ws.scratch0.devPtr, engine.ws.loraTmp.devPtr,
@@ -6020,6 +6033,7 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
       var fusedMoeHcDone = false
       var fusedMoeHcIsTile4 = false
       var fusedMoeHcIsFinal = false
+      var fusedMoeHcTile4F16 = false
       if lw.moeRouterW.buf.devPtr != nil:
         let nextCanFuseHc = useBf16Hc and hcInBf16 and seqLen >= 64 and hp.nEmb == 2048 and
                             l < hp.nLayer - 1 and not engine.weights.layers[l + 1].hasPle
@@ -6049,6 +6063,17 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
           elif tile4FuseNext or tile4FuseFinal:
             let normPtr = if tile4FuseNext: engine.weights.layers[l + 1].hcAttnNorm.devPtr
                           else: engine.weights.outputHcNorm.devPtr
+            var emptyMatTile4: GpuQuantMatrix
+            let tile4XnF16 =
+              if tile4FuseNext:
+                let nextLw = engine.weights.layers[l + 1]
+                canUseFp16HcXn(hp, nextLw.hcAttnDownInject, nextLw.hcAttnDown,
+                               nextLw.hcAttnInject, nextLw.hcAttnUp, seqLen,
+                               wantInject = true, engine.ws.scratch1.sizeBytes)
+              else:
+                canUseFp16HcXn(hp, emptyMatTile4, engine.weights.outputHcDown, emptyMatTile4,
+                               engine.weights.outputHcUp, seqLen, wantInject = false,
+                               engine.ws.scratch1.sizeBytes)
             ffnOutF16 = runMoeFfn(engine, lw, l, hp, seqLen, xFp16Precomputed = ffnX16Ready,
                                   wantOutFp16 = wantBlockOutF16,
                                   hcXnOut = engine.ws.hcScratch.devPtr,
@@ -6056,9 +6081,11 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
                                   hcResIn = engine.ws.hcState.devPtr,
                                   hcInject = engine.ws.hcInject.devPtr,
                                   hcNormW = normPtr,
-                                  hcCombinedOut = addr fusedMoeHcDone)
+                                  hcCombinedOut = addr fusedMoeHcDone,
+                                  hcXnFp16 = tile4XnF16)
             fusedMoeHcIsTile4 = fusedMoeHcDone
             fusedMoeHcIsFinal = fusedMoeHcDone and tile4FuseFinal
+            fusedMoeHcTile4F16 = fusedMoeHcDone and tile4XnF16
           else:
             ffnOutF16 = runMoeFfn(engine, lw, l, hp, seqLen, xFp16Precomputed = ffnX16Ready,
                                   wantOutFp16 = wantBlockOutF16)
@@ -6068,9 +6095,10 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
       if fusedMoeHcDone:
         if fusedMoeHcIsFinal:
           finalXnPrecomputed = true
+          finalXnIsFp16 = fusedMoeHcTile4F16
           attnXnIsFp16 = false
         elif fusedMoeHcIsTile4:
-          attnXnIsFp16 = false
+          attnXnIsFp16 = fusedMoeHcTile4F16
           attnXnPrecomputed = true
         else:
           attnXnIsFp16 = true

@@ -8779,75 +8779,98 @@ when HippoWarpSize >= 32:
     let oBase = tok * nRows + r4
     d[oBase] = s0; d[oBase + 1'i32] = s1; d[oBase + 2'i32] = s2; d[oBase + 3'i32] = s3
 
-  proc moeReduceTile4HcCombineGroupedRmsNorm2048Kernel(
-    xnOut, resHc, pairIn, inject, normW: ptr cfloat,
-    totalSlots, hc: cint, eps: cfloat
-  ) {.hippoGlobal.} =
-    ## Opt #109: Fused Tile4 MoE slot reduction + HC combine + grouped RMSNorm for nEmb == 2048 (FP32).
-    var sWarp {.hippoShared.}: array[GpuWarpsPerBlock, cfloat]
-    let tok = cint(blockIdx.y)
-    let c = cint(blockIdx.x)
-    let tid = cint(threadIdx.x)
-    let warpId = tid shr 5'i32
-    let lane = tid and 31'i32
-    let p = cast[ptr UncheckedArray[cfloat]](pairIn)
-    let rArr = cast[ptr UncheckedArray[cfloat]](resHc)
-    let oArr = cast[ptr UncheckedArray[cfloat]](xnOut)
-    let wArr = cast[ptr UncheckedArray[cfloat]](normW)
-    let inj = cast[ptr UncheckedArray[cfloat]](inject)[tok * hc + c]
-    let wInj = 2.0'f32 / (1.0'f32 + hippoExpf(-inj))
-    let i0 = tid * 4'i32
-    let i1 = i0 + 1024'i32
-    let baseTok0 = tok * totalSlots * 2048'i32 + i0
-    let baseTok1 = tok * totalSlots * 2048'i32 + i1
-    var b0 = 0.0'f32; var b1 = 0.0'f32; var b2 = 0.0'f32; var b3 = 0.0'f32
-    var b4 = 0.0'f32; var b5 = 0.0'f32; var b6 = 0.0'f32; var b7 = 0.0'f32
-    var sl = 0'i32
-    while sl < totalSlots:
-      var t0, t1, t2, t3: cfloat
-      let off = sl * 2048'i32
-      loadX4(p, baseTok0 + off, t0, t1, t2, t3)
-      b0 = b0 + t0; b1 = b1 + t1; b2 = b2 + t2; b3 = b3 + t3
-      loadX4(p, baseTok1 + off, t0, t1, t2, t3)
-      b4 = b4 + t0; b5 = b5 + t1; b6 = b6 + t2; b7 = b7 + t3
-      sl = sl + 1'i32
-    let base = (tok * hc + c) * 2048'i32
-    let wBase = c * 2048'i32
-    var r0, r1, r2, r3, r4, r5, r6, r7: cfloat
-    loadX4(rArr, base + i0, r0, r1, r2, r3)
-    loadX4(rArr, base + i1, r4, r5, r6, r7)
-    let v0 = hippoFmaf(wInj, b0, r0); let v1 = hippoFmaf(wInj, b1, r1)
-    let v2 = hippoFmaf(wInj, b2, r2); let v3 = hippoFmaf(wInj, b3, r3)
-    let v4 = hippoFmaf(wInj, b4, r4); let v5 = hippoFmaf(wInj, b5, r5)
-    let v6 = hippoFmaf(wInj, b6, r6); let v7 = hippoFmaf(wInj, b7, r7)
-    when HippoRuntime == "HIP" and declared(wmmaStoreF32x4Dev):
-      wmmaStoreF32x4Dev(addr rArr[base + i0], v0, v1, v2, v3)
-      wmmaStoreF32x4Dev(addr rArr[base + i1], v4, v5, v6, v7)
-    else:
-      rArr[base + i0] = v0; rArr[base + i0 + 1'i32] = v1; rArr[base + i0 + 2'i32] = v2; rArr[base + i0 + 3'i32] = v3
-      rArr[base + i1] = v4; rArr[base + i1 + 1'i32] = v5; rArr[base + i1 + 2'i32] = v6; rArr[base + i1 + 3'i32] = v7
-    let sq = hippoFmaf(v0, v0, hippoFmaf(v1, v1, hippoFmaf(v2, v2, hippoFmaf(v3, v3,
-             hippoFmaf(v4, v4, hippoFmaf(v5, v5, hippoFmaf(v6, v6, v7 * v7)))))))
-    let ws = warpReduceSum(sq)
-    if lane == 0'i32:
-      sWarp[warpId] = ws
-    hippoSyncthreads()
-    let totalSq = (sWarp[0] + sWarp[1] + sWarp[2] + sWarp[3]) +
-                  (sWarp[4] + sWarp[5] + sWarp[6] + sWarp[7])
-    let invRms = hippoRsqrtf(totalSq * (1.0'f32 / 2048.0'f32) + eps)
-    var nw0, nw1, nw2, nw3, nw4, nw5, nw6, nw7: cfloat
-    loadX4(wArr, wBase + i0, nw0, nw1, nw2, nw3)
-    loadX4(wArr, wBase + i1, nw4, nw5, nw6, nw7)
-    when HippoRuntime == "HIP" and declared(wmmaStoreF32x4Dev):
-      wmmaStoreF32x4Dev(addr oArr[base + i0], v0 * invRms * nw0, v1 * invRms * nw1,
-                        v2 * invRms * nw2, v3 * invRms * nw3)
-      wmmaStoreF32x4Dev(addr oArr[base + i1], v4 * invRms * nw4, v5 * invRms * nw5,
-                        v6 * invRms * nw6, v7 * invRms * nw7)
-    else:
-      oArr[base + i0] = v0 * invRms * nw0; oArr[base + i0 + 1'i32] = v1 * invRms * nw1
-      oArr[base + i0 + 2'i32] = v2 * invRms * nw2; oArr[base + i0 + 3'i32] = v3 * invRms * nw3
-      oArr[base + i1] = v4 * invRms * nw4; oArr[base + i1 + 1'i32] = v5 * invRms * nw5
-      oArr[base + i1 + 2'i32] = v6 * invRms * nw6; oArr[base + i1 + 3'i32] = v7 * invRms * nw7
+  template defineMoeReduceTile4HcCombineGroupedRmsNorm2048Kernel(kName: untyped, outFp16: static bool) =
+    proc kName(
+      xnOut, resHc, pairIn, inject, normW: ptr cfloat,
+      totalSlots, hc: cint, eps: cfloat
+    ) {.hippoGlobal.} =
+      ## Opt #109/#161: Fused Tile4 MoE slot reduction + HC combine + grouped RMSNorm for nEmb == 2048 (FP32 or FP16 xnOut).
+      var sWarp {.hippoShared.}: array[GpuWarpsPerBlock, cfloat]
+      let tok = cint(blockIdx.y)
+      let c = cint(blockIdx.x)
+      let tid = cint(threadIdx.x)
+      let warpId = tid shr 5'i32
+      let lane = tid and 31'i32
+      let p = cast[ptr UncheckedArray[cfloat]](pairIn)
+      let rArr = cast[ptr UncheckedArray[cfloat]](resHc)
+      when outFp16:
+        let o16 = cast[ptr UncheckedArray[uint16]](xnOut)
+      else:
+        let oArr = cast[ptr UncheckedArray[cfloat]](xnOut)
+      let wArr = cast[ptr UncheckedArray[cfloat]](normW)
+      let inj = cast[ptr UncheckedArray[cfloat]](inject)[tok * hc + c]
+      let wInj = 2.0'f32 / (1.0'f32 + hippoExpf(-inj))
+      let i0 = tid * 4'i32
+      let i1 = i0 + 1024'i32
+      let baseTok0 = tok * totalSlots * 2048'i32 + i0
+      let baseTok1 = tok * totalSlots * 2048'i32 + i1
+      var b0 = 0.0'f32; var b1 = 0.0'f32; var b2 = 0.0'f32; var b3 = 0.0'f32
+      var b4 = 0.0'f32; var b5 = 0.0'f32; var b6 = 0.0'f32; var b7 = 0.0'f32
+      var sl = 0'i32
+      while sl < totalSlots:
+        var t0, t1, t2, t3: cfloat
+        let off = sl * 2048'i32
+        loadX4(p, baseTok0 + off, t0, t1, t2, t3)
+        b0 = b0 + t0; b1 = b1 + t1; b2 = b2 + t2; b3 = b3 + t3
+        loadX4(p, baseTok1 + off, t0, t1, t2, t3)
+        b4 = b4 + t0; b5 = b5 + t1; b6 = b6 + t2; b7 = b7 + t3
+        sl = sl + 1'i32
+      let base = (tok * hc + c) * 2048'i32
+      let wBase = c * 2048'i32
+      var r0, r1, r2, r3, r4, r5, r6, r7: cfloat
+      loadX4(rArr, base + i0, r0, r1, r2, r3)
+      loadX4(rArr, base + i1, r4, r5, r6, r7)
+      let v0 = hippoFmaf(wInj, b0, r0); let v1 = hippoFmaf(wInj, b1, r1)
+      let v2 = hippoFmaf(wInj, b2, r2); let v3 = hippoFmaf(wInj, b3, r3)
+      let v4 = hippoFmaf(wInj, b4, r4); let v5 = hippoFmaf(wInj, b5, r5)
+      let v6 = hippoFmaf(wInj, b6, r6); let v7 = hippoFmaf(wInj, b7, r7)
+      when HippoRuntime == "HIP" and declared(wmmaStoreF32x4Dev):
+        wmmaStoreF32x4Dev(addr rArr[base + i0], v0, v1, v2, v3)
+        wmmaStoreF32x4Dev(addr rArr[base + i1], v4, v5, v6, v7)
+      else:
+        rArr[base + i0] = v0; rArr[base + i0 + 1'i32] = v1; rArr[base + i0 + 2'i32] = v2; rArr[base + i0 + 3'i32] = v3
+        rArr[base + i1] = v4; rArr[base + i1 + 1'i32] = v5; rArr[base + i1 + 2'i32] = v6; rArr[base + i1 + 3'i32] = v7
+      let sq = hippoFmaf(v0, v0, hippoFmaf(v1, v1, hippoFmaf(v2, v2, hippoFmaf(v3, v3,
+               hippoFmaf(v4, v4, hippoFmaf(v5, v5, hippoFmaf(v6, v6, v7 * v7)))))))
+      let ws = warpReduceSum(sq)
+      if lane == 0'i32:
+        sWarp[warpId] = ws
+      hippoSyncthreads()
+      let totalSq = (sWarp[0] + sWarp[1] + sWarp[2] + sWarp[3]) +
+                    (sWarp[4] + sWarp[5] + sWarp[6] + sWarp[7])
+      let invRms = hippoRsqrtf(totalSq * (1.0'f32 / 2048.0'f32) + eps)
+      var nw0, nw1, nw2, nw3, nw4, nw5, nw6, nw7: cfloat
+      loadX4(wArr, wBase + i0, nw0, nw1, nw2, nw3)
+      loadX4(wArr, wBase + i1, nw4, nw5, nw6, nw7)
+      when outFp16:
+        when HippoRuntime == "HIP" and declared(wmmaPackHalf4Dev):
+          cast[ptr uint64](addr o16[base + i0])[] = wmmaPackHalf4Dev(
+            v0 * invRms * nw0, v1 * invRms * nw1, v2 * invRms * nw2, v3 * invRms * nw3)
+          cast[ptr uint64](addr o16[base + i1])[] = wmmaPackHalf4Dev(
+            v4 * invRms * nw4, v5 * invRms * nw5, v6 * invRms * nw6, v7 * invRms * nw7)
+        else:
+          o16[base + i0] = hippoFloatToHalf(v0 * invRms * nw0)
+          o16[base + i0 + 1'i32] = hippoFloatToHalf(v1 * invRms * nw1)
+          o16[base + i0 + 2'i32] = hippoFloatToHalf(v2 * invRms * nw2)
+          o16[base + i0 + 3'i32] = hippoFloatToHalf(v3 * invRms * nw3)
+          o16[base + i1] = hippoFloatToHalf(v4 * invRms * nw4)
+          o16[base + i1 + 1'i32] = hippoFloatToHalf(v5 * invRms * nw5)
+          o16[base + i1 + 2'i32] = hippoFloatToHalf(v6 * invRms * nw6)
+          o16[base + i1 + 3'i32] = hippoFloatToHalf(v7 * invRms * nw7)
+      else:
+        when HippoRuntime == "HIP" and declared(wmmaStoreF32x4Dev):
+          wmmaStoreF32x4Dev(addr oArr[base + i0], v0 * invRms * nw0, v1 * invRms * nw1,
+                            v2 * invRms * nw2, v3 * invRms * nw3)
+          wmmaStoreF32x4Dev(addr oArr[base + i1], v4 * invRms * nw4, v5 * invRms * nw5,
+                            v6 * invRms * nw6, v7 * invRms * nw7)
+        else:
+          oArr[base + i0] = v0 * invRms * nw0; oArr[base + i0 + 1'i32] = v1 * invRms * nw1
+          oArr[base + i0 + 2'i32] = v2 * invRms * nw2; oArr[base + i0 + 3'i32] = v3 * invRms * nw3
+          oArr[base + i1] = v4 * invRms * nw4; oArr[base + i1 + 1'i32] = v5 * invRms * nw5
+          oArr[base + i1 + 2'i32] = v6 * invRms * nw6; oArr[base + i1 + 3'i32] = v7 * invRms * nw7
+
+  defineMoeReduceTile4HcCombineGroupedRmsNorm2048Kernel(moeReduceTile4HcCombineGroupedRmsNorm2048Kernel, false)
+  defineMoeReduceTile4HcCombineGroupedRmsNorm2048Kernel(moeReduceTile4HcCombineGroupedRmsNorm2048F16Kernel, true)
 
   proc moeReduceTile4SlotsScalarKernel(dstOut, pairIn: ptr cfloat, nRows, totalSlots: cint) {.hippoGlobal.} =
     ## Deterministic scalar reduction across totalSlots = topK + 1 for arbitrary nRows.
@@ -8934,7 +8957,8 @@ proc gpuMoeReduceTile4WithSh*(dstOut, pairOut: pointer, nRows, topK, seqLen: int
                               hcXnOut: pointer = nil, hcResHc: pointer = nil,
                               hcInject: pointer = nil, hcNormW: pointer = nil,
                               hcMult = 0, hcEps = 1e-6'f32,
-                              hcCombinedOut: ptr bool = nil) =
+                              hcCombinedOut: ptr bool = nil,
+                              hcXnFp16 = false) =
   ## Deterministically reduce Tile4 weighted pairOut[seqLen, topK+1, nRows] into dstOut or fused HC combine+norm.
   if hcCombinedOut != nil:
     hcCombinedOut[] = false
@@ -8948,9 +8972,14 @@ proc gpuMoeReduceTile4WithSh*(dstOut, pairOut: pointer, nRows, topK, seqLen: int
       var xnp = hcXnOut; var rhp = hcResHc; var injp = hcInject; var nwp = hcNormW
       var hcm = hcMult.cint; var eps = hcEps.cfloat
       let gridHc = newDim3(hcMult.uint32, seqLen.uint32)
-      hippoLaunchKernel(moeReduceTile4HcCombineGroupedRmsNorm2048Kernel,
-                        gridDim = gridHc, blockDim = blk, stream = stream,
-                        args = hippoArgs(xnp, rhp, pPtr, injp, nwp, ts, hcm, eps))
+      if hcXnFp16:
+        hippoLaunchKernel(moeReduceTile4HcCombineGroupedRmsNorm2048F16Kernel,
+                          gridDim = gridHc, blockDim = blk, stream = stream,
+                          args = hippoArgs(xnp, rhp, pPtr, injp, nwp, ts, hcm, eps))
+      else:
+        hippoLaunchKernel(moeReduceTile4HcCombineGroupedRmsNorm2048Kernel,
+                          gridDim = gridHc, blockDim = blk, stream = stream,
+                          args = hippoArgs(xnp, rhp, pPtr, injp, nwp, ts, hcm, eps))
       if hcCombinedOut != nil:
         hcCombinedOut[] = true
       return
@@ -8968,6 +8997,7 @@ proc gpuMoeReduceTile4WithSh*(dstOut, pairOut: pointer, nRows, topK, seqLen: int
   else:
     discard dstOut; discard pairOut; discard nRows; discard topK; discard seqLen; discard stream
     discard hcXnOut; discard hcResHc; discard hcInject; discard hcNormW; discard hcMult; discard hcEps
+    discard hcXnFp16
 
 proc gpuMoeDownSumGroupedTile4WithSh*(dstOut, pairOut, interBuf, weights, grpMeta: pointer,
                                       downExps, shDown: GpuQuantMatrix,
@@ -8975,12 +9005,14 @@ proc gpuMoeDownSumGroupedTile4WithSh*(dstOut, pairOut, interBuf, weights, grpMet
                                       hcXnOut: pointer = nil, hcResHc: pointer = nil,
                                       hcInject: pointer = nil, hcNormW: pointer = nil,
                                       hcMult = 0, hcEps = 1e-6'f32,
-                                      hcCombinedOut: ptr bool = nil) =
+                                      hcCombinedOut: ptr bool = nil,
+                                      hcXnFp16 = false) =
   ## Launch grouped Tile4 MoE+Sh Down reading each unique/shared expert once per Tile4 chunk, then deterministic slot reduce (or fused HC combine+norm).
   gpuMoeDownGroupedTile4PairsWithSh(pairOut, interBuf, weights, grpMeta, downExps, shDown, topK, seqLen, stream)
   gpuMoeReduceTile4WithSh(dstOut, pairOut, downExps.nRows, topK, seqLen, stream,
                           hcXnOut = hcXnOut, hcResHc = hcResHc, hcInject = hcInject, hcNormW = hcNormW,
-                          hcMult = hcMult, hcEps = hcEps, hcCombinedOut = hcCombinedOut)
+                          hcMult = hcMult, hcEps = hcEps, hcCombinedOut = hcCombinedOut,
+                          hcXnFp16 = hcXnFp16)
 
 # ---------------------------------------------------------------------------
 # Opt #116: Single-Pass Grouped Tile16 PipeW WMMA 64x16 MoE+Sh (seqLen 5..16).

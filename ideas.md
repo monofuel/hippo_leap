@@ -2673,3 +2673,28 @@ For each completed experiment record:
     - **Opt #160B (Non-temporal `__builtin_nontemporal_load` for read-only weight streaming on `gfx1151`):** Measured `256 MB` cold read `Cached = 1.185 ms (216.1 GB/s)` vs `NT = 1.443 ms (177.5 GB/s, -18%)`, and `16 MB` hot buffer after cold stream was ALSO slower (`0.171 ms` vs `0.097 ms`). **Verdict: REJECT** for read-only weights on `gfx1151`.
   - **Tests:** Full 16.5k-line `tests/simple_gpu_kernels.nim` on `cieldalaes` (`gfx1103`) — ALL PASS including bit-exact `==` `testOpt118DeltaNetDeferredPingPong` and `PASS: testOpt160DeltaNetV4Split`; `make test`, `make test-scheduler`, and `gfx1100` `make build` — ALL PASS.
 - **Verdict:** **PROMOTE**
+
+---
+
+### 2026-12-18 — Opt #161: FP16+`fdot2` PipeW HC Down (`Q4_K`/`Q6_K`) + Zero-Barrier Interleaved `fdot2` HC Up + Fused Tile4 FP16 `xn` for `seqLen 2..4` (`2.05×` HC Down, `1.79×` HC Up — `Racha Flywheel #46` + `#53`)
+
+- **Hypothesis:** At `seqLen in 2..4` (`B=1, MTP=3` single-stream verify), `canUseFp16HcXn` returned `false`, forcing all 81 HC calls through FP32 `xn`, non-pipelined scalar FP32 `hcDownInjectQ4K/Q6K_2Row` (`22.3 GB/s` on `cieldalaes`), and 40-barrier 32-block `Wmma64x16` `HC Up` (leaving 20% of 40-CU Azem and 67% of 96-CU High Steel idle while wasting 75% of WMMA columns). Keeping `xn` in FP16 across `GroupedRmsNorm` / fused Tile4 `moeReduceTile4HcCombineGroupedRmsNorm2048F16Kernel` -> 4-warp `PipeW` `F16+fdot2` `HC Down` (`Q4_K+Q4_K`, `Q6_K+Q4_K`, `Q6_K+Q6_K`) -> zero-barrier 128-block interleaved `fdot2` `HC Up` (16 lanes/row, parallel `lane16 < seqLen` `expf` + optional direct FP16 output) cuts HC `seqLen 2..4` latency nearly in half.
+- **Baseline / Machine:** `2612ef8` (Opt #160) on `cieldalaes` (`gfx1103`, 75 GB/s peak LPDDR5X, local NVMe V12 `racha-qwen4-35b-a3b-v12-base-Q4_K_XL.gguf` + `lora-r20-085:0.85`); `high-steel` (`gfx1100` release build + `make test` + `make test-scheduler`).
+- **Exact change (`src/hippo_leap/gpu/{kernels_qwen4,kernels_moe,engine}.nim`, `tests/simple_gpu_kernels.nim`):**
+  - `kernels_qwen4.nim`: Added `hcDownInjectQ4K_Q4K_2Row4WF16`, `hcDownInjectQ6K_Q4K_2Row4WF16`, `hcDownInjectQ6K_Q6K_2Row4WF16` (`130` blocks × `128T`, `PipeW` `u64` loads, `wmmaPackHalf2Dev` + `wmmaFdot2Dev`), wired into `gpuHcDownInjectSiluQuant(..., xnIsFp16 = true)` for `seqLen in 2..4`. Added `defineHcUpGatedMeanFdot2HWQ4KKernel` (`128` blocks × `256T`, `1` barrier total for `2 KB` `sLo`, `PipeW` across `hc` streams, 4-token interleaved `fdot2`, parallel `lane16 < seqLen` `expf`, `F32/F16` `xn` × `F32/F16` out), dispatched in `gpuHcUpGatedMeanQuant` for `seqLen in 2..4, hcLowRank == 256, Q4_K`.
+  - `kernels_moe.nim`: Parameterized `moeReduceTile4HcCombineGroupedRmsNorm2048Kernel` with `outFp16: static bool` (`*F16Kernel`) and added `hcXnFp16 = false` to `gpuMoeReduceTile4WithSh` / `gpuMoeDownSumGroupedTile4WithSh`.
+  - `engine.nim`: Extended `canUseFp16HcXn` to cover `seqLen in 2..4` (`isTinyFdot2`), passed `xnIsFp16 = useFp16Xn` in `runHcMix`, and passed `hcXnFp16 = tile4XnF16` into `runMoeFfn` for `tile4FuseNext` / `tile4FuseFinal`.
+  - `tests/simple_gpu_kernels.nim`: Added `testOpt161HcFdot2Tile4` verifying `(Q4_K,Q4_K)`, `(Q6_K,Q4_K)`, `wantInject=false`, `HC Up` F32 + direct FP16 out, and Tile4 fused HC FP16 `xn` parity across `seqLen in [2, 3, 4]`.
+- **Measured evidence (`cieldalaes` `gfx1103`, 75 GB/s peak):**
+  - **HIP-graphed 81-call `HC Down` (`seqLen=4`):** `Q4_K+Q4_K`: `4.345 ms (22.3 GB/s)` -> **`1.882 ms (51.6 GB/s, 2.31×)`**; `Q6_K+Q4_K` (21 calls): `0.908 ms (40.2 GB/s)` -> **`0.619 ms (59.0 GB/s, 1.47×)`**; combined 81 calls: `4.13 -> 2.01 ms` (**`2.05×`**).
+  - **HIP-graphed 81-call `HC Up` (`seqLen=4`):** `BASE Wmma64x16 (32b × 256T)`: `4.101 ms (23.3 GB/s)` -> **`Int Fdot2 ZeroBar (128b × 256T)`: `2.290 ms (41.7 GB/s, 1.79×, maxAbsDiff=2e-6)`**.
+  - **End-to-end V12 Coding (`B=1, MTP=3, q8_0, +lora-r20-085:0.85`, NVMe):** Installed (`759de33`): `36.51 Wall / 39.03 GPU tok/s` -> **`Opt #161`: `37.41 Wall / 40.10 GPU tok/s`** (`BASE` without LoRA: `39.35 Wall / 41.87 GPU tok/s`).
+  - **Updated `-d:profileHippo` V12 `B=1 MTP=3` (`seqLen=3`, `sum=56.97 ms`) roofline map on `cieldalaes` (`75 GB/s`):**
+    - `HC (81×)`: `5.60 ms (9.8%)`
+    - `DeltaNet (30×)`: **`15.29 ms (26.8%)`** (~48 GB/s = 64% peak -> **#1 efficiency gap: `gpuLinear*` `seqLen 2..4` has no `PipeW`/`fdot2`!**)
+    - `MoE+Sh (40×)`: **`26.15 ms (45.9%)`** (~63 GB/s = 84% peak -> `PipeW`/`fdot2` + FP16 `x`/`inter`!)
+    - `FullAttn (10×)`: **`3.79 ms (6.6%)`** (~43 GB/s = 58% peak -> same `gpuLinear*` `seqLen 2..4` gap!)
+    - `LM Head (1×)`: `5.91 ms (10.4%)` (~71 GB/s = 94% peak)
+  - **Tests:** Full `tests/simple_gpu_kernels.nim` (`PASS: testOpt161HcFdot2Tile4`) on `cieldalaes` (`gfx1103`), `make test`, `make test-scheduler`, and `gfx1100` `make build` — ALL PASS.
+- **Verdict:** **PROMOTE**
+- **Next candidate (Opt #162):** Vectorize `gpuLinear` / `gpuLinearDual` / `gpuLinearTriple` for `seqLen in 2..4` (`Q4_K`/`Q6_K`) with `PipeW` + `FP16 x` + `wmmaFdot2Dev` (directly attacks the `5.5 ms` `DeltaNet` + `1.6 ms` `FullAttn` waste = `~7.1 ms` on `cieldalaes`!), and `Tile4` MoE `PipeW` + `FP16 x` + `wmmaFdot2Dev`.
