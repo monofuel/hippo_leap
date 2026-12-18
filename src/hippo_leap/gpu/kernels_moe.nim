@@ -634,134 +634,157 @@ when HippoWarpSize >= 32:
   defineMoeRouterTopKWithShGateF32Tile4Kernel(moeRouterTopKWithShGateF32Tile4Kernel, false)
   defineMoeRouterTopKWithShGateF32Tile4Kernel(moeRouterTopKWithShGateF32Tile4F16XKernel, true)
 
-  proc moeTopKWithShGateAndGroup16Kernel(
-    logitsData, xData, shGateW: ptr cfloat,
-    indicesOut: ptr int32,
-    weightsOut: ptr cfloat,
-    grpMeta: ptr int32,
-    nExperts, topK, nEmb, seqLen: cint
-  ) {.hippoGlobal.} =
-    ## Single-block (256T) fused MoE top-K + shared gate + zero-atomic Tile4 chunk grouping for seqLen in 2..16.
-    var sIdx {.hippoShared.}: array[256, int32]
-    var sWarpCnt {.hippoShared.}: array[GpuWarpsPerBlock, int32]
-    let tid = cint(threadIdx.x)
-    let warpId = tid shr 5'i32
-    let lane = tid and 31'i32
-    let xArr = cast[ptr UncheckedArray[cfloat]](xData)
-    let gw = cast[ptr UncheckedArray[cfloat]](shGateW)
-    let logits = cast[ptr UncheckedArray[cfloat]](logitsData)
-    let indices = cast[ptr UncheckedArray[int32]](indicesOut)
-    let weights = cast[ptr UncheckedArray[cfloat]](weightsOut)
-    let nVec = nEmb and (not 3'i32)
+  template defineMoeTopKWithShGateAndGroup16Kernel(kName: untyped, xF16: static bool) =
+    proc kName(
+      logitsData, xData, shGateW: ptr cfloat,
+      indicesOut: ptr int32,
+      weightsOut: ptr cfloat,
+      grpMeta: ptr int32,
+      nExperts, topK, nEmb, seqLen: cint
+    ) {.hippoGlobal.} =
+      ## Single-block (256T) fused MoE top-K + shared gate + zero-atomic Tile4 chunk grouping for seqLen in 2..16 (optional FP16 x).
+      var sIdx {.hippoShared.}: array[256, int32]
+      var sWarpCnt {.hippoShared.}: array[GpuWarpsPerBlock, int32]
+      let tid = cint(threadIdx.x)
+      let warpId = tid shr 5'i32
+      let lane = tid and 31'i32
+      when xF16:
+        let xArr16 = cast[ptr UncheckedArray[uint16]](xData)
+      else:
+        let xArr = cast[ptr UncheckedArray[cfloat]](xData)
+      let gw = cast[ptr UncheckedArray[cfloat]](shGateW)
+      let logits = cast[ptr UncheckedArray[cfloat]](logitsData)
+      let indices = cast[ptr UncheckedArray[int32]](indicesOut)
+      let weights = cast[ptr UncheckedArray[cfloat]](weightsOut)
+      let nVec = nEmb and (not 3'i32)
 
-    var tok = warpId
-    while tok < seqLen:
-      let xBase = tok * nEmb
-      var shDot = 0.0'f32
-      var i = lane * 4'i32
-      while i < nVec:
-        var x0, x1, x2, x3, g0, g1, g2, g3: cfloat
-        loadX4(xArr, xBase + i, x0, x1, x2, x3)
-        loadX4(gw, i, g0, g1, g2, g3)
-        shDot = hippoFmaf(x0, g0, hippoFmaf(x1, g1, hippoFmaf(x2, g2, hippoFmaf(x3, g3, shDot))))
-        i = i + 128'i32
-      var rem = nVec + lane
-      while rem < nEmb:
-        shDot = hippoFmaf(xArr[xBase + rem], gw[rem], shDot)
-        rem = rem + 32'i32
-      let shSum = hippoShfl(warpReduceSum(shDot), 0)
-      let shScale = 1.0'f32 / (1.0'f32 + hippoExpf(-shSum))
-      moeTopKWarp256Body(logits, sIdx, weights,
-                         tok * nExperts, tok * topK, tok * (topK + 1'i32),
-                         nExperts, topK, lane, hasShGate = true, shScale)
-      tok = tok + GpuWarpsPerBlock.cint
+      var tok = warpId
+      while tok < seqLen:
+        let xBase = tok * nEmb
+        var shDot = 0.0'f32
+        var i = lane * 4'i32
+        while i < nVec:
+          var g0, g1, g2, g3: cfloat
+          loadX4(gw, i, g0, g1, g2, g3)
+          when xF16:
+            let x0 = hippoHalfToFloat(xArr16[xBase + i])
+            let x1 = hippoHalfToFloat(xArr16[xBase + i + 1'i32])
+            let x2 = hippoHalfToFloat(xArr16[xBase + i + 2'i32])
+            let x3 = hippoHalfToFloat(xArr16[xBase + i + 3'i32])
+          else:
+            var x0, x1, x2, x3: cfloat
+            loadX4(xArr, xBase + i, x0, x1, x2, x3)
+          shDot = hippoFmaf(x0, g0, hippoFmaf(x1, g1, hippoFmaf(x2, g2, hippoFmaf(x3, g3, shDot))))
+          i = i + 128'i32
+        var rem = nVec + lane
+        while rem < nEmb:
+          when xF16:
+            shDot = hippoFmaf(hippoHalfToFloat(xArr16[xBase + rem]), gw[rem], shDot)
+          else:
+            shDot = hippoFmaf(xArr[xBase + rem], gw[rem], shDot)
+          rem = rem + 32'i32
+        let shSum = hippoShfl(warpReduceSum(shDot), 0)
+        let shScale = 1.0'f32 / (1.0'f32 + hippoExpf(-shSum))
+        moeTopKWarp256Body(logits, sIdx, weights,
+                           tok * nExperts, tok * topK, tok * (topK + 1'i32),
+                           nExperts, topK, lane, hasShGate = true, shScale)
+        tok = tok + GpuWarpsPerBlock.cint
 
-    hippoSyncthreads()
+      hippoSyncthreads()
 
-    let totalPairs = seqLen * topK
-    if tid < totalPairs:
-      indices[tid] = sIdx[tid]
+      let totalPairs = seqLen * topK
+      if tid < totalPairs:
+        indices[tid] = sIdx[tid]
 
-    var cnt = 0'i32
-    if tid < nExperts:
-      var p = 0'i32
-      while p < totalPairs:
-        if sIdx[p] == tid:
-          cnt = cnt + 1'i32
-        p = p + 1'i32
-    let nChunks = (cnt + 3'i32) shr 2'i32
+      var cnt = 0'i32
+      if tid < nExperts:
+        var p = 0'i32
+        while p < totalPairs:
+          if sIdx[p] == tid:
+            cnt = cnt + 1'i32
+          p = p + 1'i32
+      let nChunks = (cnt + 3'i32) shr 2'i32
 
-    var scan = nChunks
-    let p1 = hippoShfl(scan, if lane >= 1'i32: lane - 1'i32 else: 0'i32); if lane >= 1'i32: scan = scan + p1
-    let p2 = hippoShfl(scan, if lane >= 2'i32: lane - 2'i32 else: 0'i32); if lane >= 2'i32: scan = scan + p2
-    let p4 = hippoShfl(scan, if lane >= 4'i32: lane - 4'i32 else: 0'i32); if lane >= 4'i32: scan = scan + p4
-    let p8 = hippoShfl(scan, if lane >= 8'i32: lane - 8'i32 else: 0'i32); if lane >= 8'i32: scan = scan + p8
-    let p16 = hippoShfl(scan, if lane >= 16'i32: lane - 16'i32 else: 0'i32); if lane >= 16'i32: scan = scan + p16
-    if lane == 31'i32:
-      sWarpCnt[warpId] = scan
-    hippoSyncthreads()
+      var scan = nChunks
+      let p1 = hippoShfl(scan, if lane >= 1'i32: lane - 1'i32 else: 0'i32); if lane >= 1'i32: scan = scan + p1
+      let p2 = hippoShfl(scan, if lane >= 2'i32: lane - 2'i32 else: 0'i32); if lane >= 2'i32: scan = scan + p2
+      let p4 = hippoShfl(scan, if lane >= 4'i32: lane - 4'i32 else: 0'i32); if lane >= 4'i32: scan = scan + p4
+      let p8 = hippoShfl(scan, if lane >= 8'i32: lane - 8'i32 else: 0'i32); if lane >= 8'i32: scan = scan + p8
+      let p16 = hippoShfl(scan, if lane >= 16'i32: lane - 16'i32 else: 0'i32); if lane >= 16'i32: scan = scan + p16
+      if lane == 31'i32:
+        sWarpCnt[warpId] = scan
+      hippoSyncthreads()
 
-    let nShChunks = (seqLen + 3'i32) shr 2'i32
-    let meta = cast[ptr UncheckedArray[int32]](grpMeta)
-    if tid == 0'i32:
-      var sc = 0'i32
-      while sc < nShChunks:
-        let t0 = sc * 4'i32
-        let remT = seqLen - t0
-        let c = if remT > 4'i32: 4'i32 else: remT
-        let mBase = 1'i32 + sc * 6'i32
-        meta[mBase] = -1'i32
-        meta[mBase + 1'i32] = c
-        var j = 0'i32
-        while j < c:
-          meta[mBase + 2'i32 + j] = ((t0 + j) shl 8'i32) or topK
-          j = j + 1'i32
-        sc = sc + 1'i32
-      let totalRouted = ((sWarpCnt[0] + sWarpCnt[1]) + (sWarpCnt[2] + sWarpCnt[3])) +
-                        ((sWarpCnt[4] + sWarpCnt[5]) + (sWarpCnt[6] + sWarpCnt[7]))
-      meta[0] = nShChunks + totalRouted
+      let nShChunks = (seqLen + 3'i32) shr 2'i32
+      let meta = cast[ptr UncheckedArray[int32]](grpMeta)
+      if tid == 0'i32:
+        var sc = 0'i32
+        while sc < nShChunks:
+          let t0 = sc * 4'i32
+          let remT = seqLen - t0
+          let c = if remT > 4'i32: 4'i32 else: remT
+          let mBase = 1'i32 + sc * 6'i32
+          meta[mBase] = -1'i32
+          meta[mBase + 1'i32] = c
+          var j = 0'i32
+          while j < c:
+            meta[mBase + 2'i32 + j] = ((t0 + j) shl 8'i32) or topK
+            j = j + 1'i32
+          sc = sc + 1'i32
+        let totalRouted = ((sWarpCnt[0] + sWarpCnt[1]) + (sWarpCnt[2] + sWarpCnt[3])) +
+                          ((sWarpCnt[4] + sWarpCnt[5]) + (sWarpCnt[6] + sWarpCnt[7]))
+        meta[0] = nShChunks + totalRouted
 
-    if cnt > 0'i32:
-      var wOff = 0'i32
-      var wi = 0'i32
-      while wi < warpId:
-        wOff = wOff + sWarpCnt[wi]
-        wi = wi + 1'i32
-      let gStart = nShChunks + wOff + (scan - nChunks)
-      var seen = 0'i32
-      var p = 0'i32
-      var tCur = 0'i32
-      var sCur = 0'i32
-      while p < totalPairs:
-        if sIdx[p] == tid:
-          let chunk = seen shr 2'i32
-          let sub = seen and 3'i32
-          let mBase = 1'i32 + (gStart + chunk) * 6'i32
-          if sub == 0'i32:
-            meta[mBase] = tid
-            let rem = cnt - seen
-            meta[mBase + 1'i32] = if rem > 4'i32: 4'i32 else: rem
-          meta[mBase + 2'i32 + sub] = (tCur shl 8'i32) or sCur
-          seen = seen + 1'i32
-        p = p + 1'i32
-        sCur = sCur + 1'i32
-        if sCur == topK:
-          sCur = 0'i32
-          tCur = tCur + 1'i32
+      if cnt > 0'i32:
+        var wOff = 0'i32
+        var wi = 0'i32
+        while wi < warpId:
+          wOff = wOff + sWarpCnt[wi]
+          wi = wi + 1'i32
+        let gStart = nShChunks + wOff + (scan - nChunks)
+        var seen = 0'i32
+        var p = 0'i32
+        var tCur = 0'i32
+        var sCur = 0'i32
+        while p < totalPairs:
+          if sIdx[p] == tid:
+            let chunk = seen shr 2'i32
+            let sub = seen and 3'i32
+            let mBase = 1'i32 + (gStart + chunk) * 6'i32
+            if sub == 0'i32:
+              meta[mBase] = tid
+              let rem = cnt - seen
+              meta[mBase + 1'i32] = if rem > 4'i32: 4'i32 else: rem
+            meta[mBase + 2'i32 + sub] = (tCur shl 8'i32) or sCur
+            seen = seen + 1'i32
+          p = p + 1'i32
+          sCur = sCur + 1'i32
+          if sCur == topK:
+            sCur = 0'i32
+            tCur = tCur + 1'i32
+
+  defineMoeTopKWithShGateAndGroup16Kernel(moeTopKWithShGateAndGroup16Kernel, false)
+  defineMoeTopKWithShGateAndGroup16Kernel(moeTopKWithShGateAndGroup16F16XKernel, true)
 
 proc gpuMoeTopKWithShGateAndGroup16*(indicesOut, weightsOut, grpMeta, logits, xData, shGateW: pointer,
-                                     nExperts, topK, nEmb, seqLen: int, stream: HippoStream) =
-  ## Run single-block fused MoE top-K + shared gate + Tile4 chunk grouping for seqLen in 2..16.
+                                     nExperts, topK, nEmb, seqLen: int, stream: HippoStream,
+                                     xIsFp16 = false) =
+  ## Run single-block fused MoE top-K + shared gate + Tile4 chunk grouping for seqLen in 2..16 (optional FP16 x).
   when HippoWarpSize >= 32:
     var lPtr = logits; var xPtr = xData; var gPtr = shGateW
     var iPtr = indicesOut; var wPtr = weightsOut; var mPtr = grpMeta
     var ne = nExperts.cint; var tk = topK.cint; var emb = nEmb.cint; var sl = seqLen.cint
-    hippoLaunchKernel(moeTopKWithShGateAndGroup16Kernel, gridDim = newDim3(1'u32),
-                      blockDim = newDim3(GpuBlockSize.uint32), stream = stream,
-                      args = hippoArgs(lPtr, xPtr, gPtr, iPtr, wPtr, mPtr, ne, tk, emb, sl))
+    if xIsFp16:
+      hippoLaunchKernel(moeTopKWithShGateAndGroup16F16XKernel, gridDim = newDim3(1'u32),
+                        blockDim = newDim3(GpuBlockSize.uint32), stream = stream,
+                        args = hippoArgs(lPtr, xPtr, gPtr, iPtr, wPtr, mPtr, ne, tk, emb, sl))
+    else:
+      hippoLaunchKernel(moeTopKWithShGateAndGroup16Kernel, gridDim = newDim3(1'u32),
+                        blockDim = newDim3(GpuBlockSize.uint32), stream = stream,
+                        args = hippoArgs(lPtr, xPtr, gPtr, iPtr, wPtr, mPtr, ne, tk, emb, sl))
   else:
     discard indicesOut; discard weightsOut; discard grpMeta; discard logits
-    discard xData; discard shGateW; discard nExperts; discard topK; discard nEmb; discard seqLen; discard stream
+    discard xData; discard shGateW; discard nExperts; discard topK; discard nEmb; discard seqLen; discard stream; discard xIsFp16
 
 when HippoWarpSize >= 32:
   template defineMoeTopKWithShGateAndGroup16SingleKernel(kName: untyped, xF16: static bool) =
@@ -8308,9 +8331,9 @@ proc canMoeGateUpGroupedTile4WithSh*(gateExps, upExps, shGate, shUp: GpuQuantMat
 
 proc canMoeGateUpGroupedTile4PipeWF16WithSh*(gateExps, upExps, shGate, shUp: GpuQuantMatrix,
                                              topK, seqLen: int): bool =
-  ## Return true when Opt #163 PipeW FP16-x fdot2 Tile4 MoE+Sh Q4_K Gate+Up+SiLU is supported (seqLen in 2..4).
+  ## Return true when Opt #163/#165 PipeW FP16-x fdot2 Tile4 MoE+Sh Q4_K Gate+Up+SiLU is supported (seqLen in 2..8).
   when HippoRuntime == "HIP" and HippoWarpSize >= 32 and declared(wmmaFdot2Dev):
-    return seqLen >= 2 and seqLen <= 4 and
+    return seqLen >= 2 and seqLen <= 8 and
       canMoeGateUpGroupedTile4WithSh(gateExps, upExps, shGate, shUp, topK, seqLen) and
       gateExps.qType == GgmlTypeQ4K and shGate.qType == GgmlTypeQ4K
   else:
@@ -9502,9 +9525,9 @@ proc canMoeDownGroupedTile4WithSh*(downExps, shDown: GpuQuantMatrix,
 
 proc canMoeDownGroupedTile4PipeWF16WithSh*(downExps, shDown: GpuQuantMatrix,
                                            topK, seqLen, pairOutBytes: int): bool =
-  ## Return true when Opt #163 PipeW FP16-inter fdot2 Tile4 MoE+Sh Q4_K/Q6_K Down is supported (seqLen in 2..4).
+  ## Return true when Opt #163/#165 PipeW FP16-inter fdot2 Tile4 MoE+Sh Q4_K/Q6_K Down is supported (seqLen in 2..8).
   when HippoRuntime == "HIP" and HippoWarpSize >= 32 and declared(wmmaFdot2Dev):
-    return seqLen >= 2 and seqLen <= 4 and
+    return seqLen >= 2 and seqLen <= 8 and
       canMoeDownGroupedTile4WithSh(downExps, shDown, topK, seqLen, pairOutBytes) and
       ((downExps.qType == GgmlTypeQ4K and shDown.qType == GgmlTypeQ4K) or
        (downExps.qType == GgmlTypeQ6K and shDown.qType == GgmlTypeQ6K))
@@ -9525,7 +9548,7 @@ proc gpuMoeDownGroupedTile4PairsWithSh*(pairOut, interBuf, weights, grpMeta: poi
     var dsb = downExps.sliceBytes.int64
     let rType = downExps.qType; let sType = shDown.qType
     when HippoRuntime == "HIP" and declared(wmmaFdot2Dev):
-      if interIsFp16 and seqLen >= 2 and seqLen <= 4 and
+      if interIsFp16 and seqLen >= 2 and seqLen <= 8 and
          ((rType == GgmlTypeQ4K and sType == GgmlTypeQ4K) or
           (rType == GgmlTypeQ6K and sType == GgmlTypeQ6K)):
         let blk4W = newDim3(128'u32)

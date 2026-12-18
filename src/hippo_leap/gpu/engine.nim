@@ -63,6 +63,7 @@ const
   DraftLmHeadMinVocab = 32768
   DraftLmHeadDefaultBits = 4
   MtpEarlyStopDefaultMinProb = 0.85'f32
+  StochMtpEarlyStopDefaultMinProb = 0.45'f32
   MaxMtpVerifyGraphLen = 8
   MaxMtpCatchupGraphLen = 16
   CatchupHostPinnedBytes = 1024
@@ -5445,6 +5446,112 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                                interIsFp16 = false, stream = stream)
     return
 
+  # Opt #165: Use zero-barrier Tile4 PipeW fdot2 (with fused moeDown/shDown pairOut + HC combine)
+  # for seqLen in 5..8 (MTP=4..5 and B=2 MTP=3), where Tile4 PipeW reaches ~100% roofline and beats Tile32 WMMA.
+  if seqLen >= 5 and seqLen <= 8 and canFuseSharedBase and
+     hp.nExperts > 0 and hp.nExperts <= 256 and hp.nExpertsUsed <= 32 and
+     seqLen * hp.nExpertsUsed <= 256 and engine.ws.moeGrpMeta.devPtr != nil and
+     xFp16Precomputed and engine.ws.xFp16.devPtr != nil and
+     engine.ws.xFp16.sizeBytes >= seqLen * hp.nEmb * sizeof(uint16) and
+     canLinearF32SmallRowFp16X(lw.moeRouterW, seqLen) and
+     canMoeGateUpGroupedTile4PipeWF16WithSh(lw.moeGateExps, lw.moeUpExps, lw.moeShGate, lw.moeShUp,
+                                            hp.nExpertsUsed, seqLen) and
+     canMoeDownGroupedTile4PipeWF16WithSh(lw.moeDownExps, lw.moeShDown, hp.nExpertsUsed, seqLen,
+                                          engine.ws.scratch1.sizeBytes):
+    let moeXPtr = engine.ws.xFp16.devPtr
+    gpuLinear(engine.ws.scratch1.devPtr, moeXPtr, lw.moeRouterW, seqLen, stream, xIsFp16 = true)
+    gpuMoeTopKWithShGateAndGroup16(engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
+                                   engine.ws.moeGrpMeta.devPtr, engine.ws.scratch1.devPtr,
+                                   moeXPtr, lw.moeShGateScalar.devPtr,
+                                   hp.nExperts, hp.nExpertsUsed, hp.nEmb, seqLen, stream,
+                                   xIsFp16 = true)
+    let tile4MaxGroups = ((seqLen + 3) div 4) + seqLen * hp.nExpertsUsed
+    var guDeltaPtr: pointer = nil
+    if hasMoeGu:
+      ensureGpuBuf(engine.ws.scratch2, seqLen * hp.nExpertsUsed * moeGuBank.outDim * sizeof(float32))
+      ensureGpuBuf(engine.ws.loraTmp, seqLen * hp.nExpertsUsed * moeGuBank.rank * sizeof(float32))
+      gpuMoeLoraGateUpDeltaGroupedMeta(engine.ws.scratch2.devPtr, engine.ws.loraTmp.devPtr, moeXPtr,
+                                       moeGuBank.a.devPtr, moeGuBank.bT.devPtr, engine.ws.moeGrpMeta.devPtr,
+                                       moeGuBank.inDim, moeGuBank.outDim, moeGuBank.rank,
+                                       hp.nExpertsUsed, metaStride = 6, maxGroups = tile4MaxGroups,
+                                       moeGuBank.scale, xIsFp16 = true, stream = stream)
+      guDeltaPtr = engine.ws.scratch2.devPtr
+    var shGuDeltaPtr: pointer = nil
+    if hasShGu:
+      let shInter = lw.moeShGate.nRows
+      ensureGpuBuf(engine.ws.moeDownBuf, seqLen * 2 * shInter * sizeof(float32))
+      let rG = if hasShGate: shGateLora.rank else: 0
+      let rU = if hasShUp: shUpLora.rank else: 0
+      ensureGpuBuf(engine.ws.loraTmp, seqLen * (rG + rU) * sizeof(float32))
+      gpuLoraWriteGateUpPair(engine.ws.moeDownBuf.devPtr, engine.ws.loraTmp.devPtr, moeXPtr,
+                             (if hasShGate: shGateLora.a.devPtr else: nil),
+                             (if hasShGate: shGateLora.bT.devPtr else: nil),
+                             (if hasShUp: shUpLora.a.devPtr else: nil),
+                             (if hasShUp: shUpLora.bT.devPtr else: nil),
+                             hp.nEmb, shInter, rG, rU, seqLen,
+                             (if hasShGate: shGateLora.scale else: 0.0'f32),
+                             (if hasShUp: shUpLora.scale else: 0.0'f32),
+                             xIsFp16 = true, stream = stream)
+      shGuDeltaPtr = engine.ws.moeDownBuf.devPtr
+    gpuMoeGateUpSiluGroupedTile4WithSh(engine.ws.moeInter.devPtr, moeXPtr, engine.ws.moeGrpMeta.devPtr,
+                                       lw.moeGateExps, lw.moeUpExps, lw.moeShGate, lw.moeShUp,
+                                       hp.nExpertsUsed, seqLen, stream,
+                                       dGateUp = guDeltaPtr, dShGateUp = shGuDeltaPtr,
+                                       xIsFp16 = true, interOutFp16 = true)
+    let usePairOutMoeDown = hasMoeDown and (moeDownBank.outDim and 3) == 0
+    let downHcXn = if hasMoeDown and not usePairOutMoeDown: nil else: hcXnOut
+    gpuMoeDownGroupedTile4PairsWithSh(engine.ws.scratch1.devPtr, engine.ws.moeInter.devPtr,
+                                      engine.ws.moeWeights.devPtr, engine.ws.moeGrpMeta.devPtr,
+                                      lw.moeDownExps, lw.moeShDown, hp.nExpertsUsed, seqLen, stream,
+                                      interIsFp16 = true)
+    if usePairOutMoeDown:
+      ensureGpuBuf(engine.ws.loraTmp, seqLen * hp.nExpertsUsed * moeDownBank.rank * sizeof(float32))
+      gpuMoeLoraDownAddGroupedMeta(engine.ws.scratch1.devPtr, engine.ws.loraTmp.devPtr,
+                                   engine.ws.moeInter.devPtr,
+                                   moeDownBank.a.devPtr, moeDownBank.bT.devPtr,
+                                   engine.ws.moeGrpMeta.devPtr, engine.ws.moeWeights.devPtr,
+                                   moeDownBank.inDim, moeDownBank.outDim, moeDownBank.rank,
+                                   hp.nExpertsUsed,
+                                   weightStride = hp.nExpertsUsed + 1,
+                                   interSlotStride = hp.nExpertsUsed + 1,
+                                   metaStride = 6, maxGroups = tile4MaxGroups,
+                                   moeDownBank.scale, interIsFp16 = true,
+                                   dstIsPairOut = true, stream = stream)
+    if hasShDown:
+      ensureGpuBuf(engine.ws.loraTmp, seqLen * shDownLora.rank * sizeof(float32))
+      gpuLoraAddWeightedSlot(engine.ws.scratch1.devPtr, engine.ws.loraTmp.devPtr,
+                             engine.ws.moeInter.devPtr,
+                             shDownLora.a.devPtr, shDownLora.bT.devPtr,
+                             engine.ws.moeWeights.devPtr,
+                             shDownLora.inDim, shDownLora.outDim, shDownLora.rank,
+                             slotIdx = hp.nExpertsUsed,
+                             slotStride = hp.nExpertsUsed + 1,
+                             weightStride = hp.nExpertsUsed + 1,
+                             seqLen = seqLen, scale = shDownLora.scale,
+                             interIsFp16 = true, dstIsPairOut = true,
+                             stream = stream)
+    gpuMoeReduceTile4WithSh(engine.ws.scratch0.devPtr, engine.ws.scratch1.devPtr,
+                            lw.moeDownExps.nRows, hp.nExpertsUsed, seqLen, stream,
+                            hcXnOut = downHcXn, hcResHc = hcResOut,
+                            hcInject = hcInject, hcNormW = hcNormW,
+                            hcMult = (if downHcXn != nil: hp.hcMult else: 0),
+                            hcEps = hp.rmsEps,
+                            hcCombinedOut = hcCombinedOut,
+                            hcXnFp16 = hcXnFp16)
+    if hasMoeDown and not usePairOutMoeDown:
+      ensureGpuBuf(engine.ws.loraTmp, seqLen * hp.nExpertsUsed * moeDownBank.rank * sizeof(float32))
+      gpuMoeLoraDownAddGroupedMeta(engine.ws.scratch0.devPtr, engine.ws.loraTmp.devPtr,
+                                   engine.ws.moeInter.devPtr,
+                                   moeDownBank.a.devPtr, moeDownBank.bT.devPtr,
+                                   engine.ws.moeGrpMeta.devPtr, engine.ws.moeWeights.devPtr,
+                                   moeDownBank.inDim, moeDownBank.outDim, moeDownBank.rank,
+                                   hp.nExpertsUsed,
+                                   weightStride = hp.nExpertsUsed + 1,
+                                   interSlotStride = hp.nExpertsUsed + 1,
+                                   metaStride = 6, maxGroups = tile4MaxGroups,
+                                   moeDownBank.scale, interIsFp16 = true, stream = stream)
+    return
+
   if seqLen >= 5 and seqLen <= 32 and canFuseSharedBase and
      engine.ws.moeGrpMeta.devPtr != nil and
      canMoeGroupedTile16WmmaWithSh(lw.moeGateExps, lw.moeUpExps, lw.moeDownExps,
@@ -7045,6 +7152,21 @@ proc mtpEarlyStopMinProb(): float32 =
     return 0.9999'f32
   float32(parsed)
 
+proc stochMtpEarlyStopMinProb(): float32 =
+  ## Return the minimum cumulative sampled draft probability required to keep drafting in stochastic B=1 MTP.
+  let envVal = getEnv("HIPPO_LEAP_STOCH_MTP_MIN_PROB", "").strip()
+  if envVal.len == 0:
+    let baseEnv = getEnv("HIPPO_LEAP_MTP_MIN_PROB", "").strip()
+    if baseEnv == "0" or baseEnv == "0.0":
+      return 0.0'f32
+    return StochMtpEarlyStopDefaultMinProb
+  let parsed = parseFloat(envVal)
+  if parsed <= 0.0:
+    return 0.0'f32
+  if parsed >= 1.0:
+    return 0.9999'f32
+  float32(parsed)
+
 proc forwardMtpStepTimed*(engine: var HippoEngine, hp: HParams,
                           lastToken: int32, nDrafts, maxEmit: int,
                           stopTokenIds: openArray[int32],
@@ -7765,6 +7887,8 @@ proc forwardMtpStepStochasticTimed*(engine: var HippoEngine, hp: HParams,
   let hcDim = hp.hcMult * hp.nEmb
   let rowBytes = hcDim * sizeof(float32)
   let pendingPtr = cast[pointer](cast[uint](engine.ws.mtpPendingH.devPtr) + uint(slot * rowBytes))
+  let minProb = stochMtpEarlyStopMinProb()
+  let useEarlyStop = minProb > 0.0'f32 and kDraft >= 2
 
   when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
     let gModeStart = qsaGraphMode(hp, startPos + 1)
@@ -7798,7 +7922,11 @@ proc forwardMtpStepStochasticTimed*(engine: var HippoEngine, hp: HParams,
           hippoGraphDestroy(dGraph)
           engine.mtpDraftGraphReady = true
           engine.mtpDraftGraphGreedy = false
-        ensureMtpVerifyGraph(engine, hp, verifyMax, useSparse = false)
+        if useEarlyStop:
+          for vLen in 2 .. min(verifyMax, MaxMtpVerifyGraphLen):
+            ensureMtpVerifyGraph(engine, hp, vLen, useSparse = false)
+        else:
+          ensureMtpVerifyGraph(engine, hp, verifyMax, useSparse = false)
       else:
         let bucketPos = ensureSparseQsaGraphBucket(engine, startPos + verifyMax)
         engine.curQsaMaxPos = bucketPos
@@ -7827,7 +7955,11 @@ proc forwardMtpStepStochasticTimed*(engine: var HippoEngine, hp: HParams,
             hippoGraphDestroy(dGraph)
             engine.sparseMtpDraftGraphReady = true
             engine.sparseMtpDraftGraphGreedy = false
-          ensureMtpVerifyGraph(engine, hp, verifyMax, useSparse = true)
+          if useEarlyStop:
+            for vLen in 2 .. min(verifyMax, MaxMtpVerifyGraphLen):
+              ensureMtpVerifyGraph(engine, hp, vLen, useSparse = true)
+          else:
+            ensureMtpVerifyGraph(engine, hp, verifyMax, useSparse = true)
         finally:
           engine.curQsaMaxPos = 0
 
@@ -7854,6 +7986,7 @@ proc forwardMtpStepStochasticTimed*(engine: var HippoEngine, hp: HParams,
   let draftCandBatch = prepareAdaptiveCandidatesParams(engine, 1, [true], [sampling],
                                                        forceUploadMaxD = useDraftGraph)
   var rawDraftRow: seq[float32]
+  var cumProb = 1.0'f32
   for d in 0 ..< kDraft:
     var ranDraftGraph = false
     when HippoRuntime == "HIP" and not defined(noHipGraph) and not defined(profileHippo):
@@ -7899,6 +8032,15 @@ proc forwardMtpStepStochasticTimed*(engine: var HippoEngine, hp: HParams,
     actualDrafts = d + 1
     if curTok in stopTokenIds:
       break
+    if useEarlyStop and d + 1 < kDraft:
+      var pTok = 0.0'f32
+      for c in qDist:
+        if c.id == dTok:
+          pTok = c.prob
+          break
+      cumProb *= pTok
+      if cumProb < minProb:
+        break
 
   kDraft = actualDrafts
   draftedOut = kDraft
@@ -9435,9 +9577,11 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
   ensureDraftLmHead(engine, hp)
 
   let minProb = mtpEarlyStopMinProb()
+  let stochMinProb = stochMtpEarlyStopMinProb()
   let hasBatchDraftHead = allGreedy and engine.weights.draftOutputBuf.devPtr != nil and
                           engine.ws.act0.sizeBytes >= draftLmHeadBatchScratchBytes(hp.nVocab, batchSize)
   let useEarlyStop = hasBatchDraftHead and minProb > 0.0'f32 and kDraft >= 2
+  let useStochEarlyStop = (not allGreedy) and batchSize == 1 and stochMinProb > 0.0'f32 and kDraft >= 2
   var draftChainUniformSparse = false
   var canUseGreedyDraftChain = false
   var canUseStochDraftChain = false
@@ -9459,7 +9603,7 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
     canUseGreedyDraftChain = allGreedy and (not useEarlyStop) and kDraft == nDrafts and kDraft <= 16 and
                              (draftAnySparseStart == draftAnySparseEnd)
     let stochChainEnv = getEnv("HIPPO_LEAP_STOCH_DRAFT_CHAIN", "1").strip().toLowerAscii()
-    if (not allGreedy) and stochChainEnv notin ["0", "false", "off", "no"] and
+    if (not allGreedy) and (not useStochEarlyStop) and stochChainEnv notin ["0", "false", "off", "no"] and
        kDraft == nDrafts and kDraft <= 16 and (draftAnySparseStart == draftAnySparseEnd) and
        engine.ws.seenBitset.devPtr != nil:
       var stochOk = true
@@ -9487,7 +9631,7 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
       if draftAnySparseEnd:
         ensureBatchMtpDraftGraph(engine, hp, batchSize, useSparse = true, allGreedy = allGreedy,
                                  bucketPos = sparseBucket)
-    if useEarlyStop:
+    if useEarlyStop or useStochEarlyStop:
       for vLen in 2 .. min(verifyMax, MaxMtpVerifyGraphLen):
         ensureBatchMtpVerifyGraph(engine, hp, batchSize, vLen, useSparse = verifyAnySparse,
                                   allGreedy = allGreedy, bucketPos = sparseBucket)
@@ -9790,6 +9934,15 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
           curToks[j] = tok
           if tok in stopTokenIds or (d + 1) >= (maxEmits[j] - 1):
             slotStopDraft[j] = true
+          elif useStochEarlyStop and (not isGreedy(samplings[j])) and d + 1 < kDraft:
+            var pTok = 0.0'f32
+            for c in draftDists[j][d]:
+              if c.id == tok:
+                pTok = c.prob
+                break
+            cumProbs[j] *= pTok
+            if cumProbs[j] < stochMinProb:
+              slotStopDraft[j] = true
       actualDrafts = d + 1
       var allStopped = true
       for j in 0 ..< batchSize:

@@ -16984,6 +16984,134 @@ proc testOpt164LmHeadFdot2AndShDownPairOut(stream: HippoStream) =
     doAssert mdP < 1e-5'f32, "opt164 shDown dstIsPairOut sl=" & $sl & " mismatch: " & $mdP
   echo "PASS: testOpt164LmHeadFdot2AndShDownPairOut"
 
+proc testOpt165MoeTile4PipeWSeq5To8(stream: HippoStream) =
+  ## Verify Opt #165 FP16-x Group16 + Tile4 PipeW fdot2 MoE+Sh parity for seqLen in 5..8.
+  when HippoRuntime == "HIP" and declared(wmmaFdot2Dev):
+    const
+      NExp = 16
+      TopK = 4
+      NEmb = 512
+      Inter = 512
+      MaxSl = 8
+    var state = 0x16516516'u32
+    proc nextU32(): uint32 =
+      state = state * 1664525'u32 + 1013904223'u32
+      state
+    let guSliceBytes = Inter * (NEmb div 256) * 144
+    let dnQ4SliceBytes = NEmb * (Inter div 256) * 144
+    let dnQ6SliceBytes = NEmb * (Inter div 256) * 210
+    proc makeQ4(sz: int): seq[uint8] =
+      result = newSeq[uint8](sz)
+      for b in 0 ..< (sz div 144):
+        let o = b * 144
+        result[o + 0] = 0x00'u8; result[o + 1] = 0x28'u8
+        result[o + 2] = 0x00'u8; result[o + 3] = 0x24'u8
+        for j in 4 ..< 16: result[o + j] = uint8((nextU32() shr 16'u32) and 0x3F'u32)
+        for j in 16 ..< 144: result[o + j] = uint8((nextU32() shr 16'u32) and 0xFF'u32)
+    proc makeQ6(sz: int): seq[uint8] =
+      result = newSeq[uint8](sz)
+      for b in 0 ..< (sz div 210):
+        let o = b * 210
+        for j in 0 ..< 192: result[o + j] = uint8((nextU32() shr 16'u32) and 0xFF'u32)
+        for j in 192 ..< 208: result[o + j] = uint8(((nextU32() shr 16'u32) and 0x0F'u32) + 1'u32)
+        result[o + 208] = 0x00'u8; result[o + 209] = 0x28'u8
+
+    var hG = makeQ4(NExp * guSliceBytes); var hU = makeQ4(NExp * guSliceBytes)
+    var hShG = makeQ4(guSliceBytes); var hShU = makeQ4(guSliceBytes)
+    var hDq4 = makeQ4(NExp * dnQ4SliceBytes); var hShQ4 = makeQ4(dnQ4SliceBytes)
+    var hDq6 = makeQ6(NExp * dnQ6SliceBytes); var hShQ6 = makeQ6(dnQ6SliceBytes)
+    var hX = newSeq[float32](MaxSl * NEmb)
+    var hShW = newSeq[float32](NEmb)
+    var hLogits = newSeq[float32](MaxSl * NExp)
+    for i in 0 ..< hX.len: hX[i] = (float32((nextU32() shr 16'u32) and 1023'u32) / 512.0'f32 - 1.0'f32) * 0.4'f32
+    for i in 0 ..< NEmb: hShW[i] = (float32((nextU32() shr 16'u32) and 1023'u32) / 512.0'f32 - 1.0'f32) * 0.1'f32
+    for i in 0 ..< hLogits.len: hLogits[i] = float32((nextU32() shr 16'u32) and 1023'u32) / 512.0'f32
+
+    var dG = uploadGpuBuf(addr hG[0], hG.len, stream); var dU = uploadGpuBuf(addr hU[0], hU.len, stream)
+    var dShG = uploadGpuBuf(addr hShG[0], hShG.len, stream); var dShU = uploadGpuBuf(addr hShU[0], hShU.len, stream)
+    var dDq4 = uploadGpuBuf(addr hDq4[0], hDq4.len, stream); var dShQ4 = uploadGpuBuf(addr hShQ4[0], hShQ4.len, stream)
+    var dDq6 = uploadGpuBuf(addr hDq6[0], hDq6.len, stream); var dShQ6 = uploadGpuBuf(addr hShQ6[0], hShQ6.len, stream)
+    var dX32 = uploadGpuBuf(addr hX[0], hX.len * 4, stream)
+    var dX16 = allocGpuBuf(hX.len * 2)
+    var dShW = uploadGpuBuf(addr hShW[0], hShW.len * 4, stream)
+    var dLogits = uploadGpuBuf(addr hLogits[0], hLogits.len * 4, stream)
+    var dIdxRef = allocGpuBuf(MaxSl * TopK * 4); var dIdxTst = allocGpuBuf(MaxSl * TopK * 4)
+    var dWtRef = allocGpuBuf(MaxSl * (TopK + 1) * 4); var dWtTst = allocGpuBuf(MaxSl * (TopK + 1) * 4)
+    var dMetaRef = allocGpuBuf((1 + (2 + MaxSl * TopK) * 6) * 4)
+    var dMetaTst = allocGpuBuf((1 + (2 + MaxSl * TopK) * 6) * 4)
+    var dInter32 = allocGpuBuf(MaxSl * (TopK + 1) * Inter * 4)
+    var dInter16 = allocGpuBuf(MaxSl * (TopK + 1) * Inter * 2)
+    var dPair = allocGpuBuf(MaxSl * (TopK + 1) * NEmb * 4)
+    var dOutRef = allocGpuBuf(MaxSl * NEmb * 4)
+    var dOutTst = allocGpuBuf(MaxSl * NEmb * 4)
+    defer:
+      freeGpuBuf(dG); freeGpuBuf(dU); freeGpuBuf(dShG); freeGpuBuf(dShU)
+      freeGpuBuf(dDq4); freeGpuBuf(dShQ4); freeGpuBuf(dDq6); freeGpuBuf(dShQ6)
+      freeGpuBuf(dX32); freeGpuBuf(dX16); freeGpuBuf(dShW); freeGpuBuf(dLogits)
+      freeGpuBuf(dIdxRef); freeGpuBuf(dIdxTst); freeGpuBuf(dWtRef); freeGpuBuf(dWtTst)
+      freeGpuBuf(dMetaRef); freeGpuBuf(dMetaTst); freeGpuBuf(dInter32); freeGpuBuf(dInter16)
+      freeGpuBuf(dPair); freeGpuBuf(dOutRef); freeGpuBuf(dOutTst)
+
+    let mG = GpuQuantMatrix(buf: dG, qType: GgmlTypeQ4K, nRows: Inter, nCols: NEmb, nSlices: NExp, sliceBytes: guSliceBytes)
+    let mU = GpuQuantMatrix(buf: dU, qType: GgmlTypeQ4K, nRows: Inter, nCols: NEmb, nSlices: NExp, sliceBytes: guSliceBytes)
+    let mShG = GpuQuantMatrix(buf: dShG, qType: GgmlTypeQ4K, nRows: Inter, nCols: NEmb)
+    let mShU = GpuQuantMatrix(buf: dShU, qType: GgmlTypeQ4K, nRows: Inter, nCols: NEmb)
+    let mDq4 = GpuQuantMatrix(buf: dDq4, qType: GgmlTypeQ4K, nRows: NEmb, nCols: Inter, nSlices: NExp, sliceBytes: dnQ4SliceBytes)
+    let mShQ4 = GpuQuantMatrix(buf: dShQ4, qType: GgmlTypeQ4K, nRows: NEmb, nCols: Inter)
+    let mDq6 = GpuQuantMatrix(buf: dDq6, qType: GgmlTypeQ6K, nRows: NEmb, nCols: Inter, nSlices: NExp, sliceBytes: dnQ6SliceBytes)
+    let mShQ6 = GpuQuantMatrix(buf: dShQ6, qType: GgmlTypeQ6K, nRows: NEmb, nCols: Inter)
+
+    gpuConvertF32ToF16(dX16.devPtr, dX32.devPtr, hX.len, stream)
+    for sl in [5, 6, 8]:
+      doAssert canMoeGateUpGroupedTile4PipeWF16WithSh(mG, mU, mShG, mShU, TopK, sl)
+      doAssert canMoeDownGroupedTile4PipeWF16WithSh(mDq4, mShQ4, TopK, sl, dPair.sizeBytes)
+      doAssert canMoeDownGroupedTile4PipeWF16WithSh(mDq6, mShQ6, TopK, sl, dPair.sizeBytes)
+      gpuMoeTopKWithShGateAndGroup16(dIdxRef.devPtr, dWtRef.devPtr, dMetaRef.devPtr,
+                                     dLogits.devPtr, dX32.devPtr, dShW.devPtr,
+                                     NExp, TopK, NEmb, sl, stream, xIsFp16 = false)
+      gpuMoeTopKWithShGateAndGroup16(dIdxTst.devPtr, dWtTst.devPtr, dMetaTst.devPtr,
+                                     dLogits.devPtr, dX16.devPtr, dShW.devPtr,
+                                     NExp, TopK, NEmb, sl, stream, xIsFp16 = true)
+      # Q4_K down parity
+      gpuMoeGateUpSiluGroupedTile4WithSh(dInter32.devPtr, dX32.devPtr, dMetaRef.devPtr,
+                                         mG, mU, mShG, mShU, TopK, sl, stream, xIsFp16 = false, interOutFp16 = false)
+      gpuMoeDownGroupedTile4PairsWithSh(dPair.devPtr, dInter32.devPtr, dWtRef.devPtr, dMetaRef.devPtr,
+                                        mDq4, mShQ4, TopK, sl, stream, interIsFp16 = false)
+      gpuMoeReduceTile4WithSh(dOutRef.devPtr, dPair.devPtr, NEmb, TopK, sl, stream)
+      gpuMoeGateUpSiluGroupedTile4WithSh(dInter16.devPtr, dX16.devPtr, dMetaTst.devPtr,
+                                         mG, mU, mShG, mShU, TopK, sl, stream, xIsFp16 = true, interOutFp16 = true)
+      gpuMoeDownGroupedTile4PairsWithSh(dPair.devPtr, dInter16.devPtr, dWtTst.devPtr, dMetaTst.devPtr,
+                                        mDq4, mShQ4, TopK, sl, stream, interIsFp16 = true)
+      gpuMoeReduceTile4WithSh(dOutTst.devPtr, dPair.devPtr, NEmb, TopK, sl, stream)
+      hippoStreamSynchronize(stream)
+      var a = newSeq[float32](sl * NEmb); var b = newSeq[float32](sl * NEmb)
+      hippoMemcpy(addr a[0], dOutRef.devPtr, a.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr b[0], dOutTst.devPtr, b.len * 4, HippoMemcpyDeviceToHost)
+      var md = 0.0'f32; var mr = 0.0'f32
+      for i in 0 ..< a.len:
+        md = max(md, abs(a[i] - b[i]))
+        mr = max(mr, abs(a[i]))
+      doAssert md < 0.05'f32 or (md / max(mr, 1e-6'f32)) < 3e-3'f32,
+        "Opt #165 Q4_K sl=" & $sl & " mismatch: " & $md & " / " & $mr
+
+      # Q6_K down parity
+      gpuMoeDownGroupedTile4PairsWithSh(dPair.devPtr, dInter32.devPtr, dWtRef.devPtr, dMetaRef.devPtr,
+                                        mDq6, mShQ6, TopK, sl, stream, interIsFp16 = false)
+      gpuMoeReduceTile4WithSh(dOutRef.devPtr, dPair.devPtr, NEmb, TopK, sl, stream)
+      gpuMoeDownGroupedTile4PairsWithSh(dPair.devPtr, dInter16.devPtr, dWtTst.devPtr, dMetaTst.devPtr,
+                                        mDq6, mShQ6, TopK, sl, stream, interIsFp16 = true)
+      gpuMoeReduceTile4WithSh(dOutTst.devPtr, dPair.devPtr, NEmb, TopK, sl, stream)
+      hippoStreamSynchronize(stream)
+      hippoMemcpy(addr a[0], dOutRef.devPtr, a.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr b[0], dOutTst.devPtr, b.len * 4, HippoMemcpyDeviceToHost)
+      md = 0.0'f32; mr = 0.0'f32
+      for i in 0 ..< a.len:
+        md = max(md, abs(a[i] - b[i]))
+        mr = max(mr, abs(a[i]))
+      doAssert md < 0.05'f32 or (md / max(mr, 1e-6'f32)) < 3e-3'f32,
+        "Opt #165 Q6_K sl=" & $sl & " mismatch: " & $md & " / " & $mr
+  echo "PASS: testOpt165MoeTile4PipeWSeq5To8"
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -17107,6 +17235,7 @@ proc main() =
   testOpt162ZeroBarPipeWLinear2To4(stream)
   testOpt163MoeTile4PipeWFdot2(stream)
   testOpt164LmHeadFdot2AndShDownPairOut(stream)
+  testOpt165MoeTile4PipeWSeq5To8(stream)
 
 when isMainModule:
   main()

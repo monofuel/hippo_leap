@@ -2771,3 +2771,32 @@ For each completed experiment record:
 - **Next candidate (Opt #165):**
   1. **Lossless Stochastic `B=1` `MtpEarlyStop` (`forwardMtpStepTimed`):** Live stochastic `B=1` currently drafts `2.95` drafts/step (`72.3 ms/step`, `43%` accept) vs greedy `2.06` drafts/step (`61.9 ms/step`, `70%` accept) because `forwardMtpStepTimed` (stochastic) is completely missing `MtpEarlyStop` + `verifyLen in 2..verifyMax` graph capture! Adding confidence-based early-stop (`cumProb` from `qDist` / raw logit margin, swept across thresholds for max lossless tok/s) cuts ~1 unnecessary draft + shrinks `verifyLen` on uncertain tokens across all live `B=1` stochastic traffic (High Steel Turbo + Azem!).
   2. **Fast `seqLen = 5..8` (`MTP = 4..5` + `B = 2, MTP = 3`) `Tile4 PipeW fdot2` MoE+Sh** so high-acceptance coding streaks can draft `4..5` tokens without falling off the `Tile32 WMMA` cliff (`+11.1 ms/step` jump measured on `cieldalaes`!).
+
+---
+
+### 2026-12-18 — Opt #165: `Tile4 PipeW fdot2` MoE+Sh for `seqLen 5..8` (`+8.7%` at `MTP=5`, `65.8 tok/s` `B=2`) + Lossless Stochastic `B=1` `MtpEarlyStop` (`Racha Flywheel #46` + `#53`)
+
+- **Hypothesis:**
+  1. At `seqLen in 5..8` (`MTP = 4..5` and `B = 2, MTP = 3`), `runMoeFfn` fell into `Tile32 WMMA` even though average active expert count is still `~1.1–1.3` tokens/expert, wasting WMMA lanes and disabling 40× fused `hcCombine` whenever `lora-r20-085` (`hasMoeDown`/`hasShDown`) is active. Extending Opt #163/`#164` `Tile4 PipeW fdot2` + `FP16 x` `Group16` + `dstIsPairOut` LoRA to `seqLen in 5..8` hits `~100%` DRAM roofline (`74.3–75.1 GB/s`) and keeps 40× fused HC combine+norm active under LoRA.
+  2. In `forwardMtpStepBatchTimed` (`B = 1`, which handles both `bench` and `serve`) and `forwardMtpStepStochasticTimed` (vision), live stochastic `B=1` (`T=0.6, top_p=0.95, top_k=20, pres=0.5`) had zero early-stop, blindly running all `kDraft` draft passes (`2.95 drafts/step`) even on low-confidence tokens. Adding lossless cumulative sampled-probability early-stop (`cumProb *= q(dTok)`, default `0.45`, tunable via `HIPPO_LEAP_STOCH_MTP_MIN_PROB`) + `verifyLen in 2..verifyMax` graph capture trims wasted drafts and shrinks verify length while remaining 100% mathematically lossless.
+- **Baseline / Machine:** `6e7ac80` (Opt #164) on `cieldalaes` (`gfx1103`, 75 GB/s peak LPDDR5X, local NVMe V12 `racha-qwen4-35b-a3b-v12-base-Q4_K_XL.gguf` + `lora-r20-085:0.85`); `high-steel` (`gfx1100` release build + `make test` + `make test-scheduler`).
+- **Exact change (`src/hippo_leap/gpu/{kernels_moe,engine}.nim`, `tests/simple_gpu_kernels.nim`):**
+  - `kernels_moe.nim`: Parameterized `defineMoeTopKWithShGateAndGroup16Kernel` (`xF16: static bool`) and added `xIsFp16 = false` to `gpuMoeTopKWithShGateAndGroup16`. Opened `canMoe{GateUp,Down}GroupedTile4PipeWF16WithSh` and `gpuMoeDownGroupedTile4PairsWithSh` to `seqLen in 2..8` (exact microbench crossover vs `Tile32 WMMA`, which remains faster at `seqLen >= 12`).
+  - `engine.nim`: Added `seqLen in 5..8` `Tile4 PipeW fdot2` fast path ahead of `Tile32 WMMA` in `runMoeFfn` (preserving FP16 `x`/`moeInter` + `dstIsPairOut` `moeDown`/`shDown` LoRA + 40× fused `moeReduceTile4HcCombineGroupedRmsNorm2048F16Kernel`). Added `StochMtpEarlyStopDefaultMinProb = 0.45'f32` + `stochMtpEarlyStopMinProb()` and wired lossless `useStochEarlyStop` + `verifyLen in 2..verifyMax` graph capture into `forwardMtpStepBatchTimed` (`batchSize == 1`) and `forwardMtpStepStochasticTimed`.
+  - `tests/simple_gpu_kernels.nim`: Added `testOpt165MoeTile4PipeWSeq5To8` verifying FP16-`x` `Group16` + `Tile4 PipeW fdot2` `Q4_K`/`Q6_K` parity across `seqLen in [5, 6, 8]`.
+- **Measured evidence (`cieldalaes` `gfx1103`, 75 GB/s peak):**
+  - **HIP-graphed `40× MoE+Sh` microbenchmark (realistic Qwen4 routing, `m32 = 35..93`):**
+    - `sl = 5` (`2.67 GB`): `Tile32_WMMA` `36.779 ms (72.5 GB/s)` -> **`Tile4_PipeW` `35.719 ms (74.7 GB/s, 1.030×)`**
+    - `sl = 6` (`3.28 GB`): `Tile32_WMMA` `45.238 ms (72.4 GB/s)` -> **`Tile4_PipeW` `44.082 ms (74.3 GB/s, 1.026×)`**
+    - `sl = 8` (`4.50 GB`): `Tile32_WMMA` `61.560 ms (73.0 GB/s)` -> **`Tile4_PipeW` `59.819 ms (75.1 GB/s, 1.029×)`**
+    - `sl = 12, 16`: `Tile32_WMMA` leads (`72.4 / 71.9 GB/s` vs `72.3 / 71.2 GB/s`), confirming `seqLen <= 8` as the exact crossover.
+  - **End-to-end V12 NVMe on `cieldalaes`:**
+    - `B=1 MTP=5 Coding NoThink BASE`: Opt #163 `40.66 GPU tok/s` (`70.3 ms/step`) -> **`41.41 ± 0.03 Wall / 44.18 ± 0.03 GPU tok/s` (`63.9 ms/step`, `+8.7% GPU`!)**.
+    - `B=2 MTP=3 Coding Think +lora-r20-085:0.85`: **`65.81 ± 0.02 Wall / 65.83 ± 0.02 GPU tok/s`** (`70.8%` accept, `2.44 tok/step`).
+    - **Unbiased 6-trajectory `B=1 MTP=3` live stochastic (`+lora-r20-085:0.85`, `256` tokens, unseeded):**
+      - `Coding Think` (`T=0.6, top_p=0.95, top_k=20, pres=0.5`): `MP=0.0` `32.40 ± 2.59 Wall / 33.35 GPU` (`min 28.3`) -> **`MP=0.45` `33.58 ± 1.61 Wall / 34.60 GPU` (`+3.6% / +3.7%`, `min 30.4`!)**.
+      - `English Think` (`T=0.6`): `MP=0.0` `30.90 ± 2.63` (`min 27.3`) -> `MP=0.45` `30.75 ± 1.46` (flat within noise, `+2.4 tok/s` better worst-case `min 29.7`).
+      - `Coding NoThink` (`T=0.7, top_p=0.80, pres=1.5`): `MP=0.0` `36.08 ± 1.93` -> `MP=0.45` `36.08 ± 1.27` (flat, tighter variance).
+  - **Tests:** Full 17.2k-line `tests/simple_gpu_kernels.nim` (`PASS: testOpt165MoeTile4PipeWSeq5To8` + all 164 prior tests) on `cieldalaes` (`gfx1103`), `make test`, `make test-scheduler`, and `gfx1100` `make build` — ALL PASS.
+- **Verdict:** **PROMOTE**
+- **Next candidate (Opt #166):** Zero-barrier-in-K `Q4_S32` `fdot2` Draft LM Head (`128T`, 1 thread/row, broadcast LDS `sX`, `PipeW u64`) replacing `Reg128_128T2R WMMA` for `seqLen in 1..4` (`286 MB × 2..3` per step = `~22%` of total `B=1` decode bandwidth across both greedy and stochastic!), followed by batch-deploying Opt `#163`–`#166` to Azem `:1235` + High Steel + `cieldalaes`.
