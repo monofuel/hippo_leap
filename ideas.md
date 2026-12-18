@@ -2589,3 +2589,20 @@ For each completed experiment record:
   - `seqLen=16` (`B=4 MTP=3` verify): `argmax` **`508–602 -> 53.4–55.7 us` (`9.1×–11.3×`)**, `adaptiveExtract` **`278–293 -> 154–193 us`**, sum **`786–894 -> 210–246 us` (`3.6×–3.8×`)**.
   - **Tests:** Full `tests/simple_gpu_kernels.nim` (`PASS: testOpt156FastArgmaxAndAdaptiveExtract`) on real Azem `gfx1151` HIP GPU, `make test`, `make test-scheduler` (`PASS: simple_scheduler_lora`), and `gfx1100` `make build` — all PASS.
 - **Verdict:** **PROMOTE**
+
+---
+
+### 2026-12-18 — Opt #157: Full HIP Graph Capture for Solo Non-Zero Slots (`slot > 0`) & In-Graph Stochastic Adaptive Candidate Compaction (`Racha Flywheel #46` — **eliminates `~1,100` ungraphed launches/step on ~75% of solo affinity-routed requests + `-16` ungraphed launches & `-8` H2D copies/step on every stochastic MTP step**)
+
+- **Hypothesis:** Auditing live multi-slot serving (`parallel = 4`, `mtp = 3`) in `engine.nim` uncovered two remaining host-launch bottlenecks:
+  1. **Zero HIP Graph capture on solo `slot > 0` requests:** Under Opt #143 cache-affinity slot selection (or whenever Slot 0 finishes ahead of Slot 1/2/3), ~75% of solo requests run on `slot in 1..3`. `forwardMtpStepBatchTimed` routed `batchSize == 1` to `forwardMtpStep{,Stochastic}Timed`, which gated HIP Graphs strictly on `slot == 0` — falling back to `~1,100` ungraphed kernel launches/step! Meanwhile `ensureBatchMtpDraftGraph` / `ensureBatchMtpVerifyGraph` already supported dynamic `batchSlotBuf` / `batchPosBuf` and allocated `array[0..GpuMaxBatchSlots]`, only blocked by `batchSize < 2`.
+  2. **16 ungraphed launches + 8 redundant H2D copies/step in stochastic MTP:** `extractAdaptiveCandidatesRaw` ran ungraphed after every single stochastic draft (`3×`) and verify (`1×`) graph launch, re-uploading identical sampling params on drafts `d = 0, 1, 2`. Because all 3 adaptive-compaction kernels already check `maxD < 0.0` dynamically from device buffers, the entire adaptive compaction pass can be captured directly inside the stochastic draft & verify HIP Graphs.
+- **Baseline / Machine:** `61e7196` (Opt #156) on Azem (`gfx1151`, real HIP Graph capture + dynamic `maxD` parity test + live `:1235` V12 4-way concurrent rollout check) and `high-steel` (`gfx1100` build + `make test` + `make test-scheduler`).
+- **Exact change (`src/hippo_leap/gpu/engine.nim`):**
+  - Split `extractAdaptiveCandidatesRaw` into `prepareAdaptiveCandidatesParams` (uploads sampling descriptors once with optional `forceUploadMaxD = true` for dynamic in-graph disable on `repeat_penalty != 1.0`) + `finishAdaptiveCandidatesD2H` (pinned D2H + sync).
+  - Captured `gpuExtractAdaptiveCandidatesBatch` directly inside `mtpDraftGraphExec` (`B=1` stochastic, dense + sparse), `batchMtpDraftGraphExec[1..8]` (`allGreedy == false`, dense + sparse), and `batchMtpVerifyGraphExec[1..8]` (`allGreedy == false` & `totalToks <= GpuCandMaxBatch`, dense + sparse). Uploaded draft sampling params once before the `kDraft` loop (`-8` H2D calls/step).
+  - Lowered `ensureBatchMtpDraftGraph` and `ensureBatchMtpVerifyGraph` lower bound from `batchSize < 2` to `batchSize < 1` and routed `(batchSize == 1 and slots[0] > 0)` in `forwardMtpStepBatchTimed` through `batchMtpDraftGraph[1]` + `batchMtpVerifyGraph[1]` (keeping `slot == 0` on its existing single-slot graph path). Also removed a duplicate `ensureDraftLmHead` call in `forwardMtpStepTimed`.
+- **Measured evidence:**
+  - Azem `gfx1151` ROCm 7.2 HIP Graph capture test (`argmax + gpuExtractAdaptiveCandidatesBatch`, `seqLen=4, nVocab=248,320`): **PASS** across mixed enabled/disabled (`maxD = 12.5, -1.0, 15.5`) rows (`85.3 us` graphed single-launch, exact CPU count match on all launches).
+  - `make test`, `make test-scheduler` (`PASS: simple_scheduler_lora`), and `gfx1100` `make build` — all PASS.
+- **Verdict:** **PROMOTE**
