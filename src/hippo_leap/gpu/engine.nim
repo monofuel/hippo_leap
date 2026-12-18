@@ -64,7 +64,7 @@ const
   DraftLmHeadDefaultBits = 3
   MtpEarlyStopDefaultMinProb = 0.85'f32
   MaxMtpVerifyGraphLen = 8
-  MaxPrefixCheckpoints = 64
+  MaxPrefixCheckpoints* = 512
   DefaultDiscretePrefixCacheMaxBytes = 32'i64 * 1024'i64 * 1024'i64 * 1024'i64
   DefaultDiscretePrefixCacheMinBytes = 2'i64 * 1024'i64 * 1024'i64 * 1024'i64
   DefaultIntegratedPrefixCacheMaxBytes = 4'i64 * 1024'i64 * 1024'i64 * 1024'i64
