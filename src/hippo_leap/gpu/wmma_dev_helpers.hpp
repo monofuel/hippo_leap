@@ -222,6 +222,23 @@ static __device__ __forceinline__ float wmmaFdot2Dev(unsigned int a, unsigned in
 #endif
 }
 
+static __device__ __forceinline__ float wmmaHalf4DotF32Dev(
+    unsigned long long x4, float a0, float a1, float a2, float a3, float acc) {
+  unsigned int lo = static_cast<unsigned int>(x4);
+  unsigned int hi = static_cast<unsigned int>(x4 >> 32);
+  float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&lo));
+  float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&hi));
+#ifdef __CUDACC__
+  float s0 = fmaf(f0.x, a0, acc);
+  float s1 = f0.y * a1;
+  s0 = fmaf(f1.x, a2, s0);
+  s1 = fmaf(f1.y, a3, s1);
+  return s0 + s1;
+#else
+  return fmaf(f1.y, a3, fmaf(f1.x, a2, fmaf(f0.y, a1, fmaf(f0.x, a0, acc))));
+#endif
+}
+
 static __device__ __forceinline__ unsigned int wmmaPermB32Dev(unsigned int hi, unsigned int lo, unsigned int sel) {
 #ifdef __CUDACC__
   // Convert AMD v_perm_b32 byte-lane selector (e.g. 0x05040100) to CUDA __byte_perm nibble selector (0x5410).

@@ -5148,12 +5148,20 @@ when HasWmma16:
             if mixedOut != nil: dst[oBase1 + r1] = v
             if xFp16Out != nil: dst16[oBase1 + r1] = hippoFloatToHalf(v)
 
+  when HippoRuntime == "CUDA":
+    {.pragma: hippoGlobalLb256x2, exportc, codegenDecl: "__global__ __launch_bounds__(256, 2) $# $#$#".}
+  elif HippoRuntime == "HIP":
+    {.pragma: hippoGlobalLb256x2, exportc, codegenDecl: "__global__ $# $#$#".}
+  else:
+    {.pragma: hippoGlobalLb256x2.}
+
+  {.push stackTrace: off, checks: off.}
   template defineHcUpGatedMeanWmma64x128Kernel(procName: untyped, loadWTile64_256: untyped,
                                                xnIsFp16: static bool = false) =
     proc procName(mixedOut, xnData, loData: ptr cfloat, xFp16Out: ptr uint16,
                   wUpData: ptr uint8,
                   hc, nEmb, hcLowRank, seqLen, loFp16Flag, mBlocks, nBlocks, groupN: cint,
-                  invHc: cfloat) {.hippoGlobal.} =
+                  invHc: cfloat) {.hippoGlobalLb256x2.} =
       ## Fused 256T WMMA 64x128 HC wUp + sigmoid*xn + stream mean (FP32/FP16 xn & lo, 2D L2 swizzle, optional FP16 mixedOut).
       var sW {.hippoShared16.}: array[WmmaBm * WmmaStride64, uint16]
       var sX {.hippoShared16.}: array[128 * WmmaStride64, uint16]
@@ -5318,7 +5326,7 @@ when HasWmma16:
   proc hcUpGatedMeanWmma64x128Q4KF16Kernel(mixedOut, xnData, loData, xFp16Out: ptr cfloat,
                                            wUpData: ptr uint8,
                                            hc, nEmb, hcLowRank, seqLen, loFp16Flag, mBlocks, nBlocks, groupN: cint,
-                                           invHc: cfloat) {.hippoGlobal.} =
+                                           invHc: cfloat) {.hippoGlobalLb256x2.} =
     ## Opt #93: Zero-spill 256T 64x128 Hoist-256 + PackHalf4 + Copy32B + fragA-reuse Q4_K HC Up (FP16 xn).
     var sW {.hippoShared16.}: array[WmmaBm * WmmaStride64, uint16]
     var sX {.hippoShared16.}: array[128 * WmmaStride64, uint16]
@@ -5520,7 +5528,7 @@ when HasWmma16:
   proc hcUpGatedMeanWmma64x128Q4KF16Fast256Kernel(mixedOut, xnData, loData, xFp16Out: ptr cfloat,
                                                   wUpData: ptr uint8,
                                                   nEmb, seqLen, mBlocks, nBlocks, groupN: cint,
-                                                  invHc: cfloat) {.hippoGlobal.} =
+                                                  invHc: cfloat) {.hippoGlobalLb256x2.} =
     ## Opt #101/#170: Zero-spill hc=4, hcLowRank=256 FP16-lo/xn Q4_K HC Up with CUDA LDSM/native MMA + coalesced 128-bit NT.
     var sW {.hippoShared16.}: array[WmmaBm * WmmaStride64, uint16]
     var sX {.hippoShared16.}: array[128 * WmmaStride64, uint16]
@@ -5712,6 +5720,7 @@ when HasWmma16:
   defineHcUpGatedMeanWmma64x128Kernel(hcUpGatedMeanWmma64x128Q5KF16Kernel, wmmaLoadTile64Q5KCoal4_256, true)
   defineHcUpGatedMeanWmma64x128Kernel(hcUpGatedMeanWmma64x128Q6KF16Kernel, wmmaLoadTile64Q6KCoal4_256, true)
   defineHcUpGatedMeanWmma64x128Kernel(hcUpGatedMeanWmma64x128Q8_0F16Kernel, wmmaLoadTile64Q8_0Coal4_256, true)
+  {.pop.}
 
   template defineHcUpGatedMeanWmma64x16Q4KPipeWKernel(kName: untyped, fp16Xn: static bool,
                                                       outIsFp16: static bool = false) =
@@ -14122,9 +14131,14 @@ proc gpuHcDownInjectSiluPrefillWmma*(loOut, injectOut, partBuf, xn, wDownData, w
     let maxByBuf = partBufBytes div sliceBytes
     let cu = getCachedGpuCuCount()
     # Align grid = tBlks * kSplits to exact full waves (2 waves on 96-CU gfx1100, 4 on 40-CU gfx1151, 1 on small iGPUs).
+    # Opt #176: On large-CU CUDA (e.g. 188-SM sm_120), use floor wave alignment (<= 2 waves) so neither pp512 nor pp2048 hits a sparse 3rd tail wave.
     let targetBlocks = if cu >= 64: cu * 2 elif cu >= 16: cu * 4 else: max(1, cu * 2)
-    var kSplits = max(1, (targetBlocks + tBlks - 1) div tBlks)
-    let maxSplits = if HippoRuntime == "CUDA" and useBn32: 12 elif useBn32: 24 else: 16
+    var kSplits =
+      if HippoRuntime == "CUDA" and cu >= 64 and useBn32:
+        max(1, targetBlocks div tBlks)
+      else:
+        max(1, (targetBlocks + tBlks - 1) div tBlks)
+    let maxSplits = if useBn32: 24 else: 16
     if kSplits > maxSplits:
       kSplits = maxSplits
     if kSplits > kTiles:

@@ -5151,6 +5151,7 @@ when HasWmma16:
   proc wmmaLoad16BNtDev*(dst: ptr WmmaX16Dev, src: ptr uint16) {.importc: "wmmaLoad16BNtDev", header: WmmaDevHelpersHeader.}
   proc wmmaStore16BNtDev*(dst: ptr uint16, lo, hi: uint64) {.importc: "wmmaStore16BNtDev", header: WmmaDevHelpersHeader.}
   proc wmmaFdot2Dev*(a, b: uint32, acc: cfloat): cfloat {.importc: "wmmaFdot2Dev", header: WmmaDevHelpersHeader.}
+  proc wmmaHalf4DotF32Dev*(x4: uint64, a0, a1, a2, a3, acc: cfloat): cfloat {.importc: "wmmaHalf4DotF32Dev", header: WmmaDevHelpersHeader.}
   proc wmmaPermB32Dev*(hi, lo, sel: uint32): uint32 {.importc: "wmmaPermB32Dev", header: WmmaDevHelpersHeader.}
   proc wmmaPackSameHalf2Dev*(v: cfloat): uint32 {.importc: "wmmaPackSameHalf2Dev", header: WmmaDevHelpersHeader.}
   proc wmmaUnpackQ4Half2Dev*(bits02, dsH2, mdH2: uint32): uint32 {.importc: "wmmaUnpackQ4Half2Dev", header: WmmaDevHelpersHeader.}
