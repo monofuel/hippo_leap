@@ -5121,27 +5121,38 @@ when HasWmma16:
             hippoSyncthreads()
 
             if activeWarp:
+              let bTile = int(warpN * 16'i32) * WmmaStride64
+              let aTile = int(warpM * 16'i32) * WmmaStride64
+              when tileBn == WmmaBn64:
+                let bTile1 = int(warpN * 16'i32 + 32'i32) * WmmaStride64
               template stepGU(kOff: static int) =
-                var fragB {.noinit.}: HippoWmmaHalf16
-                var fragAg {.noinit.}: HippoWmmaHalf16
-                wmmaLoadFrag16Vec(fragB, addr sX[bRowBase + kOff])
-                wmmaLoadFrag16Vec(fragAg, addr sWg[aRowBase + kOff])
-                cg = hippoWmmaF32_16x16x16_f16(fragB, fragAg, cg)
-                var fragAu {.noinit.}: HippoWmmaHalf16
-                wmmaLoadFrag16Vec(fragAu, addr sWu[aRowBase + kOff])
-                cu = hippoWmmaF32_16x16x16_f16(fragB, fragAu, cu)
+                var fragB {.noinit.}: HippoWmmaTileFrag
+                var fragAg {.noinit.}: HippoWmmaTileFrag
+                wmmaLoadTile16(fragB, addr sX[bTile + kOff], WmmaStride64, lane16)
+                wmmaLoadTile16(fragAg, addr sWg[aTile + kOff], WmmaStride64, lane16)
+                cg = wmmaMmaNative(fragB, fragAg, cg)
+                var fragAu {.noinit.}: HippoWmmaTileFrag
+                wmmaLoadTile16(fragAu, addr sWu[aTile + kOff], WmmaStride64, lane16)
+                cu = wmmaMmaNative(fragB, fragAu, cu)
                 when tileBn == WmmaBn64:
                   if activeWarp1:
-                    var fragB1 {.noinit.}: HippoWmmaHalf16
-                    wmmaLoadFrag16Vec(fragB1, addr sX[bRowBase1 + kOff])
-                    cg1 = hippoWmmaF32_16x16x16_f16(fragB1, fragAg, cg1)
-                    cu1 = hippoWmmaF32_16x16x16_f16(fragB1, fragAu, cu1)
+                    var fragB1 {.noinit.}: HippoWmmaTileFrag
+                    wmmaLoadTile16(fragB1, addr sX[bTile1 + kOff], WmmaStride64, lane16)
+                    cg1 = wmmaMmaNative(fragB1, fragAg, cg1)
+                    cu1 = wmmaMmaNative(fragB1, fragAu, cu1)
               stepGU(0); stepGU(16); stepGU(32); stepGU(48)
             hippoSyncthreads()
 
         runSp(0); runSp(1); runSp(2); runSp(3)
         kBase = kBase + 256'i32
 
+      if activeWarp:
+        wmmaFinalizeAcc(cg)
+        wmmaFinalizeAcc(cu)
+        when tileBn == WmmaBn64:
+          if activeWarp1:
+            wmmaFinalizeAcc(cg1)
+            wmmaFinalizeAcc(cu1)
       let r = rowBase + warpM * 16'i32 + lane16
       if r < expertRows and activeWarp:
         let dArr = cast[ptr UncheckedArray[uint16]](dGateUp)
@@ -5596,27 +5607,38 @@ when HasWmma16:
             hippoSyncthreads()
 
             if activeWarp:
+              let bTile = int(warpN * 16'i32) * WmmaStride64
+              let aTile = int(warpM * 16'i32) * WmmaStride64
+              when tileBn == WmmaBn64:
+                let bTile1 = int(warpN * 16'i32 + 32'i32) * WmmaStride64
               template stepGU(kOff: static int) =
-                var fragB {.noinit.}: HippoWmmaHalf16
-                var fragAg {.noinit.}: HippoWmmaHalf16
-                wmmaLoadFrag16Vec(fragB, addr sX[bRowBase + kOff])
-                wmmaLoadFrag16Vec(fragAg, addr sWg[aRowBase + kOff])
-                cg = hippoWmmaF32_16x16x16_f16(fragB, fragAg, cg)
-                var fragAu {.noinit.}: HippoWmmaHalf16
-                wmmaLoadFrag16Vec(fragAu, addr sWu[aRowBase + kOff])
-                cu = hippoWmmaF32_16x16x16_f16(fragB, fragAu, cu)
+                var fragB {.noinit.}: HippoWmmaTileFrag
+                var fragAg {.noinit.}: HippoWmmaTileFrag
+                wmmaLoadTile16(fragB, addr sX[bTile + kOff], WmmaStride64, lane16)
+                wmmaLoadTile16(fragAg, addr sWg[aTile + kOff], WmmaStride64, lane16)
+                cg = wmmaMmaNative(fragB, fragAg, cg)
+                var fragAu {.noinit.}: HippoWmmaTileFrag
+                wmmaLoadTile16(fragAu, addr sWu[aTile + kOff], WmmaStride64, lane16)
+                cu = wmmaMmaNative(fragB, fragAu, cu)
                 when tileBn == WmmaBn64:
                   if activeWarp1:
-                    var fragB1 {.noinit.}: HippoWmmaHalf16
-                    wmmaLoadFrag16Vec(fragB1, addr sX[bRowBase1 + kOff])
-                    cg1 = hippoWmmaF32_16x16x16_f16(fragB1, fragAg, cg1)
-                    cu1 = hippoWmmaF32_16x16x16_f16(fragB1, fragAu, cu1)
+                    var fragB1 {.noinit.}: HippoWmmaTileFrag
+                    wmmaLoadTile16(fragB1, addr sX[bTile1 + kOff], WmmaStride64, lane16)
+                    cg1 = wmmaMmaNative(fragB1, fragAg, cg1)
+                    cu1 = wmmaMmaNative(fragB1, fragAu, cu1)
               stepGU(0); stepGU(16); stepGU(32); stepGU(48)
             hippoSyncthreads()
 
         runSp(0); runSp(1); runSp(2); runSp(3)
         kBase = kBase + 256'i32
 
+      if activeWarp:
+        wmmaFinalizeAcc(cg)
+        wmmaFinalizeAcc(cu)
+        when tileBn == WmmaBn64:
+          if activeWarp1:
+            wmmaFinalizeAcc(cg1)
+            wmmaFinalizeAcc(cu1)
       let r = rowBase + warpM * 16'i32 + lane16
       if r < expertRows and activeWarp:
         let dArr = cast[ptr UncheckedArray[uint16]](dGateUp)
@@ -5976,23 +5998,32 @@ when HasWmma16:
             hippoSyncthreads()
 
             if activeWarp:
+              let bTile = int(warpN * 16'i32) * WmmaStride64
+              let aTile = int(warpM * 16'i32) * WmmaStride64
+              when tileBn == WmmaBn64:
+                let bTile1 = int(warpN * 16'i32 + 32'i32) * WmmaStride64
               template stepK(kOff: static int) =
-                var fragB {.noinit.}: HippoWmmaHalf16
-                var fragA {.noinit.}: HippoWmmaHalf16
-                wmmaLoadFrag16Vec(fragB, addr sX[bRowBase + kOff])
-                wmmaLoadFrag16Vec(fragA, addr sW[aRowBase + kOff])
-                c0 = hippoWmmaF32_16x16x16_f16(fragB, fragA, c0)
+                var fragB {.noinit.}: HippoWmmaTileFrag
+                var fragA {.noinit.}: HippoWmmaTileFrag
+                wmmaLoadTile16(fragB, addr sX[bTile + kOff], WmmaStride64, lane16)
+                wmmaLoadTile16(fragA, addr sW[aTile + kOff], WmmaStride64, lane16)
+                c0 = wmmaMmaNative(fragB, fragA, c0)
                 when tileBn == WmmaBn64:
                   if activeWarp1:
-                    var fragB1 {.noinit.}: HippoWmmaHalf16
-                    wmmaLoadFrag16Vec(fragB1, addr sX[bRowBase1 + kOff])
-                    c1 = hippoWmmaF32_16x16x16_f16(fragB1, fragA, c1)
+                    var fragB1 {.noinit.}: HippoWmmaTileFrag
+                    wmmaLoadTile16(fragB1, addr sX[bTile1 + kOff], WmmaStride64, lane16)
+                    c1 = wmmaMmaNative(fragB1, fragA, c1)
               stepK(0); stepK(16); stepK(32); stepK(48)
             hippoSyncthreads()
 
         runSp(0); runSp(1); runSp(2); runSp(3)
         kBase = kBase + 256'i32
 
+      if activeWarp:
+        wmmaFinalizeAcc(c0)
+        when tileBn == WmmaBn64:
+          if activeWarp1:
+            wmmaFinalizeAcc(c1)
       let r = rowBase + warpM * 16'i32 + lane16
       if r < outRows and activeWarp:
         let tokBase = warpN * 16'i32 + laneHi
@@ -6201,17 +6232,21 @@ when HasWmma16:
                   qhP = hippoLoadU64(addr dw[nbs + 128'i64 + int64(nH2 * 32'i32 + wQ4 * 8'i32)])
 
             if activeWarp:
+              let bTile = int(warpN * 16'i32) * WmmaStride64
+              let aTile = int(warpM * 16'i32) * WmmaStride64
+              when tileBn == WmmaBn64:
+                let bTile1 = int(warpN * 16'i32 + 32'i32) * WmmaStride64
               template stepK(kOff: static int) =
-                var fragB {.noinit.}: HippoWmmaHalf16
-                var fragA {.noinit.}: HippoWmmaHalf16
-                wmmaLoadFrag16Vec(fragB, addr sX[bRowBase + kOff])
-                wmmaLoadFrag16Vec(fragA, addr sW[aRowBase + kOff])
-                c0 = hippoWmmaF32_16x16x16_f16(fragB, fragA, c0)
+                var fragB {.noinit.}: HippoWmmaTileFrag
+                var fragA {.noinit.}: HippoWmmaTileFrag
+                wmmaLoadTile16(fragB, addr sX[bTile + kOff], WmmaStride64, lane16)
+                wmmaLoadTile16(fragA, addr sW[aTile + kOff], WmmaStride64, lane16)
+                c0 = wmmaMmaNative(fragB, fragA, c0)
                 when tileBn == WmmaBn64:
                   if activeWarp1:
-                    var fragB1 {.noinit.}: HippoWmmaHalf16
-                    wmmaLoadFrag16Vec(fragB1, addr sX[bRowBase1 + kOff])
-                    c1 = hippoWmmaF32_16x16x16_f16(fragB1, fragA, c1)
+                    var fragB1 {.noinit.}: HippoWmmaTileFrag
+                    wmmaLoadTile16(fragB1, addr sX[bTile1 + kOff], WmmaStride64, lane16)
+                    c1 = wmmaMmaNative(fragB1, fragA, c1)
               stepK(0); stepK(16); stepK(32); stepK(48)
             hippoSyncthreads()
 
@@ -6219,6 +6254,11 @@ when HasWmma16:
         runSub(1, sc2, sc3, kBase + 64'i32)
         kBase = kBase + 128'i32
 
+      if activeWarp:
+        wmmaFinalizeAcc(c0)
+        when tileBn == WmmaBn64:
+          if activeWarp1:
+            wmmaFinalizeAcc(c1)
       let r = rowBase + warpM * 16'i32 + lane16
       if r < outRows and activeWarp:
         let tokBase = warpN * 16'i32 + laneHi
@@ -6841,23 +6881,32 @@ when HasWmma16:
             hippoSyncthreads()
 
             if activeWarp:
+              let bTile = int(warpN * 16'i32) * WmmaStride64
+              let aTile = int(warpM * 16'i32) * WmmaStride64
+              when tileBn == WmmaBn64:
+                let bTile1 = int(warpN * 16'i32 + 32'i32) * WmmaStride64
               template stepK(kOff: static int) =
-                var fragB {.noinit.}: HippoWmmaHalf16
-                var fragA {.noinit.}: HippoWmmaHalf16
-                wmmaLoadFrag16Vec(fragB, addr sX[bRowBase + kOff])
-                wmmaLoadFrag16Vec(fragA, addr sW[aRowBase + kOff])
-                c0 = hippoWmmaF32_16x16x16_f16(fragB, fragA, c0)
+                var fragB {.noinit.}: HippoWmmaTileFrag
+                var fragA {.noinit.}: HippoWmmaTileFrag
+                wmmaLoadTile16(fragB, addr sX[bTile + kOff], WmmaStride64, lane16)
+                wmmaLoadTile16(fragA, addr sW[aTile + kOff], WmmaStride64, lane16)
+                c0 = wmmaMmaNative(fragB, fragA, c0)
                 when tileBn == WmmaBn64:
                   if activeWarp1:
-                    var fragB1 {.noinit.}: HippoWmmaHalf16
-                    wmmaLoadFrag16Vec(fragB1, addr sX[bRowBase1 + kOff])
-                    c1 = hippoWmmaF32_16x16x16_f16(fragB1, fragA, c1)
+                    var fragB1 {.noinit.}: HippoWmmaTileFrag
+                    wmmaLoadTile16(fragB1, addr sX[bTile1 + kOff], WmmaStride64, lane16)
+                    c1 = wmmaMmaNative(fragB1, fragA, c1)
               stepK(0); stepK(16); stepK(32); stepK(48)
             hippoSyncthreads()
 
         runSp(0); runSp(1); runSp(2); runSp(3)
         kBase = kBase + 256'i32
 
+      if activeWarp:
+        wmmaFinalizeAcc(c0)
+        when tileBn == WmmaBn64:
+          if activeWarp1:
+            wmmaFinalizeAcc(c1)
       let r = rowBase + warpM * 16'i32 + lane16
       if r < outRows and activeWarp:
         let tokBase = warpN * 16'i32 + laneHi

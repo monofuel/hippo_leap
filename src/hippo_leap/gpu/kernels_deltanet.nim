@@ -1661,15 +1661,15 @@ when HippoWarpSize >= 32:
         let isQK = warpId shr 1'i32
         let kHalf = (warpId and 1'i32) * 64'i32
         var acc = hippoWmmaZeroF32()
-        let rowBase = int(lane16) * DnWyStride128 + int(kHalf)
         template stepG4(ko: static int) =
-          var fA {.noinit.}: HippoWmmaHalf16
-          var fB {.noinit.}: HippoWmmaHalf16
-          wmmaLoadFrag16Vec(fB, addr sK[rowBase + ko])
+          var fA {.noinit.}: HippoWmmaTileFrag
+          var fB {.noinit.}: HippoWmmaTileFrag
+          wmmaLoadTile16(fB, addr sK[int(kHalf) + ko], DnWyStride128, lane16)
           if isQK == 0'i32: fA = fB
-          else: wmmaLoadFrag16Vec(fA, addr sQ[rowBase + ko])
-          acc = hippoWmmaF32_16x16x16_f16(fA, fB, acc)
+          else: wmmaLoadTile16(fA, addr sQ[int(kHalf) + ko], DnWyStride128, lane16)
+          acc = wmmaMmaNative(fA, fB, acc)
         stepG4(0); stepG4(16); stepG4(32); stepG4(48)
+        wmmaFinalizeAcc(acc)
         let wBase = int(warpId) * 256
         dnWyUnroll8(i):
           let m = laneHi + cint(i * 2)
@@ -1764,20 +1764,22 @@ when HippoWarpSize >= 32:
 
       let wWyDst = cast[ptr UncheckedArray[uint16]](wWyOut)
       let u0Dst = cast[ptr UncheckedArray[uint16]](u0Out)
-      var fT {.noinit.}: HippoWmmaHalf16
-      wmmaLoadFrag16Vec(fT, addr sT[int(lane16) * DnWyStride16C])
-      var fB0 {.noinit.}: HippoWmmaHalf16
-      var fB1 {.noinit.}: HippoWmmaHalf16
-      let k0Base = int(kWarpBase + lane16) * DnWyStride16C
-      let k1Base = int(kWarpBase + 16'i32 + lane16) * DnWyStride16C
-      wmmaLoadFrag16Vec(fB0, addr sWT[k0Base])
-      wmmaLoadFrag16Vec(fB1, addr sWT[k1Base])
-      let w0 = hippoWmmaF32_16x16x16_f16(fT, fB0, hippoWmmaZeroF32())
-      let w1 = hippoWmmaF32_16x16x16_f16(fT, fB1, hippoWmmaZeroF32())
-      wmmaLoadFrag16Vec(fB0, addr sVT[k0Base])
-      wmmaLoadFrag16Vec(fB1, addr sVT[k1Base])
-      let u0 = hippoWmmaF32_16x16x16_f16(fT, fB0, hippoWmmaZeroF32())
-      let u1 = hippoWmmaF32_16x16x16_f16(fT, fB1, hippoWmmaZeroF32())
+      var fT {.noinit.}: HippoWmmaTileFrag
+      wmmaLoadTile16(fT, addr sT[0], DnWyStride16C, lane16)
+      var fB0 {.noinit.}: HippoWmmaTileFrag
+      var fB1 {.noinit.}: HippoWmmaTileFrag
+      let k0Tile = int(kWarpBase) * DnWyStride16C
+      let k1Tile = int(kWarpBase + 16'i32) * DnWyStride16C
+      wmmaLoadTile16(fB0, addr sWT[k0Tile], DnWyStride16C, lane16)
+      wmmaLoadTile16(fB1, addr sWT[k1Tile], DnWyStride16C, lane16)
+      var w0 = wmmaMmaNative(fT, fB0, hippoWmmaZeroF32())
+      var w1 = wmmaMmaNative(fT, fB1, hippoWmmaZeroF32())
+      wmmaFinalizeAcc(w0); wmmaFinalizeAcc(w1)
+      wmmaLoadTile16(fB0, addr sVT[k0Tile], DnWyStride16C, lane16)
+      wmmaLoadTile16(fB1, addr sVT[k1Tile], DnWyStride16C, lane16)
+      var u0 = wmmaMmaNative(fT, fB0, hippoWmmaZeroF32())
+      var u1 = wmmaMmaNative(fT, fB1, hippoWmmaZeroF32())
+      wmmaFinalizeAcc(u0); wmmaFinalizeAcc(u1)
       dnWyUnroll8(i):
         let m = laneHi + cint(i * 2)
         let rowO = chunkElemBase + int64(m) * 128'i64 + int64(kWarpBase + lane16)
@@ -1884,23 +1886,26 @@ when HippoWarpSize >= 32:
           ui = ui + 128'i32
         hippoSyncthreads()
 
-        var fBS0 {.noinit.}: HippoWmmaHalf16
-        var fBS1 {.noinit.}: HippoWmmaHalf16
-        packS8(sL0, sL1, sL2, sL3, sL4, sL5, sL6, sL7, fBS0)
-        packS8(sH0, sH1, sH2, sH3, sH4, sH5, sH6, sH7, fBS1)
+        var fBS0Raw {.noinit.}: HippoWmmaHalf16
+        var fBS1Raw {.noinit.}: HippoWmmaHalf16
+        packS8(sL0, sL1, sL2, sL3, sL4, sL5, sL6, sL7, fBS0Raw)
+        packS8(sH0, sH1, sH2, sH3, sH4, sH5, sH6, sH7, fBS1Raw)
+        let fBS0 = wmmaPackTileFromHalf16(fBS0Raw)
+        let fBS1 = wmmaPackTileFromHalf16(fBS1Raw)
 
-        var fA0 {.noinit.}: HippoWmmaHalf16
-        var fA1 {.noinit.}: HippoWmmaHalf16
-        let wRowBase = int(lane16) * DnWyStride128 + int(kWarpBase)
-        wmmaLoadFrag16Vec(fA0, addr sW[wRowBase])
-        wmmaLoadFrag16Vec(fA1, addr sW[wRowBase + 16])
-        var wsAcc = hippoWmmaF32_16x16x16_f16(fA0, fBS0, hippoWmmaZeroF32())
-        wsAcc = hippoWmmaF32_16x16x16_f16(fA1, fBS1, wsAcc)
+        var fA0 {.noinit.}: HippoWmmaTileFrag
+        var fA1 {.noinit.}: HippoWmmaTileFrag
+        wmmaLoadTile16(fA0, addr sW[int(kWarpBase)], DnWyStride128, lane16)
+        wmmaLoadTile16(fA1, addr sW[int(kWarpBase) + 16], DnWyStride128, lane16)
+        var wsAcc = wmmaMmaNative(fA0, fBS0, hippoWmmaZeroF32())
+        wsAcc = wmmaMmaNative(fA1, fBS1, wsAcc)
+        wmmaFinalizeAcc(wsAcc)
 
-        wmmaLoadFrag16Vec(fA0, addr sQ[wRowBase])
-        wmmaLoadFrag16Vec(fA1, addr sQ[wRowBase + 16])
-        var qsAcc = hippoWmmaF32_16x16x16_f16(fA0, fBS0, hippoWmmaZeroF32())
-        qsAcc = hippoWmmaF32_16x16x16_f16(fA1, fBS1, qsAcc)
+        wmmaLoadTile16(fA0, addr sQ[int(kWarpBase)], DnWyStride128, lane16)
+        wmmaLoadTile16(fA1, addr sQ[int(kWarpBase) + 16], DnWyStride128, lane16)
+        var qsAcc = wmmaMmaNative(fA0, fBS0, hippoWmmaZeroF32())
+        qsAcc = wmmaMmaNative(fA1, fBS1, qsAcc)
+        wmmaFinalizeAcc(qsAcc)
 
         dnWyUnroll8(i):
           let m = laneHi + cint(i * 2)
@@ -1921,17 +1926,17 @@ when HippoWarpSize >= 32:
           let m = laneHi + cint(i * 2)
           sPart[wBase + int(m) * DnWyStride16 + int(lane16)] = hippoWmmaGetF32(qsAcc, i)
 
-        var fBU {.noinit.}: HippoWmmaHalf16
-        let uBase = int(lane16) * DnWyStride16
-        wmmaLoadFrag16Vec(fBU, addr sU16T[uBase])
-        var fKd0 {.noinit.}: HippoWmmaHalf16
-        var fKd1 {.noinit.}: HippoWmmaHalf16
-        let kd0Base = int(kWarpBase + lane16) * DnWyStride16
-        let kd1Base = int(kWarpBase + 16'i32 + lane16) * DnWyStride16
-        wmmaLoadFrag16Vec(fKd0, addr sKdT[kd0Base])
-        wmmaLoadFrag16Vec(fKd1, addr sKdT[kd1Base])
-        let dS0 = hippoWmmaF32_16x16x16_f16(fKd0, fBU, hippoWmmaZeroF32())
-        let dS1 = hippoWmmaF32_16x16x16_f16(fKd1, fBU, hippoWmmaZeroF32())
+        var fBU {.noinit.}: HippoWmmaTileFrag
+        wmmaLoadTile16(fBU, addr sU16T[0], DnWyStride16, lane16)
+        var fKd0 {.noinit.}: HippoWmmaTileFrag
+        var fKd1 {.noinit.}: HippoWmmaTileFrag
+        let kd0Tile = int(kWarpBase) * DnWyStride16
+        let kd1Tile = int(kWarpBase + 16'i32) * DnWyStride16
+        wmmaLoadTile16(fKd0, addr sKdT[kd0Tile], DnWyStride16, lane16)
+        wmmaLoadTile16(fKd1, addr sKdT[kd1Tile], DnWyStride16, lane16)
+        var dS0 = wmmaMmaNative(fKd0, fBU, hippoWmmaZeroF32())
+        var dS1 = wmmaMmaNative(fKd1, fBU, hippoWmmaZeroF32())
+        wmmaFinalizeAcc(dS0); wmmaFinalizeAcc(dS1)
         let gDecay = gDecA[h * nChunks + cIdx]
         sL0 = hippoFmaf(sL0, gDecay, hippoWmmaGetF32(dS0, 0)); sL1 = hippoFmaf(sL1, gDecay, hippoWmmaGetF32(dS0, 1))
         sL2 = hippoFmaf(sL2, gDecay, hippoWmmaGetF32(dS0, 2)); sL3 = hippoFmaf(sL3, gDecay, hippoWmmaGetF32(dS0, 3))
@@ -1943,10 +1948,10 @@ when HippoWarpSize >= 32:
         sH6 = hippoFmaf(sH6, gDecay, hippoWmmaGetF32(dS1, 6)); sH7 = hippoFmaf(sH7, gDecay, hippoWmmaGetF32(dS1, 7))
 
         if warpId == 0'i32:
-          var fLq {.noinit.}: HippoWmmaHalf16
-          let lqOff = int(lane16) * DnWyStride16
-          wmmaLoadFrag16Vec(fLq, addr sLq[lqOff])
-          let oIntra = hippoWmmaF32_16x16x16_f16(fLq, fBU, hippoWmmaZeroF32())
+          var fLq {.noinit.}: HippoWmmaTileFrag
+          wmmaLoadTile16(fLq, addr sLq[0], DnWyStride16, lane16)
+          var oIntra = wmmaMmaNative(fLq, fBU, hippoWmmaZeroF32())
+          wmmaFinalizeAcc(oIntra)
           dnWyUnroll8(i):
             let m = laneHi + cint(i * 2)
             sV[int(m) * DnWyStride16 + int(lane16)] = hippoWmmaGetF32(oIntra, i)
@@ -2112,30 +2117,35 @@ when HippoWarpSize >= 32:
           sV1[ui4 + 3] = hippoHalfToFloat(uint16(p1 shr 48'u64))
         hippoSyncthreads()
 
-        var fA {.noinit.}: HippoWmmaHalf16
-        var fBS0 {.noinit.}: HippoWmmaHalf16
-        var fBS1 {.noinit.}: HippoWmmaHalf16
+        var fA {.noinit.}: HippoWmmaTileFrag
+        var fBS0Raw {.noinit.}: HippoWmmaHalf16
+        var fBS1Raw {.noinit.}: HippoWmmaHalf16
         var ws0 = hippoWmmaZeroF32(); var ws1 = hippoWmmaZeroF32()
         var qs0 = hippoWmmaZeroF32(); var qs1 = hippoWmmaZeroF32()
-        let wRowBase = int(lane16) * DnWyStride128 + int(kWarpBase)
 
-        packS8(aL0, aL1, aL2, aL3, aL4, aL5, aL6, aL7, fBS0)
-        packS8(bL0, bL1, bL2, bL3, bL4, bL5, bL6, bL7, fBS1)
-        wmmaLoadFrag16Vec(fA, addr sW[wRowBase])
-        ws0 = hippoWmmaF32_16x16x16_f16(fA, fBS0, ws0)
-        ws1 = hippoWmmaF32_16x16x16_f16(fA, fBS1, ws1)
-        wmmaLoadFrag16Vec(fA, addr sQ[wRowBase])
-        qs0 = hippoWmmaF32_16x16x16_f16(fA, fBS0, qs0)
-        qs1 = hippoWmmaF32_16x16x16_f16(fA, fBS1, qs1)
+        packS8(aL0, aL1, aL2, aL3, aL4, aL5, aL6, aL7, fBS0Raw)
+        packS8(bL0, bL1, bL2, bL3, bL4, bL5, bL6, bL7, fBS1Raw)
+        var fBS0 = wmmaPackTileFromHalf16(fBS0Raw)
+        var fBS1 = wmmaPackTileFromHalf16(fBS1Raw)
+        wmmaLoadTile16(fA, addr sW[int(kWarpBase)], DnWyStride128, lane16)
+        ws0 = wmmaMmaNative(fA, fBS0, ws0)
+        ws1 = wmmaMmaNative(fA, fBS1, ws1)
+        wmmaLoadTile16(fA, addr sQ[int(kWarpBase)], DnWyStride128, lane16)
+        qs0 = wmmaMmaNative(fA, fBS0, qs0)
+        qs1 = wmmaMmaNative(fA, fBS1, qs1)
 
-        packS8(aH0, aH1, aH2, aH3, aH4, aH5, aH6, aH7, fBS0)
-        packS8(bH0, bH1, bH2, bH3, bH4, bH5, bH6, bH7, fBS1)
-        wmmaLoadFrag16Vec(fA, addr sW[wRowBase + 16])
-        ws0 = hippoWmmaF32_16x16x16_f16(fA, fBS0, ws0)
-        ws1 = hippoWmmaF32_16x16x16_f16(fA, fBS1, ws1)
-        wmmaLoadFrag16Vec(fA, addr sQ[wRowBase + 16])
-        qs0 = hippoWmmaF32_16x16x16_f16(fA, fBS0, qs0)
-        qs1 = hippoWmmaF32_16x16x16_f16(fA, fBS1, qs1)
+        packS8(aH0, aH1, aH2, aH3, aH4, aH5, aH6, aH7, fBS0Raw)
+        packS8(bH0, bH1, bH2, bH3, bH4, bH5, bH6, bH7, fBS1Raw)
+        fBS0 = wmmaPackTileFromHalf16(fBS0Raw)
+        fBS1 = wmmaPackTileFromHalf16(fBS1Raw)
+        wmmaLoadTile16(fA, addr sW[int(kWarpBase) + 16], DnWyStride128, lane16)
+        ws0 = wmmaMmaNative(fA, fBS0, ws0)
+        ws1 = wmmaMmaNative(fA, fBS1, ws1)
+        wmmaLoadTile16(fA, addr sQ[int(kWarpBase) + 16], DnWyStride128, lane16)
+        qs0 = wmmaMmaNative(fA, fBS0, qs0)
+        qs1 = wmmaMmaNative(fA, fBS1, qs1)
+        wmmaFinalizeAcc(ws0); wmmaFinalizeAcc(ws1)
+        wmmaFinalizeAcc(qs0); wmmaFinalizeAcc(qs1)
         hippoSyncthreads()
 
         dnWyUnroll8(i):
@@ -2164,33 +2174,35 @@ when HippoWarpSize >= 32:
           sPart0[po] = hippoWmmaGetF32(qs0, i)
           sPart1[po] = hippoWmmaGetF32(qs1, i)
 
-        let uBase = int(lane16) * DnWyStride16
-        let kd0Base = int(kWarpBase + lane16) * DnWyStride16
-        let kd1Base = int(kWarpBase + 16'i32 + lane16) * DnWyStride16
+        let kd0Tile = int(kWarpBase) * DnWyStride16
+        let kd1Tile = int(kWarpBase + 16'i32) * DnWyStride16
         let gDecay = gDecA[h * nChunks + cIdx]
         template updS(fKd, fBU: untyped, r0, r1, r2, r3, r4, r5, r6, r7: var cfloat) =
-          let dS = hippoWmmaF32_16x16x16_f16(fKd, fBU, hippoWmmaZeroF32())
+          var dS = wmmaMmaNative(fKd, fBU, hippoWmmaZeroF32())
+          wmmaFinalizeAcc(dS)
           r0 = hippoFmaf(r0, gDecay, hippoWmmaGetF32(dS, 0)); r1 = hippoFmaf(r1, gDecay, hippoWmmaGetF32(dS, 1))
           r2 = hippoFmaf(r2, gDecay, hippoWmmaGetF32(dS, 2)); r3 = hippoFmaf(r3, gDecay, hippoWmmaGetF32(dS, 3))
           r4 = hippoFmaf(r4, gDecay, hippoWmmaGetF32(dS, 4)); r5 = hippoFmaf(r5, gDecay, hippoWmmaGetF32(dS, 5))
           r6 = hippoFmaf(r6, gDecay, hippoWmmaGetF32(dS, 6)); r7 = hippoFmaf(r7, gDecay, hippoWmmaGetF32(dS, 7))
-        wmmaLoadFrag16Vec(fBS0, addr sU16T0[uBase])
-        wmmaLoadFrag16Vec(fBS1, addr sU16T1[uBase])
-        wmmaLoadFrag16Vec(fA, addr sKdT[kd0Base])
+        wmmaLoadTile16(fBS0, addr sU16T0[0], DnWyStride16, lane16)
+        wmmaLoadTile16(fBS1, addr sU16T1[0], DnWyStride16, lane16)
+        wmmaLoadTile16(fA, addr sKdT[kd0Tile], DnWyStride16, lane16)
         updS(fA, fBS0, aL0, aL1, aL2, aL3, aL4, aL5, aL6, aL7)
         updS(fA, fBS1, bL0, bL1, bL2, bL3, bL4, bL5, bL6, bL7)
-        wmmaLoadFrag16Vec(fA, addr sKdT[kd1Base])
+        wmmaLoadTile16(fA, addr sKdT[kd1Tile], DnWyStride16, lane16)
         updS(fA, fBS0, aH0, aH1, aH2, aH3, aH4, aH5, aH6, aH7)
         updS(fA, fBS1, bH0, bH1, bH2, bH3, bH4, bH5, bH6, bH7)
         if warpId == 0'i32:
-          wmmaLoadFrag16Vec(fA, addr sLq[uBase])
-          let oI0 = hippoWmmaF32_16x16x16_f16(fA, fBS0, hippoWmmaZeroF32())
+          wmmaLoadTile16(fA, addr sLq[0], DnWyStride16, lane16)
+          var oI0 = wmmaMmaNative(fA, fBS0, hippoWmmaZeroF32())
+          wmmaFinalizeAcc(oI0)
           dnWyUnroll8(i):
             let m = laneHi + cint(i * 2)
             sV0[int(m) * 16 + int(lane16)] = hippoWmmaGetF32(oI0, i)
         elif warpId == 1'i32:
-          wmmaLoadFrag16Vec(fA, addr sLq[uBase])
-          let oI1 = hippoWmmaF32_16x16x16_f16(fA, fBS1, hippoWmmaZeroF32())
+          wmmaLoadTile16(fA, addr sLq[0], DnWyStride16, lane16)
+          var oI1 = wmmaMmaNative(fA, fBS1, hippoWmmaZeroF32())
+          wmmaFinalizeAcc(oI1)
           dnWyUnroll8(i):
             let m = laneHi + cint(i * 2)
             sV1[int(m) * 16 + int(lane16)] = hippoWmmaGetF32(oI1, i)

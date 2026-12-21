@@ -63,6 +63,38 @@ static __device__ __forceinline__ HippoCudaMmaFrag4 hippoCudaLdmatrix16x16(
   return f;
 }
 
+// Pack a row-major HippoCudaWmmaHalf16 (lane L holds row L&15, cols 0..15) into
+// native m16n8k16 HippoCudaMmaFrag4 (8 warp shuffles, executed once before a K/KV loop).
+static __device__ __forceinline__ HippoCudaMmaFrag4 hippoCudaPackFrag4FromHalf16(
+    HippoCudaWmmaHalf16 a) {
+  unsigned int lane;
+  asm("mov.u32 %0, %%laneid;" : "=r"(lane));
+  const unsigned int g = lane >> 2;
+  const unsigned int t = lane & 3u;
+  const unsigned int isHi = lane >> 4;
+  const unsigned int srcLo = g | ((t & 1u) << 4);
+  const unsigned int srcHi = (g + 8u) | ((t & 1u) << 4);
+  const unsigned int mask = 0xFFFFFFFFu;
+  const unsigned int s01 = isHi ? a.u[1] : a.u[0];
+  const unsigned int s23 = isHi ? a.u[3] : a.u[2];
+  const unsigned int s45 = isHi ? a.u[5] : a.u[4];
+  const unsigned int s67 = isHi ? a.u[7] : a.u[6];
+  const unsigned int a0_01 = __shfl_sync(mask, s01, srcLo);
+  const unsigned int a0_23 = __shfl_sync(mask, s23, srcLo);
+  const unsigned int a1_01 = __shfl_sync(mask, s01, srcHi);
+  const unsigned int a1_23 = __shfl_sync(mask, s23, srcHi);
+  const unsigned int a2_45 = __shfl_sync(mask, s45, srcLo);
+  const unsigned int a2_67 = __shfl_sync(mask, s67, srcLo);
+  const unsigned int a3_45 = __shfl_sync(mask, s45, srcHi);
+  const unsigned int a3_67 = __shfl_sync(mask, s67, srcHi);
+  HippoCudaMmaFrag4 f;
+  f.r[0] = (t & 2u) ? a0_23 : a0_01;
+  f.r[1] = (t & 2u) ? a1_23 : a1_01;
+  f.r[2] = (t & 2u) ? a2_67 : a2_45;
+  f.r[3] = (t & 2u) ? a3_67 : a3_45;
+  return f;
+}
+
 static __device__ __forceinline__ float hippoCudaWmmaFdot2Internal(unsigned int a, unsigned int b, float acc);
 
 // Native-accumulator 16x16x16 FP16->FP32 MMA: accumulates directly into c.f[0..7] in NVIDIA

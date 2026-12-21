@@ -112,6 +112,8 @@ elif HippoRuntime == "CUDA":
       importcpp: "hippoCudaWmmaF32_16x16x16_f16(@)", header: CudaWmmaHelpersHeader.}
     proc cCudaLdmatrix16x16*(tileBase: ptr uint16, strideU16: cint): HippoCudaMmaFrag4 {.
       importcpp: "hippoCudaLdmatrix16x16(@)", header: CudaWmmaHelpersHeader.}
+    proc cCudaPackFrag4FromHalf16*(a: HippoWmmaHalf16): HippoCudaMmaFrag4 {.
+      importcpp: "hippoCudaPackFrag4FromHalf16(@)", header: CudaWmmaHelpersHeader.}
     proc cCudaMmaNative16x16x16*(a, b: HippoCudaMmaFrag4, c: HippoWmmaFloat8): HippoWmmaFloat8 {.
       importcpp: "hippoCudaMmaNative16x16x16(@)", header: CudaWmmaHelpersHeader.}
     proc cCudaWmmaFinalizeToRdna3*(c: HippoWmmaFloat8): HippoWmmaFloat8 {.
@@ -245,7 +247,7 @@ proc gpuSupportsWmma16*(): bool {.inline.} =
       cachedGpuWmma16Support = 0
       return false
     let forceEnv = getEnv("HIPPO_LEAP_FORCE_CUDA_WMMA", "0").strip().toLowerAscii()
-    if forceEnv in ["1", "true", "on", "yes"]:
+    if forceEnv in ["1", "true", "on", "yes", "large"]:
       cachedGpuWmma16Support = 1
       return true
     let dev = hippoGetDevice()

@@ -220,16 +220,19 @@ when HasWmma16:
           cast[ptr uint64](addr sX[xDst + 4])[] = 0'u64
       hippoSyncthreads()
 
+      let aTile = int(warpM * 16'i32) * LoraWmmaAStride
+      let xTile = int(warpN * 16'i32) * LoraWmmaAStride
       template stepA(ko: static int) =
-        var fa {.noinit.}: HippoWmmaHalf16
-        var fb {.noinit.}: HippoWmmaHalf16
-        wmmaLoadFrag16Vec(fa, addr sA[aRowBase + ko])
-        wmmaLoadFrag16Vec(fb, addr sX[xRowBase + ko])
-        acc = hippoWmmaF32_16x16x16_f16(fb, fa, acc)
+        var fa {.noinit.}: HippoWmmaTileFrag
+        var fb {.noinit.}: HippoWmmaTileFrag
+        wmmaLoadTile16(fa, addr sA[aTile + ko], LoraWmmaAStride, lane16)
+        wmmaLoadTile16(fb, addr sX[xTile + ko], LoraWmmaAStride, lane16)
+        acc = wmmaMmaNative(fb, fa, acc)
       stepA(0); stepA(16); stepA(32); stepA(48)
       hippoSyncthreads()
       kCol = kCol + 64'i32
 
+    wmmaFinalizeAcc(acc)
     let rOut = rBase + warpM * 16'i32 + lane16
     if rOut < rank:
       let tmpArr = cast[ptr UncheckedArray[cfloat]](tmp)
@@ -312,13 +315,15 @@ when HasWmma16:
                 cast[ptr uint64](addr sA[aDst])[] = 0'u64
                 cast[ptr uint64](addr sA[aDst + 4])[] = 0'u64
             hippoSyncthreads()
+            let aTile = int(warpM * 16'i32) * LoraWmmaAStride
+            let xTile = int(warpN * 16'i32) * LoraWmmaAStride
             for ks in 0 ..< 4:
               let ko = ks * 16
-              var fa {.noinit.}: HippoWmmaHalf16
-              var fb {.noinit.}: HippoWmmaHalf16
-              wmmaLoadFrag16Vec(fa, addr sA[aRowBase + ko])
-              wmmaLoadFrag16Vec(fb, addr sX[xRowBase + ko])
-              accVar = hippoWmmaF32_16x16x16_f16(fb, fa, accVar)
+              var fa {.noinit.}: HippoWmmaTileFrag
+              var fb {.noinit.}: HippoWmmaTileFrag
+              wmmaLoadTile16(fa, addr sA[aTile + ko], LoraWmmaAStride, lane16)
+              wmmaLoadTile16(fb, addr sX[xTile + ko], LoraWmmaAStride, lane16)
+              accVar = wmmaMmaNative(fb, fa, accVar)
             hippoSyncthreads()
 
         doMatA(a0Arr, rank0, acc0)
@@ -329,6 +334,12 @@ when HasWmma16:
           doMatA(a3Arr, rank3, acc3)
         kCol = kCol + 64'i32
 
+      wmmaFinalizeAcc(acc0)
+      wmmaFinalizeAcc(acc1)
+      when nMats >= 3:
+        wmmaFinalizeAcc(acc2)
+      when nMats >= 4:
+        wmmaFinalizeAcc(acc3)
       let rOut = warpM * 16'i32 + lane16
       let tOff = tBase + warpN * 16'i32 + laneHi
       template storeMatA(dstPtr, rLim, accVar: untyped) =
@@ -415,22 +426,26 @@ when HasWmma16:
             cast[ptr uint64](addr sT[tDst])[] = 0'u64
         hippoSyncthreads()
 
+        let bTile = int(warpId * 16'i32) * LoraWmmaBStride
         template stepB(ko: static int) =
-          var fa {.noinit.}: HippoWmmaHalf16
-          var fb0 {.noinit.}: HippoWmmaHalf16
-          wmmaLoadFrag16Vec(fa, addr sB[bRowBase + ko])
-          wmmaLoadFrag16Vec(fb0, addr sT[tRowBase0 + ko])
-          acc0 = hippoWmmaF32_16x16x16_f16(fb0, fa, acc0)
+          var fa {.noinit.}: HippoWmmaTileFrag
+          var fb0 {.noinit.}: HippoWmmaTileFrag
+          wmmaLoadTile16(fa, addr sB[bTile + ko], LoraWmmaBStride, lane16)
+          wmmaLoadTile16(fb0, addr sT[ko], LoraWmmaBStride, lane16)
+          acc0 = wmmaMmaNative(fb0, fa, acc0)
           when tileN == 32:
-            var fb1 {.noinit.}: HippoWmmaHalf16
-            wmmaLoadFrag16Vec(fb1, addr sT[tRowBase1 + ko])
-            acc1 = hippoWmmaF32_16x16x16_f16(fb1, fa, acc1)
+            var fb1 {.noinit.}: HippoWmmaTileFrag
+            wmmaLoadTile16(fb1, addr sT[16 * LoraWmmaBStride + ko], LoraWmmaBStride, lane16)
+            acc1 = wmmaMmaNative(fb1, fa, acc1)
         stepB(0)
         if kCol + 16'i32 < rank:
           stepB(16)
         hippoSyncthreads()
         kCol = kCol + 32'i32
 
+      wmmaFinalizeAcc(acc0)
+      when tileN == 32:
+        wmmaFinalizeAcc(acc1)
       when tileN == 32 and yF16:
         if (outDim and 7'i32) == 0'i32 and (oBase + 64'i32) <= outDim:
           const EpStride = 68
@@ -580,18 +595,20 @@ when HasWmma16:
           cast[ptr uint64](addr sT[tDst])[] = 0'u64
         hippoSyncthreads()
 
+        let bTile = int(warpId * 16'i32) * LoraWmmaBStride
         template stepB(ko: static int) =
-          var fa {.noinit.}: HippoWmmaHalf16
-          var fb0 {.noinit.}: HippoWmmaHalf16
-          wmmaLoadFrag16Vec(fa, addr sB[bRowBase + ko])
-          wmmaLoadFrag16Vec(fb0, addr sT[tRowBase0 + ko])
-          acc0 = hippoWmmaF32_16x16x16_f16(fb0, fa, acc0)
+          var fa {.noinit.}: HippoWmmaTileFrag
+          var fb0 {.noinit.}: HippoWmmaTileFrag
+          wmmaLoadTile16(fa, addr sB[bTile + ko], LoraWmmaBStride, lane16)
+          wmmaLoadTile16(fb0, addr sT[ko], LoraWmmaBStride, lane16)
+          acc0 = wmmaMmaNative(fb0, fa, acc0)
         stepB(0)
         if kCol + 16'i32 < rank:
           stepB(16)
         hippoSyncthreads()
         kCol = kCol + 32'i32
 
+      wmmaFinalizeAcc(acc0)
       let oOut = oBase + warpId * 16'i32 + lane16
       if oOut < outDim:
         let dstArr = cast[ptr UncheckedArray[cfloat]](dst)
@@ -3017,16 +3034,19 @@ when HasWmma16:
       hippoSyncthreads()
 
       if activeWarp:
+        let xTile = int(warpId * 16'i32) * LoraWmmaAStride
         template stepA(ko: static int) =
-          var fa {.noinit.}: HippoWmmaHalf16
-          var fb {.noinit.}: HippoWmmaHalf16
-          wmmaLoadFrag16Vec(fa, addr sA[aRowBase + ko])
-          wmmaLoadFrag16Vec(fb, addr sX[xRowBase + ko])
-          acc = hippoWmmaF32_16x16x16_f16(fb, fa, acc)
+          var fa {.noinit.}: HippoWmmaTileFrag
+          var fb {.noinit.}: HippoWmmaTileFrag
+          wmmaLoadTile16(fa, addr sA[ko], LoraWmmaAStride, lane16)
+          wmmaLoadTile16(fb, addr sX[xTile + ko], LoraWmmaAStride, lane16)
+          acc = wmmaMmaNative(fb, fa, acc)
         stepA(0); stepA(16); stepA(32); stepA(48)
       hippoSyncthreads()
       kCol = kCol + 64'i32
 
+    if activeWarp:
+      wmmaFinalizeAcc(acc)
     let rOut = rBase + lane16
     if activeWarp and rOut < rank:
       let tmpArr = cast[ptr UncheckedArray[cfloat]](tmp)
@@ -3102,16 +3122,19 @@ when HasWmma16:
       hippoSyncthreads()
 
       if activeWarp:
+        let xTile = int(warpId * 16'i32) * LoraWmmaAStride
         template stepK(ko: static int) =
-          var fa {.noinit.}: HippoWmmaHalf16
-          var fb {.noinit.}: HippoWmmaHalf16
-          wmmaLoadFrag16Vec(fa, addr sA[aRowBase + ko])
-          wmmaLoadFrag16Vec(fb, addr sX[xRowBase + ko])
-          acc = hippoWmmaF32_16x16x16_f16(fb, fa, acc)
+          var fa {.noinit.}: HippoWmmaTileFrag
+          var fb {.noinit.}: HippoWmmaTileFrag
+          wmmaLoadTile16(fa, addr sA[ko], LoraWmmaAStride, lane16)
+          wmmaLoadTile16(fb, addr sX[xTile + ko], LoraWmmaAStride, lane16)
+          acc = wmmaMmaNative(fb, fa, acc)
         stepK(0); stepK(16); stepK(32); stepK(48)
       hippoSyncthreads()
       kCol = kCol + 64'i32
 
+    if activeWarp:
+      wmmaFinalizeAcc(acc)
     if activeWarp and lane16 < rank:
       let tmpArr = cast[ptr UncheckedArray[cfloat]](tmp)
       let pOff = warpId * 16'i32 + laneHi
@@ -3331,31 +3354,36 @@ when HasWmma16:
               cast[ptr uint64](addr sT[tDst])[] = 0'u64
         hippoSyncthreads()
 
+        let bTile = int(warpId * 16'i32) * LoraWmmaBStride
         template stepB(ko: static int) =
-          var fa {.noinit.}: HippoWmmaHalf16
-          wmmaLoadFrag16Vec(fa, addr sB[bRowBase + ko])
+          var fa {.noinit.}: HippoWmmaTileFrag
+          wmmaLoadTile16(fa, addr sB[bTile + ko], LoraWmmaBStride, lane16)
           block:
-            var fb0 {.noinit.}: HippoWmmaHalf16
-            wmmaLoadFrag16Vec(fb0, addr sT[tRowBase0 + ko])
-            acc0 = hippoWmmaF32_16x16x16_f16(fb0, fa, acc0)
+            var fb0 {.noinit.}: HippoWmmaTileFrag
+            wmmaLoadTile16(fb0, addr sT[ko], LoraWmmaBStride, lane16)
+            acc0 = wmmaMmaNative(fb0, fa, acc0)
           if pLen > 16'i32:
-            var fb1 {.noinit.}: HippoWmmaHalf16
-            wmmaLoadFrag16Vec(fb1, addr sT[tRowBase1 + ko])
-            acc1 = hippoWmmaF32_16x16x16_f16(fb1, fa, acc1)
+            var fb1 {.noinit.}: HippoWmmaTileFrag
+            wmmaLoadTile16(fb1, addr sT[16 * LoraWmmaBStride + ko], LoraWmmaBStride, lane16)
+            acc1 = wmmaMmaNative(fb1, fa, acc1)
           if pLen > 32'i32:
-            var fb2 {.noinit.}: HippoWmmaHalf16
-            wmmaLoadFrag16Vec(fb2, addr sT[tRowBase2 + ko])
-            acc2 = hippoWmmaF32_16x16x16_f16(fb2, fa, acc2)
+            var fb2 {.noinit.}: HippoWmmaTileFrag
+            wmmaLoadTile16(fb2, addr sT[32 * LoraWmmaBStride + ko], LoraWmmaBStride, lane16)
+            acc2 = wmmaMmaNative(fb2, fa, acc2)
           if pLen > 48'i32:
-            var fb3 {.noinit.}: HippoWmmaHalf16
-            wmmaLoadFrag16Vec(fb3, addr sT[tRowBase3 + ko])
-            acc3 = hippoWmmaF32_16x16x16_f16(fb3, fa, acc3)
+            var fb3 {.noinit.}: HippoWmmaTileFrag
+            wmmaLoadTile16(fb3, addr sT[48 * LoraWmmaBStride + ko], LoraWmmaBStride, lane16)
+            acc3 = wmmaMmaNative(fb3, fa, acc3)
         stepB(0)
         if kCol + 16'i32 < rank:
           stepB(16)
         hippoSyncthreads()
         kCol = kCol + 32'i32
 
+      wmmaFinalizeAcc(acc0)
+      if pLen > 16'i32: wmmaFinalizeAcc(acc1)
+      if pLen > 32'i32: wmmaFinalizeAcc(acc2)
+      if pLen > 48'i32: wmmaFinalizeAcc(acc3)
       when epMode == 1:
         if (outDim and 7'i32) == 0'i32 and (oBase + 64'i32) <= outDim:
           const EpStride = 68

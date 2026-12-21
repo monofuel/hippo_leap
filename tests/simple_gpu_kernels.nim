@@ -4995,7 +4995,7 @@ proc testOpt70PrefillConv1dAndHcDownWmma(stream: HippoStream) =
             loF.devPtr, (if wantInj: injF.devPtr else: nil), partB.devPtr,
             xnB.devPtr, wD.buf.devPtr, (if sep: wI.buf.devPtr else: nil),
             int32(qtD), int32(qtI), HcDim, Lr, Hc, sl, partB.sizeBytes, wantInj, sep, stream)
-          if gpuSupportsWmma16():
+          if (if sl >= 64: gpuSupportsWmma16() else: gpuSupportsSmallWmma16()):
             doAssert ok
           if not ok: continue
           if not sep:
@@ -5076,7 +5076,7 @@ proc testOpt71HcUpWmmaAndMoeFlat32(stream: HippoStream) =
       let wUp = mkQMat(qt, 1, hcDim, Lr, 71 + qt)
       let ok = gpuHcUpGatedMeanQuant(outF.devPtr, xnB.devPtr, loB.devPtr, wUp.buf.devPtr,
                                      int32(qt), Hc, nEmb, Lr, sl, stream)
-      if gpuSupportsWmma16():
+      if (if sl >= 64: gpuSupportsWmma16() else: gpuSupportsSmallWmma16()):
         doAssert ok
       if not ok: continue
       gpuLinear(s1B.devPtr, loB.devPtr, wUp, sl, stream)
@@ -5559,7 +5559,7 @@ proc testOpt74PleConvBetaAlphaAndQsaPrefill(stream: HippoStream) =
         int32(qt), BaCols, BaVHeads, BaSl, isSplit, stream,
         partBuf = (if usePart: partB.devPtr else: nil),
         partBufBytes = (if usePart: partB.sizeBytes else: 0))
-      if gpuSupportsWmma16():
+      if gpuSupportsSmallWmma16():
         doAssert ok
       if not ok: continue
       hippoStreamSynchronize(stream)
@@ -13186,7 +13186,7 @@ proc testOpt123HcDown32AndRouterWmma(stream: HippoStream) =
         "Opt #123 router WMMA mismatch sl=" & $sl & " i=" & $i & " got=" & $gotH[i] & " ref=" & $refH[i]
 
   # 2. hcDownInj4MBlk32 (Q4_K and Q6_K/Q4_K) at seqLen in [17, 24, 32] vs single-token gpuHcDownInjectSiluQuant.
-  if gpuSupportsWmma16():
+  if gpuSupportsSmallWmma16():
     const
       Hc = 4
       HcDim = 1024

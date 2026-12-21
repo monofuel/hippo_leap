@@ -5230,22 +5230,28 @@ when HasWmma16:
           loadXPass(0'i32); loadXPass(64'i32)
           hippoSyncthreads()
 
+          let b0Tile = int(warpN * 32'i32) * WmmaStride64
+          let b1Tile = int(warpN * 32'i32 + 16'i32) * WmmaStride64
+          let a0Tile = int(warpM * 32'i32) * WmmaStride64
+          let a1Tile = int(warpM * 32'i32 + 16'i32) * WmmaStride64
           template stepK(kOff: static int) =
-            var fragB0 {.noinit.}: HippoWmmaHalf16
-            var fragB1 {.noinit.}: HippoWmmaHalf16
-            var fragA {.noinit.}: HippoWmmaHalf16
-            wmmaLoadFrag16Vec(fragB0, addr sX[b0RowBase + kOff])
-            wmmaLoadFrag16Vec(fragB1, addr sX[b1RowBase + kOff])
-            wmmaLoadFrag16Vec(fragA, addr sW[a0RowBase + kOff])
-            c00 = hippoWmmaF32_16x16x16_f16(fragB0, fragA, c00)
-            c01 = hippoWmmaF32_16x16x16_f16(fragB1, fragA, c01)
-            wmmaLoadFrag16Vec(fragA, addr sW[a1RowBase + kOff])
-            c10 = hippoWmmaF32_16x16x16_f16(fragB0, fragA, c10)
-            c11 = hippoWmmaF32_16x16x16_f16(fragB1, fragA, c11)
+            var fragB0 {.noinit.}: HippoWmmaTileFrag
+            var fragB1 {.noinit.}: HippoWmmaTileFrag
+            var fragA {.noinit.}: HippoWmmaTileFrag
+            wmmaLoadTile16(fragB0, addr sX[b0Tile + kOff], WmmaStride64, lane16)
+            wmmaLoadTile16(fragB1, addr sX[b1Tile + kOff], WmmaStride64, lane16)
+            wmmaLoadTile16(fragA, addr sW[a0Tile + kOff], WmmaStride64, lane16)
+            c00 = wmmaMmaNative(fragB0, fragA, c00)
+            c01 = wmmaMmaNative(fragB1, fragA, c01)
+            wmmaLoadTile16(fragA, addr sW[a1Tile + kOff], WmmaStride64, lane16)
+            c10 = wmmaMmaNative(fragB0, fragA, c10)
+            c11 = wmmaMmaNative(fragB1, fragA, c11)
           stepK(0); stepK(16); stepK(32); stepK(48)
           hippoSyncthreads()
           kBase = kBase + WmmaBk64.cint
 
+        wmmaFinalizeAcc(c00); wmmaFinalizeAcc(c01)
+        wmmaFinalizeAcc(c10); wmmaFinalizeAcc(c11)
         for i in 0 ..< 8:
           let tok0 = tBase0 + cint(i * 2)
           if tok0 < seqLen:
@@ -5372,14 +5378,14 @@ when HasWmma16:
         var q0a = 0'u64; var q0b = 0'u64; var q1a = 0'u64; var q1b = 0'u64
         if gRow < maxRow:
           when declared(hippoLoadU64):
-            let ha = hippoLoadU64(addr w[bs]); let hb = hippoLoadU64(addr w[bs + 8'i64])
+            let ha = hippoLoadU64Aligned(addr w[bs]); let hb = hippoLoadU64Aligned(addr w[bs + 8'i64])
             h0 = uint32(ha and 0xFFFFFFFF'u64); h1 = uint32(ha shr 32'u64)
             h2 = uint32(hb and 0xFFFFFFFF'u64); h3 = uint32(hb shr 32'u64)
             let qBase = bs + 16'i64 + int64(wSub * 8'i32)
-            q0a = hippoLoadU64(addr w[qBase])
-            q0b = hippoLoadU64(addr w[qBase + 32'i64])
-            q1a = hippoLoadU64(addr w[qBase + 64'i64])
-            q1b = hippoLoadU64(addr w[qBase + 96'i64])
+            q0a = hippoLoadU64Aligned(addr w[qBase])
+            q0b = hippoLoadU64Aligned(addr w[qBase + 32'i64])
+            q1a = hippoLoadU64Aligned(addr w[qBase + 64'i64])
+            q1b = hippoLoadU64Aligned(addr w[qBase + 96'i64])
           else:
             h0 = hippoLoadU32(addr w[bs]); h1 = hippoLoadU32(addr w[bs + 4'i64])
             h2 = hippoLoadU32(addr w[bs + 8'i64]); h3 = hippoLoadU32(addr w[bs + 12'i64])
@@ -5439,23 +5445,27 @@ when HasWmma16:
             loadLoF32(0'i32, 0); loadLoF32(64'i32, 64 * WmmaStride64)
           hippoSyncthreads()
 
+          let b0Tile = int(warpN * 32'i32) * WmmaStride64
+          let a0Tile = int(warpM * 32'i32) * WmmaStride64
           template stepK(kOff: static int) =
-            var fragB0 {.noinit.}: HippoWmmaHalf16
-            var fragB1 {.noinit.}: HippoWmmaHalf16
-            var fragA {.noinit.}: HippoWmmaHalf16
-            wmmaLoadFrag16Vec(fragB0, addr sX[b0RowBase + kOff])
-            wmmaLoadFrag16Vec(fragB1, addr sX[b0RowBase + 16 * WmmaStride64 + kOff])
-            wmmaLoadFrag16Vec(fragA, addr sW[a0RowBase + kOff])
-            c00 = hippoWmmaF32_16x16x16_f16(fragB0, fragA, c00)
-            c01 = hippoWmmaF32_16x16x16_f16(fragB1, fragA, c01)
-            wmmaLoadFrag16Vec(fragA, addr sW[a0RowBase + 16 * WmmaStride64 + kOff])
-            c10 = hippoWmmaF32_16x16x16_f16(fragB0, fragA, c10)
-            c11 = hippoWmmaF32_16x16x16_f16(fragB1, fragA, c11)
+            var fragB0 {.noinit.}: HippoWmmaTileFrag
+            var fragB1 {.noinit.}: HippoWmmaTileFrag
+            var fragA {.noinit.}: HippoWmmaTileFrag
+            wmmaLoadTile16(fragB0, addr sX[b0Tile + kOff], WmmaStride64, lane16)
+            wmmaLoadTile16(fragB1, addr sX[b0Tile + 16 * WmmaStride64 + kOff], WmmaStride64, lane16)
+            wmmaLoadTile16(fragA, addr sW[a0Tile + kOff], WmmaStride64, lane16)
+            c00 = wmmaMmaNative(fragB0, fragA, c00)
+            c01 = wmmaMmaNative(fragB1, fragA, c01)
+            wmmaLoadTile16(fragA, addr sW[a0Tile + 16 * WmmaStride64 + kOff], WmmaStride64, lane16)
+            c10 = wmmaMmaNative(fragB0, fragA, c10)
+            c11 = wmmaMmaNative(fragB1, fragA, c11)
           stepK(0); stepK(16); stepK(32); stepK(48)
           hippoSyncthreads()
           sp = sp + 1'i32
         kBase = kBase + 256'i32
 
+      wmmaFinalizeAcc(c00); wmmaFinalizeAcc(c01)
+      wmmaFinalizeAcc(c10); wmmaFinalizeAcc(c11)
       let r1 = r0 + 16'i32
       let tBase1 = tBase0 + 16'i32
       for i in 0 ..< 8:
@@ -7612,14 +7622,14 @@ when HippoWarpSize >= 32:
           cast[ptr uint64](addr sK[dOff])[] = 0'u64
         r = r + 4'i32
 
-      let kRow0 = int(warpM * 32'i32 + lane16) * QsaWmmaStride128
-      let kRow1 = int(warpM * 32'i32 + 16'i32 + lane16) * QsaWmmaStride128
-      let qRow0 = int(warpN * 32'i32 + lane16) * QsaWmmaStride128
-      let qRow1 = int(warpN * 32'i32 + 16'i32 + lane16) * QsaWmmaStride128
+      let kTile0 = int(warpM * 32'i32) * QsaWmmaStride128
+      let kTile1 = int(warpM * 32'i32 + 16'i32) * QsaWmmaStride128
+      let qTile0 = int(warpN * 32'i32) * QsaWmmaStride128
+      let qTile1 = int(warpN * 32'i32 + 16'i32) * QsaWmmaStride128
       var tot00 = hippoWmmaZeroF32(); var tot01 = hippoWmmaZeroF32()
       var tot10 = hippoWmmaZeroF32(); var tot11 = hippoWmmaZeroF32()
-      var fA0 {.noinit.}: HippoWmmaHalf16; var fA1 {.noinit.}: HippoWmmaHalf16
-      var fB0 {.noinit.}: HippoWmmaHalf16; var fB1 {.noinit.}: HippoWmmaHalf16
+      var fA0 {.noinit.}: HippoWmmaTileFrag; var fA1 {.noinit.}: HippoWmmaTileFrag
+      var fB0 {.noinit.}: HippoWmmaTileFrag; var fB1 {.noinit.}: HippoWmmaTileFrag
 
       var h = 0'i32
       while h < nIdxHead:
@@ -7640,14 +7650,14 @@ when HippoWarpSize >= 32:
         var c00 = hippoWmmaZeroF32(); var c01 = hippoWmmaZeroF32()
         var c10 = hippoWmmaZeroF32(); var c11 = hippoWmmaZeroF32()
         template stepD(ko: static int) =
-          wmmaLoadFrag16Vec(fA0, addr sK[kRow0 + ko])
-          wmmaLoadFrag16Vec(fA1, addr sK[kRow1 + ko])
-          wmmaLoadFrag16Vec(fB0, addr sQ[qRow0 + ko])
-          wmmaLoadFrag16Vec(fB1, addr sQ[qRow1 + ko])
-          c00 = hippoWmmaF32_16x16x16_f16(fB0, fA0, c00)
-          c01 = hippoWmmaF32_16x16x16_f16(fB1, fA0, c01)
-          c10 = hippoWmmaF32_16x16x16_f16(fB0, fA1, c10)
-          c11 = hippoWmmaF32_16x16x16_f16(fB1, fA1, c11)
+          wmmaLoadTile16(fA0, addr sK[kTile0 + ko], QsaWmmaStride128, lane16)
+          wmmaLoadTile16(fA1, addr sK[kTile1 + ko], QsaWmmaStride128, lane16)
+          wmmaLoadTile16(fB0, addr sQ[qTile0 + ko], QsaWmmaStride128, lane16)
+          wmmaLoadTile16(fB1, addr sQ[qTile1 + ko], QsaWmmaStride128, lane16)
+          c00 = wmmaMmaNative(fB0, fA0, c00)
+          c01 = wmmaMmaNative(fB1, fA0, c01)
+          c10 = wmmaMmaNative(fB0, fA1, c10)
+          c11 = wmmaMmaNative(fB1, fA1, c11)
         stepD(0); stepD(16); stepD(32); stepD(48)
         stepD(64); stepD(80); stepD(96); stepD(112)
         hippoSyncthreads()
@@ -7660,6 +7670,8 @@ when HippoWarpSize >= 32:
         addRelu(tot00, c00); addRelu(tot01, c01); addRelu(tot10, c10); addRelu(tot11, c11)
         h = h + 1'i32
 
+      wmmaFinalizeAcc(tot00); wmmaFinalizeAcc(tot01)
+      wmmaFinalizeAcc(tot10); wmmaFinalizeAcc(tot11)
       template emitTile(pOff: cint, cv0, cv1: HippoWmmaFloat8) =
         let gp = pBase + warpM * 32'i32 + pOff + lane16
         if gp < nPools:
@@ -8795,6 +8807,11 @@ when HasWmma16 and declared(hippoLoadU64):
       qsaLoadFragQ(q6, qArr, qBase, dOff + 96'i32, qValid)
       qsaLoadFragQ(q7, qArr, qBase, dOff + 112'i32, qValid)
 
+    let qn0 = wmmaPackTileFromHalf16(q0); let qn1 = wmmaPackTileFromHalf16(q1)
+    let qn2 = wmmaPackTileFromHalf16(q2); let qn3 = wmmaPackTileFromHalf16(q3)
+    let qn4 = wmmaPackTileFromHalf16(q4); let qn5 = wmmaPackTileFromHalf16(q5)
+    let qn6 = wmmaPackTileFromHalf16(q6); let qn7 = wmmaPackTileFromHalf16(q7)
+
     var o0 = hippoWmmaZeroF32(); var o1 = hippoWmmaZeroF32()
     var o2 = hippoWmmaZeroF32(); var o3 = hippoWmmaZeroF32()
     var o4 = hippoWmmaZeroF32(); var o5 = hippoWmmaZeroF32()
@@ -8890,16 +8907,18 @@ when HasWmma16 and declared(hippoLoadU64):
 
       var sPart0 = hippoWmmaZeroF32()
       var sPart1 = hippoWmmaZeroF32()
-      template qkPair(off: static int, qf: HippoWmmaHalf16) =
+      template qkPair(off: static int, qf: HippoWmmaTileFrag) =
         block:
-          var fk0 {.noinit.}: HippoWmmaHalf16
-          var fk1 {.noinit.}: HippoWmmaHalf16
-          wmmaLoadFrag16Vec(fk0, addr sK[kRow0Off + dOffI + off])
-          wmmaLoadFrag16Vec(fk1, addr sK[kRow1Off + dOffI + off])
-          sPart0 = hippoWmmaF32_16x16x16_f16(fk0, qf, sPart0)
-          sPart1 = hippoWmmaF32_16x16x16_f16(fk1, qf, sPart1)
-      qkPair(0, q0); qkPair(16, q1); qkPair(32, q2); qkPair(48, q3)
-      qkPair(64, q4); qkPair(80, q5); qkPair(96, q6); qkPair(112, q7)
+          var fk0 {.noinit.}: HippoWmmaTileFrag
+          var fk1 {.noinit.}: HippoWmmaTileFrag
+          wmmaLoadTile16(fk0, addr sK[dOffI + off], QsaWmmaKvStride256, lane16)
+          wmmaLoadTile16(fk1, addr sK[16 * QsaWmmaKvStride256 + dOffI + off], QsaWmmaKvStride256, lane16)
+          sPart0 = wmmaMmaNative(fk0, qf, sPart0)
+          sPart1 = wmmaMmaNative(fk1, qf, sPart1)
+      qkPair(0, qn0); qkPair(16, qn1); qkPair(32, qn2); qkPair(48, qn3)
+      qkPair(64, qn4); qkPair(80, qn5); qkPair(96, qn6); qkPair(112, qn7)
+      wmmaFinalizeAcc(sPart0)
+      wmmaFinalizeAcc(sPart1)
       qsaUnroll8(ii):
         sS[myS0Base + ii * 32] = hippoWmmaGetF32(sPart0, ii)
         sS[myS0Base + 256 + ii * 32] = hippoWmmaGetF32(sPart1, ii)
@@ -8943,11 +8962,23 @@ when HasWmma16 and declared(hippoLoadU64):
       rowSum = rowSum * oldScale
       rowMax = newMax
 
-      if oldScale != 1.0'f32:
-        qsaRescaleAcc(o0, oldScale); qsaRescaleAcc(o1, oldScale)
-        qsaRescaleAcc(o2, oldScale); qsaRescaleAcc(o3, oldScale)
-        qsaRescaleAcc(o4, oldScale); qsaRescaleAcc(o5, oldScale)
-        qsaRescaleAcc(o6, oldScale); qsaRescaleAcc(o7, oldScale)
+      when HippoRuntime == "CUDA":
+        if wmmaWarpAnyDev(if oldScale != 1.0'f32: 1'i32 else: 0'i32) != 0'i32:
+          let t4 = (cint(lane) and 3'i32) shl 1'i32
+          let sE0 = hippoShfl(oldScale, t4)
+          let sO0 = hippoShfl(oldScale, t4 + 1'i32)
+          let sE1 = hippoShfl(oldScale, t4 + 8'i32)
+          let sO1 = hippoShfl(oldScale, t4 + 9'i32)
+          wmmaRescaleNativeAcc(o0, sE0, sO0, sE1, sO1); wmmaRescaleNativeAcc(o1, sE0, sO0, sE1, sO1)
+          wmmaRescaleNativeAcc(o2, sE0, sO0, sE1, sO1); wmmaRescaleNativeAcc(o3, sE0, sO0, sE1, sO1)
+          wmmaRescaleNativeAcc(o4, sE0, sO0, sE1, sO1); wmmaRescaleNativeAcc(o5, sE0, sO0, sE1, sO1)
+          wmmaRescaleNativeAcc(o6, sE0, sO0, sE1, sO1); wmmaRescaleNativeAcc(o7, sE0, sO0, sE1, sO1)
+      else:
+        if oldScale != 1.0'f32:
+          qsaRescaleAcc(o0, oldScale); qsaRescaleAcc(o1, oldScale)
+          qsaRescaleAcc(o2, oldScale); qsaRescaleAcc(o3, oldScale)
+          qsaRescaleAcc(o4, oldScale); qsaRescaleAcc(o5, oldScale)
+          qsaRescaleAcc(o6, oldScale); qsaRescaleAcc(o7, oldScale)
 
       template expAndPack(r0, r1, r2, r3, r4, r5, r6, r7: cfloat, fP, sumV: untyped) =
         block:
@@ -8969,14 +9000,15 @@ when HasWmma16 and declared(hippoLoadU64):
       expAndPack(sc0, sc1, sc2, sc3, sc4, sc5, sc6, sc7, fragP, localSum)
       template pvHalf(vOff: static int) =
         block:
-          template step(acc: var HippoWmmaFloat8, dCol: int) =
-            var fv {.noinit.}: HippoWmmaHalf16
-            wmmaLoadFrag16Vec(fv, addr sVT[dCol * QsaWmmaVtStride32 + vOff])
-            acc = hippoWmmaF32_16x16x16_f16(fv, fragP, acc)
-          step(o0, dColBase + 0); step(o1, dColBase + 16)
-          step(o2, dColBase + 32); step(o3, dColBase + 48)
-          step(o4, dColBase + 64); step(o5, dColBase + 80)
-          step(o6, dColBase + 96); step(o7, dColBase + 112)
+          let fragPN = wmmaPackTileFromHalf16(fragP)
+          template step(acc: var HippoWmmaFloat8, dTile: int) =
+            var fv {.noinit.}: HippoWmmaTileFrag
+            wmmaLoadTile16(fv, addr sVT[dTile * QsaWmmaVtStride32 + vOff], QsaWmmaVtStride32, lane16)
+            acc = wmmaMmaNative(fv, fragPN, acc)
+          step(o0, dOffI + 0); step(o1, dOffI + 16)
+          step(o2, dOffI + 32); step(o3, dOffI + 48)
+          step(o4, dOffI + 64); step(o5, dOffI + 80)
+          step(o6, dOffI + 96); step(o7, dOffI + 112)
       pvHalf(0)
 
       expAndPack(sc8, sc9, sc10, sc11, sc12, sc13, sc14, sc15, fragP, localSum)
@@ -8986,6 +9018,8 @@ when HasWmma16 and declared(hippoLoadU64):
       hippoSyncthreads()
       kBase = kBase + 32'i32
 
+    wmmaFinalizeAcc(o0); wmmaFinalizeAcc(o1); wmmaFinalizeAcc(o2); wmmaFinalizeAcc(o3)
+    wmmaFinalizeAcc(o4); wmmaFinalizeAcc(o5); wmmaFinalizeAcc(o6); wmmaFinalizeAcc(o7)
     if qValid:
       let invSum = if rowSum > 0.0'f32: 1.0'f32 / rowSum else: 0.0'f32
       let outBase = qTok * qDim + h * 256'i32
@@ -14004,19 +14038,21 @@ when HasWmma16:
               dVal = hippoHalfToFloat(uint16(wD[bsCur + 208'i64]) or (uint16(wD[bsCur + 209'i64]) shl 8'u16))
               prefD6(bsCur, 0'i32)
 
+      let b0Tile = int(warpN * 32'i32) * WmmaStride64
+      let a0Tile = int(warpM * 32'i32) * WmmaStride64
       template stepK(kOff: static int) =
         block:
-          var fragA {.noinit.}: HippoWmmaHalf16
-          var fragB0 {.noinit.}: HippoWmmaHalf16
-          var fragB1 {.noinit.}: HippoWmmaHalf16
-          wmmaLoadFrag16Vec(fragB0, addr sX[b0RowBase + kOff])
-          wmmaLoadFrag16Vec(fragB1, addr sX[b0RowBase + 16 * WmmaStride64 + kOff])
-          wmmaLoadFrag16Vec(fragA, addr sW[a0RowBase + kOff])
-          c00 = hippoWmmaF32_16x16x16_f16(fragB0, fragA, c00)
-          c01 = hippoWmmaF32_16x16x16_f16(fragB1, fragA, c01)
-          wmmaLoadFrag16Vec(fragA, addr sW[a0RowBase + 16 * WmmaStride64 + kOff])
-          c10 = hippoWmmaF32_16x16x16_f16(fragB0, fragA, c10)
-          c11 = hippoWmmaF32_16x16x16_f16(fragB1, fragA, c11)
+          var fragA {.noinit.}: HippoWmmaTileFrag
+          var fragB0 {.noinit.}: HippoWmmaTileFrag
+          var fragB1 {.noinit.}: HippoWmmaTileFrag
+          wmmaLoadTile16(fragB0, addr sX[b0Tile + kOff], WmmaStride64, lane16)
+          wmmaLoadTile16(fragB1, addr sX[b0Tile + 16 * WmmaStride64 + kOff], WmmaStride64, lane16)
+          wmmaLoadTile16(fragA, addr sW[a0Tile + kOff], WmmaStride64, lane16)
+          c00 = wmmaMmaNative(fragB0, fragA, c00)
+          c01 = wmmaMmaNative(fragB1, fragA, c01)
+          wmmaLoadTile16(fragA, addr sW[a0Tile + 16 * WmmaStride64 + kOff], WmmaStride64, lane16)
+          c10 = wmmaMmaNative(fragB0, fragA, c10)
+          c11 = wmmaMmaNative(fragB1, fragA, c11)
       template dotChunk(st: static int) =
         for jj in st ..< st + 4:
           let px = cast[ptr uint32](addr sX[injXRowBase + jj * 2])[]
@@ -14029,6 +14065,8 @@ when HasWmma16:
       hippoSyncthreads()
       kCol = nxtCol
 
+    wmmaFinalizeAcc(c00); wmmaFinalizeAcc(c01)
+    wmmaFinalizeAcc(c10); wmmaFinalizeAcc(c11)
     if doInj:
       injAcc = injAcc + hippoShflXor(injAcc, 1'i32)
       let gtI = tokBase + injTok

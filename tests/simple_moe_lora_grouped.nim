@@ -458,6 +458,8 @@ proc testFullMoeLayerParity() =
 
     # 1. Full gpuMoePrefillGrouped (Flat32 at seqLen=32 & Flat64 at seqLen=96) vs unbatched reference.
     for seqLen in [32, 96]:
+      if seqLen < 64 and not gpuSupportsSmallWmma16():
+        continue
       let totalPairs = seqLen * TopK
       var indices = newSeq[int32](totalPairs)
       var weights = newSeq[float32](totalPairs)
