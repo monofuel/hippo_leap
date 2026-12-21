@@ -931,5 +931,7 @@ proc main() =
   # End-to-end Q4_K+Q6_K MoE+LoRA layer parity (Prefill Flat32/Flat64, GroupedTile32, GroupedTile4).
   testFullMoeLayerParity()
   echo "ALL GROUPED MOE LORA EQUIVALENCE TESTS PASSED!"
+  echo "[OK] simple_moe_lora_grouped passed"
+  stdout.flushFile()
 
 main()

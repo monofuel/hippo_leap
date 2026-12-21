@@ -89,6 +89,8 @@ const
   MinCheckpointTokens = 32
   MinCheckpointStepTokens = 64
   PrefillChunkSize* = 1024
+  HighVramPrefillChunkSize* = 2560
+  HighVramPrefillMinFreeBytes* = 24'i64 * 1024'i64 * 1024'i64 * 1024'i64
   GpuCandMaxOut* = 1024
   GpuCandMaxBatch* = 32
 
@@ -7087,22 +7089,51 @@ proc initMtpAfterPrefill*(engine: var HippoEngine, hp: HParams,
     clearChunkVisionState(engine)
   hippoStreamSynchronize(engine.ws.stream)
 
+proc effectivePrefillChunkSize(engine: HippoEngine, hp: HParams): int =
+  ## Return VRAM-aware prefill chunk size (up to 2560 on high-VRAM CUDA GPUs to avoid multi-pass MoE weight re-reads).
+  result = PrefillChunkSize
+  when HippoRuntime == "CUDA":
+    if gpuSupportsWmma16():
+      var freeB, totalB: csize_t
+      if gpuMemGetInfo(freeB, totalB) and int64(freeB) >= HighVramPrefillMinFreeBytes:
+        result = HighVramPrefillChunkSize
+  discard engine; discard hp
+
+proc ensurePrefillLoraScratch(engine: var HippoEngine, hp: HParams, cLen: int) =
+  ## Ensure LoRA temporary scratch buffers cover a dynamic prefill chunk larger than PrefillChunkSize.
+  if not engine.lora.active or cLen <= PrefillChunkSize:
+    return
+  let loraMaxPairs = max(cLen, 256) * max(hp.nExpertsUsed, 4)
+  let neededTmpBytes = loraMaxPairs * max(engine.lora.maxRank, 64) * sizeof(float32)
+  ensureGpuBuf(engine.ws.loraTmp, neededTmpBytes)
+  var maxMoeGuOut = 0
+  for l in 0 ..< engine.lora.layers.len:
+    if engine.lora.layers[l].moeGu.rank > 0 and engine.lora.layers[l].moeGu.outDim > maxMoeGuOut:
+      maxMoeGuOut = engine.lora.layers[l].moeGu.outDim
+  if maxMoeGuOut > 0:
+    ensureGpuBuf(engine.ws.scratch2, loraMaxPairs * maxMoeGuOut * sizeof(float32))
+
 proc forwardPrefillRangeChunked(engine: var HippoEngine, hp: HParams,
                                 tokens: openArray[int32], rangeStart, rangeEnd: int,
                                 needMtp, computeFinalLogits: bool,
                                 isCancelled: proc(): bool {.gcsafe.} = nil,
                                 vision: VisionPromptInput = VisionPromptInput()): bool =
-  ## Prefill tokens[rangeStart ..< rangeEnd] in memory-bounded PrefillChunkSize chunks,
+  ## Prefill tokens[rangeStart ..< rangeEnd] in balanced VRAM-aware chunks,
   ## skipping lm_head on non-final chunks and populating MTP incrementally on non-final chunks.
   ## Returns false if aborted early via isCancelled (leaving live cache consistent at chunk boundary).
+  let maxChunk = effectivePrefillChunkSize(engine, hp)
   var pos = rangeStart
   while pos < rangeEnd:
     if isCancelled != nil and isCancelled():
       engine.lastPrefillCancelled = true
       return false
-    let cEnd = min(pos + PrefillChunkSize, rangeEnd)
+    let rem = rangeEnd - pos
+    let nChunks = max(1, (rem + maxChunk - 1) div maxChunk)
+    let cLen = (rem + nChunks - 1) div nChunks
+    let cEnd = pos + cLen
     let isFinal = computeFinalLogits and (cEnd == rangeEnd)
     engine.lastPrefillStartPos = pos
+    ensurePrefillLoraScratch(engine, hp, cLen)
     prepareChunkVisionState(engine, hp, vision, pos, cEnd - pos, slot = 0)
     try:
       forwardTokensGpu(engine, hp, tokens.toOpenArray(pos, cEnd - 1), pos,
@@ -8354,17 +8385,21 @@ proc forwardPrefillSlotRangeChunked(engine: var HippoEngine, hp: HParams, slot: 
   if rangeStart > 0:
     flushPendingDeltaNetReplay(engine, hp, slot = slot)
   let stream = engine.ws.stream
+  let maxChunk = effectivePrefillChunkSize(engine, hp)
   var pos = rangeStart
   while pos < rangeEnd:
     if isCancelled != nil and isCancelled():
       engine.lastPrefillCancelled = true
       return false
-    let cEnd = min(pos + PrefillChunkSize, rangeEnd)
-    let cLen = cEnd - pos
+    let rem = rangeEnd - pos
+    let nChunks = max(1, (rem + maxChunk - 1) div maxChunk)
+    let cLen = (rem + nChunks - 1) div nChunks
+    let cEnd = pos + cLen
     let isFinal = computeFinalLogits and (cEnd == rangeEnd)
     engine.lastPrefillStartPos = pos
     let oldScratchPtr = engine.ws.scratch0.devPtr
     initWorkspace(engine.ws, hp, cLen, engine.maxContextLen, nSlots = engine.nSlots)
+    ensurePrefillLoraScratch(engine, hp, cLen)
     if engine.ws.scratch0.devPtr != oldScratchPtr:
       invalidateDecodeGraph(engine)
 

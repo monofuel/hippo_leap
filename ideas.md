@@ -2994,4 +2994,28 @@ For each completed experiment record:
   - **Live NVIDIA CUDA parity (`burtgang` GTX 1070 `sm_61`, ZERO new Xid errors `10 -> 10`, 9/9 PASS):**
     - Default `sm_61`, `HIPPO_LEAP_FORCE_CUDA_WMMA=large` (exact `sm_120` mode), and `HIPPO_LEAP_FORCE_CUDA_WMMA=1` across `simple_gpu_kernels`, `simple_moe_lora_grouped`, and `simple_vision_kernels` — ALL 9/9 PASS.
   - **Cross-compiles + CPU tests (`high-steel`, `nice -n 19`, zero local GPU runs):** `sm_120`, `sm_90`, `sm_80` CUDA & `gfx1100` AMD HIP release builds + `make test`, `make test-scheduler`, `make test-moe-lora-grouped`, `make test-vision` — ALL PASS.
+- **Verdict:** **PROMOTE** (live Blackwell G4 verified: **`7,919.55 tok/s` `pp2048` (`7.80×`, `+1,384 tok/s`!)**, **`6,959.72 tok/s` `pp512` (`6.70×`, `+938 tok/s`!)**, **`371.82 tok/s` `b4_mtp3_lora_stoch` (`+15.8%`, `+51 tok/s`!)**, `523.73` `b4_mtp0`, `508.05` `b4_mtp3`, `271.66` `b1_mtp3`; all 3 parity suites passed numerically on `sm_120`, only missing `[OK]` line in `simple_moe_lora_grouped` for the outer runner grep).
+
+### 2026-12-21 — Opt #174: Dynamic High-VRAM Prefill Chunking (`2560`) + 1-Launch Fused Multi-Target `64×16` LoRA WMMA (`Dual`/`Triple`/`Quad`/`DualWrite`) + Coalesced 128-Bit Epilogue & 128T `Tile4` Stage-A
+
+- **Hypothesis:**
+  - Inspecting live Blackwell G4 `ef3914d` (`7,919.55 tok/s` `pp2048`, `371.82 tok/s` `b4_mtp3_lora_stoch`) revealed three major remaining bottlenecks plus a 1-line parity runner marker fix:
+    1. **Prefill (`pp2048_base`, `2,159` tokens):** Hardcoded `PrefillChunkSize = 1024` split `2,159` tokens into **3 passes (`1024 + 1024 + 111`)**, forcing all 40 MoE layers (~20 GB of routed experts) to be read **3× from GDDR7** and pushing the `111`-token tail into `3.5` tokens/expert (`Flat32`). On high-VRAM CUDA GPUs (`>= 24 GiB` free VRAM, e.g. 96 GiB Blackwell G4), raising the dynamic prefill chunk size to `2560` (plus balanced chunk splitting when `rem > maxChunk`) executes `pp2048` in **1 single pass** (`1×` MoE weight read, `67.5` tokens/expert saturating `Flat64` Tensor Cores).
+    2. **DeltaNet & Multi-Target LoRA Stage-B (`b4_mtp3_lora_stoch`, `seqLen = 16`):**
+       - `gpuLoraAddQuad` (all 30 DeltaNet layers: `wqkv` `6144` + `ssmGate` `4096` + `alpha` `32` + `beta` `32`) had **zero WMMA Stage-B dispatch**, running scalar `QuadBAddTile16` on 60 of the largest Stage-B GEMMs!
+       - `loraProjectBAddWmma64x16` (`tileN = 16`) skipped the coalesced 128-bit `sEp` epilogue (which was gated to `tileN == 32`) and fell through to scattered scalar 4B read-modify-writes; meanwhile `gpuLoraAddDual`/`Triple`/`WriteGateUpPair` launched 2–3 sequential under-filled kernels instead of 1 flat-grid multi-target launch.
+    3. **LoRA Stage-A (`seqLen = 2..16`):** `loraProject*ATile8/16` (`256T`, `grid.x = rank = 32`) launched only `32` blocks across Blackwell's `188` SMs (`17%` utilization) for single-target LoRAs (`wo`, `ssmOut`, `shDown`), carried 16 accumulator registers/thread, and left 75% of threads idle on `shDown` (`inDim = 512`).
+    4. **Parity marker:** `tests/simple_moe_lora_grouped.nim` printed `ALL GROUPED MOE LORA EQUIVALENCE TESTS PASSED!` without `[OK]`, causing the outer Colab runner's `grep -qF '[OK]'` check to flag `fail` despite exit code 0 and 100% pass.
+- **Baseline / Machine:** `ef3914d` live Blackwell G4 baseline (`7,919.55` `pp2048`, `6,959.72` `pp512`, `371.82` `b4_mtp3_lora_stoch`, `523.73` `b4_mtp0`, `508.05` `b4_mtp3`).
+- **Exact change:**
+  - `tests/simple_moe_lora_grouped.nim`: Added `echo "[OK] simple_moe_lora_grouped passed"` + `stdout.flushFile()` after all checks pass.
+  - `src/hippo_leap/gpu/engine.nim`: Added `HighVramPrefillChunkSize = 2560`, `effectivePrefillChunkSize` (`>= 24 GiB` free CUDA VRAM), `ensurePrefillLoraScratch`, and balanced chunk splitting in `forwardPrefillRangeChunked` and `forwardSlotPrefillRangeChunked`.
+  - `src/hippo_leap/gpu/kernels_lora.nim`:
+    - Enabled coalesced 128-bit `sEp` epilogue (reusing `sB`, zero extra LDS) for `tileN == 16` in `defineLoraProjectBAddWmmaF16Kernel` (`F32` & `F16`) and `defineLoraProjectBExtWmma64x16Kernel` (`WriteStrided` & `AddWeighted`).
+    - Added 1-launch flat-grid native `LDSM + HMMA` + coalesced `sEp` Stage-B kernels: `loraProjectDualBWriteWmma64x16Kernel` (`shGate+shUp`), `loraProjectDualBAddWmma64x16{F32,F16}Kernel`, `loraProjectTripleBAddWmma64x16F32Kernel` (`wq+wk+wv`), and `loraProjectQuadBAddWmma64x16F32Kernel` (`wqkv+ssmGate+alpha+beta` across all 30 DeltaNet layers, saving `~100+` launches/step!).
+    - Parameterized `loraATileDotBody` / `defineLoraATileKernels` with `nThreads` and added `128T` `Tile4` Stage-A kernels (`loraProject{,Dual,Triple,Quad,Slot}ATile4F16Kernel`), dispatched on CUDA for `seqLen in 2..16` (`4×` more blocks across 188 SMs at `seqLen = 16`, `4×` fewer accumulators/warp reduces; AMD HIP untouched).
+- **Verification evidence:**
+  - **Live NVIDIA CUDA parity (`burtgang` GTX 1070 `sm_61`, ZERO new Xid errors `10 -> 10`, 9/9 PASS with `[OK]` verified):**
+    - Default `sm_61`, `HIPPO_LEAP_FORCE_CUDA_WMMA=large` (exact `sm_120` mode), and `HIPPO_LEAP_FORCE_CUDA_WMMA=1` across `simple_gpu_kernels`, `simple_moe_lora_grouped`, and `simple_vision_kernels` — ALL 9/9 PASS.
+  - **Cross-compiles + CPU tests (`high-steel`, `nice -n 19`, zero local GPU runs):** `sm_120`, `sm_90`, `sm_80` CUDA & `gfx1100` AMD HIP release builds + `make test`, `make test-scheduler`, `make test-moe-lora-grouped`, `make test-vision` — ALL PASS.
 - **Verdict:** **PROMOTE** (ready for live Blackwell G4 re-benchmark!).

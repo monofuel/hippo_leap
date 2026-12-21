@@ -447,7 +447,7 @@ when HasWmma16:
       wmmaFinalizeAcc(acc0)
       when tileN == 32:
         wmmaFinalizeAcc(acc1)
-      when tileN == 32 and yF16:
+      when yF16:
         if (outDim and 7'i32) == 0'i32 and (oBase + 64'i32) <= outDim:
           const EpStride = 68
           let sEp = cast[ptr UncheckedArray[cfloat]](addr sB[0])
@@ -479,9 +479,10 @@ when HasWmma16:
                 cast[ptr uint64](addr yArr16[idx + 4'i64])[] = wmmaPackHalf4Dev(v4, v5, v6, v7)
               hippoSyncthreads()
           emitCoalesced16(acc0, tBase)
-          emitCoalesced16(acc1, tBase + 16'i32)
+          when tileN == 32:
+            emitCoalesced16(acc1, tBase + 16'i32)
           return
-      elif tileN == 32 and (not yF16):
+      else:
         if (outDim and 3'i32) == 0'i32 and (oBase + 64'i32) <= outDim:
           const EpStride = 68
           let sEp = cast[ptr UncheckedArray[cfloat]](addr sB[0])
@@ -512,7 +513,8 @@ when HasWmma16:
                 yArr[idx + 7'i64] = v7 + sEp[sOff + 7]
               hippoSyncthreads()
           emitCoalescedF32_16(acc0, tBase)
-          emitCoalescedF32_16(acc1, tBase + 16'i32)
+          when tileN == 32:
+            emitCoalescedF32_16(acc1, tBase + 16'i32)
           return
 
       let oOut = oBase + warpId * 16'i32 + lane16
@@ -610,6 +612,47 @@ when HasWmma16:
         kCol = kCol + 32'i32
 
       wmmaFinalizeAcc(acc0)
+      if (outDim and 3'i32) == 0'i32 and (outOff and 3'i32) == 0'i32 and (outStride and 3'i32) == 0'i32 and
+         (oBase + 64'i32) <= outDim:
+        const EpStride = 68
+        let sEp = cast[ptr UncheckedArray[cfloat]](addr sB[0])
+        let et = tid shr 3'i32
+        let ec = (tid and 7'i32) * 8'i32
+        let dstArr = cast[ptr UncheckedArray[cfloat]](dst)
+        let oLocal = warpId * 16'i32 + lane16
+        for i in 0 ..< 8:
+          let ltE = laneHi + cint(i * 2)
+          sEp[int(ltE) * EpStride + int(oLocal)] = scale * hippoWmmaGetF32(acc0, i)
+        hippoSyncthreads()
+        let gt = tBase + et
+        if gt < seqLen:
+          let idx = int64(gt) * int64(outStride) + int64(outOff) + int64(oBase + ec)
+          let sOff = int(et) * EpStride + int(ec)
+          when isWriteStrided:
+            discard weights; discard slotIdx; discard weightStride
+            dstArr[idx + 0'i64] = sEp[sOff + 0]
+            dstArr[idx + 1'i64] = sEp[sOff + 1]
+            dstArr[idx + 2'i64] = sEp[sOff + 2]
+            dstArr[idx + 3'i64] = sEp[sOff + 3]
+            dstArr[idx + 4'i64] = sEp[sOff + 4]
+            dstArr[idx + 5'i64] = sEp[sOff + 5]
+            dstArr[idx + 6'i64] = sEp[sOff + 6]
+            dstArr[idx + 7'i64] = sEp[sOff + 7]
+          else:
+            let wArr = cast[ptr UncheckedArray[cfloat]](weights)
+            let wt = wArr[int64(gt) * int64(weightStride) + int64(slotIdx)]
+            var v0, v1, v2, v3, v4, v5, v6, v7: cfloat
+            hippoLoadF32x4Aligned(addr dstArr[idx], v0, v1, v2, v3)
+            hippoLoadF32x4Aligned(addr dstArr[idx + 4'i64], v4, v5, v6, v7)
+            dstArr[idx + 0'i64] = hippoFmaf(wt, sEp[sOff + 0], v0)
+            dstArr[idx + 1'i64] = hippoFmaf(wt, sEp[sOff + 1], v1)
+            dstArr[idx + 2'i64] = hippoFmaf(wt, sEp[sOff + 2], v2)
+            dstArr[idx + 3'i64] = hippoFmaf(wt, sEp[sOff + 3], v3)
+            dstArr[idx + 4'i64] = hippoFmaf(wt, sEp[sOff + 4], v4)
+            dstArr[idx + 5'i64] = hippoFmaf(wt, sEp[sOff + 5], v5)
+            dstArr[idx + 6'i64] = hippoFmaf(wt, sEp[sOff + 6], v6)
+            dstArr[idx + 7'i64] = hippoFmaf(wt, sEp[sOff + 7], v7)
+        return
       let oOut = oBase + warpId * 16'i32 + lane16
       if oOut < outDim:
         let dstArr = cast[ptr UncheckedArray[cfloat]](dst)
@@ -620,7 +663,6 @@ when HasWmma16:
             if gt < seqLen:
               dstArr[int64(gt) * int64(outStride) + int64(outOff) + int64(oOut)] = scale * hippoWmmaGetF32(acc0, i)
         else:
-          discard outOff; discard outStride
           let wArr = cast[ptr UncheckedArray[cfloat]](weights)
           for i in 0 ..< 8:
             let gt = tBase + laneHi + cint(i * 2)
@@ -632,13 +674,333 @@ when HasWmma16:
   defineLoraProjectBExtWmma64x16Kernel(loraProjectBWriteStridedWmma64x16Kernel, true)
   defineLoraProjectBExtWmma64x16Kernel(loraProjectBAddWeightedWmma64x16Kernel, false)
 
+  proc loraProjectDualBWriteWmma64x16Kernel(outGateUp, tmpG, tmpU, bTG, bTU: pointer,
+                                            outDim, rankG, rankU, seqLen: cint,
+                                            scaleG, scaleU: cfloat) {.hippoGlobal.} =
+    ## Opt #174: 1-launch Dual WMMA 64x16 (Bk=32) Stage-B write for shared-expert gate+up LoRA (blockIdx.z = 0/1).
+    var sB {.hippoShared16.}: array[64 * LoraWmmaBStride, uint16]
+    var sT {.hippoShared16.}: array[16 * LoraWmmaBStride, uint16]
+    let tid = cint(threadIdx.x)
+    let warpId = tid shr 5'i32
+    let lane = tid and 31'i32
+    let lane16 = lane and 15'i32
+    let laneHi = lane shr 4'i32
+    let isUp = cint(blockIdx.z) != 0'i32
+    let rank = if isUp: rankU else: rankG
+    let scale = if isUp: scaleU else: scaleG
+    let tmp = if isUp: tmpU else: tmpG
+    let bMatT = if isUp: bTU else: bTG
+    let oBase = cint(blockIdx.x) * 64'i32
+    let tBase = cint(blockIdx.y) * 16'i32
+    let outOff = if isUp: outDim else: 0'i32
+    let outStride = 2'i32 * outDim
+    let dstArr = cast[ptr UncheckedArray[cfloat]](outGateUp)
+    if rank <= 0'i32:
+      let oOut = oBase + warpId * 16'i32 + lane16
+      if oOut < outDim:
+        for i in 0 ..< 8:
+          let gt = tBase + laneHi + cint(i * 2)
+          if gt < seqLen:
+            dstArr[int64(gt) * int64(outStride) + int64(outOff) + int64(oOut)] = 0.0'f32
+      return
+    let lkBase = tid shr 4'i32
+    let loBase = (tid and 15'i32) * 4'i32
+    let lt = tid shr 3'i32
+    let lkt = (tid and 7'i32) * 4'i32
+    let alignedO = (outDim and 3'i32) == 0'i32
+    let bT = cast[ptr UncheckedArray[uint16]](bMatT)
+    let tmpArr = cast[ptr UncheckedArray[cfloat]](tmp)
+    var acc0 = hippoWmmaZeroF32()
+
+    var kCol = 0'i32
+    while kCol < rank:
+      let go0 = oBase + loBase
+      let fullO4 = alignedO and (go0 + 3'i32 < outDim)
+      for pass in 0 ..< 4:
+        let lk = lkBase + cint(pass * 8)
+        let gk = kCol + lk
+        if gk < rank:
+          let bOff = int64(gk) * int64(outDim) + int64(go0)
+          if fullO4:
+            let w64 = hippoLoadU64Aligned(cast[ptr uint8](addr bT[bOff]))
+            sB[int(loBase) * LoraWmmaBStride + int(lk)] = uint16(w64 and 0xFFFF'u64)
+            sB[int(loBase + 1'i32) * LoraWmmaBStride + int(lk)] = uint16((w64 shr 16'u64) and 0xFFFF'u64)
+            sB[int(loBase + 2'i32) * LoraWmmaBStride + int(lk)] = uint16((w64 shr 32'u64) and 0xFFFF'u64)
+            sB[int(loBase + 3'i32) * LoraWmmaBStride + int(lk)] = uint16((w64 shr 48'u64) and 0xFFFF'u64)
+          else:
+            for j in 0'i32 ..< 4'i32:
+              sB[int(loBase + j) * LoraWmmaBStride + int(lk)] =
+                if go0 + j < outDim: bT[bOff + int64(j)] else: 0'u16
+        else:
+          for j in 0'i32 ..< 4'i32:
+            sB[int(loBase + j) * LoraWmmaBStride + int(lk)] = 0'u16
+      let gt = tBase + lt
+      let tDst = int(lt) * LoraWmmaBStride + int(lkt)
+      if gt < seqLen:
+        let tOff = int64(gt) * int64(rank) + int64(kCol + lkt)
+        for j in 0'i32 ..< 4'i32:
+          sT[tDst + int(j)] =
+            if kCol + lkt + j < rank: hippoFloatToHalf(tmpArr[tOff + int64(j)]) else: 0'u16
+      else:
+        cast[ptr uint64](addr sT[tDst])[] = 0'u64
+      hippoSyncthreads()
+      let bTile = int(warpId * 16'i32) * LoraWmmaBStride
+      template stepB(ko: static int) =
+        var fa {.noinit.}: HippoWmmaTileFrag
+        var fb0 {.noinit.}: HippoWmmaTileFrag
+        wmmaLoadTile16(fa, addr sB[bTile + ko], LoraWmmaBStride, lane16)
+        wmmaLoadTile16(fb0, addr sT[ko], LoraWmmaBStride, lane16)
+        acc0 = wmmaMmaNative(fb0, fa, acc0)
+      stepB(0)
+      if kCol + 16'i32 < rank:
+        stepB(16)
+      hippoSyncthreads()
+      kCol = kCol + 32'i32
+
+    wmmaFinalizeAcc(acc0)
+    if alignedO and (oBase + 64'i32) <= outDim:
+      const EpStride = 68
+      let sEp = cast[ptr UncheckedArray[cfloat]](addr sB[0])
+      let et = tid shr 3'i32
+      let ec = (tid and 7'i32) * 8'i32
+      let oLocal = warpId * 16'i32 + lane16
+      for i in 0 ..< 8:
+        let ltE = laneHi + cint(i * 2)
+        sEp[int(ltE) * EpStride + int(oLocal)] = scale * hippoWmmaGetF32(acc0, i)
+      hippoSyncthreads()
+      let gt = tBase + et
+      if gt < seqLen:
+        let idx = int64(gt) * int64(outStride) + int64(outOff) + int64(oBase + ec)
+        let sOff = int(et) * EpStride + int(ec)
+        dstArr[idx + 0'i64] = sEp[sOff + 0]
+        dstArr[idx + 1'i64] = sEp[sOff + 1]
+        dstArr[idx + 2'i64] = sEp[sOff + 2]
+        dstArr[idx + 3'i64] = sEp[sOff + 3]
+        dstArr[idx + 4'i64] = sEp[sOff + 4]
+        dstArr[idx + 5'i64] = sEp[sOff + 5]
+        dstArr[idx + 6'i64] = sEp[sOff + 6]
+        dstArr[idx + 7'i64] = sEp[sOff + 7]
+      return
+    let oOut = oBase + warpId * 16'i32 + lane16
+    if oOut < outDim:
+      for i in 0 ..< 8:
+        let gt = tBase + laneHi + cint(i * 2)
+        if gt < seqLen:
+          dstArr[int64(gt) * int64(outStride) + int64(outOff) + int64(oOut)] = scale * hippoWmmaGetF32(acc0, i)
+
+  template loraMultiBAddWmma64x16Body(sB, sT, y, tmp, bMatT, outDim, rank, seqLen, oBase, tBase, scale: untyped,
+                                      yF16: static bool) =
+    let tid = cint(threadIdx.x)
+    let warpId = tid shr 5'i32
+    let lane = tid and 31'i32
+    let lane16 = lane and 15'i32
+    let laneHi = lane shr 4'i32
+    let lkBase = tid shr 4'i32
+    let loBase = (tid and 15'i32) * 4'i32
+    let lt = tid shr 3'i32
+    let lkt = (tid and 7'i32) * 4'i32
+    let alignedO = (outDim and 3'i32) == 0'i32
+    let bT = cast[ptr UncheckedArray[uint16]](bMatT)
+    let tmpArr = cast[ptr UncheckedArray[cfloat]](tmp)
+    var acc0 = hippoWmmaZeroF32()
+
+    var kCol = 0'i32
+    while kCol < rank:
+      let go0 = oBase + loBase
+      let fullO4 = alignedO and (go0 + 3'i32 < outDim)
+      for pass in 0 ..< 4:
+        let lk = lkBase + cint(pass * 8)
+        let gk = kCol + lk
+        if gk < rank:
+          let bOff = int64(gk) * int64(outDim) + int64(go0)
+          if fullO4:
+            let w64 = hippoLoadU64Aligned(cast[ptr uint8](addr bT[bOff]))
+            sB[int(loBase) * LoraWmmaBStride + int(lk)] = uint16(w64 and 0xFFFF'u64)
+            sB[int(loBase + 1'i32) * LoraWmmaBStride + int(lk)] = uint16((w64 shr 16'u64) and 0xFFFF'u64)
+            sB[int(loBase + 2'i32) * LoraWmmaBStride + int(lk)] = uint16((w64 shr 32'u64) and 0xFFFF'u64)
+            sB[int(loBase + 3'i32) * LoraWmmaBStride + int(lk)] = uint16((w64 shr 48'u64) and 0xFFFF'u64)
+          else:
+            for j in 0'i32 ..< 4'i32:
+              sB[int(loBase + j) * LoraWmmaBStride + int(lk)] =
+                if go0 + j < outDim: bT[bOff + int64(j)] else: 0'u16
+        else:
+          for j in 0'i32 ..< 4'i32:
+            sB[int(loBase + j) * LoraWmmaBStride + int(lk)] = 0'u16
+      let gt = tBase + lt
+      let tDst = int(lt) * LoraWmmaBStride + int(lkt)
+      if gt < seqLen:
+        let tOff = int64(gt) * int64(rank) + int64(kCol + lkt)
+        for j in 0'i32 ..< 4'i32:
+          sT[tDst + int(j)] =
+            if kCol + lkt + j < rank: hippoFloatToHalf(tmpArr[tOff + int64(j)]) else: 0'u16
+      else:
+        cast[ptr uint64](addr sT[tDst])[] = 0'u64
+      hippoSyncthreads()
+      let bTile = int(warpId * 16'i32) * LoraWmmaBStride
+      template stepB(ko: static int) =
+        var fa {.noinit.}: HippoWmmaTileFrag
+        var fb0 {.noinit.}: HippoWmmaTileFrag
+        wmmaLoadTile16(fa, addr sB[bTile + ko], LoraWmmaBStride, lane16)
+        wmmaLoadTile16(fb0, addr sT[ko], LoraWmmaBStride, lane16)
+        acc0 = wmmaMmaNative(fb0, fa, acc0)
+      stepB(0)
+      if kCol + 16'i32 < rank:
+        stepB(16)
+      hippoSyncthreads()
+      kCol = kCol + 32'i32
+
+    wmmaFinalizeAcc(acc0)
+    when yF16:
+      if (outDim and 7'i32) == 0'i32 and (oBase + 64'i32) <= outDim:
+        const EpStride = 68
+        let sEp = cast[ptr UncheckedArray[cfloat]](addr sB[0])
+        let et = tid shr 3'i32
+        let ec = (tid and 7'i32) * 8'i32
+        let yArr16 = cast[ptr UncheckedArray[uint16]](y)
+        let oLocal = warpId * 16'i32 + lane16
+        for i in 0 ..< 8:
+          let ltE = laneHi + cint(i * 2)
+          sEp[int(ltE) * EpStride + int(oLocal)] = scale * hippoWmmaGetF32(acc0, i)
+        hippoSyncthreads()
+        let gt = tBase + et
+        if gt < seqLen:
+          let idx = int64(gt) * int64(outDim) + int64(oBase + ec)
+          let lo = hippoLoadU64Aligned(cast[ptr uint8](addr yArr16[idx]))
+          let hi = hippoLoadU64Aligned(cast[ptr uint8](addr yArr16[idx + 4'i64]))
+          let sOff = int(et) * EpStride + int(ec)
+          let v0 = hippoHalfToFloat(uint16(lo and 0xFFFF'u64)) + sEp[sOff + 0]
+          let v1 = hippoHalfToFloat(uint16((lo shr 16'u64) and 0xFFFF'u64)) + sEp[sOff + 1]
+          let v2 = hippoHalfToFloat(uint16((lo shr 32'u64) and 0xFFFF'u64)) + sEp[sOff + 2]
+          let v3 = hippoHalfToFloat(uint16(lo shr 48'u64)) + sEp[sOff + 3]
+          let v4 = hippoHalfToFloat(uint16(hi and 0xFFFF'u64)) + sEp[sOff + 4]
+          let v5 = hippoHalfToFloat(uint16((hi shr 16'u64) and 0xFFFF'u64)) + sEp[sOff + 5]
+          let v6 = hippoHalfToFloat(uint16((hi shr 32'u64) and 0xFFFF'u64)) + sEp[sOff + 6]
+          let v7 = hippoHalfToFloat(uint16(hi shr 48'u64)) + sEp[sOff + 7]
+          cast[ptr uint64](addr yArr16[idx])[] = wmmaPackHalf4Dev(v0, v1, v2, v3)
+          cast[ptr uint64](addr yArr16[idx + 4'i64])[] = wmmaPackHalf4Dev(v4, v5, v6, v7)
+        return
+    else:
+      if alignedO and (oBase + 64'i32) <= outDim:
+        const EpStride = 68
+        let sEp = cast[ptr UncheckedArray[cfloat]](addr sB[0])
+        let et = tid shr 3'i32
+        let ec = (tid and 7'i32) * 8'i32
+        let yArr = cast[ptr UncheckedArray[cfloat]](y)
+        let oLocal = warpId * 16'i32 + lane16
+        for i in 0 ..< 8:
+          let ltE = laneHi + cint(i * 2)
+          sEp[int(ltE) * EpStride + int(oLocal)] = scale * hippoWmmaGetF32(acc0, i)
+        hippoSyncthreads()
+        let gt = tBase + et
+        if gt < seqLen:
+          let idx = int64(gt) * int64(outDim) + int64(oBase + ec)
+          let sOff = int(et) * EpStride + int(ec)
+          var v0, v1, v2, v3, v4, v5, v6, v7: cfloat
+          hippoLoadF32x4Aligned(addr yArr[idx], v0, v1, v2, v3)
+          hippoLoadF32x4Aligned(addr yArr[idx + 4'i64], v4, v5, v6, v7)
+          yArr[idx + 0'i64] = v0 + sEp[sOff + 0]
+          yArr[idx + 1'i64] = v1 + sEp[sOff + 1]
+          yArr[idx + 2'i64] = v2 + sEp[sOff + 2]
+          yArr[idx + 3'i64] = v3 + sEp[sOff + 3]
+          yArr[idx + 4'i64] = v4 + sEp[sOff + 4]
+          yArr[idx + 5'i64] = v5 + sEp[sOff + 5]
+          yArr[idx + 6'i64] = v6 + sEp[sOff + 6]
+          yArr[idx + 7'i64] = v7 + sEp[sOff + 7]
+        return
+    let oOut = oBase + warpId * 16'i32 + lane16
+    if oOut < outDim:
+      for i in 0 ..< 8:
+        let gt = tBase + laneHi + cint(i * 2)
+        if gt < seqLen:
+          let idx = int64(gt) * int64(outDim) + int64(oOut)
+          when yF16:
+            let yArr16 = cast[ptr UncheckedArray[uint16]](y)
+            yArr16[idx] = hippoFloatToHalf(hippoFmaf(scale, hippoWmmaGetF32(acc0, i), hippoHalfToFloat(yArr16[idx])))
+          else:
+            let yArr = cast[ptr UncheckedArray[cfloat]](y)
+            yArr[idx] = hippoFmaf(scale, hippoWmmaGetF32(acc0, i), yArr[idx])
+
+  template defineLoraDualBAddWmma64x16Kernel(procName: untyped, yF16: static bool) =
+    proc procName(y0, y1, tmp0, tmp1, bT0, bT1: pointer,
+                  outDim0, outDim1, rank0, rank1, blk0, seqLen: cint,
+                  scale0, scale1: cfloat) {.hippoGlobal.} =
+      ## Opt #174: 1-launch flat-grid Dual WMMA 64x16 Stage-B LoRA add with coalesced 128-bit epilogue.
+      var sB {.hippoShared16.}: array[64 * LoraWmmaBStride, uint16]
+      var sT {.hippoShared16.}: array[16 * LoraWmmaBStride, uint16]
+      let bx = cint(blockIdx.x)
+      let tBase = cint(blockIdx.y) * 16'i32
+      let is1 = bx >= blk0
+      let localBlk = if is1: bx - blk0 else: bx
+      let rank = if is1: rank1 else: rank0
+      if rank <= 0'i32: return
+      let outDim = if is1: outDim1 else: outDim0
+      let scale = if is1: scale1 else: scale0
+      let tmp = if is1: tmp1 else: tmp0
+      let bMatT = if is1: bT1 else: bT0
+      let y = if is1: y1 else: y0
+      let oBase = localBlk * 64'i32
+      loraMultiBAddWmma64x16Body(sB, sT, y, tmp, bMatT, outDim, rank, seqLen, oBase, tBase, scale, yF16)
+
+  defineLoraDualBAddWmma64x16Kernel(loraProjectDualBAddWmma64x16F32Kernel, false)
+  defineLoraDualBAddWmma64x16Kernel(loraProjectDualBAddWmma64x16F16Kernel, true)
+
+  proc loraProjectTripleBAddWmma64x16F32Kernel(y0, y1, y2, tmp0, tmp1, tmp2, bT0, bT1, bT2: pointer,
+                                               outDim0, outDim1, outDim2, rank0, rank1, rank2,
+                                               blk0, blk01, seqLen: cint,
+                                               scale0, scale1, scale2: cfloat) {.hippoGlobal.} =
+    ## Opt #174: 1-launch flat-grid Triple WMMA 64x16 Stage-B LoRA add with coalesced 128-bit epilogue.
+    var sB {.hippoShared16.}: array[64 * LoraWmmaBStride, uint16]
+    var sT {.hippoShared16.}: array[16 * LoraWmmaBStride, uint16]
+    let bx = cint(blockIdx.x)
+    let tBase = cint(blockIdx.y) * 16'i32
+    var localBlk, outDim, rank: cint
+    var scale: cfloat
+    var tmp, bMatT, y: pointer
+    if bx < blk0:
+      localBlk = bx; outDim = outDim0; rank = rank0; scale = scale0; tmp = tmp0; bMatT = bT0; y = y0
+    elif bx < blk01:
+      localBlk = bx - blk0; outDim = outDim1; rank = rank1; scale = scale1; tmp = tmp1; bMatT = bT1; y = y1
+    else:
+      localBlk = bx - blk01; outDim = outDim2; rank = rank2; scale = scale2; tmp = tmp2; bMatT = bT2; y = y2
+    if rank <= 0'i32: return
+    let oBase = localBlk * 64'i32
+    loraMultiBAddWmma64x16Body(sB, sT, y, tmp, bMatT, outDim, rank, seqLen, oBase, tBase, scale, false)
+
+  proc loraProjectQuadBAddWmma64x16F32Kernel(y0, y1, y2, y3, tmp0, tmp1, tmp2, tmp3,
+                                             bT0, bT1, bT2, bT3: pointer,
+                                             outDim0, outDim1, outDim2, outDim3,
+                                             rank0, rank1, rank2, rank3,
+                                             blk0, blk01, blk012, seqLen: cint,
+                                             scale0, scale1, scale2, scale3: cfloat) {.hippoGlobal.} =
+    ## Opt #174: 1-launch flat-grid Quad WMMA 64x16 Stage-B LoRA add (wqkv+ssmGate+alpha+beta) with coalesced 128-bit epilogue.
+    var sB {.hippoShared16.}: array[64 * LoraWmmaBStride, uint16]
+    var sT {.hippoShared16.}: array[16 * LoraWmmaBStride, uint16]
+    let bx = cint(blockIdx.x)
+    let tBase = cint(blockIdx.y) * 16'i32
+    var localBlk, outDim, rank: cint
+    var scale: cfloat
+    var tmp, bMatT, y: pointer
+    if bx < blk0:
+      localBlk = bx; outDim = outDim0; rank = rank0; scale = scale0; tmp = tmp0; bMatT = bT0; y = y0
+    elif bx < blk01:
+      localBlk = bx - blk0; outDim = outDim1; rank = rank1; scale = scale1; tmp = tmp1; bMatT = bT1; y = y1
+    elif bx < blk012:
+      localBlk = bx - blk01; outDim = outDim2; rank = rank2; scale = scale2; tmp = tmp2; bMatT = bT2; y = y2
+    else:
+      localBlk = bx - blk012; outDim = outDim3; rank = rank3; scale = scale3; tmp = tmp3; bMatT = bT3; y = y3
+    if rank <= 0'i32: return
+    let oBase = localBlk * 64'i32
+    loraMultiBAddWmma64x16Body(sB, sT, y, tmp, bMatT, outDim, rank, seqLen, oBase, tBase, scale, false)
+
 when HippoWarpSize >= 32 and declared(hippoLoadU64):
   const
     LoraTileBMaxRank = 64
     LoraTileBThreads = 64
 
   template loraATileDotBody(sRed, tmpOut, xPtr, aRowBasePtr, inD, outRank, kOut, tBase, nTok,
-                            xIsFp16, xRowStride, xRowOff: untyped, tileT: static int) =
+                            xIsFp16, xRowStride, xRowOff: untyped, tileT: static int,
+                            nThreads: static int = 256) =
+    const nWarps = nThreads div 32
     let tid = cint(threadIdx.x)
     let warpId = tid shr 5'i32
     let lane = tid and 31'i32
@@ -715,7 +1077,7 @@ when HippoWarpSize >= 32 and declared(hippoLoadU64):
             v = hippoFmaf(x0, a0, hippoFmaf(x1, a1, hippoFmaf(x2, a2, hippoFmaf(x3, a3, v))))
             v = hippoFmaf(x4, a4, hippoFmaf(x5, a5, hippoFmaf(x6, a6, hippoFmaf(x7, a7, v))))
             acc[t] = v
-      i = i + 256'i32
+      i = i + cint(nThreads)
     for t in 0 ..< tileT:
       if cint(t) < nTok:
         let s = warpReduceSum(acc[t])
@@ -724,25 +1086,26 @@ when HippoWarpSize >= 32 and declared(hippoLoadU64):
     hippoSyncthreads()
     if warpId == 0'i32 and lane < nTok:
       var tot = 0.0'f32
-      for w in 0 ..< 8:
+      for w in 0 ..< nWarps:
         tot = tot + sRed[w * tileT + int(lane)]
       cast[ptr UncheckedArray[cfloat]](tmpOut)[int64(tBase + lane) * int64(outRank) + int64(kOut)] = tot
 
-  template defineLoraATileKernels(tileT: static int, sName, dName, tName, qName, slName: untyped) =
+  template defineLoraATileKernels(tileT, nThreads: static int, sName, dName, tName, qName, slName: untyped) =
+    const nWarps = nThreads div 32
     proc sName(tmp, x, aMat: pointer, inDim, rank, seqLen, xIsFp16: cint) {.hippoGlobal.} =
-      ## Opt #149: 1x-weight-read token-tiled Stage-A LoRA (1 block per rank row x tileT tokens).
-      var sRed {.hippoShared.}: array[8 * tileT, cfloat]
+      ## Opt #149/#174: 1x-weight-read token-tiled Stage-A LoRA (1 block per rank row x tileT tokens).
+      var sRed {.hippoShared.}: array[nWarps * tileT, cfloat]
       let k = cint(blockIdx.x)
       let tBase = cint(blockIdx.y) * cint(tileT)
       if k >= rank or tBase >= seqLen:
         return
       let nTok = min(cint(tileT), seqLen - tBase)
       let aRowPtr = cast[pointer](cast[uint](aMat) + uint(int64(k) * int64(inDim) * 2'i64))
-      loraATileDotBody(sRed, tmp, x, aRowPtr, inDim, rank, k, tBase, nTok, xIsFp16, 1'i32, 0'i32, tileT)
+      loraATileDotBody(sRed, tmp, x, aRowPtr, inDim, rank, k, tBase, nTok, xIsFp16, 1'i32, 0'i32, tileT, nThreads)
 
     proc dName(tmp0, tmp1, x, a0, a1: pointer, inDim, rank0, rank1, seqLen, xIsFp16: cint) {.hippoGlobal.} =
-      ## Opt #149: 1x-weight-read token-tiled dual Stage-A LoRA sharing input x.
-      var sRed {.hippoShared.}: array[8 * tileT, cfloat]
+      ## Opt #149/#174: 1x-weight-read token-tiled dual Stage-A LoRA sharing input x.
+      var sRed {.hippoShared.}: array[nWarps * tileT, cfloat]
       let k = cint(blockIdx.x)
       let tBase = cint(blockIdx.y) * cint(tileT)
       if k >= rank0 + rank1 or tBase >= seqLen:
@@ -754,12 +1117,12 @@ when HippoWarpSize >= 32 and declared(hippoLoadU64):
       let aBase = if is1: a1 else: a0
       let tmpOut = if is1: tmp1 else: tmp0
       let aRowPtr = cast[pointer](cast[uint](aBase) + uint(int64(kLoc) * int64(inDim) * 2'i64))
-      loraATileDotBody(sRed, tmpOut, x, aRowPtr, inDim, rOut, kLoc, tBase, nTok, xIsFp16, 1'i32, 0'i32, tileT)
+      loraATileDotBody(sRed, tmpOut, x, aRowPtr, inDim, rOut, kLoc, tBase, nTok, xIsFp16, 1'i32, 0'i32, tileT, nThreads)
 
     proc tName(tmp0, tmp1, tmp2, x, a0, a1, a2: pointer,
                inDim, rank0, rank1, rank2, seqLen, xIsFp16: cint) {.hippoGlobal.} =
-      ## Opt #149: 1x-weight-read token-tiled triple Stage-A LoRA sharing input x.
-      var sRed {.hippoShared.}: array[8 * tileT, cfloat]
+      ## Opt #149/#174: 1x-weight-read token-tiled triple Stage-A LoRA sharing input x.
+      var sRed {.hippoShared.}: array[nWarps * tileT, cfloat]
       let k = cint(blockIdx.x)
       let tBase = cint(blockIdx.y) * cint(tileT)
       let r01 = rank0 + rank1
@@ -775,12 +1138,12 @@ when HippoWarpSize >= 32 and declared(hippoLoadU64):
       else:
         aBase = a2; tmpOut = tmp2; kLoc = k - r01; rOut = rank2
       let aRowPtr = cast[pointer](cast[uint](aBase) + uint(int64(kLoc) * int64(inDim) * 2'i64))
-      loraATileDotBody(sRed, tmpOut, x, aRowPtr, inDim, rOut, kLoc, tBase, nTok, xIsFp16, 1'i32, 0'i32, tileT)
+      loraATileDotBody(sRed, tmpOut, x, aRowPtr, inDim, rOut, kLoc, tBase, nTok, xIsFp16, 1'i32, 0'i32, tileT, nThreads)
 
     proc qName(tmp0, tmp1, tmp2, tmp3, x, a0, a1, a2, a3: pointer,
                inDim, rank0, rank1, rank2, rank3, seqLen, xIsFp16: cint) {.hippoGlobal.} =
-      ## Opt #167: 1x-weight-read token-tiled quad Stage-A LoRA for DeltaNet (wqkv+ssmGate+alpha+beta).
-      var sRed {.hippoShared.}: array[8 * tileT, cfloat]
+      ## Opt #167/#174: 1x-weight-read token-tiled quad Stage-A LoRA for DeltaNet (wqkv+ssmGate+alpha+beta).
+      var sRed {.hippoShared.}: array[nWarps * tileT, cfloat]
       let k = cint(blockIdx.x)
       let tBase = cint(blockIdx.y) * cint(tileT)
       let r01 = rank0 + rank1
@@ -800,24 +1163,27 @@ when HippoWarpSize >= 32 and declared(hippoLoadU64):
       else:
         aBase = a3; tmpOut = tmp3; kLoc = k - r012; rOut = rank3
       let aRowPtr = cast[pointer](cast[uint](aBase) + uint(int64(kLoc) * int64(inDim) * 2'i64))
-      loraATileDotBody(sRed, tmpOut, x, aRowPtr, inDim, rOut, kLoc, tBase, nTok, xIsFp16, 1'i32, 0'i32, tileT)
+      loraATileDotBody(sRed, tmpOut, x, aRowPtr, inDim, rOut, kLoc, tBase, nTok, xIsFp16, 1'i32, 0'i32, tileT, nThreads)
 
     proc slName(tmp, inter, aMat: pointer,
                 inDim, rank, slotIdx, slotStride, seqLen, interIsFp16: cint) {.hippoGlobal.} =
-      ## Opt #149: 1x-weight-read token-tiled Stage-A LoRA reading strided expert slot inter.
-      var sRed {.hippoShared.}: array[8 * tileT, cfloat]
+      ## Opt #149/#174: 1x-weight-read token-tiled Stage-A LoRA reading strided expert slot inter.
+      var sRed {.hippoShared.}: array[nWarps * tileT, cfloat]
       let k = cint(blockIdx.x)
       let tBase = cint(blockIdx.y) * cint(tileT)
       if k >= rank or tBase >= seqLen:
         return
       let nTok = min(cint(tileT), seqLen - tBase)
       let aRowPtr = cast[pointer](cast[uint](aMat) + uint(int64(k) * int64(inDim) * 2'i64))
-      loraATileDotBody(sRed, tmp, inter, aRowPtr, inDim, rank, k, tBase, nTok, interIsFp16, slotStride, slotIdx, tileT)
+      loraATileDotBody(sRed, tmp, inter, aRowPtr, inDim, rank, k, tBase, nTok, interIsFp16, slotStride, slotIdx, tileT, nThreads)
 
-  defineLoraATileKernels(8, loraProjectATile8F16Kernel, loraProjectDualATile8F16Kernel,
+  defineLoraATileKernels(4, 128, loraProjectATile4F16Kernel, loraProjectDualATile4F16Kernel,
+                         loraProjectTripleATile4F16Kernel, loraProjectQuadATile4F16Kernel,
+                         loraProjectASlotTile4F16Kernel)
+  defineLoraATileKernels(8, 256, loraProjectATile8F16Kernel, loraProjectDualATile8F16Kernel,
                          loraProjectTripleATile8F16Kernel, loraProjectQuadATile8F16Kernel,
                          loraProjectASlotTile8F16Kernel)
-  defineLoraATileKernels(16, loraProjectATile16F16Kernel, loraProjectDualATile16F16Kernel,
+  defineLoraATileKernels(16, 256, loraProjectATile16F16Kernel, loraProjectDualATile16F16Kernel,
                          loraProjectTripleATile16F16Kernel, loraProjectQuadATile16F16Kernel,
                          loraProjectASlotTile16F16Kernel)
 
@@ -1256,16 +1622,28 @@ proc gpuLoraAdd*(y, tmp, x, aBuf, bTBuf: pointer,
                         args = hippoArgs(tmpP, xP, aP, inC, rC, seqC, xF16C))
     elif seqLen >= 2 and (inDim and 7) == 0:
       when declared(hippoLoadU64):
-        if seqLen <= 8:
-          hippoLaunchKernel(loraProjectATile8F16Kernel,
-                            gridDim = newDim3(uint32(rank), uint32((seqLen + 7) div 8)),
-                            blockDim = blk, stream = stream,
-                            args = hippoArgs(tmpP, xP, aP, inC, rC, seqC, xF16C))
+        when HippoRuntime == "CUDA":
+          if seqLen <= 16:
+            hippoLaunchKernel(loraProjectATile4F16Kernel,
+                              gridDim = newDim3(uint32(rank), uint32((seqLen + 3) div 4)),
+                              blockDim = newDim3(128'u32), stream = stream,
+                              args = hippoArgs(tmpP, xP, aP, inC, rC, seqC, xF16C))
+          else:
+            hippoLaunchKernel(loraProjectATile16F16Kernel,
+                              gridDim = newDim3(uint32(rank), uint32((seqLen + 15) div 16)),
+                              blockDim = blk, stream = stream,
+                              args = hippoArgs(tmpP, xP, aP, inC, rC, seqC, xF16C))
         else:
-          hippoLaunchKernel(loraProjectATile16F16Kernel,
-                            gridDim = newDim3(uint32(rank), uint32((seqLen + 15) div 16)),
-                            blockDim = blk, stream = stream,
-                            args = hippoArgs(tmpP, xP, aP, inC, rC, seqC, xF16C))
+          if seqLen <= 8:
+            hippoLaunchKernel(loraProjectATile8F16Kernel,
+                              gridDim = newDim3(uint32(rank), uint32((seqLen + 7) div 8)),
+                              blockDim = blk, stream = stream,
+                              args = hippoArgs(tmpP, xP, aP, inC, rC, seqC, xF16C))
+          else:
+            hippoLaunchKernel(loraProjectATile16F16Kernel,
+                              gridDim = newDim3(uint32(rank), uint32((seqLen + 15) div 16)),
+                              blockDim = blk, stream = stream,
+                              args = hippoArgs(tmpP, xP, aP, inC, rC, seqC, xF16C))
       else:
         hippoLaunchKernel(loraProjectAF16Kernel,
                           gridDim = newDim3(gridAX, seqLen.uint32),
@@ -1511,16 +1889,28 @@ proc gpuLoraWriteGateUpPair*(outGateUp, tmp, x, aG, bTG, aU, bTU: pointer,
 
   when HippoWarpSize >= 32 and declared(hippoLoadU64):
     if seqLen >= 2 and (inDim and 7) == 0:
-      if seqLen <= 8:
-        hippoLaunchKernel(loraProjectDualATile8F16Kernel,
-                          gridDim = newDim3(uint32(totalR), uint32((seqLen + 7) div 8)),
-                          blockDim = blk, stream = stream,
-                          args = hippoArgs(tmpGP, tmpUP, xP, aGP, aUP, inC, rGC, rUC, seqC, xF16C))
+      when HippoRuntime == "CUDA":
+        if seqLen <= 16:
+          hippoLaunchKernel(loraProjectDualATile4F16Kernel,
+                            gridDim = newDim3(uint32(totalR), uint32((seqLen + 3) div 4)),
+                            blockDim = newDim3(128'u32), stream = stream,
+                            args = hippoArgs(tmpGP, tmpUP, xP, aGP, aUP, inC, rGC, rUC, seqC, xF16C))
+        else:
+          hippoLaunchKernel(loraProjectDualATile16F16Kernel,
+                            gridDim = newDim3(uint32(totalR), uint32((seqLen + 15) div 16)),
+                            blockDim = blk, stream = stream,
+                            args = hippoArgs(tmpGP, tmpUP, xP, aGP, aUP, inC, rGC, rUC, seqC, xF16C))
       else:
-        hippoLaunchKernel(loraProjectDualATile16F16Kernel,
-                          gridDim = newDim3(uint32(totalR), uint32((seqLen + 15) div 16)),
-                          blockDim = blk, stream = stream,
-                          args = hippoArgs(tmpGP, tmpUP, xP, aGP, aUP, inC, rGC, rUC, seqC, xF16C))
+        if seqLen <= 8:
+          hippoLaunchKernel(loraProjectDualATile8F16Kernel,
+                            gridDim = newDim3(uint32(totalR), uint32((seqLen + 7) div 8)),
+                            blockDim = blk, stream = stream,
+                            args = hippoArgs(tmpGP, tmpUP, xP, aGP, aUP, inC, rGC, rUC, seqC, xF16C))
+        else:
+          hippoLaunchKernel(loraProjectDualATile16F16Kernel,
+                            gridDim = newDim3(uint32(totalR), uint32((seqLen + 15) div 16)),
+                            blockDim = blk, stream = stream,
+                            args = hippoArgs(tmpGP, tmpUP, xP, aGP, aUP, inC, rGC, rUC, seqC, xF16C))
     else:
       hippoLaunchKernel(loraProjectDualAF16Kernel,
                         gridDim = newDim3(gridAX, seqLen.uint32),
@@ -1529,16 +1919,10 @@ proc gpuLoraWriteGateUpPair*(outGateUp, tmp, x, aG, bTG, aU, bTU: pointer,
     when HasWmma16:
       if ((gpuSupportsWmma16() and seqLen >= 9) or (gpuSupportsSmallWmma16() and seqLen >= 6)) and
          outDim >= 256 and effRG > 0 and effRU > 0:
-        let gW = newDim3(uint32((outDim + 63) div 64), uint32((seqLen + 15) div 16))
-        var nilW: pointer = nil
-        var off0 = 0'i32; var off1 = outC; var outStr = cint(2 * outDim)
-        var zeroI = 0'i32
-        hippoLaunchKernel(loraProjectBWriteStridedWmma64x16Kernel,
+        let gW = newDim3(uint32((outDim + 63) div 64), uint32((seqLen + 15) div 16), 2'u32)
+        hippoLaunchKernel(loraProjectDualBWriteWmma64x16Kernel,
                           gridDim = gW, blockDim = newDim3(128'u32), stream = stream,
-                          args = hippoArgs(outP, tmpGP, bTGP, nilW, outC, off0, outStr, rGC, zeroI, zeroI, seqC, scGC))
-        hippoLaunchKernel(loraProjectBWriteStridedWmma64x16Kernel,
-                          gridDim = gW, blockDim = newDim3(128'u32), stream = stream,
-                          args = hippoArgs(outP, tmpUP, bTUP, nilW, outC, off1, outStr, rUC, zeroI, zeroI, seqC, scUC))
+                          args = hippoArgs(outP, tmpGP, tmpUP, bTGP, bTUP, outC, rGC, rUC, seqC, scGC, scUC))
         return
     if seqLen >= 2 and max(effRG, effRU) <= LoraTileBMaxRank:
       let gridB64 = uint32((outDim + LoraTileBThreads - 1) div LoraTileBThreads)
@@ -1664,16 +2048,28 @@ proc gpuLoraAddDual*(y0, y1, tmp, x, a0, bT0, a1, bT1: pointer,
 
   when HippoWarpSize >= 32 and declared(hippoLoadU64):
     if seqLen >= 2 and (inDim and 7) == 0:
-      if seqLen <= 8:
-        hippoLaunchKernel(loraProjectDualATile8F16Kernel,
-                          gridDim = newDim3(uint32(totalR), uint32((seqLen + 7) div 8)),
-                          blockDim = blk, stream = stream,
-                          args = hippoArgs(tmp0P, tmp1P, xP, a0P, a1P, inC, r0C, r1C, seqC, xF16C))
+      when HippoRuntime == "CUDA":
+        if seqLen <= 16:
+          hippoLaunchKernel(loraProjectDualATile4F16Kernel,
+                            gridDim = newDim3(uint32(totalR), uint32((seqLen + 3) div 4)),
+                            blockDim = newDim3(128'u32), stream = stream,
+                            args = hippoArgs(tmp0P, tmp1P, xP, a0P, a1P, inC, r0C, r1C, seqC, xF16C))
+        else:
+          hippoLaunchKernel(loraProjectDualATile16F16Kernel,
+                            gridDim = newDim3(uint32(totalR), uint32((seqLen + 15) div 16)),
+                            blockDim = blk, stream = stream,
+                            args = hippoArgs(tmp0P, tmp1P, xP, a0P, a1P, inC, r0C, r1C, seqC, xF16C))
       else:
-        hippoLaunchKernel(loraProjectDualATile16F16Kernel,
-                          gridDim = newDim3(uint32(totalR), uint32((seqLen + 15) div 16)),
-                          blockDim = blk, stream = stream,
-                          args = hippoArgs(tmp0P, tmp1P, xP, a0P, a1P, inC, r0C, r1C, seqC, xF16C))
+        if seqLen <= 8:
+          hippoLaunchKernel(loraProjectDualATile8F16Kernel,
+                            gridDim = newDim3(uint32(totalR), uint32((seqLen + 7) div 8)),
+                            blockDim = blk, stream = stream,
+                            args = hippoArgs(tmp0P, tmp1P, xP, a0P, a1P, inC, r0C, r1C, seqC, xF16C))
+        else:
+          hippoLaunchKernel(loraProjectDualATile16F16Kernel,
+                            gridDim = newDim3(uint32(totalR), uint32((seqLen + 15) div 16)),
+                            blockDim = blk, stream = stream,
+                            args = hippoArgs(tmp0P, tmp1P, xP, a0P, a1P, inC, r0C, r1C, seqC, xF16C))
     else:
       hippoLaunchKernel(loraProjectDualAF16Kernel,
                         gridDim = newDim3(gridAX, seqLen.uint32),
@@ -1687,26 +2083,20 @@ proc gpuLoraAddDual*(y0, y1, tmp, x, a0, bT0, a1, bT1: pointer,
                       args = hippoArgs(tmp0P, tmp1P, xP, a0P, a1P, inC, r0C, r1C, seqC, xF16C))
   when HasWmma16:
     if ((gpuSupportsWmma16() and seqLen >= 9) or (gpuSupportsSmallWmma16() and seqLen >= 6)) and maxOut >= 256:
-      if effR0 > 0:
-        let g0 = newDim3(uint32((outDim0 + 63) div 64), uint32((seqLen + 15) div 16))
-        if yIsFp16:
-          hippoLaunchKernel(loraProjectBAddWmma64x16F16Kernel,
-                            gridDim = g0, blockDim = newDim3(128'u32), stream = stream,
-                            args = hippoArgs(y0P, tmp0P, bT0P, out0C, r0C, seqC, sc0C))
-        else:
-          hippoLaunchKernel(loraProjectBAddWmma64x16F32Kernel,
-                            gridDim = g0, blockDim = newDim3(128'u32), stream = stream,
-                            args = hippoArgs(y0P, tmp0P, bT0P, out0C, r0C, seqC, sc0C))
-      if effR1 > 0:
-        let g1 = newDim3(uint32((outDim1 + 63) div 64), uint32((seqLen + 15) div 16))
-        if yIsFp16:
-          hippoLaunchKernel(loraProjectBAddWmma64x16F16Kernel,
-                            gridDim = g1, blockDim = newDim3(128'u32), stream = stream,
-                            args = hippoArgs(y1P, tmp1P, bT1P, out1C, r1C, seqC, sc1C))
-        else:
-          hippoLaunchKernel(loraProjectBAddWmma64x16F32Kernel,
-                            gridDim = g1, blockDim = newDim3(128'u32), stream = stream,
-                            args = hippoArgs(y1P, tmp1P, bT1P, out1C, r1C, seqC, sc1C))
+      let b0 = if effR0 > 0: (outDim0 + 63) div 64 else: 0
+      let b1 = if effR1 > 0: (outDim1 + 63) div 64 else: 0
+      var b0C = cint(b0)
+      let gD = newDim3(uint32(b0 + b1), uint32((seqLen + 15) div 16))
+      if yIsFp16:
+        hippoLaunchKernel(loraProjectDualBAddWmma64x16F16Kernel,
+                          gridDim = gD, blockDim = newDim3(128'u32), stream = stream,
+                          args = hippoArgs(y0P, y1P, tmp0P, tmp1P, bT0P, bT1P,
+                                           out0C, out1C, r0C, r1C, b0C, seqC, sc0C, sc1C))
+      else:
+        hippoLaunchKernel(loraProjectDualBAddWmma64x16F32Kernel,
+                          gridDim = gD, blockDim = newDim3(128'u32), stream = stream,
+                          args = hippoArgs(y0P, y1P, tmp0P, tmp1P, bT0P, bT1P,
+                                           out0C, out1C, r0C, r1C, b0C, seqC, sc0C, sc1C))
       return
   when HippoWarpSize >= 32 and declared(hippoLoadU64):
     if seqLen >= 2 and max(effR0, effR1) <= LoraTileBMaxRank:
@@ -1941,16 +2331,28 @@ proc gpuLoraAddTriple*(y0, y1, y2, tmp, x, a0, bT0, a1, bT1, a2, bT2: pointer,
 
   when HippoWarpSize >= 32 and declared(hippoLoadU64):
     if seqLen >= 2 and (inDim and 7) == 0:
-      if seqLen <= 8:
-        hippoLaunchKernel(loraProjectTripleATile8F16Kernel,
-                          gridDim = newDim3(uint32(totalR), uint32((seqLen + 7) div 8)),
-                          blockDim = blk, stream = stream,
-                          args = hippoArgs(tmp0P, tmp1P, tmp2P, xP, a0P, a1P, a2P, inC, r0C, r1C, r2C, seqC, xF16C))
+      when HippoRuntime == "CUDA":
+        if seqLen <= 16:
+          hippoLaunchKernel(loraProjectTripleATile4F16Kernel,
+                            gridDim = newDim3(uint32(totalR), uint32((seqLen + 3) div 4)),
+                            blockDim = newDim3(128'u32), stream = stream,
+                            args = hippoArgs(tmp0P, tmp1P, tmp2P, xP, a0P, a1P, a2P, inC, r0C, r1C, r2C, seqC, xF16C))
+        else:
+          hippoLaunchKernel(loraProjectTripleATile16F16Kernel,
+                            gridDim = newDim3(uint32(totalR), uint32((seqLen + 15) div 16)),
+                            blockDim = blk, stream = stream,
+                            args = hippoArgs(tmp0P, tmp1P, tmp2P, xP, a0P, a1P, a2P, inC, r0C, r1C, r2C, seqC, xF16C))
       else:
-        hippoLaunchKernel(loraProjectTripleATile16F16Kernel,
-                          gridDim = newDim3(uint32(totalR), uint32((seqLen + 15) div 16)),
-                          blockDim = blk, stream = stream,
-                          args = hippoArgs(tmp0P, tmp1P, tmp2P, xP, a0P, a1P, a2P, inC, r0C, r1C, r2C, seqC, xF16C))
+        if seqLen <= 8:
+          hippoLaunchKernel(loraProjectTripleATile8F16Kernel,
+                            gridDim = newDim3(uint32(totalR), uint32((seqLen + 7) div 8)),
+                            blockDim = blk, stream = stream,
+                            args = hippoArgs(tmp0P, tmp1P, tmp2P, xP, a0P, a1P, a2P, inC, r0C, r1C, r2C, seqC, xF16C))
+        else:
+          hippoLaunchKernel(loraProjectTripleATile16F16Kernel,
+                            gridDim = newDim3(uint32(totalR), uint32((seqLen + 15) div 16)),
+                            blockDim = blk, stream = stream,
+                            args = hippoArgs(tmp0P, tmp1P, tmp2P, xP, a0P, a1P, a2P, inC, r0C, r1C, r2C, seqC, xF16C))
     else:
       hippoLaunchKernel(loraProjectTripleAF16Kernel,
                         gridDim = newDim3(gridAX, seqLen.uint32),
@@ -1964,21 +2366,16 @@ proc gpuLoraAddTriple*(y0, y1, y2, tmp, x, a0, bT0, a1, bT1, a2, bT2: pointer,
                       args = hippoArgs(tmp0P, tmp1P, tmp2P, xP, a0P, a1P, a2P, inC, r0C, r1C, r2C, seqC, xF16C))
   when HasWmma16:
     if ((gpuSupportsWmma16() and seqLen >= 9) or (gpuSupportsSmallWmma16() and seqLen >= 6)) and maxOut >= 256:
-      if effR0 > 0:
-        hippoLaunchKernel(loraProjectBAddWmma64x16F32Kernel,
-                          gridDim = newDim3(uint32((outDim0 + 63) div 64), uint32((seqLen + 15) div 16)),
-                          blockDim = newDim3(128'u32), stream = stream,
-                          args = hippoArgs(y0P, tmp0P, bT0P, out0C, r0C, seqC, sc0C))
-      if effR1 > 0:
-        hippoLaunchKernel(loraProjectBAddWmma64x16F32Kernel,
-                          gridDim = newDim3(uint32((outDim1 + 63) div 64), uint32((seqLen + 15) div 16)),
-                          blockDim = newDim3(128'u32), stream = stream,
-                          args = hippoArgs(y1P, tmp1P, bT1P, out1C, r1C, seqC, sc1C))
-      if effR2 > 0:
-        hippoLaunchKernel(loraProjectBAddWmma64x16F32Kernel,
-                          gridDim = newDim3(uint32((outDim2 + 63) div 64), uint32((seqLen + 15) div 16)),
-                          blockDim = newDim3(128'u32), stream = stream,
-                          args = hippoArgs(y2P, tmp2P, bT2P, out2C, r2C, seqC, sc2C))
+      let b0 = if effR0 > 0: (outDim0 + 63) div 64 else: 0
+      let b1 = if effR1 > 0: (outDim1 + 63) div 64 else: 0
+      let b2 = if effR2 > 0: (outDim2 + 63) div 64 else: 0
+      var b0C = cint(b0); var b01C = cint(b0 + b1)
+      hippoLaunchKernel(loraProjectTripleBAddWmma64x16F32Kernel,
+                        gridDim = newDim3(uint32(b0 + b1 + b2), uint32((seqLen + 15) div 16)),
+                        blockDim = newDim3(128'u32), stream = stream,
+                        args = hippoArgs(y0P, y1P, y2P, tmp0P, tmp1P, tmp2P, bT0P, bT1P, bT2P,
+                                         out0C, out1C, out2C, r0C, r1C, r2C, b0C, b01C, seqC,
+                                         sc0C, sc1C, sc2C))
       return
   when HippoWarpSize >= 32 and declared(hippoLoadU64):
     if seqLen >= 2 and max(max(effR0, effR1), effR2) <= LoraTileBMaxRank:
@@ -2042,18 +2439,50 @@ proc gpuLoraAddQuad*(y0, y1, y2, y3, tmp, x, a0, bT0, a1, bT1, a2, bT2, a3, bT3:
       var xF16C = cint(if xIsFp16: 1 else: 0)
       var sc0C = cfloat(scale0); var sc1C = cfloat(scale1)
       var sc2C = cfloat(scale2); var sc3C = cfloat(scale3)
-      if seqLen <= 8:
-        hippoLaunchKernel(loraProjectQuadATile8F16Kernel,
-                          gridDim = newDim3(uint32(totalR), uint32((seqLen + 7) div 8)),
-                          blockDim = blk, stream = stream,
-                          args = hippoArgs(tmp0P, tmp1P, tmp2P, tmp3P, xP, a0P, a1P, a2P, a3P,
-                                           inC, r0C, r1C, r2C, r3C, seqC, xF16C))
+      when HippoRuntime == "CUDA":
+        if seqLen <= 16:
+          hippoLaunchKernel(loraProjectQuadATile4F16Kernel,
+                            gridDim = newDim3(uint32(totalR), uint32((seqLen + 3) div 4)),
+                            blockDim = newDim3(128'u32), stream = stream,
+                            args = hippoArgs(tmp0P, tmp1P, tmp2P, tmp3P, xP, a0P, a1P, a2P, a3P,
+                                             inC, r0C, r1C, r2C, r3C, seqC, xF16C))
+        else:
+          hippoLaunchKernel(loraProjectQuadATile16F16Kernel,
+                            gridDim = newDim3(uint32(totalR), uint32((seqLen + 15) div 16)),
+                            blockDim = blk, stream = stream,
+                            args = hippoArgs(tmp0P, tmp1P, tmp2P, tmp3P, xP, a0P, a1P, a2P, a3P,
+                                             inC, r0C, r1C, r2C, r3C, seqC, xF16C))
       else:
-        hippoLaunchKernel(loraProjectQuadATile16F16Kernel,
-                          gridDim = newDim3(uint32(totalR), uint32((seqLen + 15) div 16)),
-                          blockDim = blk, stream = stream,
-                          args = hippoArgs(tmp0P, tmp1P, tmp2P, tmp3P, xP, a0P, a1P, a2P, a3P,
-                                           inC, r0C, r1C, r2C, r3C, seqC, xF16C))
+        if seqLen <= 8:
+          hippoLaunchKernel(loraProjectQuadATile8F16Kernel,
+                            gridDim = newDim3(uint32(totalR), uint32((seqLen + 7) div 8)),
+                            blockDim = blk, stream = stream,
+                            args = hippoArgs(tmp0P, tmp1P, tmp2P, tmp3P, xP, a0P, a1P, a2P, a3P,
+                                             inC, r0C, r1C, r2C, r3C, seqC, xF16C))
+        else:
+          hippoLaunchKernel(loraProjectQuadATile16F16Kernel,
+                            gridDim = newDim3(uint32(totalR), uint32((seqLen + 15) div 16)),
+                            blockDim = blk, stream = stream,
+                            args = hippoArgs(tmp0P, tmp1P, tmp2P, tmp3P, xP, a0P, a1P, a2P, a3P,
+                                             inC, r0C, r1C, r2C, r3C, seqC, xF16C))
+      when HasWmma16:
+        let maxOutQ = max(max(if effR0 > 0: outDim0 else: 0, if effR1 > 0: outDim1 else: 0),
+                          max(if effR2 > 0: outDim2 else: 0, if effR3 > 0: outDim3 else: 0))
+        if ((gpuSupportsWmma16() and seqLen >= 9) or (gpuSupportsSmallWmma16() and seqLen >= 6)) and maxOutQ >= 256:
+          let b0W = if effR0 > 0: (outDim0 + 63) div 64 else: 0
+          let b1W = if effR1 > 0: (outDim1 + 63) div 64 else: 0
+          let b2W = if effR2 > 0: (outDim2 + 63) div 64 else: 0
+          let b3W = if effR3 > 0: (outDim3 + 63) div 64 else: 0
+          var b0WC = cint(b0W); var b01WC = cint(b0W + b1W); var b012WC = cint(b0W + b1W + b2W)
+          hippoLaunchKernel(loraProjectQuadBAddWmma64x16F32Kernel,
+                            gridDim = newDim3(uint32(b0W + b1W + b2W + b3W), uint32((seqLen + 15) div 16)),
+                            blockDim = newDim3(128'u32), stream = stream,
+                            args = hippoArgs(y0P, y1P, y2P, y3P, tmp0P, tmp1P, tmp2P, tmp3P,
+                                             bT0P, bT1P, bT2P, bT3P,
+                                             out0C, out1C, out2C, out3C,
+                                             r0C, r1C, r2C, r3C, b0WC, b01WC, b012WC, seqC,
+                                             sc0C, sc1C, sc2C, sc3C))
+          return
       let b0 = if effR0 > 0: (outDim0 + LoraTileBThreads - 1) div LoraTileBThreads else: 0
       let b1 = if effR1 > 0: (outDim1 + LoraTileBThreads - 1) div LoraTileBThreads else: 0
       let b2 = if effR2 > 0: (outDim2 + LoraTileBThreads - 1) div LoraTileBThreads else: 0
@@ -2240,16 +2669,28 @@ proc gpuLoraAddWeightedSlot*(y, tmp, inter, aBuf, bTBuf, weights: pointer,
 
   when HippoWarpSize >= 32 and declared(hippoLoadU64):
     if seqLen >= 2 and (inDim and 7) == 0:
-      if seqLen <= 8:
-        hippoLaunchKernel(loraProjectASlotTile8F16Kernel,
-                          gridDim = newDim3(uint32(rank), uint32((seqLen + 7) div 8)),
-                          blockDim = blk, stream = stream,
-                          args = hippoArgs(tmpP, interP, aP, inC, rC, slotC, sStrideC, seqC, f16C))
+      when HippoRuntime == "CUDA":
+        if seqLen <= 16:
+          hippoLaunchKernel(loraProjectASlotTile4F16Kernel,
+                            gridDim = newDim3(uint32(rank), uint32((seqLen + 3) div 4)),
+                            blockDim = newDim3(128'u32), stream = stream,
+                            args = hippoArgs(tmpP, interP, aP, inC, rC, slotC, sStrideC, seqC, f16C))
+        else:
+          hippoLaunchKernel(loraProjectASlotTile16F16Kernel,
+                            gridDim = newDim3(uint32(rank), uint32((seqLen + 15) div 16)),
+                            blockDim = blk, stream = stream,
+                            args = hippoArgs(tmpP, interP, aP, inC, rC, slotC, sStrideC, seqC, f16C))
       else:
-        hippoLaunchKernel(loraProjectASlotTile16F16Kernel,
-                          gridDim = newDim3(uint32(rank), uint32((seqLen + 15) div 16)),
-                          blockDim = blk, stream = stream,
-                          args = hippoArgs(tmpP, interP, aP, inC, rC, slotC, sStrideC, seqC, f16C))
+        if seqLen <= 8:
+          hippoLaunchKernel(loraProjectASlotTile8F16Kernel,
+                            gridDim = newDim3(uint32(rank), uint32((seqLen + 7) div 8)),
+                            blockDim = blk, stream = stream,
+                            args = hippoArgs(tmpP, interP, aP, inC, rC, slotC, sStrideC, seqC, f16C))
+        else:
+          hippoLaunchKernel(loraProjectASlotTile16F16Kernel,
+                            gridDim = newDim3(uint32(rank), uint32((seqLen + 15) div 16)),
+                            blockDim = blk, stream = stream,
+                            args = hippoArgs(tmpP, interP, aP, inC, rC, slotC, sStrideC, seqC, f16C))
     else:
       hippoLaunchKernel(loraProjectASlotF16Kernel,
                         gridDim = newDim3(gridAX, seqLen.uint32),
