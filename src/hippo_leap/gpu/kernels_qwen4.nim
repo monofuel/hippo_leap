@@ -6,9 +6,9 @@
 when not defined(cpp):
   {.error: "gpu/kernels_qwen4 requires Nim's C++ backend. Build with `nim cpp`.".}
 
+import hippo except hippoLoadU32, hippoLoadU64, hippoLoadF32x4
 import
   std/math,
-  hippo,
   ../model,
   ./[types, kernels_norm, kernels_quant, kernels_attn]
 
@@ -3683,7 +3683,8 @@ when HippoWarpSize >= 32:
           let ql0w = hippoLoadU32(addr w[bs + int64(half * 64'i32 + lOff)])
           let ql1w = hippoLoadU32(addr w[bs + int64(half * 64'i32 + 32'i32 + lOff)])
           let qhw = hippoLoadU32(addr w[bs + 128'i64 + int64(half * 32'i32 + lOff)])
-          let scBase = bs + 192'i64 + int64(half * 8'i32 + sub)
+          # Avoid ptxas 12.9 sm_61 miscompilation folding bfi.b32(bfe(tid,3,1), bfe(tid,2,1), 3, 1) into BFE 0x202.
+          let scBase = bs + (if half != 0'i32: 200'i64 else: 192'i64) + int64(sub)
           let sc0 = cfloat(cast[int8](w[scBase])); let sc1 = cfloat(cast[int8](w[scBase + 2'i64]))
           let sc2 = cfloat(cast[int8](w[scBase + 4'i64])); let sc3 = cfloat(cast[int8](w[scBase + 6'i64]))
           let dScale = hippoHalfToFloat(uint16(w[bs + 208'i64]) or (uint16(w[bs + 209'i64]) shl 8))
@@ -4130,7 +4131,8 @@ when HippoWarpSize >= 32:
       let ql0w = hippoLoadU32(addr w[bs + int64(half * 64'i32 + lOff)])
       let ql1w = hippoLoadU32(addr w[bs + int64(half * 64'i32 + 32'i32 + lOff)])
       let qhw = hippoLoadU32(addr w[bs + 128'i64 + int64(half * 32'i32 + lOff)])
-      let scBase = bs + 192'i64 + int64(half * 8'i32 + sub)
+      # Avoid ptxas 12.9 sm_61 miscompilation folding bfi.b32(bfe(tid,3,1), bfe(tid,2,1), 3, 1) into BFE 0x202.
+      let scBase = bs + (if half != 0'i32: 200'i64 else: 192'i64) + int64(sub)
       let dScale = hippoHalfToFloat(uint16(w[bs + 208'i64]) or (uint16(w[bs + 209'i64]) shl 8))
       let s0 = dScale * cfloat(cast[int8](w[scBase]))
       let s1 = dScale * cfloat(cast[int8](w[scBase + 2'i64]))
@@ -4454,11 +4456,13 @@ when HippoWarpSize >= 32:
     let ql0B = hippoLoadU32(addr w[bsB + int64(half * 64'i32 + lOff)])
     let ql1B = hippoLoadU32(addr w[bsB + int64(half * 64'i32 + 32'i32 + lOff)])
     let qhB = hippoLoadU32(addr w[bsB + 128'i64 + int64(half * 32'i32 + lOff)])
-    let scBaseA = bsA + 192'i64 + int64(half * 8'i32 + sub)
+    # Avoid ptxas 12.9 sm_61 miscompilation folding bfi.b32(bfe(tid,3,1), bfe(tid,2,1), 3, 1) into BFE 0x202.
+    let scOff = (if half != 0'i32: 200'i64 else: 192'i64) + int64(sub)
+    let scBaseA = bsA + scOff
     let dA = hippoHalfToFloat(uint16(w[bsA + 208'i64]) or (uint16(w[bsA + 209'i64]) shl 8))
     let sA0 = dA * cfloat(cast[int8](w[scBaseA])); let sA1 = dA * cfloat(cast[int8](w[scBaseA + 2'i64]))
     let sA2 = dA * cfloat(cast[int8](w[scBaseA + 4'i64])); let sA3 = dA * cfloat(cast[int8](w[scBaseA + 6'i64]))
-    let scBaseB = bsB + 192'i64 + int64(half * 8'i32 + sub)
+    let scBaseB = bsB + scOff
     let dB = hippoHalfToFloat(uint16(w[bsB + 208'i64]) or (uint16(w[bsB + 209'i64]) shl 8))
     let sB0 = dB * cfloat(cast[int8](w[scBaseB])); let sB1 = dB * cfloat(cast[int8](w[scBaseB + 2'i64]))
     let sB2 = dB * cfloat(cast[int8](w[scBaseB + 4'i64])); let sB3 = dB * cfloat(cast[int8](w[scBaseB + 6'i64]))

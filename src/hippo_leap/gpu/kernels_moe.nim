@@ -6,8 +6,8 @@
 when not defined(cpp):
   {.error: "gpu/kernels_moe requires Nim's C++ backend. Build with `nim cpp`.".}
 
+import hippo except hippoLoadU32, hippoLoadU64, hippoLoadF32x4
 import
-  hippo,
   ../model,
   ./[types, kernels_norm, kernels_quant, kernels_lora]
 
@@ -7089,7 +7089,7 @@ var gMoeCuCount = -1
 
 proc getMoeCuCount(): int =
   ## Return cached active GPU compute unit count for MoE tile dispatch heuristics.
-  when HippoRuntime == "HIP":
+  when HippoRuntime in ["HIP", "CUDA"]:
     if gMoeCuCount <= 0:
       gMoeCuCount = max(1, hippoDeviceInfo().cuCount)
     gMoeCuCount

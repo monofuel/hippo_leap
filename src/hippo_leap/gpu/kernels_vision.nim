@@ -4,9 +4,9 @@
 when not defined(cpp):
   {.error: "gpu/kernels_vision requires Nim's C++ backend. Build with `nim cpp`.".}
 
+import hippo except hippoLoadU32, hippoLoadU64, hippoLoadF32x4
 import
   std/math,
-  hippo,
   ./[types, kernels_norm]
 
 const

@@ -4,8 +4,8 @@
 when not defined(cpp):
   {.error: "gpu/kernels_lora requires Nim's C++ backend. Build with `nim cpp`.".}
 
+import hippo except hippoLoadU32, hippoLoadU64, hippoLoadF32x4
 import
-  hippo,
   ./[types, kernels_quant]
 
 const
@@ -17,7 +17,7 @@ const
 
 proc loraProjectAF16Kernel(tmp, x, aMat: pointer, inDim, rank, seqLen, xIsFp16: cint) {.hippoGlobal.} =
   ## Compute tmp[t, k] = dot(A_f16[k, 0..<inDim], x[t, 0..<inDim]) with one warp per (t, k).
-  when HippoRuntime != "HIP":
+  when HippoRuntime notin ["HIP", "CUDA"]:
     var sWarp {.hippoShared.}: array[GpuBlockSize, cfloat]
   let tid = int(threadIdx.x)
   let warpId = tid div GpuWarpSize
@@ -84,7 +84,7 @@ proc loraProjectAF16Kernel(tmp, x, aMat: pointer, inDim, rank, seqLen, xIsFp16: 
           acc = hippoFmaf(xRow[i], hippoHalfToFloat(aRowU16[i]), acc)
           i = i + GpuWarpSize
 
-  when HippoRuntime == "HIP":
+  when HippoRuntime in ["HIP", "CUDA"]:
     if k < int(rank) and t < int(seqLen):
       acc = warpReduceSum(acc)
       if lane == 0:
@@ -1290,7 +1290,7 @@ proc gpuLoraAdd*(y, tmp, x, aBuf, bTBuf: pointer,
 proc loraProjectDualAF16Kernel(tmpG, tmpU, x, aG, aU: pointer,
                                inDim, rankG, rankU, seqLen, xIsFp16: cint) {.hippoGlobal.} =
   ## Compute tmpG[t, k] = dot(A_g[k], x[t]) and tmpU[t, k] = dot(A_u[k], x[t]) in one launch.
-  when HippoRuntime != "HIP":
+  when HippoRuntime notin ["HIP", "CUDA"]:
     var sWarp {.hippoShared.}: array[GpuBlockSize, cfloat]
   let tid = int(threadIdx.x)
   let warpId = tid div GpuWarpSize
@@ -1363,7 +1363,7 @@ proc loraProjectDualAF16Kernel(tmpG, tmpU, x, aG, aU: pointer,
           acc = hippoFmaf(xRow[i], hippoHalfToFloat(aRowU16[i]), acc)
           i = i + GpuWarpSize
 
-  when HippoRuntime == "HIP":
+  when HippoRuntime in ["HIP", "CUDA"]:
     if k < totalR and t < int(seqLen):
       acc = warpReduceSum(acc)
       if lane == 0:
@@ -1672,7 +1672,7 @@ proc gpuLoraAddDual*(y0, y1, tmp, x, a0, bT0, a1, bT1: pointer,
 proc loraProjectTripleAF16Kernel(tmp0, tmp1, tmp2, x, a0, a1, a2: pointer,
                                  inDim, rank0, rank1, rank2, seqLen, xIsFp16: cint) {.hippoGlobal.} =
   ## Compute tmp{0,1,2}[t, k] = dot(A_{0,1,2}[k], x[t]) for 3 shared-input LoRAs in one launch.
-  when HippoRuntime != "HIP":
+  when HippoRuntime notin ["HIP", "CUDA"]:
     var sWarp {.hippoShared.}: array[GpuBlockSize, cfloat]
   let tid = int(threadIdx.x)
   let warpId = tid div GpuWarpSize
@@ -1751,7 +1751,7 @@ proc loraProjectTripleAF16Kernel(tmp0, tmp1, tmp2, x, a0, a1, a2: pointer,
           acc = hippoFmaf(xRow[i], hippoHalfToFloat(aRowU16[i]), acc)
           i = i + GpuWarpSize
 
-  when HippoRuntime == "HIP":
+  when HippoRuntime in ["HIP", "CUDA"]:
     if k < totalR and t < int(seqLen):
       acc = warpReduceSum(acc)
       if lane == 0:
@@ -2006,7 +2006,7 @@ proc gpuLoraAddQuad*(y0, y1, y2, y3, tmp, x, a0, bT0, a1, bT1, a2, bT2, a3, bT3:
 proc loraProjectASlotF16Kernel(tmp, inter, aMat: pointer,
                                inDim, rank, slotIdx, slotStride, seqLen, interIsFp16: cint) {.hippoGlobal.} =
   ## Compute tmp[t, k] = dot(A_f16[k, 0..<inDim], inter[(t * slotStride + slotIdx) * inDim]).
-  when HippoRuntime != "HIP":
+  when HippoRuntime notin ["HIP", "CUDA"]:
     var sWarp {.hippoShared.}: array[GpuBlockSize, cfloat]
   let tid = int(threadIdx.x)
   let warpId = tid div GpuWarpSize
@@ -2074,7 +2074,7 @@ proc loraProjectASlotF16Kernel(tmp, inter, aMat: pointer,
           acc = hippoFmaf(xRow[i], hippoHalfToFloat(aRowU16[i]), acc)
           i = i + GpuWarpSize
 
-  when HippoRuntime == "HIP":
+  when HippoRuntime in ["HIP", "CUDA"]:
     if k < int(rank) and t < int(seqLen):
       acc = warpReduceSum(acc)
       if lane == 0:
@@ -2202,7 +2202,7 @@ proc gpuLoraAddWeightedSlot*(y, tmp, inter, aBuf, bTBuf, weights: pointer,
 proc moeLoraProjectAF16Kernel(tmp, x, aBank, indices: pointer,
                               inDim, rank, topK, nPairs, xPerPair, xSlotStride: cint) {.hippoGlobal.} =
   ## Compute tmp[pair, k] = dot(A_f16[e, k, 0..<inDim], x[row, 0..<inDim]) for routed expert e = indices[pair].
-  when HippoRuntime != "HIP":
+  when HippoRuntime notin ["HIP", "CUDA"]:
     var sWarp {.hippoShared.}: array[GpuBlockSize, cfloat]
   let tid = int(threadIdx.x)
   let warpId = tid div GpuWarpSize
@@ -2254,7 +2254,7 @@ proc moeLoraProjectAF16Kernel(tmp, x, aBank, indices: pointer,
         acc = hippoFmaf(xRow[i], hippoHalfToFloat(aRowU16[i]), acc)
         i = i + GpuWarpSize
 
-  when HippoRuntime == "HIP":
+  when HippoRuntime in ["HIP", "CUDA"]:
     if k < int(rank) and pairIdx < int(nPairs):
       acc = warpReduceSum(acc)
       if lane == 0:
@@ -2395,7 +2395,7 @@ proc moeLoraGateUpFusedVec4F16Kernel(outDelta, x, aBank, bTBank, indices: pointe
                                      scale: cfloat) {.hippoGlobal.} =
   ## Opt #154: Single-launch fused A+B Gate+Up routed-MoE LoRA (r<=16, outDim<=1024, zero global tmp, uint64 A/B loads + 128-bit stores).
   var sTmp {.hippoShared.}: array[16, cfloat]
-  when HippoRuntime != "HIP":
+  when HippoRuntime notin ["HIP", "CUDA"]:
     var sWarp {.hippoShared.}: array[GpuBlockSize, cfloat]
   let pairIdx = int(blockIdx.y)
   if pairIdx >= int(nPairs):
@@ -2440,7 +2440,7 @@ proc moeLoraGateUpFusedVec4F16Kernel(outDelta, x, aBank, bTBank, indices: pointe
         let a3 = hippoHalfToFloat(uint16(p23 shr 16))
         acc = hippoFmaf(x0, a0, hippoFmaf(x1, a1, hippoFmaf(x2, a2, hippoFmaf(x3, a3, acc))))
         i = i + GpuWarpSize
-    when HippoRuntime == "HIP":
+    when HippoRuntime in ["HIP", "CUDA"]:
       if k < r:
         acc = warpReduceSum(acc)
         if lane == 0:
@@ -2483,7 +2483,7 @@ proc moeLoraGateUpFusedVec4F16Kernel(outDelta, x, aBank, bTBank, indices: pointe
       a3 = hippoFmaf(tv, hippoHalfToFloat(bT[bo + 3]), a3)
   let outArr = cast[ptr UncheckedArray[cfloat]](outDelta)
   let dstOff = int64(pairIdx) * int64(outD) + int64(o4)
-  when HippoRuntime == "HIP":
+  when HippoRuntime in ["HIP", "CUDA"]:
     cast[ptr uint64](addr outArr[dstOff])[] =
       uint64(cast[uint32](scale * a0)) or (uint64(cast[uint32](scale * a1)) shl 32'u64)
     cast[ptr uint64](addr outArr[dstOff + 2'i64])[] =
@@ -2567,7 +2567,7 @@ proc moeLoraGroupedTilesProjectAF16Kernel(tmp, x, aBank, countsData, offsetsData
                                           inDim, rank, tileBn, xIsFp16, xInCsrOrder: cint) {.hippoGlobal.} =
   ## Grouped-by-expert CSR tile A-projection: loads A[e, k] once per <=16 tokens in a tile and writes tmp[pos, k].
   var sTok {.hippoShared.}: array[LoraGroupTileMax, cint]
-  when HippoRuntime != "HIP":
+  when HippoRuntime notin ["HIP", "CUDA"]:
     var sWarp {.hippoShared.}: array[GpuBlockSize, cfloat]
 
   let tp = cast[ptr UncheckedArray[int32]](tilesData)[blockIdx.y]
@@ -2666,7 +2666,7 @@ proc moeLoraGroupedTilesProjectAF16Kernel(tmp, x, aBank, countsData, offsetsData
             acc[m] = hippoFmaf(xv, av, acc[m])
           i = i + GpuWarpSize
 
-    when HippoRuntime == "HIP":
+    when HippoRuntime in ["HIP", "CUDA"]:
       if validK:
         for m in 0 ..< mLen:
           let s = warpReduceSum(acc[m])
@@ -3591,7 +3591,7 @@ proc moeLoraGroupedMetaProjectAF16Kernel(tmp, x, aBank, grpMeta: pointer,
   ## Grouped-by-expert grpMeta (Tile4 stride=6 / Tile32 stride=34) A-projection; writes tmp[tok*topK+slot, k].
   var sRow {.hippoShared.}: array[32, cint]
   var sPair {.hippoShared.}: array[32, cint]
-  when HippoRuntime != "HIP":
+  when HippoRuntime notin ["HIP", "CUDA"]:
     var sWarp {.hippoShared.}: array[GpuBlockSize, cfloat]
 
   let meta = cast[ptr UncheckedArray[int32]](grpMeta)
@@ -3700,7 +3700,7 @@ proc moeLoraGroupedMetaProjectAF16Kernel(tmp, x, aBank, grpMeta: pointer,
             acc[m] = hippoFmaf(xv, av, acc[m])
           i = i + GpuWarpSize
 
-    when HippoRuntime == "HIP":
+    when HippoRuntime in ["HIP", "CUDA"]:
       if validK:
         for m in 0 ..< mLen:
           let s = warpReduceSum(acc[m])
@@ -4171,7 +4171,7 @@ proc moeLoraGroupedMetaGateUpFusedVec4F16Kernel(outDelta, x, aBank, bTBank, grpM
   var sRow {.hippoShared.}: array[32, cint]
   var sPair {.hippoShared.}: array[32, cint]
   var sTmp {.hippoShared.}: array[256, cfloat]
-  when HippoRuntime != "HIP":
+  when HippoRuntime notin ["HIP", "CUDA"]:
     var sWarp {.hippoShared.}: array[GpuBlockSize, cfloat]
 
   let meta = cast[ptr UncheckedArray[int32]](grpMeta)
@@ -4261,7 +4261,7 @@ proc moeLoraGroupedMetaGateUpFusedVec4F16Kernel(outDelta, x, aBank, bTBank, grpM
             acc[m] = hippoFmaf(x0, a0, hippoFmaf(x1, a1, hippoFmaf(x2, a2, hippoFmaf(x3, a3, acc[m]))))
         i = i + GpuWarpSize
 
-    when HippoRuntime == "HIP":
+    when HippoRuntime in ["HIP", "CUDA"]:
       if validK:
         for m in 0 ..< mLen:
           let s = warpReduceSum(acc[m])
@@ -4328,7 +4328,7 @@ proc moeLoraGroupedMetaGateUpFusedVec4F16Kernel(outDelta, x, aBank, bTBank, grpM
     accKGu(6, bp6, tBase, a0, a1, a2, a3)
     accKGu(7, bp7, tBase, a0, a1, a2, a3)
     let dstOff = int64(sPair[lt]) * int64(outD) + int64(o4)
-    when HippoRuntime == "HIP":
+    when HippoRuntime in ["HIP", "CUDA"]:
       cast[ptr uint64](addr outArr[dstOff])[] =
         uint64(cast[uint32](scale * a0)) or (uint64(cast[uint32](scale * a1)) shl 32'u64)
       cast[ptr uint64](addr outArr[dstOff + 2'i64])[] =
@@ -4348,7 +4348,7 @@ proc moeLoraGroupedMetaDownFusedVec8F16Kernel(dstOut, x, aBank, bTBank, grpMeta,
   var sRow {.hippoShared.}: array[32, cint]
   var sW {.hippoShared.}: array[32, cfloat]
   var sTmp {.hippoShared.}: array[256, cfloat]
-  when HippoRuntime != "HIP":
+  when HippoRuntime notin ["HIP", "CUDA"]:
     var sWarp {.hippoShared.}: array[GpuBlockSize, cfloat]
 
   let meta = cast[ptr UncheckedArray[int32]](grpMeta)
@@ -4441,7 +4441,7 @@ proc moeLoraGroupedMetaDownFusedVec8F16Kernel(dstOut, x, aBank, bTBank, grpMeta,
             acc[m] = hippoFmaf(x0, a0, hippoFmaf(x1, a1, hippoFmaf(x2, a2, hippoFmaf(x3, a3, acc[m]))))
         i = i + GpuWarpSize
 
-    when HippoRuntime == "HIP":
+    when HippoRuntime in ["HIP", "CUDA"]:
       if validK:
         for m in 0 ..< mLen:
           let s = warpReduceSum(acc[m])
@@ -4515,7 +4515,7 @@ proc moeLoraGroupedMetaDownFusedVec8F16Kernel(dstOut, x, aBank, bTBank, grpMeta,
             hippoLoadF32x4(addr dstArr[off], c0, c1, c2, c3)
           else:
             c0 = dstArr[off]; c1 = dstArr[off + 1'i64]; c2 = dstArr[off + 2'i64]; c3 = dstArr[off + 3'i64]
-          when HippoRuntime == "HIP":
+          when HippoRuntime in ["HIP", "CUDA"]:
             cast[ptr uint64](addr dstArr[off])[] =
               uint64(cast[uint32](hippoFmaf(wv, a0, c0))) or
               (uint64(cast[uint32](hippoFmaf(wv, a1, c1))) shl 32'u64)

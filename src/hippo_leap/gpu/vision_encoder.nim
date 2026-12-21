@@ -202,16 +202,12 @@ proc requireInfo(infos: Table[string, GgufTensorInfo], name: string): GgufTensor
     raise newException(IOError, "mmproj GGUF missing required tensor: " & name)
   infos[name]
 
-when HippoRuntime == "HIP":
-  proc cHipMemGetInfoVision(freeBytes, totalBytes: ptr csize_t): cint {.
-    importc: "hipMemGetInfo", header: "<hip/hip_runtime.h>".}
-
 proc queryFreeVramBytes(): int64 =
   ## Return currently free GPU VRAM in bytes, or -1 if unavailable (e.g. SIMPLE CPU runtime).
-  when HippoRuntime == "HIP":
+  when HippoRuntime in ["HIP", "CUDA"]:
     var freeBytes: csize_t = 0
     var totalBytes: csize_t = 0
-    if cHipMemGetInfoVision(addr freeBytes, addr totalBytes) == 0'i32:
+    if gpuMemGetInfo(freeBytes, totalBytes):
       return int64(freeBytes)
     return -1'i64
   else:
@@ -335,7 +331,7 @@ proc loadVisionModel*(mmprojPath: string,
     of hemOn: true
     of hemOff: false
     of hemAuto:
-      when HippoRuntime == "HIP":
+      when HippoRuntime in ["HIP", "CUDA"]:
         let freeVram = queryFreeVramBytes()
         freeVram >= 0'i64 and freeVram < HostMmprojAutoVramHeadroomBytes
       else:

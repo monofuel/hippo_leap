@@ -12,6 +12,123 @@ const
   GpuWarpSize* = 32
   GpuWarpsPerBlock* = GpuBlockSize div GpuWarpSize
   GpuMaxBatchSlots* = 8
+  UseGpuGraph* = HippoRuntime in ["HIP", "CUDA"] and not defined(noHipGraph) and not defined(profileHippo)
+
+when HippoRuntime == "HIP":
+  template hippoLoadU32*(p: ptr uint8): uint32 =
+    ## Forward to Hippo's HIP uint32 load helper.
+    hippo.hippoLoadU32(p)
+
+  template hippoLoadU64*(p: ptr uint8): uint64 =
+    ## Forward to Hippo's HIP uint64 load helper.
+    hippo.hippoLoadU64(p)
+
+  template hippoLoadF32x4*(p: ptr cfloat, x0, x1, x2, x3: var cfloat) =
+    ## Forward to Hippo's HIP float4 load helper.
+    hippo.hippoLoadF32x4(p, x0, x1, x2, x3)
+
+  type GpuGraphExec* = hipGraphExec_t
+  proc cGpuMemGetInfo(freeBytes, totalBytes: ptr csize_t): cint {.
+    importc: "hipMemGetInfo", header: "<hip/hip_runtime.h>".}
+elif HippoRuntime == "CUDA":
+  const
+    CudaDevHelpersHeader = currentSourcePath()[0 ..< currentSourcePath().len - "types.nim".len] & "cuda_dev_helpers.hpp"
+
+  proc cHippoCudaLoadU32(p: ptr uint8): uint32 {.
+    importcpp: "hippoCudaLoadU32(@)", header: CudaDevHelpersHeader.}
+  proc cHippoCudaLoadU64(p: ptr uint8): uint64 {.
+    importcpp: "hippoCudaLoadU64(@)", header: CudaDevHelpersHeader.}
+  proc cHippoCudaLoadF32x4(p: ptr cfloat, x0, x1, x2, x3: var cfloat) {.
+    importcpp: "hippoCudaLoadF32x4(@)", header: CudaDevHelpersHeader.}
+
+  template hippoLoadU32*(p: ptr uint8): uint32 =
+    ## Vectorized alignment-checked 32-bit load on CUDA (avoids nvcc LDG.E.U8 lowering).
+    cHippoCudaLoadU32(p)
+
+  template hippoLoadU64*(p: ptr uint8): uint64 =
+    ## Vectorized alignment-checked 64-bit load on CUDA (avoids nvcc LDG.E.U8 lowering).
+    cHippoCudaLoadU64(p)
+
+  template hippoLoadF32x4*(p: ptr cfloat, x0, x1, x2, x3: var cfloat) =
+    ## Vectorized alignment-checked 128-bit float4 load on CUDA (avoids nvcc LDG.E.U8 lowering).
+    cHippoCudaLoadF32x4(p, x0, x1, x2, x3)
+
+  proc cGpuMemGetInfo(freeBytes, totalBytes: ptr csize_t): cint {.
+    importc: "cudaMemGetInfo", header: "<cuda_runtime.h>".}
+
+  when not declared(hippoGraphLaunch):
+    type
+      cudaGraph_t* {.importcpp: "cudaGraph_t", header: "<cuda_runtime.h>".} = pointer
+      cudaGraphExec_t* {.importcpp: "cudaGraphExec_t", header: "<cuda_runtime.h>".} = pointer
+      cudaStreamCaptureMode* {.size: sizeof(cint), importcpp: "cudaStreamCaptureMode", header: "<cuda_runtime.h>".} = enum
+        cudaStreamCaptureModeGlobal = 0
+        cudaStreamCaptureModeThreadLocal = 1
+        cudaStreamCaptureModeRelaxed = 2
+
+    proc cCudaStreamBeginCapture(stream: HippoStream, mode: cudaStreamCaptureMode): HippoError {.
+      importcpp: "cudaStreamBeginCapture(@)", header: "<cuda_runtime.h>".}
+    proc cCudaStreamEndCapture(stream: HippoStream, pGraph: ptr cudaGraph_t): HippoError {.
+      importcpp: "cudaStreamEndCapture(@)", header: "<cuda_runtime.h>".}
+    proc cCudaGraphInstantiate(pGraphExec: ptr cudaGraphExec_t, graph: cudaGraph_t, flags: culonglong = 0'u64): HippoError {.
+      importcpp: "cudaGraphInstantiate(@)", header: "<cuda_runtime.h>".}
+    proc cCudaGraphLaunch(graphExec: cudaGraphExec_t, stream: HippoStream): HippoError {.
+      importcpp: "cudaGraphLaunch(@)", header: "<cuda_runtime.h>".}
+    proc cCudaGraphDestroy(graph: cudaGraph_t): HippoError {.
+      importcpp: "cudaGraphDestroy(@)", header: "<cuda_runtime.h>".}
+    proc cCudaGraphExecDestroy(graphExec: cudaGraphExec_t): HippoError {.
+      importcpp: "cudaGraphExecDestroy(@)", header: "<cuda_runtime.h>".}
+
+    template hippoStreamBeginCapture*(stream: HippoStream,
+        mode: cudaStreamCaptureMode = cudaStreamCaptureModeThreadLocal) =
+      ## Begin CUDA stream graph capture for the current host thread.
+      handleError(cCudaStreamBeginCapture(stream, mode))
+
+    template hippoStreamEndCapture*(stream: HippoStream): cudaGraph_t =
+      ## End CUDA stream graph capture and return the captured graph handle.
+      var graph: cudaGraph_t
+      handleError(cCudaStreamEndCapture(stream, addr graph))
+      graph
+
+    template hippoGraphInstantiate*(graph: cudaGraph_t): cudaGraphExec_t =
+      ## Instantiate an executable CUDA graph from a captured graph template.
+      var exec: cudaGraphExec_t
+      handleError(cCudaGraphInstantiate(addr exec, graph, 0'u64))
+      exec
+
+    template hippoGraphLaunch*(exec: cudaGraphExec_t, stream: HippoStream) =
+      ## Launch an instantiated CUDA graph onto a stream.
+      handleError(cCudaGraphLaunch(exec, stream))
+
+    template hippoGraphDestroy*(graph: cudaGraph_t) =
+      ## Destroy a CUDA graph template.
+      handleError(cCudaGraphDestroy(graph))
+
+    template hippoGraphExecDestroy*(exec: cudaGraphExec_t) =
+      ## Destroy an instantiated executable CUDA graph.
+      handleError(cCudaGraphExecDestroy(exec))
+
+  type GpuGraphExec* = cudaGraphExec_t
+else:
+  template hippoLoadU32*(p: ptr uint8): uint32 =
+    ## Forward to Hippo's SIMPLE/CPU uint32 load helper.
+    hippo.hippoLoadU32(p)
+
+  template hippoLoadU64*(p: ptr uint8): uint64 =
+    ## Forward to Hippo's SIMPLE/CPU uint64 load helper.
+    hippo.hippoLoadU64(p)
+
+  template hippoLoadF32x4*(p: ptr cfloat, x0, x1, x2, x3: var cfloat) =
+    ## Forward to Hippo's SIMPLE/CPU float4 load helper.
+    hippo.hippoLoadF32x4(p, x0, x1, x2, x3)
+
+proc gpuMemGetInfo*(freeBytes, totalBytes: var csize_t): bool =
+  ## Query free and total device VRAM in bytes on HIP or CUDA; returns false on SIMPLE.
+  when HippoRuntime in ["HIP", "CUDA"]:
+    result = cGpuMemGetInfo(addr freeBytes, addr totalBytes) == 0'i32
+  else:
+    freeBytes = 0
+    totalBytes = 0
+    result = false
 
 type
   HippoAllocRef* = type(hippoMalloc(1))

@@ -817,7 +817,8 @@ proc testMultiTargetLoraEquivalence() =
           s += tmp[k] * quant.halfToFloat(bTMat[k * outD + o])
         result[t * outD + o] += sc * s
 
-  for seqLen in [1, 16, 48, 96]:
+  for seqLenIter in [1, 16, 48, 96]:
+    let seqLen = seqLenIter
     let xF32 = randF32(rng, seqLen * InDim, 0.5'f32)
     let xF16 = packF16(xF32)
     var xRef = newSeq[float32](xF32.len)
@@ -837,7 +838,8 @@ proc testMultiTargetLoraEquivalence() =
     let dTmp = allocGpuBuf(seqLen * (R0 + R1 + R2) * sizeof(float32))
     let tol = if seqLen >= 16: 5e-2'f32 else: 1e-4'f32
 
-    for useF16 in [false, true]:
+    for useF16Iter in [false, true]:
+      let useF16 = useF16Iter
       let xPtr = if useF16: dXF16.devPtr else: dXRef.devPtr
       let dY0One = uploadGpuBuf(unsafeAddr y0Init[0], y0Init.len * sizeof(float32))
       gpuLoraAdd(dY0One.devPtr, dTmp.devPtr, xPtr, dA0.devPtr, dBT0.devPtr,

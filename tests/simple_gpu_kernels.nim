@@ -1287,7 +1287,8 @@ proc testMoeWmmaPrefill(stream: HippoStream) =
       NExperts = 4
       TopK = 2
       OutRows = 131 # non-multiple of 64 to exercise WMMA M-tail masking
-    for qType in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K]:
+    for qTypeIter in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K]:
+      let qType = qTypeIter
       # Use 768 (3 superblocks, odd) for Q4_K/Q5_K to test both 2Blk+U64 and remainder tail; Q6_K grouped requires even superblocks.
       let nEmb = if qType == GgmlTypeQ6K: 512 else: 768
       let expFfn = if qType == GgmlTypeQ6K: 512 else: 768
@@ -1618,7 +1619,8 @@ proc testMixedQuantMoeAndFusedGateUp(stream: HippoStream) =
   let outFus = allocGpuBuf(64 * ExpFfn * 4)
   let outRef = allocGpuBuf(64 * ExpFfn * 4)
   let tmpUp = allocGpuBuf(64 * ExpFfn * 4)
-  for qt in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeQ8_0]:
+  for qtIter in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeQ8_0]:
+    let qt = qtIter
     let wG = makeQBuf(int32(qt), ExpFfn, NEmb, 1, 3)
     let wU = makeQBuf(int32(qt), ExpFfn, NEmb, 1, 9)
     for testSeq in [SeqLen, 64]:
@@ -1822,8 +1824,8 @@ proc testBatchedMixedQsaSparse(stream: HippoStream) =
     doAssert approxEq(gotNoSplit[i], ref1[i], 2e-5'f32),
       "batched QSA NoSplit mismatch idx=" & $i & " got=" & $gotNoSplit[i] & " exp=" & $ref1[i]
 
-  when HippoRuntime == "HIP":
-    # Verify HIP Graph capture + replay across two different (pos, slot) configurations.
+  when UseGpuGraph:
+    # Verify HIP/CUDA Graph capture + replay across two different (pos, slot) configurations.
     hippoStreamSynchronize(stream)
     hippoStreamBeginCapture(stream)
     gpuQsaPoolKeysBatched(pooledBatchB.devPtr, idxKB.devPtr, kNormB.devPtr,
@@ -2826,7 +2828,8 @@ proc testOpt39Hc2BlkHoistAndBf16Tile(stream: HippoStream) =
     HcLR = 256
     NEmb = 192
   # 1. Verify HC Down (even hcDim=1024 and odd-block hcDim=768) & HC Up (hcLowRank=256) at seqLen 1, 4, 7.
-  for qt in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeQ8_0]:
+  for qtIter in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeQ8_0]:
+    let qt = qtIter
     for hcDim in [768, 1024]:
       let wD = makeQ(int32(qt), HcLR + Hc, hcDim, 17 + hcDim)
       for sl in [1, 4, 7]:
@@ -3058,7 +3061,8 @@ proc testOpt41HcUpLds2Str(stream: HippoStream) =
   const
     HcLR = 256
     NEmb = 128
-  for qt in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeQ8_0]:
+  for qtIter in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeQ8_0]:
+    let qt = qtIter
     let (be, bb) =
       case qt
       of GgmlTypeQ4K: (256, 144)
@@ -5067,7 +5071,8 @@ proc testOpt71HcUpWmmaAndMoeFlat32(stream: HippoStream) =
     let s1B = allocGpuBuf(sl * hcDim * 4)
     let outF = allocGpuBuf(sl * nEmb * 4)
     let outR = allocGpuBuf(sl * nEmb * 4)
-    for qt in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeQ8_0]:
+    for qtIter in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeQ8_0]:
+      let qt = qtIter
       let wUp = mkQMat(qt, 1, hcDim, Lr, 71 + qt)
       let ok = gpuHcUpGatedMeanQuant(outF.devPtr, xnB.devPtr, loB.devPtr, wUp.buf.devPtr,
                                      int32(qt), Hc, nEmb, Lr, sl, stream)
@@ -5235,7 +5240,8 @@ proc testOpt72WyDeltaNetAndFusedGuBk64(stream: HippoStream) =
   let outF = allocGpuBuf(GSl * GRows * 4)
   let outG = allocGpuBuf(GSl * GRows * 4)
   let outU = allocGpuBuf(GSl * GRows * 4)
-  for qt in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeQ8_0]:
+  for qtIter in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeQ8_0]:
+    let qt = qtIter
     let (be, bb) =
       case qt
       of GgmlTypeQ4K: (256, 144)
@@ -5290,7 +5296,8 @@ proc testOpt73DenseWmma64x128AndMoeHoist(stream: HippoStream) =
   let xB = uploadGpuBuf(addr xH[0], xH.len * 4, stream)
   let outW = allocGpuBuf(Sl * NRows * 4)
   let out1 = allocGpuBuf(NRows * 4)
-  for qt in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeQ8_0]:
+  for qtIter in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeQ8_0]:
+    let qt = qtIter
     let (be, bb) =
       case qt
       of GgmlTypeQ4K: (256, 144)
@@ -5375,7 +5382,8 @@ proc testOpt73DenseWmma64x128AndMoeHoist(stream: HippoStream) =
   let interB = allocGpuBuf(MSl * MTk * MFfn * 4)
   let pairOutB = allocGpuBuf(MSl * MTk * MOut * 4)
   let outG = allocGpuBuf(MSl * MOut * 4); let outR = allocGpuBuf(MSl * MOut * 4)
-  for qt in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K]:
+  for qtIter in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K]:
+    let qt = qtIter
     let bb = if qt == GgmlTypeQ4K: 144 elif qt == GgmlTypeQ5K: 176 else: 210
     proc mkE(nRows, nCols, seed: int): GpuQuantMatrix =
       let sb = nRows * (nCols div 256) * bb
@@ -5909,7 +5917,8 @@ proc testOpt76CoalescedWmmaAndHcUp128(stream: HippoStream) =
   let dGateRef = allocGpuBuf(SeqLen * Hc * NEmb * 4)
   let dOutRef = allocGpuBuf(SeqLen * NEmb * 4)
 
-  for qt in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeQ8_0]:
+  for qtIter in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeQ8_0]:
+    let qt = qtIter
     let (be, bb) =
       case qt
       of GgmlTypeQ4K: (256, 144)
@@ -6633,7 +6642,7 @@ proc testOpt82StagedWeightUpload(stream: HippoStream) =
     srcH[i] = uint8((i * 37 + (i shr 11) * 13 + 7) and 0xFF)
   var stageA: pointer = nil
   var stageB: pointer = nil
-  when HippoRuntime == "HIP" and declared(hippoHostAlloc):
+  when HippoRuntime in ["HIP", "CUDA"] and declared(hippoHostAlloc):
     stageA = hippoHostAlloc(ChunkBytes)
     stageB = hippoHostAlloc(ChunkBytes)
   else:
@@ -6642,7 +6651,7 @@ proc testOpt82StagedWeightUpload(stream: HippoStream) =
     stageA = addr bufA[0]
     stageB = addr bufB[0]
   defer:
-    when HippoRuntime == "HIP" and declared(hippoHostFree):
+    when HippoRuntime in ["HIP", "CUDA"] and declared(hippoHostFree):
       if stageA != nil: hippoHostFree(stageA)
       if stageB != nil: hippoHostFree(stageB)
   var gpuB = uploadGpuBufStaged(addr srcH[0], TotalBytes, stageA, stageB, ChunkBytes, stream)
@@ -6920,7 +6929,8 @@ proc testOpt85Fp16XWmmaAndQsaGqa4Bc32(stream: HippoStream) =
       GpuQuantMatrix(buf: uploadGpuBuf(addr data[0], data.len, stream),
                      qType: qType, nCols: nCols, nRows: nRows, sliceBytes: data.len)
 
-    for qt in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeQ8_0]:
+    for qtIter in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeQ8_0]:
+      let qt = qtIter
       var wA = makeQuantMat(int32(qt), NRows, NCols, 11 + int(qt))
       var wB = makeQuantMat(int32(qt), NRows, NCols, 37 + int(qt))
       const SeqLens = when HippoRuntime == "HIP": [64, 519] else: [64]
@@ -8471,7 +8481,8 @@ proc testOpt92Pipelined64x128F16XLinear(stream: HippoStream) =
   let checkToks = @[0, 1, 63, 64, 127, 128, 191, 192]
   let checkRows = @[0, 1, 63, 64, 127, 128, 2047, 2048, 2049]
 
-  for qt in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeQ8_0]:
+  for qtIter in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeQ8_0]:
+    let qt = qtIter
     let (be, bb) =
       case qt
       of GgmlTypeQ4K: (256, 144)

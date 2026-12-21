@@ -6,9 +6,9 @@
 when not defined(cpp):
   {.error: "gpu/kernels_deltanet requires Nim's C++ backend. Build with `nim cpp`.".}
 
+import hippo except hippoLoadU32, hippoLoadU64, hippoLoadF32x4
 import
   std/math,
-  hippo,
   ./[types, kernels_quant]
 
 # ---------------------------------------------------------------------------
@@ -807,14 +807,19 @@ proc deltaNetRecurrentGatedKernel(
     hippoSyncthreads()
     t = t + 1'i32
 
-when HippoRuntime == "HIP":
+when HippoRuntime in ["HIP", "CUDA"]:
   {.emit: """
-typedef float dn_f32x4 __attribute__((ext_vector_type(4)));
 static __device__ __forceinline__ void dnHippoStoreF32x4(float* p, float x, float y, float z, float w) {
   float4 v;
   v.x = x; v.y = y; v.z = z; v.w = w;
   *reinterpret_cast<float4*>(p) = v;
 }
+""".}
+  proc dnHippoStoreF32x4(p: ptr cfloat, x, y, z, w: cfloat) {.importcpp: "dnHippoStoreF32x4(@)", nodecl.}
+
+when HippoRuntime == "HIP":
+  {.emit: """
+typedef float dn_f32x4 __attribute__((ext_vector_type(4)));
 static __device__ __forceinline__ void dnHippoLoadF32x4Nt(const float* p, float& x, float& y, float& z, float& w) {
   dn_f32x4 v = __builtin_nontemporal_load(reinterpret_cast<const dn_f32x4*>(p));
   x = v[0]; y = v[1]; z = v[2]; w = v[3];
@@ -827,7 +832,6 @@ static __device__ __forceinline__ void dnHippoStoreF32Nt(float* p, float x) {
   __builtin_nontemporal_store(x, p);
 }
 """.}
-  proc dnHippoStoreF32x4(p: ptr cfloat, x, y, z, w: cfloat) {.importcpp: "dnHippoStoreF32x4(@)", nodecl.}
   proc dnHippoLoadF32x4Nt(p: ptr cfloat, x, y, z, w: var cfloat) {.importcpp: "dnHippoLoadF32x4Nt(@)", nodecl.}
   proc dnHippoStoreF32x4Nt(p: ptr cfloat, x, y, z, w: cfloat) {.importcpp: "dnHippoStoreF32x4Nt(@)", nodecl.}
   proc dnHippoStoreF32Nt(p: ptr cfloat, x: cfloat) {.importcpp: "dnHippoStoreF32Nt(@)", nodecl.}
@@ -862,7 +866,7 @@ when HippoWarpSize >= 32:
 
   template dnStore4(arr: ptr UncheckedArray[cfloat], idx: int64,
                     v0, v1, v2, v3: cfloat) =
-    when HippoRuntime == "HIP":
+    when HippoRuntime in ["HIP", "CUDA"]:
       dnHippoStoreF32x4(addr arr[idx], v0, v1, v2, v3)
     else:
       arr[idx] = v0; arr[idx + 1'i64] = v1; arr[idx + 2'i64] = v2; arr[idx + 3'i64] = v3
@@ -876,7 +880,7 @@ when HippoWarpSize >= 32:
 
   template dnStore4i(arr: ptr UncheckedArray[cfloat], idx: cint,
                      v0, v1, v2, v3: cfloat) =
-    when HippoRuntime == "HIP":
+    when HippoRuntime in ["HIP", "CUDA"]:
       dnHippoStoreF32x4(addr arr[idx], v0, v1, v2, v3)
     else:
       arr[idx] = v0; arr[idx + 1'i32] = v1; arr[idx + 2'i32] = v2; arr[idx + 3'i32] = v3
@@ -888,7 +892,7 @@ when HippoWarpSize >= 32:
       v0 = arr[idx]; v1 = arr[idx + 1]; v2 = arr[idx + 2]; v3 = arr[idx + 3]
 
   template dnLdsStore4(arr: untyped, idx: int, v0, v1, v2, v3: cfloat) =
-    when HippoRuntime == "HIP":
+    when HippoRuntime in ["HIP", "CUDA"]:
       dnHippoStoreF32x4(addr arr[idx], v0, v1, v2, v3)
     else:
       arr[idx] = v0; arr[idx + 1] = v1; arr[idx + 2] = v2; arr[idx + 3] = v3

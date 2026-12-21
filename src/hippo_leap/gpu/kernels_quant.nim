@@ -6,8 +6,8 @@
 when not defined(cpp):
   {.error: "gpu/kernels_quant requires Nim's C++ backend. Build with `nim cpp`.".}
 
+import hippo except hippoLoadU32, hippoLoadU64, hippoLoadF32x4
 import
-  hippo,
   ../model,
   ./[types, kernels_norm]
 
