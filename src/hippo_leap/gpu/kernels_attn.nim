@@ -2242,19 +2242,19 @@ when HippoWarpSize >= 32:
       pAcc[accBase + b1] = a4; pAcc[accBase + b1 + 1'i32] = a5
       pAcc[accBase + b1 + 2'i32] = a6; pAcc[accBase + b1 + 3'i32] = a7
 
-when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+when HasWmma16:
   const
     FaWmmaBc = 16
-    FaWmmaKvStride256 = 264 # 256 + 8 uint16 padding -> zero LDS bank conflicts (16-byte aligned).
+    FaWmmaKvStride256 = when HippoRuntime == "CUDA": 256 else: 264 # CUDA fits 48 KiB static shared cap; HIP pads +8 for bank-free LDS.
     FaWmmaKvStride128 = 136 # 128 + 8 uint16 padding -> zero LDS bank conflicts.
-    FaWmmaVtStride32 = 34   # 32 + 2 uint16 padding -> 17-bank odd stride (zero LDS bank conflicts on reads/writes).
+    FaWmmaVtStride32 = when HippoRuntime == "CUDA": 32 else: 34 # CUDA fits 48 KiB static shared and 16B-aligns LDS.128; HIP uses odd stride.
     FaWmmaLog2E = 1.4426950408889634'f32
 
-  proc faFastExp2f(x: cfloat): cfloat {.importc: "__builtin_amdgcn_exp2f", nodecl.}
-  proc faDevMemcpy(dst, src: pointer, n: csize_t) {.importc: "__builtin_memcpy", nodecl.}
+  template faFastExp2f(x: cfloat): cfloat =
+    wmmaFastExp2fDev(x)
 
   template faLoadFrag16Vec(frag: var HippoWmmaHalf16, arr: untyped, baseIdx: int) =
-    faDevMemcpy(addr frag, addr arr[baseIdx], 32.csize_t)
+    wmmaLoadFrag16Vec(frag, addr arr[baseIdx])
 
   template faUnroll16(i: untyped, body: untyped) =
     block:
@@ -3201,8 +3201,9 @@ proc gpuAttentionDevPos*(dst, q, kCache, vCache, posBuf: pointer,
 
 proc canAttentionDirectFp16Out*(nHead, nHeadKv, headDim, startPos, seqLen: int): bool =
   ## Return true when gpuAttention dispatches the GQA-4 Bc32 FlashWmma kernel supporting direct FP16 output.
-  when HippoWarpSize >= 32 and HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
-    headDim == 256 and nHeadKv > 0 and (nHead and 3) == 0 and
+  when HippoWarpSize >= 32 and HasWmma16:
+    gpuSupportsWmma16() and
+      headDim == 256 and nHeadKv > 0 and (nHead and 3) == 0 and
       (nHead div nHeadKv) >= 4 and ((nHead div nHeadKv) and 3) == 0 and
       ((seqLen >= 64 and (startPos + seqLen) >= 128) or (seqLen >= 32 and (startPos + seqLen) >= 256))
   else:
@@ -3217,7 +3218,7 @@ proc gpuAttention*(dst, q, kCache, vCache: pointer,
                    qIsFp16 = false, gateIsFp16 = false,
                    kvScaleOffBytes = 0) =
   ## Run causal online-softmax GQA attention over FP16 or Q8_0 KV cache (optional fused gate and FP16 Q/gate/output).
-  when not (HippoWarpSize >= 32 and HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16)):
+  when not (HippoWarpSize >= 32 and HasWmma16):
     discard outIsFp16; discard qIsFp16; discard gateIsFp16
   let blk = newDim3(GpuBlockSize.uint32)
   var dPtr = dst; var qPtr = q; var kcPtr = kCache; var vcPtr = vCache
@@ -3227,8 +3228,8 @@ proc gpuAttention*(dst, q, kCache, vCache: pointer,
   let isQ8 = kvScaleOffBytes > 0
   var scOff = int64(kvScaleOffBytes)
   when HippoWarpSize >= 32:
-    when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
-      if headDim >= 16 and headDim <= AttnFlashMaxHeadDim and (headDim and 15) == 0 and
+    when HasWmma16:
+      if gpuSupportsWmma16() and headDim >= 16 and headDim <= AttnFlashMaxHeadDim and (headDim and 15) == 0 and
          ((seqLen >= 64 and (startPos + seqLen) >= 128) or (seqLen >= 32 and (startPos + seqLen) >= 256)):
         var sl = seqLen.cint
         var gp = gate

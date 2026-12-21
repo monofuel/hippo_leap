@@ -440,8 +440,8 @@ proc resizePosEmbForImage(vm: VisionModel, nPatchesX, nPatchesY: int): seq[float
 proc runLinearMaybeFp16(dst, xF32, xFp16: pointer, w: GpuQuantMatrix,
                         seqLen: int, stream: HippoStream, srcCols = 0) =
   ## Run BF16/F32 linear projection using fast FP16-input WMMA when aligned and seqLen >= 64.
-  when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
-    if w.qType == GgmlTypeBF16 and xFp16 != nil and seqLen >= 64 and (w.nCols and 63) == 0:
+  when HasWmma16:
+    if gpuSupportsWmma16() and w.qType == GgmlTypeBF16 and xFp16 != nil and seqLen >= 64 and (w.nCols and 63) == 0:
       if srcCols > 0 and srcCols < w.nCols:
         gpuConvertF32ToF16Padded(xFp16, xF32, seqLen, srcCols, w.nCols, stream)
       else:
@@ -507,7 +507,7 @@ proc encodeImage*(vm: VisionModel, img: RgbImage, imageHash: uint64,
   # Reuse persistent activation workspace when GPU-resident (zero hipMalloc/hipFree per image);
   # allocate transiently when hostResident so --host-mmproj stays ~0 persistent VRAM.
   let nFfnPad = (cfg.nFfn + 63) and (not 63)
-  let canPadDown = when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16): nPos >= 64 else: false
+  let canPadDown = when HasWmma16: gpuSupportsWmma16() and nPos >= 64 else: false
   let maxHiddenElems = max(nPos * cfg.nFfn, max(nPos * cfg.nEmb * 3, nMerged * mergedDim))
   let workRef = if (not vm.hostResident) and vm.work != nil: vm.work else: VisionWorkRef()
   ensureGpuBuf(workRef.xBuf, nPos * cfg.nEmb * sizeof(float32))
@@ -525,8 +525,8 @@ proc encodeImage*(vm: VisionModel, img: RgbImage, imageHash: uint64,
   let posYBuf = workRef.posYBuf
   let posXBuf = workRef.posXBuf
 
-  let canDirectFp16 = when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
-    nPos >= 64 and (cfg.nEmb and 63) == 0
+  let canDirectFp16 = when HasWmma16:
+    gpuSupportsWmma16() and nPos >= 64 and (cfg.nEmb and 63) == 0
   else:
     false
 

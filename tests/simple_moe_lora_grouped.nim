@@ -170,7 +170,7 @@ proc testCsrTileEquivalence(tileBn, seqLen, nExperts, topK, inDim, guOutDim, dnI
       let f16Diff = abs(outRef[pairIdx * guOutDim + o] - quant.halfToFloat(outGrpF16[pos * guOutDim + o]))
       if f16Diff > maxGuF16Diff:
         maxGuF16Diff = f16Diff
-  let tolCsr = when HippoRuntime == "HIP": 5e-2'f32 else: 1e-4'f32
+  let tolCsr = if gpuSupportsWmma16(): 5e-2'f32 else: 1e-4'f32
   doAssert maxGuDiff < tolCsr, &"CSR GateUp mismatch (tileBn={tileBn}, xIsFp16={xIsFp16}): maxDiff={maxGuDiff}"
   doAssert maxGuF16Diff < 5e-2'f32, &"CSR GateUp F16 mismatch (tileBn={tileBn}, xIsFp16={xIsFp16}): maxDiff={maxGuF16Diff}"
 
@@ -403,7 +403,9 @@ proc makeFakeQuant(qType: int32, nBytes, seed: int): seq[uint8] =
 
 proc testFullMoeLayerParity() =
   ## End-to-end Q4_K gate/up + Q6_K down + routed-MoE LoRA parity across Prefill Flat32/Flat64, Tile32, and Tile4.
-  when HippoRuntime == "HIP":
+  when HasWmma16:
+    if not gpuSupportsWmma16():
+      return
     const
       NExperts = 8
       TopK = 4

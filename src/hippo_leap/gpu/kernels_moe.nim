@@ -1565,7 +1565,18 @@ when HippoWarpSize >= 32:
                        hippoFmaf(-(dMin * cfloat(mn0)), xLo,
                        hippoFmaf(dAll * cfloat(sc1), sHi,
                        hippoFmaf(-(dMin * cfloat(mn1)), xHi, accOut))))
-            when declared(hippoLoadU64):
+            when declared(hippoLoadU64Aligned):
+              let ah0 = hippoLoadU64Aligned(addr gw[bs]); let ah1 = hippoLoadU64Aligned(addr gw[bs + 8'i64])
+              let aq64 = hippoLoadU64Aligned(addr gw[bs + 16'i64 + qOff2])
+              let bh0 = hippoLoadU64Aligned(addr uw[bs]); let bh1 = hippoLoadU64Aligned(addr uw[bs + 8'i64])
+              let bq64 = hippoLoadU64Aligned(addr uw[bs + 16'i64 + qOff2])
+              finQ4(uint32(ah0 and 0xFFFFFFFF'u64), uint32(ah0 shr 32'u64),
+                    uint32(ah1 and 0xFFFFFFFF'u64), uint32(ah1 shr 32'u64),
+                    uint32(aq64 and 0xFFFFFFFF'u64), uint32(aq64 shr 32'u64), ga)
+              finQ4(uint32(bh0 and 0xFFFFFFFF'u64), uint32(bh0 shr 32'u64),
+                    uint32(bh1 and 0xFFFFFFFF'u64), uint32(bh1 shr 32'u64),
+                    uint32(bq64 and 0xFFFFFFFF'u64), uint32(bq64 shr 32'u64), ua)
+            elif declared(hippoLoadU64):
               let ah0 = hippoLoadU64(addr gw[bs]); let ah1 = hippoLoadU64(addr gw[bs + 8'i64])
               let aq64 = hippoLoadU64(addr gw[bs + 16'i64 + qOff2])
               let bh0 = hippoLoadU64(addr uw[bs]); let bh1 = hippoLoadU64(addr uw[bs + 8'i64])
@@ -2108,7 +2119,14 @@ when HippoWarpSize >= 32:
                          x8, x9, x10, x11, x12, x13, x14, x15,
                          xLo, xHi, ew: cfloat, accOut: var cfloat) =
     block:
-      when declared(hippoLoadU64):
+      when declared(hippoLoadU64Aligned):
+        let hdr0 = hippoLoadU64Aligned(addr wPtr[rBlk])
+        let hdr1 = hippoLoadU64Aligned(addr wPtr[rBlk + 8'i64])
+        let q64 = hippoLoadU64Aligned(addr wPtr[rBlk + 16'i64 + qOff2])
+        let ddm = uint32(hdr0 and 0xFFFFFFFF'u64); let sw0 = uint32(hdr0 shr 32'u64)
+        let sw1 = uint32(hdr1 and 0xFFFFFFFF'u64); let sw2 = uint32(hdr1 shr 32'u64)
+        let qa = uint32(q64 and 0xFFFFFFFF'u64); let qb = uint32(q64 shr 32'u64)
+      elif declared(hippoLoadU64):
         let hdr0 = hippoLoadU64(addr wPtr[rBlk])
         let hdr1 = hippoLoadU64(addr wPtr[rBlk + 8'i64])
         let q64 = hippoLoadU64(addr wPtr[rBlk + 16'i64 + qOff2])
@@ -2234,7 +2252,15 @@ when HippoWarpSize >= 32:
                          x8, x9, x10, x11, x12, x13, x14, x15,
                          xLo, xHi, ew: cfloat, accOut: var cfloat) =
     block:
-      when declared(hippoLoadU64):
+      when declared(hippoLoadU64Aligned):
+        let hdr0 = hippoLoadU64Aligned(addr wPtr[rBlk]); let hdr1 = hippoLoadU64Aligned(addr wPtr[rBlk + 8'i64])
+        let qh64 = hippoLoadU64Aligned(addr wPtr[rBlk + 16'i64 + hOff2])
+        let q64 = hippoLoadU64Aligned(addr wPtr[rBlk + 48'i64 + qOff2])
+        let ddm = uint32(hdr0 and 0xFFFFFFFF'u64); let sw0 = uint32(hdr0 shr 32'u64)
+        let sw1 = uint32(hdr1 and 0xFFFFFFFF'u64); let sw2 = uint32(hdr1 shr 32'u64)
+        let qha = uint32(qh64 and 0xFFFFFFFF'u64); let qhb = uint32(qh64 shr 32'u64)
+        let qa = uint32(q64 and 0xFFFFFFFF'u64); let qb = uint32(q64 shr 32'u64)
+      elif declared(hippoLoadU64):
         let hdr0 = hippoLoadU64(addr wPtr[rBlk]); let hdr1 = hippoLoadU64(addr wPtr[rBlk + 8'i64])
         let qh64 = hippoLoadU64(addr wPtr[rBlk + 16'i64 + hOff2])
         let q64 = hippoLoadU64(addr wPtr[rBlk + 48'i64 + qOff2])
@@ -3218,7 +3244,16 @@ when HippoWarpSize >= 32:
           block:
             var sc0, mn0, sc1, mn1: uint32
             var ddm, qa, qb: uint32
-            when declared(hippoLoadU64):
+            when declared(hippoLoadU64Aligned):
+              let hdr0 = hippoLoadU64Aligned(addr wPtr[bs])
+              let hdr1 = hippoLoadU64Aligned(addr wPtr[bs + 8'i64])
+              ddm = uint32(hdr0 and 0xFFFFFFFF'u64)
+              getScaleMinK4PairWords(sub2, uint32(hdr0 shr 32), uint32(hdr1 and 0xFFFFFFFF'u64),
+                                     uint32(hdr1 shr 32), sc0, mn0, sc1, mn1)
+              let q8 = hippoLoadU64Aligned(addr wPtr[bs + 16'i64 + int64(qOff2)])
+              qa = uint32(q8 and 0xFFFFFFFF'u64)
+              qb = uint32(q8 shr 32)
+            elif declared(hippoLoadU64):
               let hdr0 = hippoLoadU64(addr wPtr[bs])
               let hdr1 = hippoLoadU64(addr wPtr[bs + 8'i64])
               ddm = uint32(hdr0 and 0xFFFFFFFF'u64)
@@ -4158,7 +4193,7 @@ when HippoWarpSize >= 32:
           discard hippoAtomicAdd(addr dst[tok * outRows + row], float32(ew * s))
       pStart = pStart + MoePrefillTileT.cint
 
-when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+when HasWmma16:
   const
     MoeWmmaBn16 = 16
     MoeWmmaMinAvg16 = 6
@@ -7100,7 +7135,9 @@ proc canMoePrefillFlatWithShGate*(gateExps, upExps, downExps: GpuQuantMatrix,
                                   nExperts, topK, seqLen,
                                   pairOutBytes, activeBufBytes: int): bool =
   ## Return true when gpuMoePrefillGrouped will dispatch the flat-tile WMMA path supporting fused nEmb=2048 shared-gate reduction.
-  when HippoWarpSize >= 32 and HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+  when HippoWarpSize >= 32 and HasWmma16:
+    if not gpuSupportsWmma16():
+      return false
     let guOk = gateExps.qType == upExps.qType and
                (gateExps.qType in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeIQ4XS]) and
                (gateExps.qType != GgmlTypeQ6K or ((gateExps.nCols div 256) and 1) == 0)
@@ -7148,7 +7185,7 @@ proc gpuMoePrefillGrouped*(dstOut, interBuf, x, indices, weights: pointer,
   let hasMoeDown = moeDown.rank > 0 and moeDown.scale != 0.0'f32 and
                    moeDown.a.devPtr != nil and moeDown.bT.devPtr != nil and
                    loraTmp != nil
-  when not (HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16)):
+  when not HasWmma16:
     discard xFp16; discard shOutFp16; discard shInpFp16; discard shGateW; discard outIsFp16
     discard hcXnOut; discard hcResOut; discard hcResIn; discard hcInject; discard hcNormW
     discard hcMult; discard hcEps; discard hcCombinedOut
@@ -7172,14 +7209,14 @@ proc gpuMoePrefillGrouped*(dstOut, interBuf, x, indices, weights: pointer,
     var dnc = downExps.nCols.cint; var dnr = downExps.nRows.cint
     var dsb = downExps.sliceBytes.int64
 
-    when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+    when HasWmma16:
       let totalPairs = seqLen * topK
       let minWmmaAvg = if gateExps.qType == GgmlTypeQ6K: MoeWmmaMinAvg16 else: 1
       let flat64MinAvg = if getMoeCuCount() < 32: 16 else: 24
       let useFlat64 = totalPairs >= flat64MinAvg * nExperts
       let tileBn = if useFlat64: WmmaBn64 else: WmmaBn32
       let maxTilesF = totalPairs div tileBn + nExperts
-      if totalPairs >= minWmmaAvg * nExperts and totalPairs < 65536 and
+      if gpuSupportsWmma16() and totalPairs >= minWmmaAvg * nExperts and totalPairs < 65536 and
          (gateExps.nCols and 255) == 0 and (downExps.nCols and 255) == 0 and
          pairOutBuf != nil and pairOutBytes >= totalPairs * downExps.nRows * sizeof(uint16) and
          activeBufBytes >= maxTilesF * sizeof(int32) and (downExps.nRows and 3) == 0:
@@ -7389,8 +7426,8 @@ proc gpuMoePrefillGrouped*(dstOut, interBuf, x, indices, weights: pointer,
                       blockDim = newDim3(GpuBlockSize.uint32), stream = stream,
                       args = hippoArgs(cPtr, oPtr, aPtr, pPtr, iPtr, ne, tk, sl, ma))
 
-    when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
-      if totalPairs >= minWmmaAvg * nExperts and
+    when HasWmma16:
+      if gpuSupportsWmma16() and totalPairs >= minWmmaAvg * nExperts and
          (gateExps.nCols and 255) == 0 and (downExps.nCols and 255) == 0:
         let use32 = totalPairs >= MoeWmmaMinAvg32 * nExperts
         let guGridW = newDim3(((gateExps.nRows + WmmaBm - 1) div WmmaBm).uint32, maxActive.uint32)
@@ -8153,7 +8190,7 @@ when HippoWarpSize >= 32:
   defineMoeGateUpGroupedTile4Mixed256ShKernel(moeGateUpSiluGroupedTile4IQ4XS_Q6KKernel, 136, moeGroupedGateUpIQ4XSBody, 210, moeGroupedGateUpQ6KBody)
   defineMoeGateUpGroupedTile4Mixed256ShKernel(moeGateUpSiluGroupedTile4IQ4XS_Q4KKernel, 136, moeGroupedGateUpIQ4XSBody, 144, moeGroupedGateUpQ4KBody)
 
-when HippoRuntime == "HIP" and HippoWarpSize >= 32 and declared(wmmaFdot2Dev):
+when HasWmma16 and HippoWarpSize >= 32 and declared(wmmaFdot2Dev):
   template moeLoadU64Opt163(p: pointer): uint64 =
     when declared(hippoLoadU64):
       hippoLoadU64(cast[ptr uint8](p))
@@ -8332,8 +8369,8 @@ proc canMoeGateUpGroupedTile4WithSh*(gateExps, upExps, shGate, shUp: GpuQuantMat
 proc canMoeGateUpGroupedTile4PipeWF16WithSh*(gateExps, upExps, shGate, shUp: GpuQuantMatrix,
                                              topK, seqLen: int): bool =
   ## Return true when Opt #163/#165 PipeW FP16-x fdot2 Tile4 MoE+Sh Q4_K Gate+Up+SiLU is supported (seqLen in 2..8).
-  when HippoRuntime == "HIP" and HippoWarpSize >= 32 and declared(wmmaFdot2Dev):
-    return seqLen >= 2 and seqLen <= 8 and
+  when HasWmma16 and HippoWarpSize >= 32 and declared(wmmaFdot2Dev):
+    return gpuSupportsWmma16() and seqLen >= 2 and seqLen <= 8 and
       canMoeGateUpGroupedTile4WithSh(gateExps, upExps, shGate, shUp, topK, seqLen) and
       gateExps.qType == GgmlTypeQ4K and shGate.qType == GgmlTypeQ4K
   else:
@@ -8354,8 +8391,8 @@ proc gpuMoeGateUpSiluGroupedTile4WithSh*(interOut, x, grpMeta: pointer,
     var nc = gateExps.nCols.cint; var nr = gateExps.nRows.cint; var tk = topK.cint
     var gsb = gateExps.sliceBytes.int64; var usb = upExps.sliceBytes.int64
     let rType = gateExps.qType; let sType = shGate.qType
-    when HippoRuntime == "HIP" and declared(wmmaFdot2Dev):
-      if xIsFp16 and canMoeGateUpGroupedTile4PipeWF16WithSh(gateExps, upExps, shGate, shUp, topK, seqLen):
+    when HasWmma16 and declared(wmmaFdot2Dev):
+      if gpuSupportsWmma16() and xIsFp16 and canMoeGateUpGroupedTile4PipeWF16WithSh(gateExps, upExps, shGate, shUp, topK, seqLen):
         let grid4W = newDim3(((gateExps.nRows + 3) div 4).uint32, maxGroups.uint32)
         let blk4W = newDim3(128'u32)
         if interOutFp16:
@@ -8994,7 +9031,7 @@ when HippoWarpSize >= 32:
   defineMoeDownGroupedTile4Mixed256ShKernel(moeDownGroupedTile4IQ4XS_Q6KKernel, 136, moeGroupedDownIQ4XS2RowBody, 210, moeGroupedDownQ6K2RowBody)
   defineMoeDownGroupedTile4Mixed256ShKernel(moeDownGroupedTile4IQ4XS_Q4KKernel, 136, moeGroupedDownIQ4XS2RowBody, 144, moeGroupedDownQ4K2RowBody)
 
-when HippoRuntime == "HIP" and HippoWarpSize >= 32 and declared(wmmaFdot2Dev):
+when HasWmma16 and HippoWarpSize >= 32 and declared(wmmaFdot2Dev):
   proc moeDownGroupedTile4Q4K4RowF16Kernel(pairOut, inter16Data, weightsData: ptr cfloat,
                                            wDownExps, wShDown: ptr uint8,
                                            grpMeta: ptr int32,
@@ -9439,7 +9476,7 @@ when HippoWarpSize >= 32:
       let v2 = hippoFmaf(wInj, b2, r2); let v3 = hippoFmaf(wInj, b3, r3)
       let v4 = hippoFmaf(wInj, b4, r4); let v5 = hippoFmaf(wInj, b5, r5)
       let v6 = hippoFmaf(wInj, b6, r6); let v7 = hippoFmaf(wInj, b7, r7)
-      when HippoRuntime == "HIP" and declared(wmmaStoreF32x4Dev):
+      when HasWmma16 and declared(wmmaStoreF32x4Dev):
         wmmaStoreF32x4Dev(addr rArr[base + i0], v0, v1, v2, v3)
         wmmaStoreF32x4Dev(addr rArr[base + i1], v4, v5, v6, v7)
       else:
@@ -9458,7 +9495,7 @@ when HippoWarpSize >= 32:
       loadX4(wArr, wBase + i0, nw0, nw1, nw2, nw3)
       loadX4(wArr, wBase + i1, nw4, nw5, nw6, nw7)
       when outFp16:
-        when HippoRuntime == "HIP" and declared(wmmaPackHalf4Dev):
+        when HasWmma16 and declared(wmmaPackHalf4Dev):
           cast[ptr uint64](addr o16[base + i0])[] = wmmaPackHalf4Dev(
             v0 * invRms * nw0, v1 * invRms * nw1, v2 * invRms * nw2, v3 * invRms * nw3)
           cast[ptr uint64](addr o16[base + i1])[] = wmmaPackHalf4Dev(
@@ -9473,7 +9510,7 @@ when HippoWarpSize >= 32:
           o16[base + i1 + 2'i32] = hippoFloatToHalf(v6 * invRms * nw6)
           o16[base + i1 + 3'i32] = hippoFloatToHalf(v7 * invRms * nw7)
       else:
-        when HippoRuntime == "HIP" and declared(wmmaStoreF32x4Dev):
+        when HasWmma16 and declared(wmmaStoreF32x4Dev):
           wmmaStoreF32x4Dev(addr oArr[base + i0], v0 * invRms * nw0, v1 * invRms * nw1,
                             v2 * invRms * nw2, v3 * invRms * nw3)
           wmmaStoreF32x4Dev(addr oArr[base + i1], v4 * invRms * nw4, v5 * invRms * nw5,
@@ -9526,8 +9563,8 @@ proc canMoeDownGroupedTile4WithSh*(downExps, shDown: GpuQuantMatrix,
 proc canMoeDownGroupedTile4PipeWF16WithSh*(downExps, shDown: GpuQuantMatrix,
                                            topK, seqLen, pairOutBytes: int): bool =
   ## Return true when Opt #163/#165 PipeW FP16-inter fdot2 Tile4 MoE+Sh Q4_K/Q6_K Down is supported (seqLen in 2..8).
-  when HippoRuntime == "HIP" and HippoWarpSize >= 32 and declared(wmmaFdot2Dev):
-    return seqLen >= 2 and seqLen <= 8 and
+  when HasWmma16 and HippoWarpSize >= 32 and declared(wmmaFdot2Dev):
+    return gpuSupportsWmma16() and seqLen >= 2 and seqLen <= 8 and
       canMoeDownGroupedTile4WithSh(downExps, shDown, topK, seqLen, pairOutBytes) and
       ((downExps.qType == GgmlTypeQ4K and shDown.qType == GgmlTypeQ4K) or
        (downExps.qType == GgmlTypeQ6K and shDown.qType == GgmlTypeQ6K))
@@ -9547,8 +9584,8 @@ proc gpuMoeDownGroupedTile4PairsWithSh*(pairOut, interBuf, weights, grpMeta: poi
     var nc = downExps.nCols.cint; var nr = downExps.nRows.cint; var tk = topK.cint
     var dsb = downExps.sliceBytes.int64
     let rType = downExps.qType; let sType = shDown.qType
-    when HippoRuntime == "HIP" and declared(wmmaFdot2Dev):
-      if interIsFp16 and seqLen >= 2 and seqLen <= 8 and
+    when HasWmma16 and declared(wmmaFdot2Dev):
+      if gpuSupportsWmma16() and interIsFp16 and seqLen >= 2 and seqLen <= 8 and
          ((rType == GgmlTypeQ4K and sType == GgmlTypeQ4K) or
           (rType == GgmlTypeQ6K and sType == GgmlTypeQ6K)):
         let blk4W = newDim3(128'u32)
@@ -9670,7 +9707,7 @@ proc gpuMoeDownSumGroupedTile4WithSh*(dstOut, pairOut, interBuf, weights, grpMet
 # deterministic slot reduction + HC combine + grouped RMSNorm.
 # ---------------------------------------------------------------------------
 
-when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+when HasWmma16:
   template defineMoeGateUpSiluGroupedTile16Q4KWmma64x16PipeWKernel(kName: untyped, xF16: static bool) =
     proc kName(
       interOut, xData: ptr cfloat,
@@ -10159,8 +10196,10 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
 proc canMoeGroupedTile16WmmaWithSh*(gateExps, upExps, downExps, shGate, shUp, shDown: GpuQuantMatrix,
                                     nExperts, topK, seqLen, pairOutBytes: int): bool =
   ## Return true when single-pass Grouped Tile16/Tile32 PipeW WMMA MoE+Sh is supported for seqLen in 5..32.
-  when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+  when HasWmma16:
     discard pairOutBytes
+    if not gpuSupportsWmma16():
+      return false
     if seqLen < 5 or seqLen > 32 or nExperts <= 0 or nExperts > 256 or
        topK <= 0 or topK > 32 or seqLen * topK > 256 or
        shGate.nRows != gateExps.nRows or shDown.nRows != downExps.nRows or
@@ -10181,7 +10220,7 @@ proc gpuMoeGateUpSiluGroupedTile16WmmaWithSh*(interOut, x, grpMeta: pointer,
                                               nExperts, topK, seqLen: int, stream: HippoStream,
                                               xIsFp16 = false) =
   ## Launch single-pass PipeW WMMA 64x16 grouped MoE+Sh Gate+Up+SiLU (1 weight read per active/shared expert, optional FP16 x).
-  when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+  when HasWmma16:
     let shGrps = (seqLen + 15) div 16
     let maxGroups = shGrps + min(nExperts * shGrps, seqLen * topK)
     let grid = newDim3(((gateExps.nRows + 63) div 64).uint32, maxGroups.uint32)
@@ -10213,7 +10252,7 @@ proc gpuMoeDownSumGroupedTile16WmmaWithSh*(dstOut, pairOut, interBuf, weights, g
   ## Launch single-pass PipeW WMMA 64x16 grouped MoE+Sh Down accumulating directly into L2-resident FP32 dstOut via unsafeAtomicAdd (zero pairOut traffic, zero moeReduce launch).
   if hcCombinedOut != nil:
     hcCombinedOut[] = false
-  when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+  when HasWmma16:
     let shGrps = (seqLen + 15) div 16
     let maxGroups = shGrps + min(nExperts * shGrps, seqLen * topK)
     let gridDown = newDim3(((downExps.nRows + 63) div 64).uint32, maxGroups.uint32)
@@ -10242,7 +10281,7 @@ proc gpuMoeDownSumGroupedTile16WmmaWithSh*(dstOut, pairOut, interBuf, weights, g
 # Opt #125: Grouped Tile32 PipeW WMMA 64x32 MoE+Sh (seqLen 17..32, 1x weight read, zero sRed)
 # ---------------------------------------------------------------------------
 
-when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+when HasWmma16:
   template defineMoeGateUpSiluGroupedTile32Q4KWmma64x32PipeWKernel(kName: untyped, xF16: static bool) =
     proc kName(
       interOut, xData: ptr cfloat,
@@ -11140,7 +11179,7 @@ proc gpuMoeGateUpSiluGroupedTile32WmmaWithSh*(interOut, x, grpMeta: pointer,
                                               xIsFp16 = false, dGateUp: pointer = nil,
                                               dShGateUp: pointer = nil) =
   ## Launch single-pass PipeW WMMA 64x32 grouped MoE+Sh Gate+Up+SiLU (1 weight read per active/shared expert, seqLen 5..32, optional FP16 x and routed/shared LoRA deltas).
-  when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+  when HasWmma16:
     let maxGroups = 1 + min(nExperts, seqLen * topK)
     let grid = newDim3(((gateExps.nRows + 63) div 64).uint32, maxGroups.uint32)
     let blk = newDim3(256'u32)
@@ -11172,7 +11211,7 @@ proc gpuMoeDownSumGroupedTile32WmmaWithSh*(dstOut, pairOut, interBuf, weights, g
   ## Launch single-pass PipeW WMMA 64x32 grouped MoE+Sh Down (1x weight read for 1..32 tokens), accumulating directly into L2-resident FP32 dstOut via hardware unsafeAtomicAdd (zero pairOut traffic, zero moeReduce launch).
   if hcCombinedOut != nil:
     hcCombinedOut[] = false
-  when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+  when HasWmma16:
     let maxGroups = 1 + min(nExperts, seqLen * topK)
     let gridDown = newDim3(((downExps.nRows + 63) div 64).uint32, maxGroups.uint32)
     let blk = newDim3(256'u32)

@@ -1,0 +1,176 @@
+#ifndef HIPPO_LEAP_CUDA_WMMA_HELPERS_HPP
+#define HIPPO_LEAP_CUDA_WMMA_HELPERS_HPP
+
+#include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <stdint.h>
+
+// Drop-in CUDA Tensor Core 16x16x16 FP16->FP32 WMMA bridge matching hippo_leap's
+// wave32 RDNA3 fragment layout:
+//   - Input A (HippoCudaWmmaHalf16): lane L holds row (L & 15) of A[16, 16] (duplicated across L & L+16).
+//   - Input B (HippoCudaWmmaHalf16): lane L holds row (L & 15) of B[16, 16] (duplicated across L & L+16).
+//   - Accumulator C (HippoCudaWmmaFloat8): lane L holds C[2*i + (L >> 4), L & 15] for i in 0..7,
+//     computing C[m, n] += sum_{k=0..15} A[m, k] * B[n, k].
+//
+// On Ampere/Ada/Hopper/Blackwell (__CUDA_ARCH__ >= 800, including sm_120):
+//   Uses two native PTX `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32` Tensor Core
+//   instructions with an 8-shuffle input pack per operand and an 8-shuffle 4x4 cyclic
+//   diagonal transpose for the 256-element output tile (zero shared memory, zero local spills).
+// On Pascal/Volta (__CUDA_ARCH__ < 800, e.g. sm_61):
+//   Uses an exact warp-shuffle fallback over the identical a0..a3 / b0..b1 registers so
+//   multi-arch fatbins compile cleanly and sm_61 can verify the shuffle/transpose math.
+
+struct alignas(16) HippoCudaWmmaHalf16 {
+  unsigned int u[8];
+};
+
+struct HippoCudaWmmaFloat8 {
+  float f[8];
+};
+
+static __device__ __forceinline__ HippoCudaWmmaFloat8 hippoCudaWmmaZeroF32() {
+  HippoCudaWmmaFloat8 r;
+  r.f[0] = 0.0f; r.f[1] = 0.0f; r.f[2] = 0.0f; r.f[3] = 0.0f;
+  r.f[4] = 0.0f; r.f[5] = 0.0f; r.f[6] = 0.0f; r.f[7] = 0.0f;
+  return r;
+}
+
+static __device__ __forceinline__ void hippoCudaWmmaSetF16(HippoCudaWmmaHalf16& v, int idx, unsigned short val) {
+  reinterpret_cast<unsigned short*>(v.u)[idx] = val;
+}
+
+static __device__ __forceinline__ float hippoCudaWmmaGetF32(const HippoCudaWmmaFloat8& v, int idx) {
+  return v.f[idx];
+}
+
+static __device__ __forceinline__ void hippoCudaWmmaSetF32(HippoCudaWmmaFloat8& v, int idx, float val) {
+  v.f[idx] = val;
+}
+
+static __device__ __forceinline__ float hippoCudaWmmaFdot2Internal(unsigned int a, unsigned int b, float acc) {
+  __half2 ha = *reinterpret_cast<const __half2*>(&a);
+  __half2 hb = *reinterpret_cast<const __half2*>(&b);
+  float2 fa = __half22float2(ha);
+  float2 fb = __half22float2(hb);
+  return fmaf(fa.y, fb.y, fmaf(fa.x, fb.x, acc));
+}
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)
+static __device__ __noinline__ HippoCudaWmmaFloat8 hippoCudaWmmaF32_16x16x16_f16(
+#else
+static __device__ __forceinline__ HippoCudaWmmaFloat8 hippoCudaWmmaF32_16x16x16_f16(
+#endif
+    HippoCudaWmmaHalf16 a, HippoCudaWmmaHalf16 b, HippoCudaWmmaFloat8 c) {
+  unsigned int lane;
+  asm volatile("mov.u32 %0, %%laneid;" : "=r"(lane));
+  const unsigned int g = lane >> 2;      // 0..7
+  const unsigned int t = lane & 3u;      // 0..3
+  const unsigned int isHi = lane >> 4;   // 0 (lanes 0..15) or 1 (lanes 16..31)
+  const unsigned int srcLo = g | ((t & 1u) << 4);
+  const unsigned int srcHi = (g + 8u) | ((t & 1u) << 4);
+  const unsigned int mask = 0xFFFFFFFFu;
+
+  // Pack A (16x16 row-major) into m16n8k16 fragment (a0, a1, a2, a3) in 8 shuffles.
+  const unsigned int sA01 = isHi ? a.u[1] : a.u[0];
+  const unsigned int sA23 = isHi ? a.u[3] : a.u[2];
+  const unsigned int sA45 = isHi ? a.u[5] : a.u[4];
+  const unsigned int sA67 = isHi ? a.u[7] : a.u[6];
+  const unsigned int a0_01 = __shfl_sync(mask, sA01, srcLo);
+  const unsigned int a0_23 = __shfl_sync(mask, sA23, srcLo);
+  const unsigned int a1_01 = __shfl_sync(mask, sA01, srcHi);
+  const unsigned int a1_23 = __shfl_sync(mask, sA23, srcHi);
+  const unsigned int a2_45 = __shfl_sync(mask, sA45, srcLo);
+  const unsigned int a2_67 = __shfl_sync(mask, sA67, srcLo);
+  const unsigned int a3_45 = __shfl_sync(mask, sA45, srcHi);
+  const unsigned int a3_67 = __shfl_sync(mask, sA67, srcHi);
+  const unsigned int a0 = (t & 2u) ? a0_23 : a0_01;
+  const unsigned int a1 = (t & 2u) ? a1_23 : a1_01;
+  const unsigned int a2 = (t & 2u) ? a2_67 : a2_45;
+  const unsigned int a3 = (t & 2u) ? a3_67 : a3_45;
+
+  // Pack B (16x16 col-major = B_row[n, k]) into low (n=0..7) and high (n=8..15) halves in 8 shuffles.
+  const unsigned int sB01 = isHi ? b.u[1] : b.u[0];
+  const unsigned int sB23 = isHi ? b.u[3] : b.u[2];
+  const unsigned int sB45 = isHi ? b.u[5] : b.u[4];
+  const unsigned int sB67 = isHi ? b.u[7] : b.u[6];
+  const unsigned int b0l_01 = __shfl_sync(mask, sB01, srcLo);
+  const unsigned int b0l_23 = __shfl_sync(mask, sB23, srcLo);
+  const unsigned int b1l_45 = __shfl_sync(mask, sB45, srcLo);
+  const unsigned int b1l_67 = __shfl_sync(mask, sB67, srcLo);
+  const unsigned int b0h_01 = __shfl_sync(mask, sB01, srcHi);
+  const unsigned int b0h_23 = __shfl_sync(mask, sB23, srcHi);
+  const unsigned int b1h_45 = __shfl_sync(mask, sB45, srcHi);
+  const unsigned int b1h_67 = __shfl_sync(mask, sB67, srcHi);
+  const unsigned int b0_lo = (t & 2u) ? b0l_23 : b0l_01;
+  const unsigned int b1_lo = (t & 2u) ? b1l_67 : b1l_45;
+  const unsigned int b0_hi = (t & 2u) ? b0h_23 : b0h_01;
+  const unsigned int b1_hi = (t & 2u) ? b1h_67 : b1h_45;
+
+  float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+  float d4 = 0.0f, d5 = 0.0f, d6 = 0.0f, d7 = 0.0f;
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  asm volatile(
+    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+    : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0_lo), "r"(b1_lo));
+  asm volatile(
+    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+    : "+f"(d4), "+f"(d5), "+f"(d6), "+f"(d7)
+    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0_hi), "r"(b1_hi));
+#else
+  for (unsigned int kk = 0; kk < 4u; ++kk) {
+    const unsigned int sA = (g << 2) | kk;
+    const unsigned int sBe = ((t << 1) << 2) | kk;
+    const unsigned int sBo = (((t << 1) + 1u) << 2) | kk;
+    const unsigned int va0 = __shfl_sync(mask, a0, sA);
+    const unsigned int va1 = __shfl_sync(mask, a1, sA);
+    const unsigned int va2 = __shfl_sync(mask, a2, sA);
+    const unsigned int va3 = __shfl_sync(mask, a3, sA);
+    const unsigned int vb0e = __shfl_sync(mask, b0_lo, sBe);
+    const unsigned int vb1e = __shfl_sync(mask, b1_lo, sBe);
+    const unsigned int vb0o = __shfl_sync(mask, b0_lo, sBo);
+    const unsigned int vb1o = __shfl_sync(mask, b1_lo, sBo);
+    const unsigned int vb2e = __shfl_sync(mask, b0_hi, sBe);
+    const unsigned int vb3e = __shfl_sync(mask, b1_hi, sBe);
+    const unsigned int vb2o = __shfl_sync(mask, b0_hi, sBo);
+    const unsigned int vb3o = __shfl_sync(mask, b1_hi, sBo);
+    d0 = hippoCudaWmmaFdot2Internal(va2, vb1e, hippoCudaWmmaFdot2Internal(va0, vb0e, d0));
+    d1 = hippoCudaWmmaFdot2Internal(va2, vb1o, hippoCudaWmmaFdot2Internal(va0, vb0o, d1));
+    d2 = hippoCudaWmmaFdot2Internal(va3, vb1e, hippoCudaWmmaFdot2Internal(va1, vb0e, d2));
+    d3 = hippoCudaWmmaFdot2Internal(va3, vb1o, hippoCudaWmmaFdot2Internal(va1, vb0o, d3));
+    d4 = hippoCudaWmmaFdot2Internal(va2, vb3e, hippoCudaWmmaFdot2Internal(va0, vb2e, d4));
+    d5 = hippoCudaWmmaFdot2Internal(va2, vb3o, hippoCudaWmmaFdot2Internal(va0, vb2o, d5));
+    d6 = hippoCudaWmmaFdot2Internal(va3, vb3e, hippoCudaWmmaFdot2Internal(va1, vb2e, d6));
+    d7 = hippoCudaWmmaFdot2Internal(va3, vb3o, hippoCudaWmmaFdot2Internal(va1, vb2o, d7));
+  }
+#endif
+
+  // 4-lane cyclic diagonal transpose: map m16n8k16 (d0..d7) -> RDNA3 c.f[0..7] in 8 shuffles.
+  const unsigned int iSrc = lane >> 3;
+  const unsigned int lane16 = lane & 15u;
+  const unsigned int laneHi = lane >> 4;
+  const unsigned int tDst = (lane16 >> 1) & 3u;
+  const unsigned int qDst = ((lane16 >> 3) << 1) | (lane16 & 1u);
+  const unsigned int baseS = (laneHi << 2) | tDst;
+
+  #pragma unroll
+  for (unsigned int k = 0; k < 4u; ++k) {
+    const unsigned int qSend = (iSrc + k) & 3u;
+    const float sLo = (qSend == 0u) ? d0 : ((qSend == 1u) ? d1 : ((qSend == 2u) ? d4 : d5));
+    const float sHi = (qSend == 0u) ? d2 : ((qSend == 1u) ? d3 : ((qSend == 2u) ? d6 : d7));
+    const unsigned int iRecv = (qDst - k) & 3u;
+    const unsigned int sLane = (iRecv << 3) | baseS;
+    const float vLo = __shfl_sync(mask, sLo, sLane);
+    const float vHi = __shfl_sync(mask, sHi, sLane);
+    if (iRecv == 0u)      { c.f[0] += vLo; c.f[4] += vHi; }
+    else if (iRecv == 1u) { c.f[1] += vLo; c.f[5] += vHi; }
+    else if (iRecv == 2u) { c.f[2] += vLo; c.f[6] += vHi; }
+    else                  { c.f[3] += vLo; c.f[7] += vHi; }
+  }
+  return c;
+}
+
+#endif

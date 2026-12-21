@@ -197,6 +197,7 @@ log "Binary ready: $HIPPO_BIN"
 TEST_KERNELS_STATUS="skipped"
 TEST_MOE_LORA_STATUS="skipped"
 TEST_VISION_STATUS="skipped"
+TESTS_FAILED=0
 
 if [ "$SKIP_TESTS" != "1" ]; then
   log "Running CUDA $CUDA_ARCH kernel parity test suite..."
@@ -207,8 +208,8 @@ if [ "$SKIP_TESTS" != "1" ]; then
     TEST_KERNELS_STATUS="pass"
   else
     TEST_KERNELS_STATUS="fail"
-    log "ERROR: test-kernels-cuda failed (see $OUT_DIR/test_kernels.log)"
-    exit 1
+    TESTS_FAILED=1
+    log "ERROR: test-kernels-cuda failed (continuing to remaining tests & roofline; see $OUT_DIR/test_kernels.log)"
   fi
 
   log "Running CUDA $CUDA_ARCH grouped MoE LoRA parity test..."
@@ -219,8 +220,8 @@ if [ "$SKIP_TESTS" != "1" ]; then
     TEST_MOE_LORA_STATUS="pass"
   else
     TEST_MOE_LORA_STATUS="fail"
-    log "ERROR: test-moe-lora-grouped-cuda failed (see $OUT_DIR/test_moe_lora.log)"
-    exit 1
+    TESTS_FAILED=1
+    log "ERROR: test-moe-lora-grouped-cuda failed (continuing to remaining tests & roofline; see $OUT_DIR/test_moe_lora.log)"
   fi
 
   log "Running CUDA $CUDA_ARCH vision kernel parity test..."
@@ -231,8 +232,8 @@ if [ "$SKIP_TESTS" != "1" ]; then
     TEST_VISION_STATUS="pass"
   else
     TEST_VISION_STATUS="fail"
-    log "ERROR: test-vision-cuda failed (see $OUT_DIR/test_vision.log)"
-    exit 1
+    TESTS_FAILED=1
+    log "ERROR: test-vision-cuda failed (continuing to roofline; see $OUT_DIR/test_vision.log)"
   fi
 fi
 
@@ -378,7 +379,7 @@ run_case() {
   CASE_LOG_FILES+=("bench_${name}.log")
 }
 
-if [ "$SKIP_BENCH" != "1" ]; then
+if [ "$SKIP_BENCH" != "1" ] && [ "$TESTS_FAILED" = "0" ]; then
   if [ -z "$MODEL_PATH" ] || [ ! -f "$MODEL_PATH" ]; then
     echo "ERROR: No GGUF model found. Set MODEL_PATH=/path/to/model.gguf and re-run." >&2
     exit 1
@@ -502,3 +503,7 @@ log "Done! Summary written to:"
 log "  $SUMMARY_JSON"
 log "  $SUMMARY_MD"
 cat "$SUMMARY_MD"
+if [ "$TESTS_FAILED" != "0" ]; then
+  log "Exiting non-zero because one or more CUDA parity tests failed (roofline & summary were still collected)."
+  exit 1
+fi

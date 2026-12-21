@@ -7,7 +7,7 @@ when not defined(cpp):
 import hippo except hippoLoadU32, hippoLoadU64, hippoLoadF32x4
 import
   std/math,
-  ./[types, kernels_norm]
+  ./[types, kernels_norm, kernels_quant]
 
 const
   GeluSqrt2OverPi = 0.7978845608'f32
@@ -403,16 +403,22 @@ proc visionBidirectionalAttnKernel(dst, qkv: pointer,
       else:
         dArr[outBase + int64(d)] = outVal
 
-when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+when HasWmma16:
   const
     VisWmmaLog2E = 1.4426950408889634'f32
     VisWmmaVtStride = 40 # 32 + 8 uint16 padding -> 16-byte aligned for 128-bit LDS fragment loads.
 
-  proc visFastExp2f(x: cfloat): cfloat {.importc: "__builtin_amdgcn_exp2f", nodecl.}
-  proc visDevMemcpy(dst, src: pointer, n: csize_t) {.importc: "__builtin_memcpy", nodecl.}
+  when HippoRuntime == "CUDA":
+    proc visFastExp2f(x: cfloat): cfloat {.importc: "exp2f", header: "<math.h>".}
+  else:
+    proc visFastExp2f(x: cfloat): cfloat {.importc: "__builtin_amdgcn_exp2f", nodecl.}
+    proc visDevMemcpy(dst, src: pointer, n: csize_t) {.importc: "__builtin_memcpy", nodecl.}
 
   template visLoadFrag16Vec(frag: var HippoWmmaHalf16, p: pointer) =
-    visDevMemcpy(addr frag, p, 32.csize_t)
+    when HippoRuntime == "CUDA":
+      wmmaLoadFrag16Vec(frag, p)
+    else:
+      visDevMemcpy(addr frag, p, 32.csize_t)
 
   template visPackHalf2(a, b: cfloat): uint32 =
     uint32(hippoFloatToHalf(a)) or (uint32(hippoFloatToHalf(b)) shl 16'u32)
@@ -731,8 +737,8 @@ proc gpuVisionBidirectionalAttn*(dst, qkv: pointer,
   var nt = nTokens.cint; var nh = nHeads.cint; var hd = headDim.cint
   var f16 = cint(if outIsFp16: 1 else: 0)
   var sc = (1.0'f32 / math.sqrt(float32(headDim))).cfloat
-  when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
-    if (not forceScalar) and nTokens >= 32:
+  when HasWmma16:
+    if gpuSupportsWmma16() and (not forceScalar) and nTokens >= 32:
       let gridW = newDim3(((nTokens + 63) div 64).uint32, nHeads.uint32)
       let blkW = newDim3(128'u32)
       if headDim <= 80:

@@ -390,7 +390,7 @@ when HippoWarpSize >= 32:
       let v2 = hippoFmaf(wInj, b2, r2); let v3 = hippoFmaf(wInj, b3, r3)
       let v4 = hippoFmaf(wInj, b4, r4); let v5 = hippoFmaf(wInj, b5, r5)
       let v6 = hippoFmaf(wInj, b6, r6); let v7 = hippoFmaf(wInj, b7, r7)
-      when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+      when HasWmma16:
         wmmaStoreF32x4Dev(addr rArr[base + i0], v0, v1, v2, v3)
         wmmaStoreF32x4Dev(addr rArr[base + i1], v4, v5, v6, v7)
       else:
@@ -415,7 +415,7 @@ when HippoWarpSize >= 32:
         nw0 = wArr[wBase + i0]; nw1 = wArr[wBase + i0 + 1'i32]; nw2 = wArr[wBase + i0 + 2'i32]; nw3 = wArr[wBase + i0 + 3'i32]
         nw4 = wArr[wBase + i1]; nw5 = wArr[wBase + i1 + 1'i32]; nw6 = wArr[wBase + i1 + 2'i32]; nw7 = wArr[wBase + i1 + 3'i32]
       when outFp16:
-        when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+        when HasWmma16:
           oU64[(base + i0) shr 2'i32] = wmmaPackHalf4Dev(v0 * invRms * nw0, v1 * invRms * nw1,
                                                          v2 * invRms * nw2, v3 * invRms * nw3)
           oU64[(base + i1) shr 2'i32] = wmmaPackHalf4Dev(v4 * invRms * nw4, v5 * invRms * nw5,
@@ -430,7 +430,7 @@ when HippoWarpSize >= 32:
                                                   hippoFloatToHalf(v6 * invRms * nw6),
                                                   hippoFloatToHalf(v7 * invRms * nw7))
       else:
-        when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+        when HasWmma16:
           wmmaStoreF32x4Dev(addr oArr[base + i0], v0 * invRms * nw0, v1 * invRms * nw1,
                             v2 * invRms * nw2, v3 * invRms * nw3)
           wmmaStoreF32x4Dev(addr oArr[base + i1], v4 * invRms * nw4, v5 * invRms * nw5,
@@ -444,7 +444,7 @@ when HippoWarpSize >= 32:
   defineHcCombineGroupedRmsNorm2048Kernel(hcCombineGroupedRmsNorm2048Kernel, false)
   defineHcCombineGroupedRmsNorm2048Kernel(hcCombineGroupedRmsNorm2048F16Kernel, true)
 
-  when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+  when HasWmma16:
     proc hcCombineGroupedRmsNorm2048Bf16Kernel(xnOut, resHcOut, resHcIn, blockOut, inject, normW: ptr cfloat,
                                                hc: cint, eps: cfloat,
                                                blockOutFp16Flag, resInBf16Flag, resOutBf16Flag, outFp16Flag: cint) {.hippoGlobal.} =
@@ -689,8 +689,8 @@ proc gpuHcCombineGroupedRmsNorm*(xnOut, resHc, blockOut, inject, normW: pointer,
   var rOutBf = if resOutBf16: 1'i32 else: 0'i32
   var o16 = if outFp16: 1'i32 else: 0'i32
   if resInBf16 or resOutBf16 or resHcIn != nil:
-    when HippoWarpSize >= 32 and HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
-      if nEmb == 2048:
+    when HippoWarpSize >= 32 and HasWmma16:
+      if gpuSupportsWmma16() and nEmb == 2048:
         if seqLen >= 16 and resInBf16 and resOutBf16 and outFp16 and getCachedGpuCuCount() < 32:
           if seqLen <= 64:
             hippoLaunchKernel(hcCombineGroupedRmsNorm2048Bf16LoopCachedXnKernel,
@@ -1020,7 +1020,7 @@ when HippoWarpSize >= 32:
       c = c + GpuBlockSize.cint * 4'i32
     finalizeBetaAlphaGate(bAcc, aAcc, tid, h, tok, nVHeads, gateOut, betaOut, dtBias, aData)
 
-when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+when HasWmma16:
   template defineDeltaNetBaWmma64x16Kernel(procName: untyped, loadWTile64: untyped) =
     proc procName(gateOut, betaOut, xNorm: ptr cfloat, wBetaData, wAlphaData: ptr uint8,
                   dtBias, aData: ptr cfloat, nCols, nVHeads, seqLen, isSplit, xFp16Flag: cint) {.hippoGlobal.} =
@@ -1245,8 +1245,8 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
 
 proc canDeltaNetBaWmmaFp16X*(qType: int32, nCols, nVHeads, seqLen: int): bool =
   ## Return true when gpuDeltaNetBetaAlphaGateQuant dispatches the WMMA prefill path supporting FP16 input activations.
-  when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
-    seqLen >= 9 and nVHeads > 0 and nVHeads <= 32 and
+  when HasWmma16:
+    gpuSupportsWmma16() and seqLen >= 9 and nVHeads > 0 and nVHeads <= 32 and
       ((qType == GgmlTypeQ8_0 and (nCols and 63) == 0) or
        (qType in [GgmlTypeQ6K, GgmlTypeQ4K, GgmlTypeQ5K] and (nCols and 255) == 0))
   else:
@@ -1268,10 +1268,10 @@ proc gpuDeltaNetBetaAlphaGateQuant*(gateOut, betaOut, xNorm, wBeta, wAlpha, dtBi
                                     partBuf: pointer = nil, partBufBytes: int = 0,
                                     xIsFp16 = false): bool =
   ## Fused quantized (Q8_0, Q6_K, Q4_K, Q5_K, F32) ssm_beta_alpha / split ssm_beta+alpha + gate/beta (optional FP16 x on WMMA).
-  when not (HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16)):
+  when not HasWmma16:
     discard xIsFp16
-  when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
-    if seqLen >= 9 and nVHeads > 0 and nVHeads <= 32:
+  when HasWmma16:
+    if gpuSupportsWmma16() and seqLen >= 9 and nVHeads > 0 and nVHeads <= 32:
       let q8Ok = qType == GgmlTypeQ8_0 and (nCols and 63) == 0
       let qkOk = qType in [GgmlTypeQ6K, GgmlTypeQ4K, GgmlTypeQ5K] and (nCols and 255) == 0
       if q8Ok or qkOk:
@@ -3020,7 +3020,7 @@ when HippoWarpSize >= 32:
   defineHcDownInjectTile4_2RowKernel(hcDownInjectQ6K_Q6K_2Row, hcDown2RowDotQ6KTile4, hcDown2RowDotQ6KTile4)
   defineHcDownInjectTile4_2RowKernel(hcDownInjectQ8_0_Q8_0_2Row, hcDown2RowDotQ8_0Tile4, hcDown2RowDotQ8_0Tile4)
 
-  when HippoRuntime == "HIP" and declared(wmmaFdot2Dev):
+  when HasWmma16 and declared(wmmaFdot2Dev):
     template hcLoadU64Opt161(p: pointer): uint64 =
       when declared(hippoLoadU64):
         hippoLoadU64(cast[ptr uint8](p))
@@ -4785,8 +4785,8 @@ proc gpuHcDownInjectSiluQuant*(loOut, injectOut, xn, wDownData, wInjData: pointe
     let can2Row = (hcLowRank and 1) == 0 and nRows >= 2
     var nr = nRows.cint
     if xnIsFp16:
-      when HippoRuntime == "HIP" and declared(wmmaFdot2Dev):
-        if seqLen >= 2 and seqLen <= 4:
+      when HasWmma16 and declared(wmmaFdot2Dev):
+        if gpuSupportsWmma16() and seqLen >= 2 and seqLen <= 4:
           let grid1 = newDim3(nRows.uint32, 1'u32)
           let blk4W = newDim3(128'u32)
           if qDownType == GgmlTypeQ4_K and effInjType == GgmlTypeQ4_K:
@@ -4889,7 +4889,7 @@ proc gpuHcDownInjectSiluQuant*(loOut, injectOut, xn, wDownData, wInjData: pointe
       return true
   false
 
-when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+when HasWmma16:
   const HcUpStride256 = 260
 
   template defineHcUpGatedMeanWmma32Kernel(procName: untyped, loadWTile64: untyped) =
@@ -6144,11 +6144,11 @@ proc gpuHcUpGatedMeanQuant*(mixedOut, xn, lo, wUpData: pointer,
                             xFp16Out: pointer = nil,
                             skipF32Out = false, loIsFp16 = false): bool =
   ## Launch fused quantized HC wUp+sigmoid+streamMean kernel when supported (optional FP16 xn/lo and FP16-only mixedOut), returning false otherwise.
-  when not (HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16)):
+  when not HasWmma16:
     discard xFp16Out; discard skipF32Out; discard loIsFp16
-  when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+  when HasWmma16:
     when declared(wmmaFdot2Dev):
-      if seqLen >= 2 and seqLen <= 4 and hcLowRank == 256 and qType == GgmlTypeQ4K:
+      if gpuSupportsWmma16() and seqLen >= 2 and seqLen <= 4 and hcLowRank == 256 and qType == GgmlTypeQ4K:
         var mp = mixedOut; var xp = xn; var lp = lo; var x16p = xFp16Out; var wp = wUpData
         var c = hc.cint; var ne = nEmb.cint; var sl = seqLen.cint
         var invHc = cfloat(1.0 / float(hc))
@@ -6172,7 +6172,7 @@ proc gpuHcUpGatedMeanQuant*(mixedOut, xn, lo, wUpData: pointer,
         if xFp16Out != nil:
           gpuConvertF32ToF16(xFp16Out, mixedOut, seqLen * nEmb, stream)
         return true
-    if ((seqLen >= 5) or (seqLen == 4 and hcLowRank == 256 and qType == GgmlTypeQ4K)) and
+    if gpuSupportsWmma16() and ((seqLen >= 5) or (seqLen == 4 and hcLowRank == 256 and qType == GgmlTypeQ4K)) and
        hcLowRank >= 256 and (hcLowRank and 255) == 0 and
        qType in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeQ8_0]:
       var mp = mixedOut; var xp = xn; var lp = lo; var x16p = xFp16Out; var wp = wUpData
@@ -6571,7 +6571,7 @@ when HippoWarpSize >= 32:
     cArr[base + i1] = v4 * invG * wc4; cArr[base + i1 + 1'i32] = v5 * invG * wc5
     cArr[base + i1 + 2'i32] = v6 * invG * wc6; cArr[base + i1 + 3'i32] = v7 * invG * wc7
 
-when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+when HasWmma16:
   proc pleFusedNormGateNorm2048Fp16NtKernel(gatedOut16, convInOut16, keyIn16: ptr uint16,
                                            hcQueryIn: ptr cfloat, valIn16: ptr uint16,
                                            normKeyW, normQueryW, normConvW: ptr cfloat,
@@ -6683,8 +6683,8 @@ proc gpuPleNormGateNorm*(gatedOut, convInOut, qNormScratch, keyIn, hcQueryIn, va
                          hc, nEmb, seqLen: int, eps: float32, stream: HippoStream,
                          ioFp16 = false) =
   ## Fused PLE normKey + normQuery + gate + normConv (race-free in-place when gatedOut == keyIn; optional FP16 I/O).
-  when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
-    if ioFp16 and nEmb == 2048:
+  when HasWmma16:
+    if gpuSupportsWmma16() and ioFp16 and nEmb == 2048:
       let grid = newDim3(seqLen.uint32)
       let blk = newDim3(GpuBlockSize.uint32)
       var gp = gatedOut; var cp = convInOut; var kp = keyIn; var qp = hcQueryIn; var vp = valIn
@@ -6837,7 +6837,7 @@ proc pleDilatedConvUpdateStateKernel(convState, convIn: ptr cfloat,
       st[h * hcDim + ch] = inp[(h - keep) * hcDim + ch]
       h = h + 1'i32
 
-when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+when HasWmma16:
   proc pleDilatedConvSiluAddPrefillFp16Kernel(convState, resHc: ptr cfloat,
                                               gated16, convIn16: ptr uint16, convW: ptr cfloat,
                                               hcDim, dil, seqLen, toksPerBlk: cint) {.hippoGlobal.} =
@@ -6911,8 +6911,8 @@ proc gpuPleDilatedConvSiluAdd*(convState, resHc, gated, convIn, convW: pointer,
   let blk = newDim3(GpuBlockSize.uint32)
   var stp = convState; var rp = resHc; var gp = gated; var ip = convIn; var wp = convW
   var hd = hcDim.cint; var k = kern.cint; var d = dil.cint; var sl = seqLen.cint
-  when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
-    if ioFp16 and kern == 4 and seqLen >= 16 and snapOut == nil:
+  when HasWmma16:
+    if gpuSupportsWmma16() and ioFp16 and kern == 4 and seqLen >= 16 and snapOut == nil:
       var tpb = if seqLen >= 64: 64'i32 else: 16'i32
       let gridP = newDim3(chBlks, ((seqLen + int(tpb) - 1) div int(tpb)).uint32)
       hippoLaunchKernel(pleDilatedConvSiluAddPrefillFp16Kernel, gridDim = gridP, blockDim = blk,
@@ -7557,7 +7557,7 @@ when HippoWarpSize >= 32:
     qsaScoreOnePoolWarp(scores, qArr, kArr, t * nPools + p, t * nIdxHead,
                         int64(p) * int64(idxDim), nIdxHead, idxDim, lane, scale)
 
-  when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+  when HasWmma16:
     const QsaWmmaStride128 = 136
 
     proc qsaScorePoolsWmma128Kernel(scoresOut, idxQ: ptr cfloat, pooledK: ptr uint16,
@@ -8360,9 +8360,9 @@ when HippoWarpSize >= 32:
         pSum[slot] = totalSum
       pAcc[slot * headDim + cint(tid)] = totalAcc
 
-when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16) and declared(hippoLoadU64):
+when HasWmma16 and declared(hippoLoadU64):
   const
-    QsaWmmaKvStride256 = 264 # 256 + 8 uint16 pad -> zero LDS bank conflicts
+    QsaWmmaKvStride256 = when HippoRuntime == "CUDA": 256 else: 264 # CUDA fits 48 KiB static shared cap; HIP pads +8 for bank-free LDS.
 
   template qsaUnroll16(i: untyped, body: untyped) =
     block:
@@ -8712,10 +8712,11 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16) and declared(
     qsaMaskedFlashWmma64Body(true, kvScaleOffBytes)
 
   const
-    QsaWmmaVtStride32 = 34
+    QsaWmmaVtStride32 = when HippoRuntime == "CUDA": 32 else: 34 # CUDA fits 48 KiB static shared and 16B-aligns LDS.128; HIP uses odd stride.
     QsaWmmaLog2E = 1.4426950408889634'f32
 
-  proc qsaFastExp2f(x: cfloat): cfloat {.importc: "__builtin_amdgcn_exp2f", nodecl.}
+  template qsaFastExp2f(x: cfloat): cfloat =
+    wmmaFastExp2fDev(x)
 
   template qsaMaskedFlashWmmaGqa4Bc32Body(kvQ8: static bool, kvScaleOffBytes: int64) {.dirty.} =
     var sK {.hippoShared.}: array[32 * QsaWmmaKvStride256, uint16]
@@ -9232,9 +9233,8 @@ proc gpuQsaTopKPools*(selPoolsOut, scoresIn: pointer, seqLen, nPools, nTopPools:
 
 proc canQsaDirectFp16Out*(nHead, nHeadKv, headDim, seqLen, kpool, nPools, nTopPools: int): bool =
   ## Return true when gpuQsaSparseAttention dispatches the GQA-4 Bc32 kernel supporting direct FP16 output.
-  when HippoWarpSize >= 32 and HippoRuntime == "HIP" and
-       declared(hippoWmmaF32_16x16x16_f16) and declared(hippoLoadU64):
-    headDim == 256 and kpool == 4 and seqLen > AttnSplitMaxSeq and
+  when HippoWarpSize >= 32 and HasWmma16 and declared(hippoLoadU64):
+    gpuSupportsWmma16() and headDim == 256 and kpool == 4 and seqLen > AttnSplitMaxSeq and
       seqLen >= 32 and nPools > 0 and nPools <= 4 * nTopPools and
       nHeadKv > 0 and (nHead and 3) == 0 and (nHead div nHeadKv) >= 4 and ((nHead div nHeadKv) and 3) == 0
   else:
@@ -9254,8 +9254,7 @@ proc gpuQsaSparseAttention*(dst, q, kCache, vCache, idxQ, pooledK, scoresBuf, se
                             qIsFp16 = false, gateIsFp16 = false,
                             kvScaleOffBytes = 0) =
   ## Score candidate pools with QSA indexer, pick top nTopPools blocks, and run sparse attention over FP16 or Q8_0 KV cache.
-  when not (HippoWarpSize >= 32 and HippoRuntime == "HIP" and
-            declared(hippoWmmaF32_16x16x16_f16) and declared(hippoLoadU64)):
+  when not (HippoWarpSize >= 32 and HasWmma16 and declared(hippoLoadU64)):
     discard outIsFp16; discard qIsFp16; discard gateIsFp16
   let blk = newDim3(GpuBlockSize.uint32)
   var scOut = scoresBuf; var pk = pooledK
@@ -9270,8 +9269,8 @@ proc gpuQsaSparseAttention*(dst, q, kCache, vCache, idxQ, pooledK, scoresBuf, se
     var spChunk = cint(startPos + qOff)
     when HippoWarpSize >= 32:
       var usedWmmaScore = false
-      when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
-        if qChunk >= 16 and idxDim == 128 and nPools >= 32:
+      when HasWmma16:
+        if gpuSupportsWmma16() and qChunk >= 16 and idxDim == 128 and nPools >= 32:
           var sl = qChunk.cint
           let wmmaGrid = newDim3(((nPools + 63) div 64).uint32, ((qChunk + 63) div 64).uint32)
           hippoLaunchKernel(qsaScorePoolsWmma128Kernel, gridDim = wmmaGrid,
@@ -9349,8 +9348,8 @@ proc gpuQsaSparseAttention*(dst, q, kCache, vCache, idxQ, pooledK, scoresBuf, se
                           gridDim = attnGrid, blockDim = blk, stream = stream,
                           args = hippoArgs(dPtr, pa, pm, ps, gp, nh, hd, nsp))
         return
-      when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16) and declared(hippoLoadU64):
-        if headDim == 256 and kpool == 4 and seqLen > AttnSplitMaxSeq:
+      when HasWmma16 and declared(hippoLoadU64):
+        if gpuSupportsWmma16() and headDim == 256 and kpool == 4 and seqLen > AttnSplitMaxSeq:
           var gp = gate
           if seqLen >= 32 and nPools > 0 and nPools <= 4 * nTopPools and
              nHeadKv > 0 and (nHead and 3) == 0 and (nHead div nHeadKv) >= 4 and ((nHead div nHeadKv) and 3) == 0:
@@ -12045,7 +12044,7 @@ proc gpuPrepAttnQkvIdxDevPos*(qOut, gateOut, qSrc, qNormW,
 # wInject, with zero extra barriers for the 4 inject rows (sW[128..131]).
 # ---------------------------------------------------------------------------
 
-when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+when HasWmma16:
   template defineHcDownInj1MBlk16Kernel(procName: untyped, loadDownCoal4, loadInj64: untyped) =
     proc procName(
         partOut, xnData: ptr cfloat, wDownData, wInjData: ptr uint8,
@@ -14093,7 +14092,9 @@ proc gpuHcDownInjectSiluPrefillWmma*(loOut, injectOut, partBuf, xn, wDownData, w
                                      stream: HippoStream, xnIsFp16 = false,
                                      loOutFp16 = false): bool =
   ## Fused WMMA HC down+inject+scale+SiLU for prefill (seqLen >= 16, optional FP16 xn & loOut), reading xn once.
-  when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
+  when HasWmma16:
+    if not gpuSupportsWmma16():
+      return false
     let effInjType = if wantInject and separateInj: qInjType else: qDownType
     let supported =
       (qDownType == GgmlTypeQ4K and effInjType == GgmlTypeQ4K) or

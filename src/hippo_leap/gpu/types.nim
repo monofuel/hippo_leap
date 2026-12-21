@@ -4,6 +4,7 @@ when not defined(cpp):
   {.error: "gpu/types requires Nim's C++ backend. Build with `nim cpp`.".}
 
 import
+  std/[os, strutils],
   hippo,
   ../config
 
@@ -27,12 +28,27 @@ when HippoRuntime == "HIP":
     ## Forward to Hippo's HIP float4 load helper.
     hippo.hippoLoadF32x4(p, x0, x1, x2, x3)
 
+  template hippoLoadU32Aligned*(p: ptr uint8): uint32 =
+    ## Aligned 32-bit load (identical to hippoLoadU32 on HIP).
+    hippo.hippoLoadU32(p)
+
+  template hippoLoadU64Aligned*(p: ptr uint8): uint64 =
+    ## Aligned 64-bit load (identical to hippoLoadU64 on HIP).
+    hippo.hippoLoadU64(p)
+
+  template hippoLoadF32x4Aligned*(p: ptr cfloat, x0, x1, x2, x3: var cfloat) =
+    ## Aligned 128-bit float4 load (identical to hippoLoadF32x4 on HIP).
+    hippo.hippoLoadF32x4(p, x0, x1, x2, x3)
+
+  const HasWmma16* = declared(hippoWmmaF32_16x16x16_f16)
+
   type GpuGraphExec* = hipGraphExec_t
   proc cGpuMemGetInfo(freeBytes, totalBytes: ptr csize_t): cint {.
     importc: "hipMemGetInfo", header: "<hip/hip_runtime.h>".}
 elif HippoRuntime == "CUDA":
   const
     CudaDevHelpersHeader = currentSourcePath()[0 ..< currentSourcePath().len - "types.nim".len] & "cuda_dev_helpers.hpp"
+    CudaWmmaHelpersHeader = currentSourcePath()[0 ..< currentSourcePath().len - "types.nim".len] & "cuda_wmma_helpers.hpp"
 
   proc cHippoCudaLoadU32(p: ptr uint8): uint32 {.
     importcpp: "hippoCudaLoadU32(@)", header: CudaDevHelpersHeader.}
@@ -40,6 +56,16 @@ elif HippoRuntime == "CUDA":
     importcpp: "hippoCudaLoadU64(@)", header: CudaDevHelpersHeader.}
   proc cHippoCudaLoadF32x4(p: ptr cfloat, x0, x1, x2, x3: var cfloat) {.
     importcpp: "hippoCudaLoadF32x4(@)", header: CudaDevHelpersHeader.}
+  proc cHippoCudaLoadU32Aligned(p: ptr uint8): uint32 {.
+    importcpp: "hippoCudaLoadU32Aligned(@)", header: CudaDevHelpersHeader.}
+  proc cHippoCudaLoadU64Aligned(p: ptr uint8): uint64 {.
+    importcpp: "hippoCudaLoadU64Aligned(@)", header: CudaDevHelpersHeader.}
+  proc cHippoCudaLoadF32x4Aligned(p: ptr cfloat, x0, x1, x2, x3: var cfloat) {.
+    importcpp: "hippoCudaLoadF32x4Aligned(@)", header: CudaDevHelpersHeader.}
+  proc hippoCudaDp4a*(a, b, c: cint): cint {.
+    importcpp: "hippoCudaDp4a(@)", header: CudaDevHelpersHeader.}
+  proc cHippoCudaComputeMajor(dev: cint): cint {.
+    importcpp: "hippoCudaComputeMajor(@)", header: CudaDevHelpersHeader.}
 
   template hippoLoadU32*(p: ptr uint8): uint32 =
     ## Vectorized alignment-checked 32-bit load on CUDA (avoids nvcc LDG.E.U8 lowering).
@@ -52,6 +78,56 @@ elif HippoRuntime == "CUDA":
   template hippoLoadF32x4*(p: ptr cfloat, x0, x1, x2, x3: var cfloat) =
     ## Vectorized alignment-checked 128-bit float4 load on CUDA (avoids nvcc LDG.E.U8 lowering).
     cHippoCudaLoadF32x4(p, x0, x1, x2, x3)
+
+  template hippoLoadU32Aligned*(p: ptr uint8): uint32 =
+    ## Branch-free 4-byte aligned LDG.E load on CUDA (e.g. Q4_K/Q5_K headers & qs).
+    cHippoCudaLoadU32Aligned(p)
+
+  template hippoLoadU64Aligned*(p: ptr uint8): uint64 =
+    ## Branch-free 8-byte aligned LDG.E.64 load on CUDA (e.g. 16-byte-aligned Q4_K/Q5_K blocks).
+    cHippoCudaLoadU64Aligned(p)
+
+  template hippoLoadF32x4Aligned*(p: ptr cfloat, x0, x1, x2, x3: var cfloat) =
+    ## Branch-free 16-byte aligned LDG.E.128 float4 load on CUDA.
+    cHippoCudaLoadF32x4Aligned(p, x0, x1, x2, x3)
+
+  when not declared(hippoWmmaF32_16x16x16_f16):
+    type
+      HippoWmmaHalf16* {.importcpp: "HippoCudaWmmaHalf16", header: CudaWmmaHelpersHeader, bycopy.} = object
+      HippoWmmaFloat8* {.importcpp: "HippoCudaWmmaFloat8", header: CudaWmmaHelpersHeader, bycopy.} = object
+
+    proc cCudaWmmaF32_16x16x16_f16(a, b: HippoWmmaHalf16, c: HippoWmmaFloat8): HippoWmmaFloat8 {.
+      importcpp: "hippoCudaWmmaF32_16x16x16_f16(@)", header: CudaWmmaHelpersHeader.}
+    proc cCudaWmmaSetF16(v: var HippoWmmaHalf16, idx: cint, val: cushort) {.
+      importcpp: "hippoCudaWmmaSetF16(@)", header: CudaWmmaHelpersHeader.}
+    proc cCudaWmmaGetF32(v: HippoWmmaFloat8, idx: cint): cfloat {.
+      importcpp: "hippoCudaWmmaGetF32(@)", header: CudaWmmaHelpersHeader.}
+    proc cCudaWmmaSetF32(v: var HippoWmmaFloat8, idx: cint, val: cfloat) {.
+      importcpp: "hippoCudaWmmaSetF32(@)", header: CudaWmmaHelpersHeader.}
+    proc cCudaWmmaZeroF32(): HippoWmmaFloat8 {.
+      importcpp: "hippoCudaWmmaZeroF32()", header: CudaWmmaHelpersHeader.}
+
+    template hippoWmmaF32_16x16x16_f16*(a, b: HippoWmmaHalf16, c: HippoWmmaFloat8): HippoWmmaFloat8 =
+      ## Execute 16x16x16 FP16->FP32 Tensor Core WMMA (mma.sync.aligned.m16n8k16 on sm_80+).
+      cCudaWmmaF32_16x16x16_f16(a, b, c)
+
+    template hippoWmmaSetF16*(v: var HippoWmmaHalf16, idx: int, val: uint16) =
+      ## Write one FP16 element into a CUDA WMMA input fragment.
+      cCudaWmmaSetF16(v, idx.cint, val.cushort)
+
+    template hippoWmmaGetF32*(v: HippoWmmaFloat8, idx: int): cfloat =
+      ## Read one FP32 element from a CUDA WMMA accumulator fragment.
+      cCudaWmmaGetF32(v, idx.cint)
+
+    template hippoWmmaSetF32*(v: var HippoWmmaFloat8, idx: int, val: cfloat) =
+      ## Write one FP32 element into a CUDA WMMA accumulator fragment.
+      cCudaWmmaSetF32(v, idx.cint, val)
+
+    template hippoWmmaZeroF32*(): HippoWmmaFloat8 =
+      ## Construct a zero-initialized CUDA WMMA accumulator fragment.
+      cCudaWmmaZeroF32()
+
+  const HasWmma16* = true
 
   proc cGpuMemGetInfo(freeBytes, totalBytes: ptr csize_t): cint {.
     importc: "cudaMemGetInfo", header: "<cuda_runtime.h>".}
@@ -120,6 +196,45 @@ else:
   template hippoLoadF32x4*(p: ptr cfloat, x0, x1, x2, x3: var cfloat) =
     ## Forward to Hippo's SIMPLE/CPU float4 load helper.
     hippo.hippoLoadF32x4(p, x0, x1, x2, x3)
+
+  template hippoLoadU32Aligned*(p: ptr uint8): uint32 =
+    ## Aligned 32-bit load on SIMPLE/CPU.
+    hippo.hippoLoadU32(p)
+
+  template hippoLoadU64Aligned*(p: ptr uint8): uint64 =
+    ## Aligned 64-bit load on SIMPLE/CPU.
+    hippo.hippoLoadU64(p)
+
+  template hippoLoadF32x4Aligned*(p: ptr cfloat, x0, x1, x2, x3: var cfloat) =
+    ## Aligned 128-bit float4 load on SIMPLE/CPU.
+    hippo.hippoLoadF32x4(p, x0, x1, x2, x3)
+
+  const HasWmma16* = false
+
+var cachedGpuWmma16Support = -1
+
+proc gpuSupportsWmma16*(): bool {.inline.} =
+  ## Return true when the active GPU supports native 16x16x16 FP16->FP32 WMMA / fdot2 kernels
+  ## (RDNA3/3.5 on HIP; sm_80+ Ampere/Ada/Hopper/Blackwell on CUDA, unless disabled via env).
+  when HippoRuntime == "HIP":
+    HasWmma16
+  elif HippoRuntime == "CUDA":
+    if cachedGpuWmma16Support >= 0:
+      return cachedGpuWmma16Support != 0
+    let disableEnv = getEnv("HIPPO_LEAP_DISABLE_CUDA_WMMA", "0").strip().toLowerAscii()
+    if disableEnv in ["1", "true", "on", "yes"]:
+      cachedGpuWmma16Support = 0
+      return false
+    let forceEnv = getEnv("HIPPO_LEAP_FORCE_CUDA_WMMA", "0").strip().toLowerAscii()
+    if forceEnv in ["1", "true", "on", "yes"]:
+      cachedGpuWmma16Support = 1
+      return true
+    let dev = hippoGetDevice()
+    let major = cHippoCudaComputeMajor(dev)
+    cachedGpuWmma16Support = if major >= 8'i32: 1 else: 0
+    cachedGpuWmma16Support != 0
+  else:
+    false
 
 proc gpuMemGetInfo*(freeBytes, totalBytes: var csize_t): bool =
   ## Query free and total device VRAM in bytes on HIP or CUDA; returns false on SIMPLE.
