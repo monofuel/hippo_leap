@@ -1087,7 +1087,7 @@ proc gpuLoraProjectBAdd*(y, tmp, bTBuf: pointer,
                           gridDim = g32, blockDim = newDim3(128'u32), stream = stream,
                           args = hippoArgs(yP, tmpP, bTP, outC, rC, seqC, scC))
       return
-    elif gpuSupportsSmallWmma16() and seqLen >= 6 and outDim >= 256:
+    elif ((gpuSupportsWmma16() and seqLen >= 9) or (gpuSupportsSmallWmma16() and seqLen >= 6)) and outDim >= 256:
       let g16 = newDim3(uint32((outDim + 63) div 64), uint32((seqLen + 15) div 16))
       if yIsFp16:
         hippoLaunchKernel(loraProjectBAddWmma64x16F16Kernel,
@@ -1287,7 +1287,7 @@ proc gpuLoraAdd*(y, tmp, x, aBuf, bTBuf: pointer,
         hippoLaunchKernel(loraProjectBAddWmma64x32F32Kernel,
                           gridDim = g32, blockDim = newDim3(128'u32), stream = stream,
                           args = hippoArgs(yP, tmpP, bTP, outC, rC, seqC, scC))
-    elif gpuSupportsSmallWmma16() and seqLen >= 6 and outDim >= 256:
+    elif ((gpuSupportsWmma16() and seqLen >= 9) or (gpuSupportsSmallWmma16() and seqLen >= 6)) and outDim >= 256:
       let g16 = newDim3(uint32((outDim + 63) div 64), uint32((seqLen + 15) div 16))
       if yIsFp16:
         hippoLaunchKernel(loraProjectBAddWmma64x16F16Kernel,
@@ -1527,7 +1527,7 @@ proc gpuLoraWriteGateUpPair*(outGateUp, tmp, x, aG, bTG, aU, bTU: pointer,
                         blockDim = blk, stream = stream,
                         args = hippoArgs(tmpGP, tmpUP, xP, aGP, aUP, inC, rGC, rUC, seqC, xF16C))
     when HasWmma16:
-      if ((gpuSupportsWmma16() and seqLen >= 64) or (gpuSupportsSmallWmma16() and seqLen >= 6)) and
+      if ((gpuSupportsWmma16() and seqLen >= 9) or (gpuSupportsSmallWmma16() and seqLen >= 6)) and
          outDim >= 256 and effRG > 0 and effRU > 0:
         let gW = newDim3(uint32((outDim + 63) div 64), uint32((seqLen + 15) div 16))
         var nilW: pointer = nil
@@ -1686,7 +1686,7 @@ proc gpuLoraAddDual*(y0, y1, tmp, x, a0, bT0, a1, bT1: pointer,
                       stream = stream,
                       args = hippoArgs(tmp0P, tmp1P, xP, a0P, a1P, inC, r0C, r1C, seqC, xF16C))
   when HasWmma16:
-    if ((gpuSupportsWmma16() and seqLen >= 64) or (gpuSupportsSmallWmma16() and seqLen >= 6)) and maxOut >= 256:
+    if ((gpuSupportsWmma16() and seqLen >= 9) or (gpuSupportsSmallWmma16() and seqLen >= 6)) and maxOut >= 256:
       if effR0 > 0:
         let g0 = newDim3(uint32((outDim0 + 63) div 64), uint32((seqLen + 15) div 16))
         if yIsFp16:
@@ -1963,7 +1963,7 @@ proc gpuLoraAddTriple*(y0, y1, y2, tmp, x, a0, bT0, a1, bT1, a2, bT2: pointer,
                       stream = stream,
                       args = hippoArgs(tmp0P, tmp1P, tmp2P, xP, a0P, a1P, a2P, inC, r0C, r1C, r2C, seqC, xF16C))
   when HasWmma16:
-    if ((gpuSupportsWmma16() and seqLen >= 64) or (gpuSupportsSmallWmma16() and seqLen >= 6)) and maxOut >= 256:
+    if ((gpuSupportsWmma16() and seqLen >= 9) or (gpuSupportsSmallWmma16() and seqLen >= 6)) and maxOut >= 256:
       if effR0 > 0:
         hippoLaunchKernel(loraProjectBAddWmma64x16F32Kernel,
                           gridDim = newDim3(uint32((outDim0 + 63) div 64), uint32((seqLen + 15) div 16)),
@@ -2256,7 +2256,7 @@ proc gpuLoraAddWeightedSlot*(y, tmp, inter, aBuf, bTBuf, weights: pointer,
                         blockDim = blk, stream = stream,
                         args = hippoArgs(tmpP, interP, aP, inC, rC, slotC, sStrideC, seqC, f16C))
     when HasWmma16:
-      if ((gpuSupportsWmma16() and seqLen >= 64) or (gpuSupportsSmallWmma16() and seqLen >= 6)) and outDim >= 256:
+      if ((gpuSupportsWmma16() and seqLen >= 9) or (gpuSupportsSmallWmma16() and seqLen >= 6)) and outDim >= 256:
         let gW = newDim3(uint32((outDim + 63) div 64), uint32((seqLen + 15) div 16))
         var outOffC = cint(if dstIsPairOut: slotIdx * outDim else: 0)
         var outStrideC = cint(if dstIsPairOut: slotStride * outDim else: outDim)

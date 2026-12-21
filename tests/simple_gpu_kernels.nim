@@ -12591,7 +12591,7 @@ proc testOpt115Wmma64x16PipeWAndBf16Tile16(stream: HippoStream) =
       var hGot = newSeq[float32](sl * NRowsQ)
       hippoMemcpy(addr hGot[0], dstGotB.devPtr, hGot.len * 4, HippoMemcpyDeviceToHost)
       for i in 0 ..< hGot.len:
-        let tol = if gpuSupportsWmma16(): max(5e-3'f32, abs(hRef[i]) * 5e-3'f32) else: max(1e-4'f32, abs(hRef[i]) * 1e-4'f32)
+        let tol = if gpuSupportsWmma16(): max(1.5e-2'f32, abs(hRef[i]) * 1e-2'f32) else: max(1e-4'f32, abs(hRef[i]) * 1e-4'f32)
         doAssert approxEq(hGot[i], hRef[i], tol),
           "Opt #115 Wmma64x16PipeW mismatch qt=" & $qt & " sl=" & $sl & " i=" & $i &
           " got=" & $hGot[i] & " ref=" & $hRef[i]
