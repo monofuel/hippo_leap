@@ -1552,10 +1552,10 @@ when HippoWarpSize >= 32:
         qData, kData, vData, gateData, betaData: ptr cfloat,
         nKHeads, nVHeads, seqLen, nChunks, qkvFp16Flag: cint) {.hippoGlobal.} =
       ## Stage 1: parallel across (h, chunkIdx) with compact 18.2KB aliased LDS, warp scan, coalesced U64 kDecT/qDec, and optional FP16 QKV input.
-      var sK {.hippoShared.}: array[16 * DnWyStride128, uint16]
-      var sV {.hippoShared.}: array[16 * DnWyStride128, uint16]
-      var sScratch {.hippoShared.}: array[4352, uint16]
-      var sT {.hippoShared.}: array[16 * DnWyStride16C, uint16]
+      var sK {.hippoShared16.}: array[16 * DnWyStride128, uint16]
+      var sV {.hippoShared16.}: array[16 * DnWyStride128, uint16]
+      var sScratch {.hippoShared16.}: array[4352, uint16]
+      var sT {.hippoShared16.}: array[16 * DnWyStride16C, uint16]
       var sG {.hippoShared.}: array[16, cfloat]
       var sB {.hippoShared.}: array[16, cfloat]
       var sEg {.hippoShared.}: array[16, cfloat]
@@ -1792,11 +1792,11 @@ when HippoWarpSize >= 32:
         gDecIn: ptr cfloat,
         nVHeads, seqLen, nChunks: cint, qScale: cfloat, outRawFp16Flag: cint) {.hippoGlobal.} =
       ## Stage 2: Pure WMMA state recurrence with transposed sKdT/sU16T & LDS-cached sLq (0 ds_load_u16).
-      var sW {.hippoShared.}: array[16 * DnWyStride128, uint16]
-      var sQ {.hippoShared.}: array[16 * DnWyStride128, uint16]
-      var sKdT {.hippoShared.}: array[128 * DnWyStride16, uint16]
-      var sU16T {.hippoShared.}: array[16 * DnWyStride16, uint16]
-      var sLq {.hippoShared.}: array[16 * DnWyStride16, uint16]
+      var sW {.hippoShared16.}: array[16 * DnWyStride128, uint16]
+      var sQ {.hippoShared16.}: array[16 * DnWyStride128, uint16]
+      var sKdT {.hippoShared16.}: array[128 * DnWyStride16, uint16]
+      var sU16T {.hippoShared16.}: array[16 * DnWyStride16, uint16]
+      var sLq {.hippoShared16.}: array[16 * DnWyStride16, uint16]
       var sPart {.hippoShared.}: array[4 * 16 * DnWyStride16, cfloat]
       var sV {.hippoShared.}: array[16 * DnWyStride16, cfloat]
 
@@ -1991,11 +1991,11 @@ when HippoWarpSize >= 32:
         nVHeads, seqLen, nChunks: cint, qScale: cfloat, outRawFp16Flag: cint)
         {.exportc, codegenDecl: "__global__ __launch_bounds__(128, 1) $# $#$#".} =
       ## Opt #90 Stage 2 V32: grid=(4, nVHeads) L2 sharing + aliased 19.2 KB LDS for 6 blocks/WGP occupancy.
-      var sBuf {.hippoShared.}: array[32 * DnWyStride128, uint16]
-      var sKdT {.hippoShared.}: array[128 * DnWyStride16, uint16]
-      var sLq {.hippoShared.}: array[16 * DnWyStride16, uint16]
-      var sU16T0 {.hippoShared.}: array[16 * DnWyStride16, uint16]
-      var sU16T1 {.hippoShared.}: array[16 * DnWyStride16, uint16]
+      var sBuf {.hippoShared16.}: array[32 * DnWyStride128, uint16]
+      var sKdT {.hippoShared16.}: array[128 * DnWyStride16, uint16]
+      var sLq {.hippoShared16.}: array[16 * DnWyStride16, uint16]
+      var sU16T0 {.hippoShared16.}: array[16 * DnWyStride16, uint16]
+      var sU16T1 {.hippoShared16.}: array[16 * DnWyStride16, uint16]
       var sV0 {.hippoShared.}: array[16 * 16, cfloat]
       var sV1 {.hippoShared.}: array[16 * 16, cfloat]
       let sW = cast[ptr UncheckedArray[uint16]](addr sBuf[0])
@@ -2254,12 +2254,12 @@ when HippoWarpSize >= 32:
           {.exportc, codegenDecl: "__global__ __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(8, 8))) $# $#$#".} =
         ## Opt #102: Zero-spill 4-barrier 512T (1 block/head, 4K x 4V) fused Stage2 + GatedRmsNorm128.
         ## Eliminates outRaw write+read (-16.8 MB/layer) and 4x Stage2V32 L2 re-reads via ds_swizzle (125 VGPRs, 0 spill, 8 waves/SIMD).
-        var sW {.hippoShared.}: array[16 * DnWyStride128, uint16]
-        var sQ {.hippoShared.}: array[16 * DnWyStride128, uint16]
-        var sU0 {.hippoShared.}: array[16 * DnWyStride128, uint16]
-        var sKdT {.hippoShared.}: array[128 * DnWyStride16, uint16]
-        var sUNewT {.hippoShared.}: array[128 * DnWyStride16, uint16]
-        var sLq {.hippoShared.}: array[16 * DnWyStride16, uint16]
+        var sW {.hippoShared16.}: array[16 * DnWyStride128, uint16]
+        var sQ {.hippoShared16.}: array[16 * DnWyStride128, uint16]
+        var sU0 {.hippoShared16.}: array[16 * DnWyStride128, uint16]
+        var sKdT {.hippoShared16.}: array[128 * DnWyStride16, uint16]
+        var sUNewT {.hippoShared16.}: array[128 * DnWyStride16, uint16]
+        var sLq {.hippoShared16.}: array[16 * DnWyStride16, uint16]
         var sWork {.hippoShared.}: array[8192, cfloat]
 
         let h = cint(blockIdx.x)

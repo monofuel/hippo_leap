@@ -5714,7 +5714,7 @@ proc testOpt75Conv1dMoeVecHcDownBn32AndDnWy(stream: HippoStream) =
         "opt75 conv1dSilu state mismatch ck=" & $ck & " i=" & $i
 
   # 2. Vectorized MoE Flat32 Q5K & Q6K GateUp + Q6K Down U64 scales (HIP WMMA path).
-  if gpuSupportsWmma16():
+  if gpuSupportsSmallWmma16():
     const
       MSeq = 40
       MExp = 4
@@ -10057,7 +10057,7 @@ proc testOpt100FlashAttnPipeVAndQsaWarpAny(stream: HippoStream) =
     var dOut16 = allocGpuBuf(SlA * NH * HDA * 2)
     var dOut32 = allocGpuBuf(SlA * NH * HDA * 4)
 
-    if gpuSupportsWmma16():
+    if gpuSupportsSmallWmma16():
       doAssert canQsaDirectFp16Out(NH, NKv, HDA, SlA, KPool, NPools, NTop)
       gpuQsaSparseAttention(dOut16.devPtr, dQ.devPtr, dK.devPtr, dV.devPtr,
                             dIdxQ.devPtr, dPoolK.devPtr, dScores.devPtr, dSel.devPtr,
@@ -12620,7 +12620,7 @@ proc testOpt115Wmma64x16PipeWAndBf16Tile16(stream: HippoStream) =
 
 proc testOpt116GroupedTile16WmmaMoe(stream: HippoStream) =
   ## Verify Opt #116 single-pass Grouped Tile16 PipeW WMMA 64x16 MoE+Sh + fused HC combine+norm for seqLen in 5..16.
-  if gpuSupportsWmma16():
+  if gpuSupportsSmallWmma16():
     const
       NExps = 24
       TopK = 4
@@ -12759,7 +12759,7 @@ proc testOpt116GroupedTile16WmmaMoe(stream: HippoStream) =
 
 proc testOpt117HcWmma64x16PipeW(stream: HippoStream) =
   ## Verify Opt #117 hcUpGatedMeanWmma64x16Q4KPipeWKernel and Coal4/Vec128 hcDownInj1MBlk16 for seqLen in 5..16.
-  if gpuSupportsWmma16():
+  if gpuSupportsSmallWmma16():
     const
       Hc = 4
       NEmb = 515 # non-multiple of 64 to exercise row tail guards
@@ -13764,6 +13764,8 @@ proc testOpt127HcFp16XnAndBf16Res(stream: HippoStream) =
       freeGpuBuf(wDown4B); freeGpuBuf(wDown6B); freeGpuBuf(wInj4B); freeGpuBuf(wUp4B)
 
     for sl in [8, 16, 24, 32]:
+      if not gpuSupportsSmallWmma16():
+        continue
       var xnH = newSeq[float32](sl * SmallHcDim)
       var loInH = newSeq[float32](sl * Lr)
       for i in 0 ..< xnH.len: xnH[i] = float32(((i * 13 + 7) mod 29) - 14) * 0.03'f32
@@ -13866,32 +13868,33 @@ proc testOpt130DirectFp16PipeWAndLmHead(stream: HippoStream) =
       freeGpuBuf(x32B); freeGpuBuf(x16B); freeGpuBuf(outRefB); freeGpuBuf(outGotB)
       freeGpuBuf(argRefB); freeGpuBuf(argGotB); freeGpuBuf(lmScrB)
 
-    for qt in [int32(GgmlTypeQ4K), int32(GgmlTypeQ6K)]:
-      var wM = makeMat130(qt, NRows, NCols, int(qt))
-      defer: freeGpuBuf(wM.buf)
-      for sl in [8, 16, 24, 32]:
-        doAssert canLinearPipeWFp16X(wM, sl)
-        gpuLinear(outRefB.devPtr, x32B.devPtr, wM, sl, stream, xIsFp16 = false)
-        gpuLinear(outGotB.devPtr, x16B.devPtr, wM, sl, stream, xIsFp16 = true)
-        hippoStreamSynchronize(stream)
-        var hRef = newSeq[float32](sl * NRows); var hGot = newSeq[float32](sl * NRows)
-        hippoMemcpy(addr hRef[0], outRefB.devPtr, hRef.len * 4, HippoMemcpyDeviceToHost)
-        hippoMemcpy(addr hGot[0], outGotB.devPtr, hGot.len * 4, HippoMemcpyDeviceToHost)
-        for i in 0 ..< hRef.len:
-          let tol = max(1e-3'f32, abs(hRef[i]) * 1e-3'f32)
-          doAssert abs(hGot[i] - hRef[i]) <= tol,
-            "Opt #130 PipeW F16X mismatch qt=" & $qt & " sl=" & $sl & " i=" & $i
-        if qt == GgmlTypeQ6K:
-          gpuLinearQ6KArgmaxBatch(argRefB.devPtr, lmScrB.devPtr, x32B.devPtr, wM.buf.devPtr,
-                                  NCols, NRows, sl, stream, xIsFp16 = false)
-          gpuLinearQ6KArgmaxBatch(argGotB.devPtr, lmScrB.devPtr, x16B.devPtr, wM.buf.devPtr,
-                                  NCols, NRows, sl, stream, xIsFp16 = true)
+    if gpuSupportsSmallWmma16():
+      for qt in [int32(GgmlTypeQ4K), int32(GgmlTypeQ6K)]:
+        var wM = makeMat130(qt, NRows, NCols, int(qt))
+        defer: freeGpuBuf(wM.buf)
+        for sl in [8, 16, 24, 32]:
+          doAssert canLinearPipeWFp16X(wM, sl)
+          gpuLinear(outRefB.devPtr, x32B.devPtr, wM, sl, stream, xIsFp16 = false)
+          gpuLinear(outGotB.devPtr, x16B.devPtr, wM, sl, stream, xIsFp16 = true)
           hippoStreamSynchronize(stream)
-          var aRef = newSeq[int32](sl); var aGot = newSeq[int32](sl)
-          hippoMemcpy(addr aRef[0], argRefB.devPtr, sl * 4, HippoMemcpyDeviceToHost)
-          hippoMemcpy(addr aGot[0], argGotB.devPtr, sl * 4, HippoMemcpyDeviceToHost)
-          for t in 0 ..< sl:
-            doAssert aGot[t] == aRef[t], "Opt #130 LM Head F16X argmax mismatch sl=" & $sl & " t=" & $t
+          var hRef = newSeq[float32](sl * NRows); var hGot = newSeq[float32](sl * NRows)
+          hippoMemcpy(addr hRef[0], outRefB.devPtr, hRef.len * 4, HippoMemcpyDeviceToHost)
+          hippoMemcpy(addr hGot[0], outGotB.devPtr, hGot.len * 4, HippoMemcpyDeviceToHost)
+          for i in 0 ..< hRef.len:
+            let tol = max(1e-3'f32, abs(hRef[i]) * 1e-3'f32)
+            doAssert abs(hGot[i] - hRef[i]) <= tol,
+              "Opt #130 PipeW F16X mismatch qt=" & $qt & " sl=" & $sl & " i=" & $i
+          if qt == GgmlTypeQ6K:
+            gpuLinearQ6KArgmaxBatch(argRefB.devPtr, lmScrB.devPtr, x32B.devPtr, wM.buf.devPtr,
+                                    NCols, NRows, sl, stream, xIsFp16 = false)
+            gpuLinearQ6KArgmaxBatch(argGotB.devPtr, lmScrB.devPtr, x16B.devPtr, wM.buf.devPtr,
+                                    NCols, NRows, sl, stream, xIsFp16 = true)
+            hippoStreamSynchronize(stream)
+            var aRef = newSeq[int32](sl); var aGot = newSeq[int32](sl)
+            hippoMemcpy(addr aRef[0], argRefB.devPtr, sl * 4, HippoMemcpyDeviceToHost)
+            hippoMemcpy(addr aGot[0], argGotB.devPtr, sl * 4, HippoMemcpyDeviceToHost)
+            for t in 0 ..< sl:
+              doAssert aGot[t] == aRef[t], "Opt #130 LM Head F16X argmax mismatch sl=" & $sl & " t=" & $t
 
     # Verify DeltaNet batched + batched MTP direct FP16 output vs FP32 output.
     const
@@ -14096,6 +14099,8 @@ proc testOpt131DirectFp16HcUpDualTripleAndTile16(stream: HippoStream) =
 
     # 1. Verify Dual PipeW F16X (Q4K+Q4K, Q6K+Q6K, Q6K+Q4K) across 64x16 and 64x32.
     for sl in [4, 8, 16, 24, 32]:
+      if sl > 4 and not gpuSupportsSmallWmma16():
+        continue
       for mode in 0 .. 2:
         let mA = if mode == 0: q4A else: q6A
         let mB = if mode == 1: q6B else: q4B
@@ -14118,6 +14123,8 @@ proc testOpt131DirectFp16HcUpDualTripleAndTile16(stream: HippoStream) =
 
     # 2. Verify Triple PipeW F16X (Q4K, Q6K, Q4K+Q6K+Q6K) across 64x16 and 64x32.
     for sl in [4, 8, 16, 24, 32]:
+      if sl > 4 and not gpuSupportsSmallWmma16():
+        continue
       for mode in 0 .. 2:
         let mA = if mode == 1: q6A else: q4A
         let mB = if mode == 0: q4B else: q6B
@@ -14161,6 +14168,8 @@ proc testOpt131DirectFp16HcUpDualTripleAndTile16(stream: HippoStream) =
       freeGpuBuf(xn32B); freeGpuBuf(xn16B); freeGpuBuf(loB); freeGpuBuf(wUpM.buf)
       freeGpuBuf(hcRefB); freeGpuBuf(hcGot16B)
     for sl in [8, 16, 24, 32]:
+      if not gpuSupportsSmallWmma16():
+        continue
       for useXn16 in [false, true]:
         let xnp = if useXn16: xn16B.devPtr else: xn32B.devPtr
         doAssert gpuHcUpGatedMeanQuant(hcRefB.devPtr, xnp, loB.devPtr, wUpM.buf.devPtr,
@@ -14242,7 +14251,7 @@ proc testOpt131DirectFp16HcUpDualTripleAndTile16(stream: HippoStream) =
 
 proc testOpt132DirectFp16MoePipeline(stream: HippoStream) =
   ## Verify Opt #132 direct-FP16 F32 router (Tile16 & WMMA 16x32K4), TopK+Group16/32Single F16X, and GateUpSilu Tile16/32 F16X.
-  if gpuSupportsWmma16():
+  if gpuSupportsSmallWmma16():
     const
       DEmb = 1024
       DInter = 512

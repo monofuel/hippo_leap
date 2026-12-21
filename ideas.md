@@ -2898,4 +2898,30 @@ For each completed experiment record:
     - Forced WMMA mode (`HIPPO_LEAP_FORCE_CUDA_WMMA=1`, exercising every WMMA + `Opt #161`–`#168` kernel, shuffle pack, 4-lane diagonal transpose, `48 KiB` `FlashWmma`/`QSA`, `Reg128` Draft LM Head, and full Prefill+GroupedTile+LoRA MoE layer): `tests/simple_gpu_kernels.nim`, `tests/simple_moe_lora_grouped.nim`, `tests/simple_vision_kernels.nim` — ALL PASS.
   - **CPU + AMD HIP regression checks (`high-steel`):** `make test`, `make test-scheduler`, `make test-moe-lora-grouped`, `make test-vision`, and `gfx1100` HIP release build of `src/hippo_leap.nim` — ALL PASS.
   - **Live Blackwell G4 (`fw-gpu-20261220-172`, `sm_120`) A/B ready:** Same binary compares Tensor Cores ON (default) vs `HIPPO_LEAP_DISABLE_CUDA_WMMA=1` (scalar CUDA baseline) via `scripts/bench_blackwell_g4.sh`.
-- **Verdict:** **PROMOTE** (awaiting live Blackwell G4 A/B tok/s numbers from `Colab`!).
+- **Verdict:** **PROMOTE** (live Blackwell G4 A/B landed: `pp512` **`1,625.48`** vs `1,039.72` [`1.56×`], `pp2048` **`1,726.19`** vs `1,013.03` [`1.70×`], `B=4 MTP=0` **`533.13`** vs `507.86`, while small-`M` WMMA `seqLen < 64` dipped on `B=4 MTP=3` / `B=1 MTP=3` / short PP — addressed immediately in Opt #170).
+
+---
+
+### 2026-12-21 — Opt #170: Blackwell `sm_120` Small-`M` CUDA WMMA Gating + Native `LDSM.16.M88.4` / Native-Accumulator `HMMA.16816.F32` / 16B `LDS.128` (`BRA` **`4.4×`**, `SHFL` **`12×`**, `FADD` **`512 -> 0`**)
+
+- **Hypothesis:**
+  - First live Blackwell G4 (`RTX PRO 6000 96 GiB`, `sm_120`) A/B of `d372926` proved two clear opportunities:
+    1. **Small-`M` (`seqLen < 64`) CUDA WMMA overhead:** Per-call `hippoCudaWmmaF32_16x16x16_f16` pack/transpose/unpack overhead slowed `M=4..16` decode/MTP/LoRA and short prompts (`B=4 MTP=3` `224.85` vs `488.55`, `B=4 MTP=3 +LoRA` `129.48` vs `313.08`, short PP `421` vs `880`), while `Opt #168` `seqLen 2..4` BitTrick `fdot2` won (`B=4 MTP=0` `533.13` vs `507.86`). Gating small-`M` (`seqLen < 64`) WMMA paths on CUDA via `gpuSupportsSmallWmma16()` (leaving HIP untouched) recovers full `267–533 tok/s` decode/MTP and `880 tok/s` short PP while keeping Tensor Cores active for `seqLen >= 64` prefill.
+    2. **Prefill `sm_120` SASS bloat (`5,776` ops for `32` `HMMA`s in `linearQ4KWmma64x128F16XKernel`):** Eliminating alignment-branched `wmmaCudaLoad16BSafe`/`Store16BSafe`, aligning all `uint16` shared arrays (`{.hippoShared16.}`) and CUDA LDS strides (`WmmaStride=40`, `WmmaStride64=72`, `DraftLdsGrpStride=40`, `HcUpStride256=264`), loading `16×16` FP16 tiles with hardware `ldmatrix.sync.aligned.m8n8.x4.shared.b16` (`LDSM.16.M88.4`), accumulating directly in native `mma.sync` accumulator layout across the entire `K`-loop with a single-shot 8-shuffle epilogue transpose (`wmmaFinalizeAcc`), and using branch-free `hippoLoadU64Aligned` on 16B-aligned `Q4_K` blocks slashes `sm_120` instruction count dramatically.
+- **Baseline / Machine:** `d372926` live Blackwell G4 baseline; verified via `nix develop .#nvidia` CUDA `12.9.86` cross-compile (`sm_120`, `sm_80`) + `cuobjdump --dump-sass`, `nix develop .#amd` HIP `gfx1100` compile + CPU unit tests on `high-steel`, and live 6-suite dual-mode CUDA parity on `burtgang` (`sm_61` GTX 1070).
+- **Exact change:**
+  - `src/hippo_leap/gpu/cuda_wmma_helpers.hpp`: Added `HippoCudaMmaFrag4`, `hippoCudaLdmatrix16x16` (`ldmatrix.sync.aligned.m8n8.x4.shared.b16` on `sm_80+`, exact fallback on `sm_61`), `hippoCudaMmaNative16x16x16` (native-layout `HMMA.16816.F32` without per-`K` transpose), `hippoCudaWmmaFinalizeToRdna3` (single-shot 8-shuffle epilogue transpose, 0 `FADD`), and non-volatile `%laneid`.
+  - `src/hippo_leap/gpu/wmma_dev_helpers.hpp`: Replaced alignment-branched `wmmaCudaLoad16BSafe`/`Store16BSafe` with direct branch-free `uint4` (`LDS.128`/`STS.128`/`LDG.E.128`/`__ldcs`/`__stcs`).
+  - `src/hippo_leap/gpu/types.nim`: Added `hippoShared16*` (`__shared__ alignas(16)`), `HippoCudaMmaFrag4` + `LDSM`/`mmaNative`/`finalize` bindings, and `gpuSupportsSmallWmma16*()` (true on HIP; false on CUDA unless `HIPPO_LEAP_FORCE_CUDA_WMMA=1`).
+  - `src/hippo_leap/gpu/{kernels_quant,kernels_moe,kernels_qwen4,kernels_lora,kernels_attn,kernels_deltanet,kernels_vision,engine}.nim`:
+    - Upgraded all `uint16` shared arrays to `{.hippoShared16.}` and 16B-aligned CUDA strides (`WmmaStride=40`, `WmmaStride64=72`, `DraftLdsGrpStride=40`, `HcUpStride256=264`).
+    - Wired `wmmaLoadTile16`/`wmmaMmaNative`/`wmmaFinalizeAcc` + `hippoLoadU64Aligned` into Dense `64×128`/`64×Bk64` (`Q4_K`/`Q6_K`/`BF16`), MoE `Flat64`/`128×64` GateUp+Down (`Q4_K`/`Q6_K`), and HC Up/Down `64×128`/`4MBlk128` prefill kernels (zero HIP change).
+    - Gated all small-`M` (`seqLen < 64`) CUDA WMMA paths (Dense, MoE, HC, DeltaNet BA, LoRA including 3 previously unguarded `loraProjectBAddWmma*` branches, FlashWmma, Vision, `draftLmHeadUsesReg128`, `dualMaxSeq=8`) to `gpuSupportsSmallWmma16()`, keeping `Opt #168` `fdot2` (`seqLen 2..4`) and `seqLen >= 64` Tensor Core prefill active.
+  - `tests/simple_gpu_kernels.nim`: Gated small-`M` (`sl < 64`) WMMA test assertions to `gpuSupportsSmallWmma16()`.
+- **Verification evidence:**
+  - **`sm_120` SASS (`cuobjdump --dump-sass`):**
+    - `linearQ4KWmma64x128F16XKernel`: `BRA` **`670 -> 154` (4.4×)**, `BSSY/BSYNC` **`230 -> 60` (3.8×)**, `SHFL.IDX` **`384 -> 32` (12×, finalize-only)**, `FADD` **`512 -> 0`**, `SEL` **`176 -> 0`**, `LD.E.U16` **`392 -> 0`**, `LD.E.U8` **`96 -> 0`**.
+    - `moeGateUpFlat64ParSkipQ4KF16XKernel` & `moeDownFlat128x64PairQ4KKernel`: **`128 HMMA.16816.F32`**, **`64 LDSM.16.M88.4`**, `64 SHFL.IDX` (finalize-only), `0 FADD`.
+  - **Live NVIDIA CUDA parity (`burtgang` GTX 1070 `sm_61`, zero new Xid errors):** All 6 runs (`simple_gpu_kernels`, `simple_moe_lora_grouped`, `simple_vision_kernels` in BOTH default `sm_61` mode AND `HIPPO_LEAP_FORCE_CUDA_WMMA=1` mode) — ALL PASS.
+  - **Cross-compiles + CPU tests (`high-steel`):** `sm_120`, `sm_80`, `gfx1100` HIP release builds + `make test`, `make test-scheduler`, `make test-moe-lora-grouped`, `make test-vision` — ALL PASS.
+- **Verdict:** **PROMOTE** (ready for live Blackwell G4 re-benchmark!).

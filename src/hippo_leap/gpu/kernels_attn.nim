@@ -2446,8 +2446,8 @@ when HasWmma16:
 
   template attnFlashWmma2DBody(qGroups, rowShift, colMask, colStep: static int,
                                kvQ8: static bool, kvScaleOffBytes: int64) {.dirty.} =
-      var sK {.hippoShared.}: array[FaWmmaBc * FaWmmaKvStride256, uint16]
-      var sV {.hippoShared.}: array[FaWmmaBc * FaWmmaKvStride256, uint16]
+      var sK {.hippoShared16.}: array[FaWmmaBc * FaWmmaKvStride256, uint16]
+      var sV {.hippoShared16.}: array[FaWmmaBc * FaWmmaKvStride256, uint16]
       var sS {.hippoShared.}: array[qGroups * 2 * 256, cfloat]
 
       let h = cint(blockIdx.x)
@@ -2631,8 +2631,8 @@ when HasWmma16:
   defineAttnFlashWmma2DQ8Kernel(attentionFlashWmma64Q8Kernel, 4, 4, 15, 64)
 
   template attnFlashWmmaGqa4Bc32Body(kvQ8: static bool, kvScaleOffBytes: int64) {.dirty.} =
-    var sK {.hippoShared.}: array[32 * FaWmmaKvStride256, uint16]
-    var sVT {.hippoShared.}: array[256 * FaWmmaVtStride32, uint16]
+    var sK {.hippoShared16.}: array[32 * FaWmmaKvStride256, uint16]
+    var sVT {.hippoShared16.}: array[256 * FaWmmaVtStride32, uint16]
     var sS {.hippoShared.}: array[4 * 2 * 2 * 256, cfloat]
 
     let nQBlocks = (seqLen + 15'i32) shr 4'i32
@@ -2965,8 +2965,8 @@ when HasWmma16:
   {.pop.}
 
   template attnFlashWmma64D128Body(kvQ8: static bool, kvScaleOffBytes: int64) {.dirty.} =
-    var sK {.hippoShared.}: array[FaWmmaBc * FaWmmaKvStride128, uint16]
-    var sV {.hippoShared.}: array[FaWmmaBc * FaWmmaKvStride128, uint16]
+    var sK {.hippoShared16.}: array[FaWmmaBc * FaWmmaKvStride128, uint16]
+    var sV {.hippoShared16.}: array[FaWmmaBc * FaWmmaKvStride128, uint16]
 
     let h = cint(blockIdx.x)
     let qBlock = cint(blockIdx.y) * 64'i32
@@ -3205,7 +3205,8 @@ proc canAttentionDirectFp16Out*(nHead, nHeadKv, headDim, startPos, seqLen: int):
     gpuSupportsWmma16() and
       headDim == 256 and nHeadKv > 0 and (nHead and 3) == 0 and
       (nHead div nHeadKv) >= 4 and ((nHead div nHeadKv) and 3) == 0 and
-      ((seqLen >= 64 and (startPos + seqLen) >= 128) or (seqLen >= 32 and (startPos + seqLen) >= 256))
+      ((seqLen >= 64 and (startPos + seqLen) >= 128) or
+       (gpuSupportsSmallWmma16() and seqLen >= 32 and (startPos + seqLen) >= 256))
   else:
     discard nHead; discard nHeadKv; discard headDim; discard startPos; discard seqLen
     false
@@ -3230,7 +3231,8 @@ proc gpuAttention*(dst, q, kCache, vCache: pointer,
   when HippoWarpSize >= 32:
     when HasWmma16:
       if gpuSupportsWmma16() and headDim >= 16 and headDim <= AttnFlashMaxHeadDim and (headDim and 15) == 0 and
-         ((seqLen >= 64 and (startPos + seqLen) >= 128) or (seqLen >= 32 and (startPos + seqLen) >= 256)):
+         ((seqLen >= 64 and (startPos + seqLen) >= 128) or
+          (gpuSupportsSmallWmma16() and seqLen >= 32 and (startPos + seqLen) >= 256)):
         var sl = seqLen.cint
         var gp = gate
         if headDim <= 128:

@@ -535,8 +535,8 @@ when HasWmma16:
       ## Opt #140: Zero-scratch RDNA3 FP16 WMMA 64x32 Bidirectional FlashAttention-2 (grid=(nQBlocks, nHeads)).
       const VisD = when isLargeD: 128 else: 80
       const VisKStride = VisD + 8
-      var sK {.hippoShared.}: array[32 * VisKStride, uint16]
-      var sVt {.hippoShared.}: array[VisD * VisWmmaVtStride, uint16]
+      var sK {.hippoShared16.}: array[32 * VisKStride, uint16]
+      var sVt {.hippoShared16.}: array[VisD * VisWmmaVtStride, uint16]
 
       # grid = (nQBlocks, nHeads) so all concurrent CUs share the same head's K/V in L2 cache.
       let qBlock = cint(blockIdx.x) * 64'i32
@@ -738,7 +738,7 @@ proc gpuVisionBidirectionalAttn*(dst, qkv: pointer,
   var f16 = cint(if outIsFp16: 1 else: 0)
   var sc = (1.0'f32 / math.sqrt(float32(headDim))).cfloat
   when HasWmma16:
-    if gpuSupportsWmma16() and (not forceScalar) and nTokens >= 32:
+    if ((gpuSupportsWmma16() and nTokens >= 64) or (gpuSupportsSmallWmma16() and nTokens >= 32)) and (not forceScalar):
       let gridW = newDim3(((nTokens + 63) div 64).uint32, nHeads.uint32)
       let blkW = newDim3(128'u32)
       if headDim <= 80:

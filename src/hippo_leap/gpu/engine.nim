@@ -3561,7 +3561,7 @@ proc canUseFp16HcXn(hp: HParams, wDownInject, wDown, wInject, wUp: GpuQuantMatri
         seqLen >= 2 and seqLen <= 4
       else:
         false
-    let isSmallBatch = seqLen >= 5 and seqLen <= 32
+    let isSmallBatch = gpuSupportsSmallWmma16() and seqLen >= 5 and seqLen <= 32
     let isPrefill = seqLen >= 128
     if not isTinyFdot2 and not isSmallBatch and not isPrefill:
       return false
@@ -4864,12 +4864,12 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
   let hasFusedZ = lw.wqkvGate.buf.devPtr != nil
   let canFuseConv = headDim <= GpuBlockSize and (headDim and 31) == 0 and (vDim mod headDim) == 0
   let dualMaxSeq = when HasWmma16:
-    if gpuSupportsWmma16() and lw.wqkv.qType in [GgmlTypeQ4K, GgmlTypeQ6K] and
+    if gpuSupportsSmallWmma16() and lw.wqkv.qType in [GgmlTypeQ4K, GgmlTypeQ6K] and
        lw.ssmGate.qType in [GgmlTypeQ4K, GgmlTypeQ6K] and
        lw.wqkv.nRows >= 512 and lw.ssmGate.nRows >= 512 and
        lw.wqkv.nCols >= 1024 and (lw.wqkv.nCols and 255) == 0:
       32
-    elif gpuSupportsWmma16():
+    elif gpuSupportsSmallWmma16():
       4
     else:
       8

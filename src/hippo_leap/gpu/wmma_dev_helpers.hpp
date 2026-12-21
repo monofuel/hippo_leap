@@ -67,83 +67,11 @@ struct WmmaX16Dev {
   uint4 a;
 };
 
-#ifdef __CUDACC__
-static __device__ __forceinline__ uint4 wmmaCudaLoad16BSafe(const void* src) {
-  uintptr_t addr = reinterpret_cast<uintptr_t>(src);
-  uint4 v;
-  if (__builtin_expect((addr & 15u) == 0u, 1)) {
-    asm volatile("ld.v4.u32 {%0, %1, %2, %3}, [%4];"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(src));
-  } else if (__builtin_expect((addr & 7u) == 0u, 1)) {
-    unsigned long long w0, w1;
-    asm volatile("ld.u64 %0, [%2];\n\t"
-                 "ld.u64 %1, [%2+8];"
-                 : "=&l"(w0), "=l"(w1) : "l"(src));
-    v = make_uint4((unsigned int)w0, (unsigned int)(w0 >> 32), (unsigned int)w1, (unsigned int)(w1 >> 32));
-  } else if (__builtin_expect((addr & 3u) == 0u, 1)) {
-    asm volatile("ld.u32 %0, [%4];\n\t"
-                 "ld.u32 %1, [%4+4];\n\t"
-                 "ld.u32 %2, [%4+8];\n\t"
-                 "ld.u32 %3, [%4+12];"
-                 : "=&r"(v.x), "=&r"(v.y), "=&r"(v.z), "=r"(v.w) : "l"(src));
-  } else {
-    unsigned short h0, h1, h2, h3, h4, h5, h6, h7;
-    asm volatile("ld.u16 %0, [%8];\n\t"   "ld.u16 %1, [%8+2];\n\t"
-                 "ld.u16 %2, [%8+4];\n\t" "ld.u16 %3, [%8+6];\n\t"
-                 "ld.u16 %4, [%8+8];\n\t" "ld.u16 %5, [%8+10];\n\t"
-                 "ld.u16 %6, [%8+12];\n\t""ld.u16 %7, [%8+14];"
-                 : "=&h"(h0), "=&h"(h1), "=&h"(h2), "=&h"(h3),
-                   "=&h"(h4), "=&h"(h5), "=&h"(h6), "=h"(h7) : "l"(src));
-    v = make_uint4((unsigned int)h0 | ((unsigned int)h1 << 16),
-                   (unsigned int)h2 | ((unsigned int)h3 << 16),
-                   (unsigned int)h4 | ((unsigned int)h5 << 16),
-                   (unsigned int)h6 | ((unsigned int)h7 << 16));
-  }
-  return v;
-}
-
-static __device__ __forceinline__ void wmmaCudaStore16BSafe(void* dst, uint4 v) {
-  uintptr_t addr = reinterpret_cast<uintptr_t>(dst);
-  if (__builtin_expect((addr & 15u) == 0u, 1)) {
-    asm volatile("st.v4.u32 [%0], {%1, %2, %3, %4};"
-                 :: "l"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
-  } else if (__builtin_expect((addr & 7u) == 0u, 1)) {
-    unsigned long long w0 = (unsigned long long)v.x | ((unsigned long long)v.y << 32);
-    unsigned long long w1 = (unsigned long long)v.z | ((unsigned long long)v.w << 32);
-    asm volatile("st.u64 [%0], %1;\n\t"
-                 "st.u64 [%0+8], %2;"
-                 :: "l"(dst), "l"(w0), "l"(w1) : "memory");
-  } else if (__builtin_expect((addr & 3u) == 0u, 1)) {
-    asm volatile("st.u32 [%0], %1;\n\t"
-                 "st.u32 [%0+4], %2;\n\t"
-                 "st.u32 [%0+8], %3;\n\t"
-                 "st.u32 [%0+12], %4;"
-                 :: "l"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
-  } else {
-    unsigned short h0 = (unsigned short)v.x, h1 = (unsigned short)(v.x >> 16);
-    unsigned short h2 = (unsigned short)v.y, h3 = (unsigned short)(v.y >> 16);
-    unsigned short h4 = (unsigned short)v.z, h5 = (unsigned short)(v.z >> 16);
-    unsigned short h6 = (unsigned short)v.w, h7 = (unsigned short)(v.w >> 16);
-    asm volatile("st.u16 [%0], %1;\n\t"   "st.u16 [%0+2], %2;\n\t"
-                 "st.u16 [%0+4], %3;\n\t" "st.u16 [%0+6], %4;\n\t"
-                 "st.u16 [%0+8], %5;\n\t" "st.u16 [%0+10], %6;\n\t"
-                 "st.u16 [%0+12], %7;\n\t""st.u16 [%0+14], %8;"
-                 :: "l"(dst), "h"(h0), "h"(h1), "h"(h2), "h"(h3),
-                    "h"(h4), "h"(h5), "h"(h6), "h"(h7) : "memory");
-  }
-}
-#endif
-
 static __device__ __forceinline__ void wmmaLoad32BOutDev(WmmaX32Dev* dst, const unsigned short* src, int valid) {
   if (valid) {
-#ifdef __CUDACC__
-    dst->a = wmmaCudaLoad16BSafe(src);
-    dst->b = wmmaCudaLoad16BSafe(src + 8);
-#else
-    const uint4* s = (const uint4*)src;
+    const uint4* s = reinterpret_cast<const uint4*>(src);
     dst->a = s[0];
     dst->b = s[1];
-#endif
   } else {
     dst->a = make_uint4(0, 0, 0, 0);
     dst->b = make_uint4(0, 0, 0, 0);
@@ -152,8 +80,9 @@ static __device__ __forceinline__ void wmmaLoad32BOutDev(WmmaX32Dev* dst, const 
 
 static __device__ __forceinline__ void wmmaStore32BToLdsDev(unsigned short* dst, const WmmaX32Dev* v) {
 #ifdef __CUDACC__
-  wmmaCudaStore16BSafe(dst, v->a);
-  wmmaCudaStore16BSafe(dst + 8, v->b);
+  uint4* d = reinterpret_cast<uint4*>(dst);
+  d[0] = v->a;
+  d[1] = v->b;
 #else
   unsigned long long* d = (unsigned long long*)dst;
   d[0] = ((unsigned long long)v->a.x) | (((unsigned long long)v->a.y) << 32);
@@ -165,11 +94,7 @@ static __device__ __forceinline__ void wmmaStore32BToLdsDev(unsigned short* dst,
 
 static __device__ __forceinline__ void wmmaLoad16BOutDev(WmmaX16Dev* dst, const unsigned short* src, int valid) {
   if (valid) {
-#ifdef __CUDACC__
-    dst->a = wmmaCudaLoad16BSafe(src);
-#else
-    dst->a = *(const uint4*)src;
-#endif
+    dst->a = *reinterpret_cast<const uint4*>(src);
   } else {
     dst->a = make_uint4(0, 0, 0, 0);
   }
@@ -177,7 +102,7 @@ static __device__ __forceinline__ void wmmaLoad16BOutDev(WmmaX16Dev* dst, const 
 
 static __device__ __forceinline__ void wmmaStore16BToLdsDev(unsigned short* dst, const WmmaX16Dev* v) {
 #ifdef __CUDACC__
-  wmmaCudaStore16BSafe(dst, v->a);
+  *reinterpret_cast<uint4*>(dst) = v->a;
 #else
   unsigned long long* d = (unsigned long long*)dst;
   d[0] = ((unsigned long long)v->a.x) | (((unsigned long long)v->a.y) << 32);
@@ -187,13 +112,15 @@ static __device__ __forceinline__ void wmmaStore16BToLdsDev(unsigned short* dst,
 
 static __device__ __forceinline__ void wmmaCopy32BToLdsDev(unsigned short* dst, const unsigned short* src, int valid) {
 #ifdef __CUDACC__
+  uint4* d = reinterpret_cast<uint4*>(dst);
   if (valid) {
-    wmmaCudaStore16BSafe(dst, wmmaCudaLoad16BSafe(src));
-    wmmaCudaStore16BSafe(dst + 8, wmmaCudaLoad16BSafe(src + 8));
+    const uint4* s = reinterpret_cast<const uint4*>(src);
+    d[0] = s[0];
+    d[1] = s[1];
   } else {
     uint4 z = make_uint4(0, 0, 0, 0);
-    wmmaCudaStore16BSafe(dst, z);
-    wmmaCudaStore16BSafe(dst + 8, z);
+    d[0] = z;
+    d[1] = z;
   }
 #else
   unsigned long long* d = (unsigned long long*)dst;
@@ -216,10 +143,10 @@ static __device__ __forceinline__ void wmmaCopy32BToLdsDev(unsigned short* dst, 
 
 static __device__ __forceinline__ void wmmaLoadFrag16VecDev(void* dst, const void* src) {
 #ifdef __CUDACC__
-  const unsigned char* sp = reinterpret_cast<const unsigned char*>(src);
+  const uint4* s = reinterpret_cast<const uint4*>(src);
   uint4* d = reinterpret_cast<uint4*>(dst);
-  d[0] = wmmaCudaLoad16BSafe(sp);
-  d[1] = wmmaCudaLoad16BSafe(sp + 16);
+  d[0] = s[0];
+  d[1] = s[1];
 #else
   __builtin_memcpy(dst, src, 32);
 #endif
@@ -251,13 +178,7 @@ static __device__ __forceinline__ int wmmaWarpAnyDev(int pred) {
 
 static __device__ __forceinline__ void wmmaLoad16BNtDev(WmmaX16Dev* dst, const unsigned short* src) {
 #ifdef __CUDACC__
-  uintptr_t addr = reinterpret_cast<uintptr_t>(src);
-  if (__builtin_expect((addr & 15u) == 0u, 1)) {
-    asm volatile("ld.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
-                 : "=r"(dst->a.x), "=r"(dst->a.y), "=r"(dst->a.z), "=r"(dst->a.w) : "l"(src));
-  } else {
-    dst->a = wmmaCudaLoad16BSafe(src);
-  }
+  dst->a = __ldcs(reinterpret_cast<const uint4*>(src));
 #else
   typedef unsigned int u32x4 __attribute__((ext_vector_type(4)));
   u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(src));
@@ -267,18 +188,12 @@ static __device__ __forceinline__ void wmmaLoad16BNtDev(WmmaX16Dev* dst, const u
 
 static __device__ __forceinline__ void wmmaStore16BNtDev(unsigned short* dst, unsigned long long lo, unsigned long long hi) {
 #ifdef __CUDACC__
-  uintptr_t addr = reinterpret_cast<uintptr_t>(dst);
   uint4 v = make_uint4(
     static_cast<unsigned int>(lo),
     static_cast<unsigned int>(lo >> 32),
     static_cast<unsigned int>(hi),
     static_cast<unsigned int>(hi >> 32));
-  if (__builtin_expect((addr & 15u) == 0u, 1)) {
-    asm volatile("st.cs.v4.u32 [%0], {%1, %2, %3, %4};"
-                 :: "l"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
-  } else {
-    wmmaCudaStore16BSafe(dst, v);
-  }
+  __stcs(reinterpret_cast<uint4*>(dst), v);
 #else
   typedef unsigned int u32x4 __attribute__((ext_vector_type(4)));
   u32x4 v = {

@@ -4,9 +4,20 @@ when not defined(cpp):
   {.error: "gpu/types requires Nim's C++ backend. Build with `nim cpp`.".}
 
 import
-  std/[os, strutils],
+  std/[macros, os, strutils],
   hippo,
   ../config
+
+macro hippoShared16*(v: untyped): untyped =
+  ## Declare a 16-byte-aligned static shared memory array (`__shared__ alignas(16)`) for LDS.128 and LDSM.
+  when HippoRuntime != "SIMPLE":
+    quote do:
+      {.push stackTrace: off, checks: off, noinit, exportc, codegenDecl: "__shared__ alignas(16) $# $#".}
+      `v`
+      {.pop.}
+  else:
+    quote do:
+      hippoShared(`v`)
 
 const
   GpuBlockSize* = 256
@@ -94,10 +105,17 @@ elif HippoRuntime == "CUDA":
   when not declared(hippoWmmaF32_16x16x16_f16):
     type
       HippoWmmaHalf16* {.importcpp: "HippoCudaWmmaHalf16", header: CudaWmmaHelpersHeader, bycopy.} = object
+      HippoCudaMmaFrag4* {.importcpp: "HippoCudaMmaFrag4", header: CudaWmmaHelpersHeader, bycopy.} = object
       HippoWmmaFloat8* {.importcpp: "HippoCudaWmmaFloat8", header: CudaWmmaHelpersHeader, bycopy.} = object
 
     proc cCudaWmmaF32_16x16x16_f16(a, b: HippoWmmaHalf16, c: HippoWmmaFloat8): HippoWmmaFloat8 {.
       importcpp: "hippoCudaWmmaF32_16x16x16_f16(@)", header: CudaWmmaHelpersHeader.}
+    proc cCudaLdmatrix16x16*(tileBase: ptr uint16, strideU16: cint): HippoCudaMmaFrag4 {.
+      importcpp: "hippoCudaLdmatrix16x16(@)", header: CudaWmmaHelpersHeader.}
+    proc cCudaMmaNative16x16x16*(a, b: HippoCudaMmaFrag4, c: HippoWmmaFloat8): HippoWmmaFloat8 {.
+      importcpp: "hippoCudaMmaNative16x16x16(@)", header: CudaWmmaHelpersHeader.}
+    proc cCudaWmmaFinalizeToRdna3*(c: HippoWmmaFloat8): HippoWmmaFloat8 {.
+      importcpp: "hippoCudaWmmaFinalizeToRdna3(@)", header: CudaWmmaHelpersHeader.}
     proc cCudaWmmaSetF16(v: var HippoWmmaHalf16, idx: cint, val: cushort) {.
       importcpp: "hippoCudaWmmaSetF16(@)", header: CudaWmmaHelpersHeader.}
     proc cCudaWmmaGetF32(v: HippoWmmaFloat8, idx: cint): cfloat {.
@@ -212,6 +230,7 @@ else:
   const HasWmma16* = false
 
 var cachedGpuWmma16Support = -1
+var cachedGpuSmallWmma16Support = -1
 
 proc gpuSupportsWmma16*(): bool {.inline.} =
   ## Return true when the active GPU supports native 16x16x16 FP16->FP32 WMMA / fdot2 kernels
@@ -233,6 +252,25 @@ proc gpuSupportsWmma16*(): bool {.inline.} =
     let major = cHippoCudaComputeMajor(dev)
     cachedGpuWmma16Support = if major >= 8'i32: 1 else: 0
     cachedGpuWmma16Support != 0
+  else:
+    false
+
+proc gpuSupportsSmallWmma16*(): bool {.inline.} =
+  ## Return true when small-M (seqLen < 64) WMMA & Reg128 Draft LM Head kernels should dispatch
+  ## (true on RDNA3/3.5 HIP; false on CUDA by default so small-M stays on fast scalar/BitTrick paths
+  ## unless HIPPO_LEAP_FORCE_CUDA_WMMA=1 is set for full parity testing).
+  when HippoRuntime == "HIP":
+    HasWmma16
+  elif HippoRuntime == "CUDA":
+    if cachedGpuSmallWmma16Support >= 0:
+      return cachedGpuSmallWmma16Support != 0
+    let disableEnv = getEnv("HIPPO_LEAP_DISABLE_CUDA_WMMA", "0").strip().toLowerAscii()
+    if disableEnv in ["1", "true", "on", "yes"]:
+      cachedGpuSmallWmma16Support = 0
+      return false
+    let forceEnv = getEnv("HIPPO_LEAP_FORCE_CUDA_WMMA", "0").strip().toLowerAscii()
+    cachedGpuSmallWmma16Support = if forceEnv in ["1", "true", "on", "yes"]: 1 else: 0
+    cachedGpuSmallWmma16Support != 0
   else:
     false
 
