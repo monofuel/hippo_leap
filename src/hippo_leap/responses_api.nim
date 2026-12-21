@@ -287,6 +287,18 @@ proc parseSamplingParams(root: JsonNode): tuple[params: SamplingParams, override
   if root.hasKey("dry_penalty_last_n") and root["dry_penalty_last_n"].kind == JInt:
     result.params.dryPenaltyLastN = max(0, root["dry_penalty_last_n"].getInt())
     result.overrides.hasDryPenaltyLastN = true
+  if root.hasKey("dry_think_only") and root["dry_think_only"].kind == JBool:
+    result.params.dryThinkOnly = root["dry_think_only"].getBool()
+    result.overrides.hasDryThinkOnly = true
+  if root.hasKey("dry_sequence_breakers") and root["dry_sequence_breakers"].kind == JArray:
+    var breakers: seq[string]
+    for item in root["dry_sequence_breakers"]:
+      if item.kind == JString:
+        let s = item.getStr()
+        if s.len > 0:
+          breakers.add(s)
+    result.params.drySequenceBreakers = breakers
+    result.overrides.hasDrySequenceBreakers = true
   if root.hasKey("seed") and root["seed"].kind == JInt:
     result.params.seed = some(int64(root["seed"].getBiggestInt()))
     result.overrides.hasSeed = true

@@ -18,6 +18,8 @@ type
     dryBase*: float32
     dryAllowedLength*: int
     dryPenaltyLastN*: int
+    dryThinkOnly*: bool
+    drySequenceBreakers*: seq[string]
     seed*: Option[int64]
 
   SamplingOverrides* = object
@@ -33,6 +35,8 @@ type
     hasDryBase*: bool
     hasDryAllowedLength*: bool
     hasDryPenaltyLastN*: bool
+    hasDryThinkOnly*: bool
+    hasDrySequenceBreakers*: bool
     hasSeed*: bool
 
   PenaltyTracker* = object
@@ -43,6 +47,17 @@ type
     dryHistory*: seq[int32]
     dryHead*: int
     dryLastN*: int
+    dryBreakerBits*: seq[uint64]
+    hasThinkOpen*: bool
+    thinkOpenId*: int32
+    hasThinkClose*: bool
+    thinkCloseId*: int32
+    hasToolCallOpen*: bool
+    toolCallOpenId*: int32
+    hasToolCallClose*: bool
+    toolCallCloseId*: int32
+    inThink*: bool
+    inToolCall*: bool
 
   LogitCandidate* = object
     id*: int32
@@ -54,6 +69,7 @@ const
   DefaultDryBase* = 1.75'f32
   DefaultDryAllowedLength* = 2
   DefaultDryPenaltyLastN* = 512
+  DefaultDryThinkOnly* = true
   DryMaxExponent = 32
   Qwen4ThinkTemp = 0.6'f32
   Qwen4ThinkTopP = 0.95'f32
@@ -82,6 +98,8 @@ proc defaultSamplingParams*(): SamplingParams =
     dryBase: DefaultDryBase,
     dryAllowedLength: DefaultDryAllowedLength,
     dryPenaltyLastN: DefaultDryPenaltyLastN,
+    dryThinkOnly: DefaultDryThinkOnly,
+    drySequenceBreakers: DefaultDrySequenceBreakers,
     seed: none(int64),
   )
 
@@ -100,6 +118,8 @@ proc defaultQwen4SamplingParams*(thinkingEnabled: bool): SamplingParams =
       dryBase: DefaultDryBase,
       dryAllowedLength: DefaultDryAllowedLength,
       dryPenaltyLastN: DefaultDryPenaltyLastN,
+      dryThinkOnly: DefaultDryThinkOnly,
+      drySequenceBreakers: DefaultDrySequenceBreakers,
       seed: none(int64),
     )
   else:
@@ -115,6 +135,8 @@ proc defaultQwen4SamplingParams*(thinkingEnabled: bool): SamplingParams =
       dryBase: DefaultDryBase,
       dryAllowedLength: DefaultDryAllowedLength,
       dryPenaltyLastN: DefaultDryPenaltyLastN,
+      dryThinkOnly: DefaultDryThinkOnly,
+      drySequenceBreakers: DefaultDrySequenceBreakers,
       seed: none(int64),
     )
 
@@ -149,6 +171,10 @@ proc resolveSamplingParams*(parsed: SamplingParams, overrides: SamplingOverrides
     result.dryAllowedLength = max(1, parsed.dryAllowedLength)
   if overrides.hasDryPenaltyLastN:
     result.dryPenaltyLastN = max(0, parsed.dryPenaltyLastN)
+  if overrides.hasDryThinkOnly:
+    result.dryThinkOnly = parsed.dryThinkOnly
+  if overrides.hasDrySequenceBreakers:
+    result.drySequenceBreakers = parsed.drySequenceBreakers
   if overrides.hasSeed:
     result.seed = parsed.seed
 
@@ -169,8 +195,56 @@ proc initPenaltyTracker*(params: SamplingParams): PenaltyTracker =
   let dryN = if params.dryMultiplier > 0.0'f32: max(0, params.dryPenaltyLastN) else: -1
   initPenaltyTracker(lastN = params.penaltyLastN, dryLastN = dryN)
 
+proc initPenaltyTracker*(params: SamplingParams, vocab: Vocab,
+                         startedInThink = false): PenaltyTracker =
+  ## Create a token penalty tracker with vocab-aware <think>/<tool_call> span tracking and DRY sequence breakers.
+  result = initPenaltyTracker(params)
+  if params.dryMultiplier <= 0.0'f32:
+    return
+  if vocab.tokenToId.hasKey("<think>"):
+    result.hasThinkOpen = true
+    result.thinkOpenId = int32(vocab.tokenToId["<think>"])
+  if vocab.tokenToId.hasKey("</think>"):
+    result.hasThinkClose = true
+    result.thinkCloseId = int32(vocab.tokenToId["</think>"])
+  if vocab.tokenToId.hasKey("<tool_call>"):
+    result.hasToolCallOpen = true
+    result.toolCallOpenId = int32(vocab.tokenToId["<tool_call>"])
+  if vocab.tokenToId.hasKey("</tool_call>"):
+    result.hasToolCallClose = true
+    result.toolCallCloseId = int32(vocab.tokenToId["</tool_call>"])
+  result.inThink = startedInThink and (result.hasThinkOpen or result.hasThinkClose)
+  result.inToolCall = false
+  if params.drySequenceBreakers.len > 0:
+    if params.drySequenceBreakers == DefaultDrySequenceBreakers and vocab.defaultDryBreakerBits.len > 0:
+      result.dryBreakerBits = vocab.defaultDryBreakerBits
+    else:
+      result.dryBreakerBits = buildDryBreakerBitset(vocab, params.drySequenceBreakers)
+
+proc isDryBreaker*(tracker: PenaltyTracker, tok: int32): bool {.inline.} =
+  ## Return true when tok is a configured DRY sequence breaker or span delimiter token.
+  if (tracker.hasThinkOpen and tok == tracker.thinkOpenId) or
+     (tracker.hasThinkClose and tok == tracker.thinkCloseId) or
+     (tracker.hasToolCallOpen and tok == tracker.toolCallOpenId) or
+     (tracker.hasToolCallClose and tok == tracker.toolCallCloseId):
+    return true
+  let idx = int(tok)
+  if idx < 0:
+    return false
+  let wordIdx = idx shr 6
+  if wordIdx >= tracker.dryBreakerBits.len:
+    return false
+  (tracker.dryBreakerBits[wordIdx] and (1'u64 shl (idx and 63))) != 0'u64
+
+proc isDrySpanBoundary(tracker: PenaltyTracker, tok: int32): bool {.inline.} =
+  ## Return true when tok transitions between <think>, final text, or <tool_call> spans.
+  (tracker.hasThinkOpen and tok == tracker.thinkOpenId) or
+  (tracker.hasThinkClose and tok == tracker.thinkCloseId) or
+  (tracker.hasToolCallOpen and tok == tracker.toolCallOpenId) or
+  (tracker.hasToolCallClose and tok == tracker.toolCallCloseId)
+
 proc recordToken*(tracker: var PenaltyTracker, tok: int32) {.inline.} =
-  ## Record one generated token into the penalty tracker and optional DRY ring buffer.
+  ## Record one generated token into the penalty tracker, span state, and optional DRY ring buffer.
   tracker.counts[tok] = tracker.counts.getOrDefault(tok) + 1
   if tracker.lastN > 0:
     if tracker.history.len < tracker.lastN:
@@ -185,6 +259,14 @@ proc recordToken*(tracker: var PenaltyTracker, tok: int32) {.inline.} =
       else:
         tracker.counts[oldTok] = prev - 1
   if tracker.dryLastN >= 0:
+    if tracker.hasThinkClose and tok == tracker.thinkCloseId:
+      tracker.inThink = false
+    elif tracker.hasThinkOpen and tok == tracker.thinkOpenId:
+      tracker.inThink = true
+    if tracker.hasToolCallClose and tok == tracker.toolCallCloseId:
+      tracker.inToolCall = false
+    elif tracker.hasToolCallOpen and tok == tracker.toolCallOpenId:
+      tracker.inToolCall = true
     if tracker.dryLastN == 0:
       tracker.dryHistory.add(tok)
     elif tracker.dryHistory.len < tracker.dryLastN:
@@ -231,9 +313,25 @@ proc isTokenPenalized*(tracker: PenaltyTracker, tok: int32,
 proc computeDryPenalties*(tracker: PenaltyTracker, params: SamplingParams,
                           extraSeen: openArray[int32] = []): Table[int32, float32] =
   ## Compute DRY (Don't Repeat Yourself) n-gram repetition penalties for candidate next tokens.
-  ## Penalizes only tokens that extend a suffix matching an earlier occurrence of length >= dryAllowedLength.
+  ## Respects <think> scoping (dryThinkOnly), <tool_call> exclusion, span fencing on </think>, and sequence breakers.
   if params.dryMultiplier <= 0.0'f32:
     return
+  var effInThink = tracker.inThink
+  var effInToolCall = tracker.inToolCall
+  for e in extraSeen:
+    if tracker.hasThinkClose and e == tracker.thinkCloseId:
+      effInThink = false
+    elif tracker.hasThinkOpen and e == tracker.thinkOpenId:
+      effInThink = true
+    if tracker.hasToolCallClose and e == tracker.toolCallCloseId:
+      effInToolCall = false
+    elif tracker.hasToolCallOpen and e == tracker.toolCallOpenId:
+      effInToolCall = true
+  if effInToolCall:
+    return
+  if params.dryThinkOnly and (tracker.hasThinkOpen or tracker.hasThinkClose) and (not effInThink):
+    return
+
   let allowLen = max(1, params.dryAllowedLength)
   let histLen = tracker.dryHistory.len
   let totalAvail = histLen + extraSeen.len
@@ -264,15 +362,30 @@ proc computeDryPenalties*(tracker: PenaltyTracker, params: SamplingParams,
 
   let n = seqToks.len
   let lastTok = seqToks[n - 1]
+  if isDryBreaker(tracker, lastTok):
+    return
+
+  var spanStart = 0
+  for idx in countdown(n - 1, 0):
+    if isDrySpanBoundary(tracker, seqToks[idx]):
+      spanStart = idx + 1
+      break
+  if n - spanStart < allowLen + 1:
+    return
+
   var maxMatchLen = initTable[int32, int]()
-  for pos in countdown(n - 2, 0):
+  for pos in countdown(n - 2, spanStart):
     if seqToks[pos] != lastTok:
       continue
+    let nextTok = seqToks[pos + 1]
+    if isDryBreaker(tracker, nextTok):
+      continue
     var mLen = 1
-    while mLen <= pos and (n - 1 - mLen) >= 0 and seqToks[pos - mLen] == seqToks[n - 1 - mLen]:
+    while mLen <= (pos - spanStart) and
+          seqToks[pos - mLen] == seqToks[n - 1 - mLen] and
+          (not isDryBreaker(tracker, seqToks[n - 1 - mLen])):
       inc mLen
     if mLen >= allowLen:
-      let nextTok = seqToks[pos + 1]
       let prev = maxMatchLen.getOrDefault(nextTok)
       if mLen > prev:
         maxMatchLen[nextTok] = mLen
@@ -310,12 +423,16 @@ proc formatSamplingLog*(resolved: SamplingParams, overrides: SamplingOverrides,
   if resolved.penaltyLastN > 0 or overrides.hasPenaltyLastN:
     result.add(" pen_last_n=" & $resolved.penaltyLastN & "(" & srcTag(overrides.hasPenaltyLastN) & ")")
   if resolved.dryMultiplier > 0.0'f32 or overrides.hasDryMultiplier or overrides.hasDryBase or
-     overrides.hasDryAllowedLength or overrides.hasDryPenaltyLastN:
+     overrides.hasDryAllowedLength or overrides.hasDryPenaltyLastN or
+     overrides.hasDryThinkOnly or overrides.hasDrySequenceBreakers:
+    let scopeTag = if resolved.dryThinkOnly: "think" else: "all"
     result.add(" dry=" & formatFloat(resolved.dryMultiplier, ffDecimal, 2) &
                "(" & srcTag(overrides.hasDryMultiplier) & ")" &
                "/" & formatFloat(resolved.dryBase, ffDecimal, 2) &
                "/" & $resolved.dryAllowedLength &
-               "/" & $resolved.dryPenaltyLastN)
+               "/" & $resolved.dryPenaltyLastN &
+               "/" & scopeTag & "(" & srcTag(overrides.hasDryThinkOnly) & ")" &
+               "/brk=" & $resolved.drySequenceBreakers.len & "(" & srcTag(overrides.hasDrySequenceBreakers) & ")")
   if resolved.seed.isSome:
     result.add(" seed=" & $resolved.seed.get & "(" & srcTag(overrides.hasSeed) & ")")
 

@@ -375,7 +375,7 @@ proc generateFromTokens(ctx: var InferenceContext, promptTokens: seq[int32],
   else:
     initRand(int64(epochTime() * 1_000_000.0))
 
-  var penalty = initPenaltyTracker(sampling)
+  var penalty = initPenaltyTracker(sampling, ctx.vocab, startedInThink = startedInThink)
   var logitsVec: seq[float32]
 
   var cachedPromptTokens = 0
@@ -623,10 +623,11 @@ when UseHippoEngine:
     var trackerList = newSeq[PenaltyTracker](batchSize)
     var rngList = newSeq[Rand](batchSize)
     var samplings = newSeq[SamplingParams](batchSize)
+    let startedInThink = (not rawPrompt) and promptStartsInThink(ctx.vocab, chatOpts)
     for b in 0 ..< batchSize:
       slotIds[b] = int32(b)
       samplings[b] = sampling
-      trackerList[b] = initPenaltyTracker(sampling)
+      trackerList[b] = initPenaltyTracker(sampling, ctx.vocab, startedInThink = startedInThink)
       rngList[b] = if sampling.seed.isSome:
         initRand(sampling.seed.get + int64(b))
       else:

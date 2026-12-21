@@ -1,8 +1,8 @@
 ## Unit tests for argmax and stochastic token sampling (temperature, top-k, min-p, top-p, penalties).
 
 import
-  std/[options, random, strutils, tables, times],
-  hippo_leap/[tensor, sampling]
+  std/[math, options, random, strutils, tables, times],
+  hippo_leap/[tensor, sampling, tokenizer]
 
 proc testArgmaxLastRowMajor() =
   ## Verify argmax on row-major logits (seqLen x nVocab).
@@ -460,8 +460,172 @@ proc testFrequencyPenaltyAndDryLoopBreaker() =
   doAssert resDry.dryAllowedLength == 3 and resDry.dryPenaltyLastN == 256
   let logStr = formatSamplingLog(resDry, ovDry, "qwen4exp", true)
   doAssert "freq_pen=0.20(cli)" in logStr
-  doAssert "dry=0.80(cli)/1.75/3/256" in logStr
+  doAssert "dry=0.80(cli)/1.75/3/256/think(def)/brk=" in logStr
   echo "PASS: testFrequencyPenaltyAndDryLoopBreaker"
+
+proc makeKanban60TestVocab(): Vocab =
+  ## Build a synthetic GPT-2 BPE vocabulary with <think>, <tool_call>, and Python/JSON code pieces.
+  result.modelType = "gpt2"
+  result.bosId = -1'i32
+  result.eosId = -1'i32
+  result.tokenToId = initTable[string, int]()
+  let pieces = @[
+    "<think>", "</think>", "<tool_call>", "</tool_call>",
+    "Ċ", ":", "\":", "\"", "*", "{", "}", "}\"",
+    "Wait", ",", "Ġlet", "Ġme", "Ġcheck", "Ġagain", ".",
+    "elif", "Ġcommand", "Ġ==", "Ġbuild", "Ġtest",
+    "if", "Ġlen", "(", "sys", ".argv", ")", "Ġ<", "Ġ3",
+    "exit", "1", "def", "Ġsolve", "x", "Ġreturn", "Ġprint",
+  ]
+  for idx, p in pieces:
+    result.tokens.add(TokenData(text: p, attr: tokNormal))
+    result.tokenToId[p] = idx
+  result.defaultDryBreakerBits = buildDryBreakerBitset(result, DefaultDrySequenceBreakers)
+
+proc testKanban60DryThinkScopingAndSequenceBreakers() =
+  ## Verify Kanban #60: <think>-scoped DRY, </think> fencing, <tool_call> exclusion, sequence breakers, and MTP parity.
+  let v = makeKanban60TestVocab()
+  template tid(s: string): int32 = int32(v.tokenToId[s])
+
+  # 0. Verify GPT-2 BPE byte decoding flags Ċ (\n), :, \":, \", *, {, }, <tool_call>, </tool_call> as breakers.
+  var spThink = defaultSamplingParams()
+  spThink.temperature = 0.6'f32
+  spThink.topP = 0.95'f32
+  spThink.topK = 20
+  spThink.dryMultiplier = 0.8'f32
+  spThink.dryBase = 1.75'f32
+  spThink.dryAllowedLength = 3
+  spThink.dryPenaltyLastN = 256
+  doAssert spThink.dryThinkOnly
+  doAssert spThink.drySequenceBreakers == DefaultDrySequenceBreakers
+
+  var tr = initPenaltyTracker(spThink, v, startedInThink = true)
+  doAssert tr.isDryBreaker(tid("Ċ"))
+  doAssert tr.isDryBreaker(tid(":"))
+  doAssert tr.isDryBreaker(tid("\":"))
+  doAssert tr.isDryBreaker(tid("\""))
+  doAssert tr.isDryBreaker(tid("*"))
+  doAssert tr.isDryBreaker(tid("{"))
+  doAssert tr.isDryBreaker(tid("}"))
+  doAssert tr.isDryBreaker(tid("}\""))
+  doAssert tr.isDryBreaker(tid("<tool_call>"))
+  doAssert tr.isDryBreaker(tid("</tool_call>"))
+  doAssert not tr.isDryBreaker(tid("Wait"))
+  doAssert not tr.isDryBreaker(tid("elif"))
+
+  # 1. Runaway verbatim <think> loop MUST still be broken exponentially while inside <think>.
+  let thinkLoopPhrase = @[tid("Wait"), tid(","), tid("Ġlet"), tid("Ġme"), tid("Ġcheck"), tid("Ġagain"), tid(".")]
+  for _ in 0 ..< 2:
+    for t in thinkLoopPhrase:
+      tr.recordToken(t)
+  let thinkPen = computeDryPenalties(tr, spThink)
+  doAssert thinkPen.hasKey(tid("Wait")), "Runaway <think> loop must still be penalized by DRY"
+  let expThinkPen = 0.8'f32 * pow(1.75'f32, float32(7 - 3))
+  doAssert abs(thinkPen[tid("Wait")] - expThinkPen) < 1e-4'f32
+
+  # 2. Planning Python code in <think>, closing </think>, then writing it verbatim in a write_file tool call
+  #    MUST suffer ZERO DRY penalty (both default dryThinkOnly=true AND opt-in dryThinkOnly=false).
+  let pyFunc = @[
+    tid("def"), tid("Ġsolve"), tid("("), tid("x"), tid(")"), tid(":"), tid("Ċ"),
+    tid("if"), tid("Ġlen"), tid("("), tid("sys"), tid(".argv"), tid(")"), tid("Ġ<"), tid("Ġ3"), tid(":"), tid("Ċ"),
+    tid("sys"), tid("exit"), tid("("), tid("1"), tid(")"), tid("Ċ"),
+  ]
+  for thinkOnly in [true, false]:
+    var sp = spThink
+    sp.dryThinkOnly = thinkOnly
+    var trPlan = initPenaltyTracker(sp, v, startedInThink = true)
+    for t in pyFunc:
+      trPlan.recordToken(t)
+    trPlan.recordToken(tid("</think>"))
+    trPlan.recordToken(tid("Ċ"))
+    trPlan.recordToken(tid("<tool_call>"))
+    for t in pyFunc:
+      let p = computeDryPenalties(trPlan, sp)
+      doAssert p.len == 0, "Zero DRY penalty allowed inside <tool_call> after planning in <think> (thinkOnly=" & $thinkOnly & ")"
+      trPlan.recordToken(t)
+    trPlan.recordToken(tid("</tool_call>"))
+
+  # 3. Repeating Python code idioms outside <think> MUST NOT be corrupted.
+  let repeatedCode = @[
+    tid("elif"), tid("Ġcommand"), tid("Ġ=="), tid("\""), tid("Ġbuild"), tid("\":"), tid("Ċ"),
+    tid("if"), tid("Ġlen"), tid("("), tid("sys"), tid(".argv"), tid(")"), tid("Ġ<"), tid("Ġ3"), tid(":"), tid("Ċ"),
+    tid("sys"), tid("exit"), tid("("), tid("1"), tid(")"), tid("Ċ"),
+    tid("elif"), tid("Ġcommand"), tid("Ġ=="), tid("\""), tid("Ġtest"), tid("\":"), tid("Ċ"),
+    tid("if"), tid("Ġlen"), tid("("), tid("sys"), tid(".argv"), tid(")"), tid("Ġ<"), tid("Ġ3"), tid(":"), tid("Ċ"),
+    tid("sys"), tid("exit"), tid("("), tid("1"), tid(")"), tid("Ċ"),
+  ]
+  # 3a. With default dryThinkOnly=true: ZERO DRY penalty on every single code token after </think>.
+  var trCodeDefault = initPenaltyTracker(spThink, v, startedInThink = true)
+  for t in pyFunc:
+    trCodeDefault.recordToken(t)
+  trCodeDefault.recordToken(tid("</think>"))
+  for t in repeatedCode:
+    doAssert computeDryPenalties(trCodeDefault, spThink).len == 0,
+      "Default dryThinkOnly=true must leave all post-</think> code untouched"
+    trCodeDefault.recordToken(t)
+
+  # 3b. Even with dryThinkOnly=false: </think> fences planned code AND sequence breakers stop cross-line
+  #     matching and NEVER penalize syntax delimiter tokens (:, ", \n, }, etc.).
+  var spGlobal = spThink
+  spGlobal.dryThinkOnly = false
+  spGlobal.dryAllowedLength = 4
+  var trCodeGlobal = initPenaltyTracker(spGlobal, v, startedInThink = true)
+  for t in repeatedCode:
+    trCodeGlobal.recordToken(t)
+  trCodeGlobal.recordToken(tid("</think>"))
+  # Re-emitting the first block verbatim immediately after </think> must not cross-penalize from <think>.
+  for idx in 0 ..< 23:
+    let p = computeDryPenalties(trCodeGlobal, spGlobal)
+    doAssert p.len == 0, "Fenced </think> must prevent pre-</think> code from penalizing post-</think> code at idx=" & $idx
+    trCodeGlobal.recordToken(repeatedCode[idx])
+  # Repeating `elif command == "test":` across newline/quote/colon must not trigger at allowed_length=4
+  # and must never penalize any breaker token.
+  for idx in 23 ..< repeatedCode.len:
+    let tok = repeatedCode[idx]
+    let p = computeDryPenalties(trCodeGlobal, spGlobal)
+    for penTok in p.keys:
+      doAssert not trCodeGlobal.isDryBreaker(penTok), "DRY must never penalize sequence breaker token " & $penTok
+    if idx <= 29:
+      doAssert p.len == 0, "elif command == \"test\": must have zero DRY penalty across breakers at idx=" & $idx
+    trCodeGlobal.recordToken(tok)
+
+  # 4. Exact bit-for-bit MTP extraSeen parity across </think>, <think>, <tool_call>, and breaker transitions.
+  let transitionStream = @[
+    tid("Wait"), tid(","), tid("Ġlet"), tid("Ġme"), tid("Ġcheck"), tid("Ġagain"), tid("."),
+    tid("Wait"), tid(","), tid("Ġlet"), tid("Ġme"), tid("Ġcheck"),
+  ]
+  let extraCases = @[
+    newSeq[int32](),
+    @[tid("Ġagain"), tid(".")],
+    @[tid("</think>"), tid("Wait"), tid(","), tid("Ġlet"), tid("Ġme")],
+    @[tid("Ċ"), tid("Wait"), tid(","), tid("Ġlet")],
+    @[tid("<tool_call>"), tid("Wait"), tid(","), tid("Ġlet"), tid("Ġme")],
+    @[tid("</think>"), tid("<think>"), tid("Wait"), tid(","), tid("Ġlet")],
+  ]
+  for thinkOnly in [true, false]:
+    var sp = spThink
+    sp.dryThinkOnly = thinkOnly
+    var trBase = initPenaltyTracker(sp, v, startedInThink = true)
+    for t in transitionStream:
+      trBase.recordToken(t)
+    for extra in extraCases:
+      var trMut = trBase
+      for e in extra:
+        trMut.recordToken(e)
+      var lA = newSeq[float32](v.tokens.len)
+      for i in 0 ..< v.tokens.len:
+        lA[i] = float32(((i * 13 + extra.len * 7) mod 19) - 4) * 0.25'f32
+      lA[int(tid("Wait"))] = 5.0'f32
+      var lB = lA
+      let dA = buildSampleDistribution(lA, trBase, sp, extra)
+      let dB = buildSampleDistribution(lB, trMut, sp)
+      doAssert dA.len == dB.len
+      for i in 0 ..< dA.len:
+        doAssert dA[i].id == dB[i].id
+        doAssert abs(dA[i].logit - dB[i].logit) <= 1e-6'f32
+        doAssert abs(dA[i].prob - dB[i].prob) <= 1e-6'f32
+
+  echo "PASS: testKanban60DryThinkScopingAndSequenceBreakers"
 
 when isMainModule:
   testArgmaxLastRowMajor()
@@ -476,3 +640,4 @@ when isMainModule:
   testKanban51PenaltyAndMtpSeenParity()
   testPenaltyLastNSlidingWindowAndMtpParity()
   testFrequencyPenaltyAndDryLoopBreaker()
+  testKanban60DryThinkScopingAndSequenceBreakers()

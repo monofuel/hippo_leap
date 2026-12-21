@@ -28,6 +28,7 @@ type
     chatTemplate*: string
     stopTokenIds*: seq[int32]
     specialTokens*: seq[string]
+    defaultDryBreakerBits*: seq[uint64]
 
   ChatToolCall* = object
     id*: string
@@ -101,6 +102,9 @@ const
   ]
 
   Qwen4TemplateMarker = "Reasoning effort is set to "
+  DefaultDrySequenceBreakers* = @[
+    "\n", ":", "\"", "*", "{", "}", "<tool_call>", "</tool_call>"
+  ]
 
 proc buildByteToUnicode(): array[256, string] =
   ## Build the GPT-2 byte-to-unicode reversible mapping table.
@@ -194,6 +198,63 @@ proc collectSpecialTokens(v: Vocab): seq[string] =
       seen[tok] = true
       result.add(tok)
   result.sort(proc(a, b: string): int = cmp(b.len, a.len))
+
+proc tokenToPiece*(v: Vocab, id: int32): string =
+  ## Convert a token ID back to its raw vocabulary piece string.
+  let idx = int(id)
+  if idx < 0 or idx >= v.tokens.len:
+    return ""
+  result = v.tokens[idx].text
+
+proc decodeTokenPiece*(v: Vocab, id: int32): string =
+  ## Decode a single token ID to its UTF-8 text without stripping control or special tokens.
+  let piece = tokenToPiece(v, id)
+  if piece.len == 0:
+    return ""
+  if piece.len == 6 and piece.startsWith("<0x") and piece.endsWith(">"):
+    let hex = piece[3..4]
+    try:
+      let b = parseHexInt(hex)
+      return $char(b)
+    except ValueError:
+      discard
+  if v.modelType == "gpt2":
+    result = newStringOfCap(piece.len)
+    for r in piece.runes:
+      let code = int(r)
+      if code >= 0 and code < unicodeToByteArr.len:
+        let mapped = unicodeToByteArr[code]
+        if mapped >= 0'i16:
+          result.add(char(mapped))
+        else:
+          result.add(r)
+      else:
+        result.add(r)
+  else:
+    if piece.contains("\xE2\x96\x81"):
+      result = piece.replace("\xE2\x96\x81", " ")
+    else:
+      result = piece
+
+proc buildDryBreakerBitset*(v: Vocab, breakers: openArray[string]): seq[uint64] =
+  ## Build a compact per-token bitset flagging vocabulary pieces containing any DRY sequence breaker.
+  if breakers.len == 0 or v.tokens.len == 0:
+    return @[]
+  var activeBreakers: seq[string]
+  for b in breakers:
+    if b.len > 0:
+      activeBreakers.add(b)
+  if activeBreakers.len == 0:
+    return @[]
+  result = newSeq[uint64]((v.tokens.len + 63) div 64)
+  for id in 0 ..< v.tokens.len:
+    let decoded = decodeTokenPiece(v, int32(id))
+    if decoded.len == 0:
+      continue
+    for b in activeBreakers:
+      if decoded.contains(b):
+        result[id shr 6] = result[id shr 6] or (1'u64 shl (id and 63))
+        break
 
 proc loadVocab*(g: GgufFile): Vocab =
   ## Load the tokenizer vocabulary, token attributes, merges, and chat template from a GGUF file.
@@ -299,6 +360,7 @@ proc loadVocab*(g: GgufFile): Vocab =
         result.stopTokenIds.add(id)
 
   result.specialTokens = collectSpecialTokens(result)
+  result.defaultDryBreakerBits = buildDryBreakerBitset(result, DefaultDrySequenceBreakers)
 
 proc resegmentSpm(v: Vocab, raw: string, symbols: seq[Symbol],
                   revMerge: Table[string, (int, int)], idx: int, outp: var seq[int32]) =
@@ -715,13 +777,6 @@ proc tokenizeWithSpecial*(v: Vocab, text: string, addSpecial = true): seq[int32]
   if addSpecial and v.addEos and v.eosId >= 0:
     outTokens.add(v.eosId)
   outTokens
-
-proc tokenToPiece*(v: Vocab, id: int32): string =
-  ## Convert a token ID back to its raw vocabulary piece string.
-  let idx = int(id)
-  if idx < 0 or idx >= v.tokens.len:
-    return ""
-  result = v.tokens[idx].text
 
 proc detokenizeAppend*(v: Vocab, tokens: openArray[int32], dst: var string) =
   ## Incrementally decode token IDs and append their UTF-8 bytes to dst (O(tokens.len) with O(1) GPT-2 byte lookup).

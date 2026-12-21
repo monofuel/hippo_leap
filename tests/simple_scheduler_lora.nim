@@ -355,6 +355,69 @@ proc main() =
       doAssert abs(gpuDryDist[i].logit - cpuDryDist[i].logit) <= 1e-5'f32
       doAssert abs(gpuDryDist[i].prob - cpuDryDist[i].prob) <= 1e-5'f32
 
+    # Verify Kanban #60: GPU adaptive compaction + MTP extraSeen parity across </think> transition.
+    var vThink: Vocab
+    vThink.bosId = -1'i32
+    vThink.eosId = -1'i32
+    vThink.tokenToId = initTable[string, int]()
+    for idx in 0 ..< NVocab:
+      vThink.tokens.add(TokenData(text: "tok_" & $idx, attr: tokNormal))
+    let thinkOpenTok = 3200'i32
+    let thinkCloseTok = 3201'i32
+    vThink.tokens[int(thinkOpenTok)].text = "<think>"
+    vThink.tokens[int(thinkCloseTok)].text = "</think>"
+    vThink.tokenToId["<think>"] = int(thinkOpenTok)
+    vThink.tokenToId["</think>"] = int(thinkCloseTok)
+    vThink.defaultDryBreakerBits = buildDryBreakerBitset(vThink, DefaultDrySequenceBreakers)
+
+    var spThinkGpu = spDry
+    spThinkGpu.presencePenalty = 0.0'f32
+    spThinkGpu.frequencyPenalty = 0.0'f32
+    spThinkGpu.dryThinkOnly = true
+    spThinkGpu.drySequenceBreakers = DefaultDrySequenceBreakers
+    let rThink = 0
+    let thinkTop0 = int32((rThink * 257 + 0 * 73 + 5) mod NVocab)
+    var thinkNeed = newSeq[bool](nRowsTest)
+    var thinkSamps = newSeq[SamplingParams](nRowsTest)
+    for r in 0 ..< nRowsTest:
+      thinkNeed[r] = (r == rThink)
+      thinkSamps[r] = spThinkGpu
+    let thinkCandBatch = extractAdaptiveCandidatesRaw(pe, hp, nRowsTest, thinkNeed, thinkSamps)
+    doAssert thinkCandBatch.canGpu
+    var trThinkGpu = initPenaltyTracker(spThinkGpu, vThink, startedInThink = true)
+    trThinkGpu.recordToken(thinkTop0)
+    for k in 1 ..< 8:
+      trThinkGpu.recordToken(int32(3100 + k))
+    trThinkGpu.recordToken(thinkTop0)
+    for k in 1 ..< 6:
+      trThinkGpu.recordToken(int32(3100 + k))
+    # Inside <think>: extraSeen completes the loop -> thinkTop0 demoted, GPU == CPU bit-for-bit.
+    let gpuInThink = buildDistFromAdaptiveRow(pe, hp, thinkCandBatch, rThink, trThinkGpu, spThinkGpu, rowBuf, gpuExtraDry)
+    var cpuInThinkRow = logitsH[rThink * NVocab ..< (rThink + 1) * NVocab]
+    var trThinkCopy = trThinkGpu
+    for tok in gpuExtraDry:
+      trThinkCopy.recordToken(tok)
+    let cpuInThink = buildSampleDistribution(cpuInThinkRow, trThinkCopy, spThinkGpu)
+    doAssert gpuInThink.len == cpuInThink.len and gpuInThink[0].id != thinkTop0
+    for i in 0 ..< cpuInThink.len:
+      doAssert gpuInThink[i].id == cpuInThink[i].id
+      doAssert abs(gpuInThink[i].logit - cpuInThink[i].logit) <= 1e-5'f32
+      doAssert abs(gpuInThink[i].prob - cpuInThink[i].prob) <= 1e-5'f32
+
+    # Once </think> appears in tentative MTP extraSeen, DRY shuts off completely -> thinkTop0 stays #1!
+    let extraAfterClose = @[thinkCloseTok, int32(3106), int32(3107)]
+    let gpuPostThink = buildDistFromAdaptiveRow(pe, hp, thinkCandBatch, rThink, trThinkGpu, spThinkGpu, rowBuf, extraAfterClose)
+    var cpuPostRow = logitsH[rThink * NVocab ..< (rThink + 1) * NVocab]
+    var trPostCopy = trThinkGpu
+    for tok in extraAfterClose:
+      trPostCopy.recordToken(tok)
+    let cpuPostThink = buildSampleDistribution(cpuPostRow, trPostCopy, spThinkGpu)
+    doAssert gpuPostThink.len == cpuPostThink.len and gpuPostThink[0].id == thinkTop0
+    for i in 0 ..< cpuPostThink.len:
+      doAssert gpuPostThink[i].id == cpuPostThink[i].id
+      doAssert abs(gpuPostThink[i].logit - cpuPostThink[i].logit) <= 1e-5'f32
+      doAssert abs(gpuPostThink[i].prob - cpuPostThink[i].prob) <= 1e-5'f32
+
   let ms = (epochTime() - t0) * 1000.0
   echo "PASS: simple_scheduler_lora (" & $expected & " ok swaps + " & $expected &
        " error swaps + " & $expected & " cancelled jobs + forced-abort shutdown + affinity + Kanban #51 adaptive penalty parity in " &

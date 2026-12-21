@@ -380,7 +380,7 @@ proc schedulerWorkerBody(sched: ptr BatchSchedulerObj) =
             initRand(job.sampling.seed.get)
           else:
             initRand(int64(epochTime() * 1_000_000.0) xor int64(s * 9973))
-          var penalty = initPenaltyTracker(job.sampling)
+          var penalty = initPenaltyTracker(job.sampling, ctx[].vocab, startedInThink = job.startedInThink)
           let tok0 = if isGreedy(job.sampling):
             argmaxSlice(logits.data)
           else:

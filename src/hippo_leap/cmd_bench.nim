@@ -1,7 +1,7 @@
 ## Structured benchmark runner CLI command.
 
 import
-  std/[os, options, strutils, strformat, math, times],
+  std/[json, os, options, strutils, strformat, math, times],
   ./[config, inference, safetensors, sampling, tokenizer]
 
 const
@@ -20,7 +20,15 @@ Options:
   --top-p <float>            Nucleus sampling top-p (default: 1.0)
   --top-k <int>              Top-k sampling limit (default: 0, off)
   --presence-penalty <float> Presence penalty for seen tokens (default: 0.0)
+  --frequency-penalty <float> Frequency penalty per seen count (default: 0.0)
   --penalty-last-n <int>     Sliding window for penalties (0=unbounded, default: 0)
+  --dry-multiplier <float>   DRY n-gram loop breaker multiplier (default: 0.0, off)
+  --dry-base <float>         DRY exponential base (default: 1.75)
+  --dry-allowed-length <int> DRY minimum matching suffix length (default: 2)
+  --dry-penalty-last-n <int> DRY history window (0=unbounded, default: 512)
+  --dry-think-only           Scope DRY strictly to <think> spans (default: on)
+  --no-dry-think-only        Allow DRY outside <think> (still fenced on </think>/<tool_call>)
+  --dry-sequence-breakers    JSON array of DRY breaker strings or "none"
   --seed <int>               Optional RNG seed for deterministic sampling
   --lora <path[:scale]>      Runtime LoRA adapter (repeatable; use "base" for no LoRA)
   --reasoning-effort <lvl>   Qwen4 reasoning effort (off/none, low, high, xhigh)
@@ -177,6 +185,27 @@ proc cmdBench*(args: seq[string]) =
         echo "Error: --dry-penalty-last-n requires an integer"
         quit(1)
       sampling.dryPenaltyLastN = max(0, parseInt(args[i]))
+    of "--dry-think-only":
+      sampling.dryThinkOnly = true
+    of "--no-dry-think-only":
+      sampling.dryThinkOnly = false
+    of "--dry-sequence-breakers":
+      inc i
+      if i >= args.len:
+        echo "Error: --dry-sequence-breakers requires a JSON array or 'none'"
+        quit(1)
+      if args[i] == "none":
+        sampling.drySequenceBreakers = @[]
+      else:
+        let arr = parseJson(args[i])
+        if arr.kind != JArray:
+          echo "Error: --dry-sequence-breakers must be a JSON string array or 'none'"
+          quit(1)
+        var breakers: seq[string]
+        for item in arr:
+          if item.kind == JString and item.getStr().len > 0:
+            breakers.add(item.getStr())
+        sampling.drySequenceBreakers = breakers
     of "--seed":
       inc i
       if i >= args.len:

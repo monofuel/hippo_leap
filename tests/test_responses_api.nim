@@ -436,12 +436,16 @@ proc testQwen4DefaultSamplingResolution() =
   doAssert abs(sDryChat.dryMultiplier - 0.8'f32) < 1e-6'f32
   doAssert abs(sDryChat.dryBase - 1.8'f32) < 1e-6'f32
   doAssert sDryChat.dryAllowedLength == 3 and sDryChat.dryPenaltyLastN == 256
+  doAssert sDryChat.dryThinkOnly
+  doAssert sDryChat.drySequenceBreakers == DefaultDrySequenceBreakers
 
   let dryResp = parseResponseRequest($(%*{
     "model": "qwen4",
     "input": "hello",
     "frequency_penalty": 0.15,
     "dry_multiplier": 0.5,
+    "dry_think_only": false,
+    "dry_sequence_breakers": ["\n", ":", "<tool_call>"],
   }))
   let sDryResp = resolveRequestSampling(dryResp.sampling, dryResp.samplingOverrides, "qwen4exp", dryResp.chatOpts)
   doAssert abs(sDryResp.frequencyPenalty - 0.15'f32) < 1e-6'f32
@@ -449,6 +453,17 @@ proc testQwen4DefaultSamplingResolution() =
   doAssert abs(sDryResp.dryBase - DefaultDryBase) < 1e-6'f32
   doAssert sDryResp.dryAllowedLength == DefaultDryAllowedLength
   doAssert sDryResp.dryPenaltyLastN == DefaultDryPenaltyLastN
+  doAssert not sDryResp.dryThinkOnly
+  doAssert sDryResp.drySequenceBreakers == @["\n", ":", "<tool_call>"]
+
+  let dryEmptyBrk = parseChatCompletionRequest($(%*{
+    "model": "qwen4",
+    "dry_multiplier": 0.8,
+    "dry_sequence_breakers": [],
+    "messages": [{"role": "user", "content": "hi"}],
+  }))
+  let sDryEmptyBrk = resolveRequestSampling(dryEmptyBrk.sampling, dryEmptyBrk.samplingOverrides, "qwen4exp", dryEmptyBrk.chatOpts)
+  doAssert sDryEmptyBrk.drySequenceBreakers.len == 0
 
 proc testReasoningTokenCountingAndTelemetry() =
   ## Verify reasoning token counting across think spans and usage details serialization on both APIs.
