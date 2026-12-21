@@ -95,6 +95,24 @@ static __device__ __forceinline__ HippoCudaMmaFrag4 hippoCudaPackFrag4FromHalf16
   return f;
 }
 
+// Zero-shuffle pack of 8 FP32 registers held in native CUDA m16n8k16 accumulator layout
+// (c.f[0..7] = (g,2t), (g,2t+1), (g+8,2t), (g+8,2t+1), (g,2t+8), (g,2t+9), (g+8,2t+8), (g+8,2t+9))
+// directly into a native HippoCudaMmaFrag4 operand (4 __floats2half2_rn instructions, 0 warp shuffles).
+static __device__ __forceinline__ HippoCudaMmaFrag4 hippoCudaPackFrag4FromNativeAcc(
+    float r0, float r1, float r2, float r3, float r4, float r5, float r6, float r7) {
+  HippoCudaMmaFrag4 f;
+  union { __half2 h2; unsigned int u; } p0, p1, p2, p3;
+  p0.h2 = __floats2half2_rn(r0, r1);
+  p1.h2 = __floats2half2_rn(r2, r3);
+  p2.h2 = __floats2half2_rn(r4, r5);
+  p3.h2 = __floats2half2_rn(r6, r7);
+  f.r[0] = p0.u;
+  f.r[1] = p1.u;
+  f.r[2] = p2.u;
+  f.r[3] = p3.u;
+  return f;
+}
+
 static __device__ __forceinline__ float hippoCudaWmmaFdot2Internal(unsigned int a, unsigned int b, float acc);
 
 // Native-accumulator 16x16x16 FP16->FP32 MMA: accumulates directly into c.f[0..7] in NVIDIA

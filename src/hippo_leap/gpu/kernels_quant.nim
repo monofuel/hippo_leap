@@ -5152,6 +5152,8 @@ when HasWmma16:
   proc wmmaStore16BNtDev*(dst: ptr uint16, lo, hi: uint64) {.importc: "wmmaStore16BNtDev", header: WmmaDevHelpersHeader.}
   proc wmmaFdot2Dev*(a, b: uint32, acc: cfloat): cfloat {.importc: "wmmaFdot2Dev", header: WmmaDevHelpersHeader.}
   proc wmmaHalf4DotF32Dev*(x4: uint64, a0, a1, a2, a3, acc: cfloat): cfloat {.importc: "wmmaHalf4DotF32Dev", header: WmmaDevHelpersHeader.}
+  proc wmmaHalf4FmaBroadcastDev*(b4: uint64, t: cfloat, a0, a1, a2, a3: ptr cfloat) {.importc: "wmmaHalf4FmaBroadcastDev", header: WmmaDevHelpersHeader.}
+  proc wmmaLoadU64PairDev*(src, lo, hi: pointer) {.importc: "wmmaLoadU64PairDev", header: WmmaDevHelpersHeader.}
   proc wmmaPermB32Dev*(hi, lo, sel: uint32): uint32 {.importc: "wmmaPermB32Dev", header: WmmaDevHelpersHeader.}
   proc wmmaPackSameHalf2Dev*(v: cfloat): uint32 {.importc: "wmmaPackSameHalf2Dev", header: WmmaDevHelpersHeader.}
   proc wmmaUnpackQ4Half2Dev*(bits02, dsH2, mdH2: uint32): uint32 {.importc: "wmmaUnpackQ4Half2Dev", header: WmmaDevHelpersHeader.}
@@ -8354,51 +8356,148 @@ when HasWmma16 and declared(wmmaFdot2Dev):
           var sc00, mn00, sc01, mn01, sc10, mn10, sc11, mn11: uint32
           getScaleMinK4PairWords(sub2, sw00, sw01, sw02, sc00, mn00, sc01, mn01)
           getScaleMinK4PairWords(sub2, sw10, sw11, sw12, sc10, mn10, sc11, mn11)
-          let ds00 = wmmaPackSameHalf2Dev(d0 * cfloat(sc00)); let md00 = wmmaPackSameHalf2Dev(-(dm0 * cfloat(mn00)))
-          let ds01 = wmmaPackSameHalf2Dev(d0 * cfloat(sc01)); let md01 = wmmaPackSameHalf2Dev(-(dm0 * cfloat(mn01)))
-          let ds10 = wmmaPackSameHalf2Dev(d1 * cfloat(sc10)); let md10 = wmmaPackSameHalf2Dev(-(dm1 * cfloat(mn10)))
-          let ds11 = wmmaPackSameHalf2Dev(d1 * cfloat(sc11)); let md11 = wmmaPackSameHalf2Dev(-(dm1 * cfloat(mn11)))
           let xb = curBlk * 256'i32 + xOff
-          block:
-            let w02 = wmmaUnpackQ4Half2Dev(q0a and 0x000F000F'u32, ds00, md00)
-            let w13 = wmmaUnpackQ4Half2Dev((q0a shr 8'u32) and 0x000F000F'u32, ds00, md00)
-            let w46 = wmmaUnpackQ4Half2Dev(q0b and 0x000F000F'u32, ds00, md00)
-            let w57 = wmmaUnpackQ4Half2Dev((q0b shr 8'u32) and 0x000F000F'u32, ds00, md00)
-            let v02 = wmmaUnpackQ4Half2Dev(q1a and 0x000F000F'u32, ds10, md10)
-            let v13 = wmmaUnpackQ4Half2Dev((q1a shr 8'u32) and 0x000F000F'u32, ds10, md10)
-            let v46 = wmmaUnpackQ4Half2Dev(q1b and 0x000F000F'u32, ds10, md10)
-            let v57 = wmmaUnpackQ4Half2Dev((q1b shr 8'u32) and 0x000F000F'u32, ds10, md10)
-            template doT(tOff: cint, accA, accB: var cfloat) =
-              var x02, x13, x46, x57: uint32
-              opt168LoadX4Pack0213(xPtr, tOff + xb, xF16, x02, x13)
-              opt168LoadX4Pack0213(xPtr, tOff + xb + 4'i32, xF16, x46, x57)
-              accA = wmmaFdot2Dev(w57, x57, wmmaFdot2Dev(w46, x46, wmmaFdot2Dev(w13, x13, wmmaFdot2Dev(w02, x02, accA))))
-              accB = wmmaFdot2Dev(v57, x57, wmmaFdot2Dev(v46, x46, wmmaFdot2Dev(v13, x13, wmmaFdot2Dev(v02, x02, accB))))
-            if seqLen == 4'i32: doT(t0, a0, b0); doT(t1, a1, b1); doT(t2, a2, b2); doT(t3, a3, b3)
-            elif seqLen == 3'i32: doT(t0, a0, b0); doT(t1, a1, b1); doT(t2, a2, b2)
-            else:
-              doT(t0, a0, b0)
-              if seqLen > 1'i32: doT(t1, a1, b1)
-          block:
-            let w02 = wmmaUnpackQ4Half2Dev((q0a shr 4'u32) and 0x000F000F'u32, ds01, md01)
-            let w13 = wmmaUnpackQ4Half2Dev((q0a shr 12'u32) and 0x000F000F'u32, ds01, md01)
-            let w46 = wmmaUnpackQ4Half2Dev((q0b shr 4'u32) and 0x000F000F'u32, ds01, md01)
-            let w57 = wmmaUnpackQ4Half2Dev((q0b shr 12'u32) and 0x000F000F'u32, ds01, md01)
-            let v02 = wmmaUnpackQ4Half2Dev((q1a shr 4'u32) and 0x000F000F'u32, ds11, md11)
-            let v13 = wmmaUnpackQ4Half2Dev((q1a shr 12'u32) and 0x000F000F'u32, ds11, md11)
-            let v46 = wmmaUnpackQ4Half2Dev((q1b shr 4'u32) and 0x000F000F'u32, ds11, md11)
-            let v57 = wmmaUnpackQ4Half2Dev((q1b shr 12'u32) and 0x000F000F'u32, ds11, md11)
-            template doT(tOff: cint, accA, accB: var cfloat) =
-              var x02, x13, x46, x57: uint32
-              opt168LoadX4Pack0213(xPtr, tOff + xb + 32'i32, xF16, x02, x13)
-              opt168LoadX4Pack0213(xPtr, tOff + xb + 36'i32, xF16, x46, x57)
-              accA = wmmaFdot2Dev(w57, x57, wmmaFdot2Dev(w46, x46, wmmaFdot2Dev(w13, x13, wmmaFdot2Dev(w02, x02, accA))))
-              accB = wmmaFdot2Dev(v57, x57, wmmaFdot2Dev(v46, x46, wmmaFdot2Dev(v13, x13, wmmaFdot2Dev(v02, x02, accB))))
-            if seqLen == 4'i32: doT(t0, a0, b0); doT(t1, a1, b1); doT(t2, a2, b2); doT(t3, a3, b3)
-            elif seqLen == 3'i32: doT(t0, a0, b0); doT(t1, a1, b1); doT(t2, a2, b2)
-            else:
-              doT(t0, a0, b0)
-              if seqLen > 1'i32: doT(t1, a1, b1)
+          when HippoRuntime == "CUDA":
+            # Opt #178: Unpack Q4_K weights ONCE to FP32 + 128-bit x load + wmmaHalf4DotF32Dev (zero wmmaFdot2Dev / __byte_perm).
+            let ds00f = d0 * cfloat(sc00); let md00f = -(dm0 * cfloat(mn00))
+            let ds01f = d0 * cfloat(sc01); let md01f = -(dm0 * cfloat(mn01))
+            let ds10f = d1 * cfloat(sc10); let md10f = -(dm1 * cfloat(mn10))
+            let ds11f = d1 * cfloat(sc11); let md11f = -(dm1 * cfloat(mn11))
+            block:
+              let w0 = hippoFmaf(ds00f, cfloat(q0a and 0x0F'u32), md00f)
+              let w1 = hippoFmaf(ds00f, cfloat((q0a shr 8'u32) and 0x0F'u32), md00f)
+              let w2 = hippoFmaf(ds00f, cfloat((q0a shr 16'u32) and 0x0F'u32), md00f)
+              let w3 = hippoFmaf(ds00f, cfloat((q0a shr 24'u32) and 0x0F'u32), md00f)
+              let w4 = hippoFmaf(ds00f, cfloat(q0b and 0x0F'u32), md00f)
+              let w5 = hippoFmaf(ds00f, cfloat((q0b shr 8'u32) and 0x0F'u32), md00f)
+              let w6 = hippoFmaf(ds00f, cfloat((q0b shr 16'u32) and 0x0F'u32), md00f)
+              let w7 = hippoFmaf(ds00f, cfloat((q0b shr 24'u32) and 0x0F'u32), md00f)
+              let v0 = hippoFmaf(ds10f, cfloat(q1a and 0x0F'u32), md10f)
+              let v1 = hippoFmaf(ds10f, cfloat((q1a shr 8'u32) and 0x0F'u32), md10f)
+              let v2 = hippoFmaf(ds10f, cfloat((q1a shr 16'u32) and 0x0F'u32), md10f)
+              let v3 = hippoFmaf(ds10f, cfloat((q1a shr 24'u32) and 0x0F'u32), md10f)
+              let v4 = hippoFmaf(ds10f, cfloat(q1b and 0x0F'u32), md10f)
+              let v5 = hippoFmaf(ds10f, cfloat((q1b shr 8'u32) and 0x0F'u32), md10f)
+              let v6 = hippoFmaf(ds10f, cfloat((q1b shr 16'u32) and 0x0F'u32), md10f)
+              let v7 = hippoFmaf(ds10f, cfloat((q1b shr 24'u32) and 0x0F'u32), md10f)
+              when xF16:
+                let x16 = cast[ptr UncheckedArray[uint16]](xPtr)
+                var xvA = 0'u64; var xvB = 0'u64
+                template doTCuda(tOff: cint, accA, accB: var cfloat) =
+                  wmmaLoadU64PairDev(addr x16[tOff + xb], addr xvA, addr xvB)
+                  accA = wmmaHalf4DotF32Dev(xvB, w4, w5, w6, w7, wmmaHalf4DotF32Dev(xvA, w0, w1, w2, w3, accA))
+                  accB = wmmaHalf4DotF32Dev(xvB, v4, v5, v6, v7, wmmaHalf4DotF32Dev(xvA, v0, v1, v2, v3, accB))
+                if seqLen == 4'i32: doTCuda(t0, a0, b0); doTCuda(t1, a1, b1); doTCuda(t2, a2, b2); doTCuda(t3, a3, b3)
+                elif seqLen == 3'i32: doTCuda(t0, a0, b0); doTCuda(t1, a1, b1); doTCuda(t2, a2, b2)
+                else:
+                  doTCuda(t0, a0, b0)
+                  if seqLen > 1'i32: doTCuda(t1, a1, b1)
+              else:
+                let x32 = cast[ptr UncheckedArray[cfloat]](xPtr)
+                var x0 = 0.0'f32; var x1 = 0.0'f32; var x2 = 0.0'f32; var x3 = 0.0'f32
+                var x4 = 0.0'f32; var x5 = 0.0'f32; var x6 = 0.0'f32; var x7 = 0.0'f32
+                template doTCuda(tOff: cint, accA, accB: var cfloat) =
+                  hippoLoadF32x4Aligned(addr x32[tOff + xb], x0, x1, x2, x3)
+                  hippoLoadF32x4Aligned(addr x32[tOff + xb + 4'i32], x4, x5, x6, x7)
+                  accA = hippoFmaf(w7, x7, hippoFmaf(w6, x6, hippoFmaf(w5, x5, hippoFmaf(w4, x4,
+                         hippoFmaf(w3, x3, hippoFmaf(w2, x2, hippoFmaf(w1, x1, hippoFmaf(w0, x0, accA))))))))
+                  accB = hippoFmaf(v7, x7, hippoFmaf(v6, x6, hippoFmaf(v5, x5, hippoFmaf(v4, x4,
+                         hippoFmaf(v3, x3, hippoFmaf(v2, x2, hippoFmaf(v1, x1, hippoFmaf(v0, x0, accB))))))))
+                if seqLen == 4'i32: doTCuda(t0, a0, b0); doTCuda(t1, a1, b1); doTCuda(t2, a2, b2); doTCuda(t3, a3, b3)
+                elif seqLen == 3'i32: doTCuda(t0, a0, b0); doTCuda(t1, a1, b1); doTCuda(t2, a2, b2)
+                else:
+                  doTCuda(t0, a0, b0)
+                  if seqLen > 1'i32: doTCuda(t1, a1, b1)
+            block:
+              let w0 = hippoFmaf(ds01f, cfloat((q0a shr 4'u32) and 0x0F'u32), md01f)
+              let w1 = hippoFmaf(ds01f, cfloat((q0a shr 12'u32) and 0x0F'u32), md01f)
+              let w2 = hippoFmaf(ds01f, cfloat((q0a shr 20'u32) and 0x0F'u32), md01f)
+              let w3 = hippoFmaf(ds01f, cfloat(q0a shr 28'u32), md01f)
+              let w4 = hippoFmaf(ds01f, cfloat((q0b shr 4'u32) and 0x0F'u32), md01f)
+              let w5 = hippoFmaf(ds01f, cfloat((q0b shr 12'u32) and 0x0F'u32), md01f)
+              let w6 = hippoFmaf(ds01f, cfloat((q0b shr 20'u32) and 0x0F'u32), md01f)
+              let w7 = hippoFmaf(ds01f, cfloat(q0b shr 28'u32), md01f)
+              let v0 = hippoFmaf(ds11f, cfloat((q1a shr 4'u32) and 0x0F'u32), md11f)
+              let v1 = hippoFmaf(ds11f, cfloat((q1a shr 12'u32) and 0x0F'u32), md11f)
+              let v2 = hippoFmaf(ds11f, cfloat((q1a shr 20'u32) and 0x0F'u32), md11f)
+              let v3 = hippoFmaf(ds11f, cfloat(q1a shr 28'u32), md11f)
+              let v4 = hippoFmaf(ds11f, cfloat((q1b shr 4'u32) and 0x0F'u32), md11f)
+              let v5 = hippoFmaf(ds11f, cfloat((q1b shr 12'u32) and 0x0F'u32), md11f)
+              let v6 = hippoFmaf(ds11f, cfloat((q1b shr 20'u32) and 0x0F'u32), md11f)
+              let v7 = hippoFmaf(ds11f, cfloat(q1b shr 28'u32), md11f)
+              when xF16:
+                let x16 = cast[ptr UncheckedArray[uint16]](xPtr)
+                var xvA = 0'u64; var xvB = 0'u64
+                template doTCuda(tOff: cint, accA, accB: var cfloat) =
+                  wmmaLoadU64PairDev(addr x16[tOff + xb + 32'i32], addr xvA, addr xvB)
+                  accA = wmmaHalf4DotF32Dev(xvB, w4, w5, w6, w7, wmmaHalf4DotF32Dev(xvA, w0, w1, w2, w3, accA))
+                  accB = wmmaHalf4DotF32Dev(xvB, v4, v5, v6, v7, wmmaHalf4DotF32Dev(xvA, v0, v1, v2, v3, accB))
+                if seqLen == 4'i32: doTCuda(t0, a0, b0); doTCuda(t1, a1, b1); doTCuda(t2, a2, b2); doTCuda(t3, a3, b3)
+                elif seqLen == 3'i32: doTCuda(t0, a0, b0); doTCuda(t1, a1, b1); doTCuda(t2, a2, b2)
+                else:
+                  doTCuda(t0, a0, b0)
+                  if seqLen > 1'i32: doTCuda(t1, a1, b1)
+              else:
+                let x32 = cast[ptr UncheckedArray[cfloat]](xPtr)
+                var x0 = 0.0'f32; var x1 = 0.0'f32; var x2 = 0.0'f32; var x3 = 0.0'f32
+                var x4 = 0.0'f32; var x5 = 0.0'f32; var x6 = 0.0'f32; var x7 = 0.0'f32
+                template doTCuda(tOff: cint, accA, accB: var cfloat) =
+                  hippoLoadF32x4Aligned(addr x32[tOff + xb + 32'i32], x0, x1, x2, x3)
+                  hippoLoadF32x4Aligned(addr x32[tOff + xb + 36'i32], x4, x5, x6, x7)
+                  accA = hippoFmaf(w7, x7, hippoFmaf(w6, x6, hippoFmaf(w5, x5, hippoFmaf(w4, x4,
+                         hippoFmaf(w3, x3, hippoFmaf(w2, x2, hippoFmaf(w1, x1, hippoFmaf(w0, x0, accA))))))))
+                  accB = hippoFmaf(v7, x7, hippoFmaf(v6, x6, hippoFmaf(v5, x5, hippoFmaf(v4, x4,
+                         hippoFmaf(v3, x3, hippoFmaf(v2, x2, hippoFmaf(v1, x1, hippoFmaf(v0, x0, accB))))))))
+                if seqLen == 4'i32: doTCuda(t0, a0, b0); doTCuda(t1, a1, b1); doTCuda(t2, a2, b2); doTCuda(t3, a3, b3)
+                elif seqLen == 3'i32: doTCuda(t0, a0, b0); doTCuda(t1, a1, b1); doTCuda(t2, a2, b2)
+                else:
+                  doTCuda(t0, a0, b0)
+                  if seqLen > 1'i32: doTCuda(t1, a1, b1)
+          else:
+            let ds00 = wmmaPackSameHalf2Dev(d0 * cfloat(sc00)); let md00 = wmmaPackSameHalf2Dev(-(dm0 * cfloat(mn00)))
+            let ds01 = wmmaPackSameHalf2Dev(d0 * cfloat(sc01)); let md01 = wmmaPackSameHalf2Dev(-(dm0 * cfloat(mn01)))
+            let ds10 = wmmaPackSameHalf2Dev(d1 * cfloat(sc10)); let md10 = wmmaPackSameHalf2Dev(-(dm1 * cfloat(mn10)))
+            let ds11 = wmmaPackSameHalf2Dev(d1 * cfloat(sc11)); let md11 = wmmaPackSameHalf2Dev(-(dm1 * cfloat(mn11)))
+            block:
+              let w02 = wmmaUnpackQ4Half2Dev(q0a and 0x000F000F'u32, ds00, md00)
+              let w13 = wmmaUnpackQ4Half2Dev((q0a shr 8'u32) and 0x000F000F'u32, ds00, md00)
+              let w46 = wmmaUnpackQ4Half2Dev(q0b and 0x000F000F'u32, ds00, md00)
+              let w57 = wmmaUnpackQ4Half2Dev((q0b shr 8'u32) and 0x000F000F'u32, ds00, md00)
+              let v02 = wmmaUnpackQ4Half2Dev(q1a and 0x000F000F'u32, ds10, md10)
+              let v13 = wmmaUnpackQ4Half2Dev((q1a shr 8'u32) and 0x000F000F'u32, ds10, md10)
+              let v46 = wmmaUnpackQ4Half2Dev(q1b and 0x000F000F'u32, ds10, md10)
+              let v57 = wmmaUnpackQ4Half2Dev((q1b shr 8'u32) and 0x000F000F'u32, ds10, md10)
+              template doT(tOff: cint, accA, accB: var cfloat) =
+                var x02, x13, x46, x57: uint32
+                opt168LoadX4Pack0213(xPtr, tOff + xb, xF16, x02, x13)
+                opt168LoadX4Pack0213(xPtr, tOff + xb + 4'i32, xF16, x46, x57)
+                accA = wmmaFdot2Dev(w57, x57, wmmaFdot2Dev(w46, x46, wmmaFdot2Dev(w13, x13, wmmaFdot2Dev(w02, x02, accA))))
+                accB = wmmaFdot2Dev(v57, x57, wmmaFdot2Dev(v46, x46, wmmaFdot2Dev(v13, x13, wmmaFdot2Dev(v02, x02, accB))))
+              if seqLen == 4'i32: doT(t0, a0, b0); doT(t1, a1, b1); doT(t2, a2, b2); doT(t3, a3, b3)
+              elif seqLen == 3'i32: doT(t0, a0, b0); doT(t1, a1, b1); doT(t2, a2, b2)
+              else:
+                doT(t0, a0, b0)
+                if seqLen > 1'i32: doT(t1, a1, b1)
+            block:
+              let w02 = wmmaUnpackQ4Half2Dev((q0a shr 4'u32) and 0x000F000F'u32, ds01, md01)
+              let w13 = wmmaUnpackQ4Half2Dev((q0a shr 12'u32) and 0x000F000F'u32, ds01, md01)
+              let w46 = wmmaUnpackQ4Half2Dev((q0b shr 4'u32) and 0x000F000F'u32, ds01, md01)
+              let w57 = wmmaUnpackQ4Half2Dev((q0b shr 12'u32) and 0x000F000F'u32, ds01, md01)
+              let v02 = wmmaUnpackQ4Half2Dev((q1a shr 4'u32) and 0x000F000F'u32, ds11, md11)
+              let v13 = wmmaUnpackQ4Half2Dev((q1a shr 12'u32) and 0x000F000F'u32, ds11, md11)
+              let v46 = wmmaUnpackQ4Half2Dev((q1b shr 4'u32) and 0x000F000F'u32, ds11, md11)
+              let v57 = wmmaUnpackQ4Half2Dev((q1b shr 12'u32) and 0x000F000F'u32, ds11, md11)
+              template doT(tOff: cint, accA, accB: var cfloat) =
+                var x02, x13, x46, x57: uint32
+                opt168LoadX4Pack0213(xPtr, tOff + xb + 32'i32, xF16, x02, x13)
+                opt168LoadX4Pack0213(xPtr, tOff + xb + 36'i32, xF16, x46, x57)
+                accA = wmmaFdot2Dev(w57, x57, wmmaFdot2Dev(w46, x46, wmmaFdot2Dev(w13, x13, wmmaFdot2Dev(w02, x02, accA))))
+                accB = wmmaFdot2Dev(v57, x57, wmmaFdot2Dev(v46, x46, wmmaFdot2Dev(v13, x13, wmmaFdot2Dev(v02, x02, accB))))
+              if seqLen == 4'i32: doT(t0, a0, b0); doT(t1, a1, b1); doT(t2, a2, b2); doT(t3, a3, b3)
+              elif seqLen == 3'i32: doT(t0, a0, b0); doT(t1, a1, b1); doT(t2, a2, b2)
+              else:
+                doT(t0, a0, b0)
+                if seqLen > 1'i32: doT(t1, a1, b1)
         blkIdx = blkIdx + 2'i32
       let s0 = opt162WarpSumXor(a0)
       let s1 = if seqLen > 1'i32: opt162WarpSumXor(a1) else: 0.0'f32
@@ -8442,32 +8541,87 @@ when HasWmma16 and declared(wmmaFdot2Dev):
         let ds0 = d * cfloat(cast[int8](w[bs + scIdx0]))
         let ds1 = d * cfloat(cast[int8](w[bs + scIdx1]))
         let xb = blkIdx * 256'i32 + xBase0
-        block:
-          let qhS = qh shr qhShift0
-          let w02 = wmmaUnpackQ6Sub32Half2Dev((ql and 0x000F000F'u32) or ((qhS and 0x00030003'u32) shl 4'u32))
-          let w13 = wmmaUnpackQ6Sub32Half2Dev(((ql shr 8'u32) and 0x000F000F'u32) or (((qhS shr 8'u32) and 0x00030003'u32) shl 4'u32))
-          template doT(tOff: cint, acc: var cfloat) =
-            var x02, x13: uint32
-            opt168LoadX4Pack0213(xPtr, tOff + xb, xF16, x02, x13)
-            acc = hippoFmaf(ds0, wmmaFdot2Dev(w13, x13, wmmaFdot2Dev(w02, x02, 0.0'f32)), acc)
-          if seqLen == 4'i32: doT(t0, a0); doT(t1, a1); doT(t2, a2); doT(t3, a3)
-          elif seqLen == 3'i32: doT(t0, a0); doT(t1, a1); doT(t2, a2)
-          else:
-            doT(t0, a0)
-            if seqLen > 1'i32: doT(t1, a1)
-        block:
-          let qhS = qh shr qhShift1
-          let w02 = wmmaUnpackQ6Sub32Half2Dev(((ql shr 4'u32) and 0x000F000F'u32) or ((qhS and 0x00030003'u32) shl 4'u32))
-          let w13 = wmmaUnpackQ6Sub32Half2Dev(((ql shr 12'u32) and 0x000F000F'u32) or (((qhS shr 8'u32) and 0x00030003'u32) shl 4'u32))
-          template doT(tOff: cint, acc: var cfloat) =
-            var x02, x13: uint32
-            opt168LoadX4Pack0213(xPtr, tOff + xb + 64'i32, xF16, x02, x13)
-            acc = hippoFmaf(ds1, wmmaFdot2Dev(w13, x13, wmmaFdot2Dev(w02, x02, 0.0'f32)), acc)
-          if seqLen == 4'i32: doT(t0, a0); doT(t1, a1); doT(t2, a2); doT(t3, a3)
-          elif seqLen == 3'i32: doT(t0, a0); doT(t1, a1); doT(t2, a2)
-          else:
-            doT(t0, a0)
-            if seqLen > 1'i32: doT(t1, a1)
+        when HippoRuntime == "CUDA":
+          # Opt #178: Unpack Q6_K weights ONCE to scaled FP32 + wmmaHalf4DotF32Dev / FP32 FMA (zero wmmaFdot2Dev).
+          block:
+            let qhS = qh shr qhShift0
+            let w0 = ds0 * cfloat(cint((ql and 0x0F'u32) or ((qhS and 3'u32) shl 4'u32)) - 32'i32)
+            let w1 = ds0 * cfloat(cint(((ql shr 8'u32) and 0x0F'u32) or (((qhS shr 8'u32) and 3'u32) shl 4'u32)) - 32'i32)
+            let w2 = ds0 * cfloat(cint(((ql shr 16'u32) and 0x0F'u32) or (((qhS shr 16'u32) and 3'u32) shl 4'u32)) - 32'i32)
+            let w3 = ds0 * cfloat(cint(((ql shr 24'u32) and 0x0F'u32) or (((qhS shr 24'u32) and 3'u32) shl 4'u32)) - 32'i32)
+            when xF16:
+              let x16 = cast[ptr UncheckedArray[uint16]](xPtr)
+              template doTCuda(tOff: cint, acc: var cfloat) =
+                acc = wmmaHalf4DotF32Dev(opt162LoadU64Aligned(addr x16[tOff + xb]), w0, w1, w2, w3, acc)
+              if seqLen == 4'i32: doTCuda(t0, a0); doTCuda(t1, a1); doTCuda(t2, a2); doTCuda(t3, a3)
+              elif seqLen == 3'i32: doTCuda(t0, a0); doTCuda(t1, a1); doTCuda(t2, a2)
+              else:
+                doTCuda(t0, a0)
+                if seqLen > 1'i32: doTCuda(t1, a1)
+            else:
+              let x32 = cast[ptr UncheckedArray[cfloat]](xPtr)
+              var x0 = 0.0'f32; var x1 = 0.0'f32; var x2 = 0.0'f32; var x3 = 0.0'f32
+              template doTCuda(tOff: cint, acc: var cfloat) =
+                hippoLoadF32x4Aligned(addr x32[tOff + xb], x0, x1, x2, x3)
+                acc = hippoFmaf(w3, x3, hippoFmaf(w2, x2, hippoFmaf(w1, x1, hippoFmaf(w0, x0, acc))))
+              if seqLen == 4'i32: doTCuda(t0, a0); doTCuda(t1, a1); doTCuda(t2, a2); doTCuda(t3, a3)
+              elif seqLen == 3'i32: doTCuda(t0, a0); doTCuda(t1, a1); doTCuda(t2, a2)
+              else:
+                doTCuda(t0, a0)
+                if seqLen > 1'i32: doTCuda(t1, a1)
+          block:
+            let qhS = qh shr qhShift1
+            let w0 = ds1 * cfloat(cint(((ql shr 4'u32) and 0x0F'u32) or ((qhS and 3'u32) shl 4'u32)) - 32'i32)
+            let w1 = ds1 * cfloat(cint(((ql shr 12'u32) and 0x0F'u32) or (((qhS shr 8'u32) and 3'u32) shl 4'u32)) - 32'i32)
+            let w2 = ds1 * cfloat(cint(((ql shr 20'u32) and 0x0F'u32) or (((qhS shr 16'u32) and 3'u32) shl 4'u32)) - 32'i32)
+            let w3 = ds1 * cfloat(cint((ql shr 28'u32) or (((qhS shr 24'u32) and 3'u32) shl 4'u32)) - 32'i32)
+            when xF16:
+              let x16 = cast[ptr UncheckedArray[uint16]](xPtr)
+              template doTCuda(tOff: cint, acc: var cfloat) =
+                acc = wmmaHalf4DotF32Dev(opt162LoadU64Aligned(addr x16[tOff + xb + 64'i32]), w0, w1, w2, w3, acc)
+              if seqLen == 4'i32: doTCuda(t0, a0); doTCuda(t1, a1); doTCuda(t2, a2); doTCuda(t3, a3)
+              elif seqLen == 3'i32: doTCuda(t0, a0); doTCuda(t1, a1); doTCuda(t2, a2)
+              else:
+                doTCuda(t0, a0)
+                if seqLen > 1'i32: doTCuda(t1, a1)
+            else:
+              let x32 = cast[ptr UncheckedArray[cfloat]](xPtr)
+              var x0 = 0.0'f32; var x1 = 0.0'f32; var x2 = 0.0'f32; var x3 = 0.0'f32
+              template doTCuda(tOff: cint, acc: var cfloat) =
+                hippoLoadF32x4Aligned(addr x32[tOff + xb + 64'i32], x0, x1, x2, x3)
+                acc = hippoFmaf(w3, x3, hippoFmaf(w2, x2, hippoFmaf(w1, x1, hippoFmaf(w0, x0, acc))))
+              if seqLen == 4'i32: doTCuda(t0, a0); doTCuda(t1, a1); doTCuda(t2, a2); doTCuda(t3, a3)
+              elif seqLen == 3'i32: doTCuda(t0, a0); doTCuda(t1, a1); doTCuda(t2, a2)
+              else:
+                doTCuda(t0, a0)
+                if seqLen > 1'i32: doTCuda(t1, a1)
+        else:
+          block:
+            let qhS = qh shr qhShift0
+            let w02 = wmmaUnpackQ6Sub32Half2Dev((ql and 0x000F000F'u32) or ((qhS and 0x00030003'u32) shl 4'u32))
+            let w13 = wmmaUnpackQ6Sub32Half2Dev(((ql shr 8'u32) and 0x000F000F'u32) or (((qhS shr 8'u32) and 0x00030003'u32) shl 4'u32))
+            template doT(tOff: cint, acc: var cfloat) =
+              var x02, x13: uint32
+              opt168LoadX4Pack0213(xPtr, tOff + xb, xF16, x02, x13)
+              acc = hippoFmaf(ds0, wmmaFdot2Dev(w13, x13, wmmaFdot2Dev(w02, x02, 0.0'f32)), acc)
+            if seqLen == 4'i32: doT(t0, a0); doT(t1, a1); doT(t2, a2); doT(t3, a3)
+            elif seqLen == 3'i32: doT(t0, a0); doT(t1, a1); doT(t2, a2)
+            else:
+              doT(t0, a0)
+              if seqLen > 1'i32: doT(t1, a1)
+          block:
+            let qhS = qh shr qhShift1
+            let w02 = wmmaUnpackQ6Sub32Half2Dev(((ql shr 4'u32) and 0x000F000F'u32) or ((qhS and 0x00030003'u32) shl 4'u32))
+            let w13 = wmmaUnpackQ6Sub32Half2Dev(((ql shr 12'u32) and 0x000F000F'u32) or (((qhS shr 8'u32) and 0x00030003'u32) shl 4'u32))
+            template doT(tOff: cint, acc: var cfloat) =
+              var x02, x13: uint32
+              opt168LoadX4Pack0213(xPtr, tOff + xb + 64'i32, xF16, x02, x13)
+              acc = hippoFmaf(ds1, wmmaFdot2Dev(w13, x13, wmmaFdot2Dev(w02, x02, 0.0'f32)), acc)
+            if seqLen == 4'i32: doT(t0, a0); doT(t1, a1); doT(t2, a2); doT(t3, a3)
+            elif seqLen == 3'i32: doT(t0, a0); doT(t1, a1); doT(t2, a2)
+            else:
+              doT(t0, a0)
+              if seqLen > 1'i32: doT(t1, a1)
         blkIdx = blkIdx + 1'i32
       let s0 = opt162WarpSumXor(a0)
       let s1 = if seqLen > 1'i32: opt162WarpSumXor(a1) else: 0.0'f32

@@ -1828,29 +1828,48 @@ when HippoWarpSize >= 32:
 
       var sL0, sL1, sL2, sL3, sL4, sL5, sL6, sL7: cfloat
       var sH0, sH1, sH2, sH3, sH4, sH5, sH6, sH7: cfloat
-      template loadS8(kOff: cint, r0, r1, r2, r3, r4, r5, r6, r7: var cfloat) =
-        let vc = int64(vBase + lane16)
-        r0 = S[stateBase + int64(kOff + laneHi + 0'i32) * 128'i64 + vc]
-        r1 = S[stateBase + int64(kOff + laneHi + 2'i32) * 128'i64 + vc]
-        r2 = S[stateBase + int64(kOff + laneHi + 4'i32) * 128'i64 + vc]
-        r3 = S[stateBase + int64(kOff + laneHi + 6'i32) * 128'i64 + vc]
-        r4 = S[stateBase + int64(kOff + laneHi + 8'i32) * 128'i64 + vc]
-        r5 = S[stateBase + int64(kOff + laneHi + 10'i32) * 128'i64 + vc]
-        r6 = S[stateBase + int64(kOff + laneHi + 12'i32) * 128'i64 + vc]
-        r7 = S[stateBase + int64(kOff + laneHi + 14'i32) * 128'i64 + vc]
-      loadS8(kWarpBase, sL0, sL1, sL2, sL3, sL4, sL5, sL6, sL7)
-      loadS8(kWarpBase + 16'i32, sH0, sH1, sH2, sH3, sH4, sH5, sH6, sH7)
+      when HippoRuntime == "CUDA":
+        # Opt #178: Keep S^T[v, k] directly in native CUDA m16n8k16 accumulator layout across all chunks
+        # (eliminates all 72 warp shuffles/chunk: zero packS8, zero packTileFromHalf16, zero wmmaFinalizeAcc).
+        let cg = lane shr 2'i32
+        let ct2 = (lane and 3'i32) shl 1'i32
+        template loadS8Cuda(kOff: cint, r0, r1, r2, r3, r4, r5, r6, r7: var cfloat) =
+          let v0 = int64(vBase + cg)
+          let v1 = int64(vBase + cg + 8'i32)
+          r0 = S[stateBase + int64(kOff + ct2) * 128'i64 + v0]
+          r1 = S[stateBase + int64(kOff + ct2 + 1'i32) * 128'i64 + v0]
+          r2 = S[stateBase + int64(kOff + ct2) * 128'i64 + v1]
+          r3 = S[stateBase + int64(kOff + ct2 + 1'i32) * 128'i64 + v1]
+          r4 = S[stateBase + int64(kOff + ct2 + 8'i32) * 128'i64 + v0]
+          r5 = S[stateBase + int64(kOff + ct2 + 9'i32) * 128'i64 + v0]
+          r6 = S[stateBase + int64(kOff + ct2 + 8'i32) * 128'i64 + v1]
+          r7 = S[stateBase + int64(kOff + ct2 + 9'i32) * 128'i64 + v1]
+        loadS8Cuda(kWarpBase, sL0, sL1, sL2, sL3, sL4, sL5, sL6, sL7)
+        loadS8Cuda(kWarpBase + 16'i32, sH0, sH1, sH2, sH3, sH4, sH5, sH6, sH7)
+      else:
+        template loadS8(kOff: cint, r0, r1, r2, r3, r4, r5, r6, r7: var cfloat) =
+          let vc = int64(vBase + lane16)
+          r0 = S[stateBase + int64(kOff + laneHi + 0'i32) * 128'i64 + vc]
+          r1 = S[stateBase + int64(kOff + laneHi + 2'i32) * 128'i64 + vc]
+          r2 = S[stateBase + int64(kOff + laneHi + 4'i32) * 128'i64 + vc]
+          r3 = S[stateBase + int64(kOff + laneHi + 6'i32) * 128'i64 + vc]
+          r4 = S[stateBase + int64(kOff + laneHi + 8'i32) * 128'i64 + vc]
+          r5 = S[stateBase + int64(kOff + laneHi + 10'i32) * 128'i64 + vc]
+          r6 = S[stateBase + int64(kOff + laneHi + 12'i32) * 128'i64 + vc]
+          r7 = S[stateBase + int64(kOff + laneHi + 14'i32) * 128'i64 + vc]
+        loadS8(kWarpBase, sL0, sL1, sL2, sL3, sL4, sL5, sL6, sL7)
+        loadS8(kWarpBase + 16'i32, sH0, sH1, sH2, sH3, sH4, sH5, sH6, sH7)
 
-      template packS8(r0, r1, r2, r3, r4, r5, r6, r7: cfloat, fragB: var HippoWmmaHalf16) =
-        block:
-          let fp = cast[ptr UncheckedArray[uint32]](addr fragB)
-          template pPair(idx: static int, v: cfloat) =
-            let oth = hippoShflXor(v, 16'i32)
-            let ev = if laneHi == 0'i32: v else: oth
-            let od = if laneHi == 0'i32: oth else: v
-            fp[idx] = wmmaPackHalf2Dev(ev, od)
-          pPair(0, r0); pPair(1, r1); pPair(2, r2); pPair(3, r3)
-          pPair(4, r4); pPair(5, r5); pPair(6, r6); pPair(7, r7)
+        template packS8(r0, r1, r2, r3, r4, r5, r6, r7: cfloat, fragB: var HippoWmmaHalf16) =
+          block:
+            let fp = cast[ptr UncheckedArray[uint32]](addr fragB)
+            template pPair(idx: static int, v: cfloat) =
+              let oth = hippoShflXor(v, 16'i32)
+              let ev = if laneHi == 0'i32: v else: oth
+              let od = if laneHi == 0'i32: oth else: v
+              fp[idx] = wmmaPackHalf2Dev(ev, od)
+            pPair(0, r0); pPair(1, r1); pPair(2, r2); pPair(3, r3)
+            pPair(4, r4); pPair(5, r5); pPair(6, r6); pPair(7, r7)
 
       let wBase = int(warpId) * 16 * DnWyStride16
       var cIdx = 0'i32
@@ -1886,12 +1905,16 @@ when HippoWarpSize >= 32:
           ui = ui + 128'i32
         hippoSyncthreads()
 
-        var fBS0Raw {.noinit.}: HippoWmmaHalf16
-        var fBS1Raw {.noinit.}: HippoWmmaHalf16
-        packS8(sL0, sL1, sL2, sL3, sL4, sL5, sL6, sL7, fBS0Raw)
-        packS8(sH0, sH1, sH2, sH3, sH4, sH5, sH6, sH7, fBS1Raw)
-        let fBS0 = wmmaPackTileFromHalf16(fBS0Raw)
-        let fBS1 = wmmaPackTileFromHalf16(fBS1Raw)
+        when HippoRuntime == "CUDA":
+          let fBS0 = cCudaPackFrag4FromNativeAcc(sL0, sL1, sL2, sL3, sL4, sL5, sL6, sL7)
+          let fBS1 = cCudaPackFrag4FromNativeAcc(sH0, sH1, sH2, sH3, sH4, sH5, sH6, sH7)
+        else:
+          var fBS0Raw {.noinit.}: HippoWmmaHalf16
+          var fBS1Raw {.noinit.}: HippoWmmaHalf16
+          packS8(sL0, sL1, sL2, sL3, sL4, sL5, sL6, sL7, fBS0Raw)
+          packS8(sH0, sH1, sH2, sH3, sH4, sH5, sH6, sH7, fBS1Raw)
+          let fBS0 = wmmaPackTileFromHalf16(fBS0Raw)
+          let fBS1 = wmmaPackTileFromHalf16(fBS1Raw)
 
         var fA0 {.noinit.}: HippoWmmaTileFrag
         var fA1 {.noinit.}: HippoWmmaTileFrag
@@ -1899,17 +1922,29 @@ when HippoWarpSize >= 32:
         wmmaLoadTile16(fA1, addr sW[int(kWarpBase) + 16], DnWyStride128, lane16)
         var wsAcc = wmmaMmaNative(fA0, fBS0, hippoWmmaZeroF32())
         wsAcc = wmmaMmaNative(fA1, fBS1, wsAcc)
-        wmmaFinalizeAcc(wsAcc)
+        when HippoRuntime != "CUDA":
+          wmmaFinalizeAcc(wsAcc)
 
         wmmaLoadTile16(fA0, addr sQ[int(kWarpBase)], DnWyStride128, lane16)
         wmmaLoadTile16(fA1, addr sQ[int(kWarpBase) + 16], DnWyStride128, lane16)
         var qsAcc = wmmaMmaNative(fA0, fBS0, hippoWmmaZeroF32())
         qsAcc = wmmaMmaNative(fA1, fBS1, qsAcc)
-        wmmaFinalizeAcc(qsAcc)
+        when HippoRuntime != "CUDA":
+          wmmaFinalizeAcc(qsAcc)
 
-        dnWyUnroll8(i):
-          let m = laneHi + cint(i * 2)
-          sPart[wBase + int(m) * DnWyStride16 + int(lane16)] = hippoWmmaGetF32(wsAcc, i)
+        when HippoRuntime == "CUDA":
+          template storeNativeToSmem(arr: untyped, baseOff: int, accV: HippoWmmaFloat8) =
+            let r0Off = baseOff + int(cg) * DnWyStride16 + int(ct2)
+            let r1Off = baseOff + int(cg + 8'i32) * DnWyStride16 + int(ct2)
+            arr[r0Off] = hippoWmmaGetF32(accV, 0); arr[r0Off + 1] = hippoWmmaGetF32(accV, 1)
+            arr[r1Off] = hippoWmmaGetF32(accV, 2); arr[r1Off + 1] = hippoWmmaGetF32(accV, 3)
+            arr[r0Off + 8] = hippoWmmaGetF32(accV, 4); arr[r0Off + 9] = hippoWmmaGetF32(accV, 5)
+            arr[r1Off + 8] = hippoWmmaGetF32(accV, 6); arr[r1Off + 9] = hippoWmmaGetF32(accV, 7)
+          storeNativeToSmem(sPart, wBase, wsAcc)
+        else:
+          dnWyUnroll8(i):
+            let m = laneHi + cint(i * 2)
+            sPart[wBase + int(m) * DnWyStride16 + int(lane16)] = hippoWmmaGetF32(wsAcc, i)
         hippoSyncthreads()
 
         ui = tid
@@ -1922,9 +1957,12 @@ when HippoWarpSize >= 32:
           ui = ui + 128'i32
         hippoSyncthreads()
 
-        dnWyUnroll8(i):
-          let m = laneHi + cint(i * 2)
-          sPart[wBase + int(m) * DnWyStride16 + int(lane16)] = hippoWmmaGetF32(qsAcc, i)
+        when HippoRuntime == "CUDA":
+          storeNativeToSmem(sPart, wBase, qsAcc)
+        else:
+          dnWyUnroll8(i):
+            let m = laneHi + cint(i * 2)
+            sPart[wBase + int(m) * DnWyStride16 + int(lane16)] = hippoWmmaGetF32(qsAcc, i)
 
         var fBU {.noinit.}: HippoWmmaTileFrag
         wmmaLoadTile16(fBU, addr sU16T[0], DnWyStride16, lane16)
@@ -1934,9 +1972,13 @@ when HippoWarpSize >= 32:
         let kd1Tile = int(kWarpBase + 16'i32) * DnWyStride16
         wmmaLoadTile16(fKd0, addr sKdT[kd0Tile], DnWyStride16, lane16)
         wmmaLoadTile16(fKd1, addr sKdT[kd1Tile], DnWyStride16, lane16)
-        var dS0 = wmmaMmaNative(fKd0, fBU, hippoWmmaZeroF32())
-        var dS1 = wmmaMmaNative(fKd1, fBU, hippoWmmaZeroF32())
-        wmmaFinalizeAcc(dS0); wmmaFinalizeAcc(dS1)
+        when HippoRuntime == "CUDA":
+          var dS0 = wmmaMmaNative(fBU, fKd0, hippoWmmaZeroF32())
+          var dS1 = wmmaMmaNative(fBU, fKd1, hippoWmmaZeroF32())
+        else:
+          var dS0 = wmmaMmaNative(fKd0, fBU, hippoWmmaZeroF32())
+          var dS1 = wmmaMmaNative(fKd1, fBU, hippoWmmaZeroF32())
+          wmmaFinalizeAcc(dS0); wmmaFinalizeAcc(dS1)
         let gDecay = gDecA[h * nChunks + cIdx]
         sL0 = hippoFmaf(sL0, gDecay, hippoWmmaGetF32(dS0, 0)); sL1 = hippoFmaf(sL1, gDecay, hippoWmmaGetF32(dS0, 1))
         sL2 = hippoFmaf(sL2, gDecay, hippoWmmaGetF32(dS0, 2)); sL3 = hippoFmaf(sL3, gDecay, hippoWmmaGetF32(dS0, 3))
@@ -1951,42 +1993,69 @@ when HippoWarpSize >= 32:
           var fLq {.noinit.}: HippoWmmaTileFrag
           wmmaLoadTile16(fLq, addr sLq[0], DnWyStride16, lane16)
           var oIntra = wmmaMmaNative(fLq, fBU, hippoWmmaZeroF32())
-          wmmaFinalizeAcc(oIntra)
-          dnWyUnroll8(i):
-            let m = laneHi + cint(i * 2)
-            sV[int(m) * DnWyStride16 + int(lane16)] = hippoWmmaGetF32(oIntra, i)
+          when HippoRuntime == "CUDA":
+            storeNativeToSmem(sV, 0, oIntra)
+          else:
+            wmmaFinalizeAcc(oIntra)
+            dnWyUnroll8(i):
+              let m = laneHi + cint(i * 2)
+              sV[int(m) * DnWyStride16 + int(lane16)] = hippoWmmaGetF32(oIntra, i)
         hippoSyncthreads()
 
         let o16 = cast[ptr UncheckedArray[uint16]](outRawData)
-        var oi = tid
-        while oi < 256'i32:
-          let ti = oi shr 4'i32; let vc = oi and 15'i32
-          if ti < cLen:
-            let off = int(ti) * DnWyStride16 + int(vc)
-            let qsTot = (sPart[off] + sPart[16 * DnWyStride16 + off]) +
-                        (sPart[32 * DnWyStride16 + off] + sPart[48 * DnWyStride16 + off])
-            let ov = qScale * (qsTot + sV[off])
-            let oIdx = (tBase + ti) * vTokStride + h * 128'i32 + vBase + vc
-            if outRawFp16Flag != 0'i32:
-              o16[oIdx] = hippoFloatToHalf(ov)
-            else:
+        if outRawFp16Flag != 0'i32:
+          if tid < 64'i32:
+            let ti = tid shr 2'i32
+            let vc4 = (tid and 3'i32) * 4'i32
+            if ti < cLen:
+              let off0 = int(ti) * DnWyStride16 + int(vc4)
+              template outVal(k: static int): cfloat =
+                qScale * (((sPart[off0 + k] + sPart[16 * DnWyStride16 + off0 + k]) +
+                           (sPart[32 * DnWyStride16 + off0 + k] + sPart[48 * DnWyStride16 + off0 + k])) + sV[off0 + k])
+              let oIdx = (tBase + ti) * vTokStride + h * 128'i32 + vBase + vc4
+              cast[ptr uint64](addr o16[oIdx])[] = wmmaPackHalf4Dev(outVal(0), outVal(1), outVal(2), outVal(3))
+        else:
+          var oi = tid
+          while oi < 256'i32:
+            let ti = oi shr 4'i32; let vc = oi and 15'i32
+            if ti < cLen:
+              let off = int(ti) * DnWyStride16 + int(vc)
+              let qsTot = (sPart[off] + sPart[16 * DnWyStride16 + off]) +
+                          (sPart[32 * DnWyStride16 + off] + sPart[48 * DnWyStride16 + off])
+              let ov = qScale * (qsTot + sV[off])
+              let oIdx = (tBase + ti) * vTokStride + h * 128'i32 + vBase + vc
               o[oIdx] = ov
-          oi = oi + 128'i32
+            oi = oi + 128'i32
         hippoSyncthreads()
         cIdx = cIdx + 1'i32
 
-      template storeS8(kOff: cint, r0, r1, r2, r3, r4, r5, r6, r7: cfloat) =
-        let vc = int64(vBase + lane16)
-        S[stateBase + int64(kOff + laneHi + 0'i32) * 128'i64 + vc] = r0
-        S[stateBase + int64(kOff + laneHi + 2'i32) * 128'i64 + vc] = r1
-        S[stateBase + int64(kOff + laneHi + 4'i32) * 128'i64 + vc] = r2
-        S[stateBase + int64(kOff + laneHi + 6'i32) * 128'i64 + vc] = r3
-        S[stateBase + int64(kOff + laneHi + 8'i32) * 128'i64 + vc] = r4
-        S[stateBase + int64(kOff + laneHi + 10'i32) * 128'i64 + vc] = r5
-        S[stateBase + int64(kOff + laneHi + 12'i32) * 128'i64 + vc] = r6
-        S[stateBase + int64(kOff + laneHi + 14'i32) * 128'i64 + vc] = r7
-      storeS8(kWarpBase, sL0, sL1, sL2, sL3, sL4, sL5, sL6, sL7)
-      storeS8(kWarpBase + 16'i32, sH0, sH1, sH2, sH3, sH4, sH5, sH6, sH7)
+      when HippoRuntime == "CUDA":
+        template storeS8Cuda(kOff: cint, r0, r1, r2, r3, r4, r5, r6, r7: cfloat) =
+          let v0 = int64(vBase + cg)
+          let v1 = int64(vBase + cg + 8'i32)
+          S[stateBase + int64(kOff + ct2) * 128'i64 + v0] = r0
+          S[stateBase + int64(kOff + ct2 + 1'i32) * 128'i64 + v0] = r1
+          S[stateBase + int64(kOff + ct2) * 128'i64 + v1] = r2
+          S[stateBase + int64(kOff + ct2 + 1'i32) * 128'i64 + v1] = r3
+          S[stateBase + int64(kOff + ct2 + 8'i32) * 128'i64 + v0] = r4
+          S[stateBase + int64(kOff + ct2 + 9'i32) * 128'i64 + v0] = r5
+          S[stateBase + int64(kOff + ct2 + 8'i32) * 128'i64 + v1] = r6
+          S[stateBase + int64(kOff + ct2 + 9'i32) * 128'i64 + v1] = r7
+        storeS8Cuda(kWarpBase, sL0, sL1, sL2, sL3, sL4, sL5, sL6, sL7)
+        storeS8Cuda(kWarpBase + 16'i32, sH0, sH1, sH2, sH3, sH4, sH5, sH6, sH7)
+      else:
+        template storeS8(kOff: cint, r0, r1, r2, r3, r4, r5, r6, r7: cfloat) =
+          let vc = int64(vBase + lane16)
+          S[stateBase + int64(kOff + laneHi + 0'i32) * 128'i64 + vc] = r0
+          S[stateBase + int64(kOff + laneHi + 2'i32) * 128'i64 + vc] = r1
+          S[stateBase + int64(kOff + laneHi + 4'i32) * 128'i64 + vc] = r2
+          S[stateBase + int64(kOff + laneHi + 6'i32) * 128'i64 + vc] = r3
+          S[stateBase + int64(kOff + laneHi + 8'i32) * 128'i64 + vc] = r4
+          S[stateBase + int64(kOff + laneHi + 10'i32) * 128'i64 + vc] = r5
+          S[stateBase + int64(kOff + laneHi + 12'i32) * 128'i64 + vc] = r6
+          S[stateBase + int64(kOff + laneHi + 14'i32) * 128'i64 + vc] = r7
+        storeS8(kWarpBase, sL0, sL1, sL2, sL3, sL4, sL5, sL6, sL7)
+        storeS8(kWarpBase + 16'i32, sH0, sH1, sH2, sH3, sH4, sH5, sH6, sH7)
 
     {.push stackTrace: off, checks: off.}
     proc deltaNet128WyStage2V32Kernel(

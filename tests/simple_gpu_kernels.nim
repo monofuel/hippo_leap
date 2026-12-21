@@ -14078,7 +14078,8 @@ proc testOpt131DirectFp16HcUpDualTripleAndTile16(stream: HippoStream) =
                      qType: qType, nCols: nCols, nRows: nRows, sliceBytes: raw.len)
 
     var xH = newSeq[float32](MaxSl * NCols)
-    for i in 0 ..< xH.len: xH[i] = float32(((i * 11 + 5) mod 29) - 14) * 0.04'f32
+    for i in 0 ..< xH.len:
+      xH[i] = quant.halfToFloat(quant.floatToHalf(float32(((i * 11 + 5) mod 29) - 14) * 0.04'f32))
     var x32B = uploadGpuBuf(addr xH[0], xH.len * 4, stream)
     var x16B = allocGpuBuf(MaxSl * NCols * 2)
     gpuConvertF32ToF16(x16B.devPtr, x32B.devPtr, MaxSl * NCols, stream)

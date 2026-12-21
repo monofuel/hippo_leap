@@ -114,6 +114,8 @@ elif HippoRuntime == "CUDA":
       importcpp: "hippoCudaLdmatrix16x16(@)", header: CudaWmmaHelpersHeader.}
     proc cCudaPackFrag4FromHalf16*(a: HippoWmmaHalf16): HippoCudaMmaFrag4 {.
       importcpp: "hippoCudaPackFrag4FromHalf16(@)", header: CudaWmmaHelpersHeader.}
+    proc cCudaPackFrag4FromNativeAcc*(r0, r1, r2, r3, r4, r5, r6, r7: cfloat): HippoCudaMmaFrag4 {.
+      importcpp: "hippoCudaPackFrag4FromNativeAcc(@)", header: CudaWmmaHelpersHeader.}
     proc cCudaMmaNative16x16x16*(a, b: HippoCudaMmaFrag4, c: HippoWmmaFloat8): HippoWmmaFloat8 {.
       importcpp: "hippoCudaMmaNative16x16x16(@)", header: CudaWmmaHelpersHeader.}
     proc cCudaWmmaFinalizeToRdna3*(c: HippoWmmaFloat8): HippoWmmaFloat8 {.
