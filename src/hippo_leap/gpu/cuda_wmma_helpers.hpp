@@ -63,6 +63,116 @@ static __device__ __forceinline__ HippoCudaMmaFrag4 hippoCudaLdmatrix16x16(
   return f;
 }
 
+// Opt #179: Zero-bank-conflict XOR-swizzled ldmatrix for 256-uint16-stride sK:
+// physical col = logical_col ^ ((row & 7) << 3). Preserves 16B alignment and 0 extra smem bytes.
+static __device__ __forceinline__ HippoCudaMmaFrag4 hippoCudaLdmatrix16x16Swz256(
+    const unsigned short* sBase, int rowOff, int colOff) {
+  unsigned int lane;
+  asm("mov.u32 %0, %%laneid;" : "=r"(lane));
+  HippoCudaMmaFrag4 f;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  const int r = rowOff + static_cast<int>(lane & 15u);
+  const int c = colOff + static_cast<int>((lane >> 4) << 3);
+  const int cSwz = c ^ ((r & 7) << 3);
+  const unsigned short* rowPtr = sBase + r * 256 + cSwz;
+  unsigned int smemAddr = static_cast<unsigned int>(__cvta_generic_to_shared(rowPtr));
+  asm volatile(
+    "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+    : "=r"(f.r[0]), "=r"(f.r[1]), "=r"(f.r[2]), "=r"(f.r[3])
+    : "r"(smemAddr));
+#else
+  const unsigned int g = lane >> 2;
+  const unsigned int t = lane & 3u;
+  const int r0 = rowOff + static_cast<int>(g);
+  const int r1 = rowOff + static_cast<int>(g + 8u);
+  const int sw0 = (r0 & 7) << 3;
+  const int sw1 = (r1 & 7) << 3;
+  const unsigned int* p00 = reinterpret_cast<const unsigned int*>(sBase + r0 * 256 + (colOff ^ sw0));
+  const unsigned int* p01 = reinterpret_cast<const unsigned int*>(sBase + r0 * 256 + ((colOff + 8) ^ sw0));
+  const unsigned int* p10 = reinterpret_cast<const unsigned int*>(sBase + r1 * 256 + (colOff ^ sw1));
+  const unsigned int* p11 = reinterpret_cast<const unsigned int*>(sBase + r1 * 256 + ((colOff + 8) ^ sw1));
+  f.r[0] = p00[t];
+  f.r[1] = p10[t];
+  f.r[2] = p01[t];
+  f.r[3] = p11[t];
+#endif
+  return f;
+}
+
+// Opt #179: Zero-bank-conflict XOR-swizzled ldmatrix for 32-uint16-stride sVT:
+// physical col = logical_col ^ (((row >> 1) & 3) << 3). Preserves 16B alignment and 0 extra smem bytes.
+static __device__ __forceinline__ HippoCudaMmaFrag4 hippoCudaLdmatrix16x16Swz32(
+    const unsigned short* sBase, int rowOff, int colOff) {
+  unsigned int lane;
+  asm("mov.u32 %0, %%laneid;" : "=r"(lane));
+  HippoCudaMmaFrag4 f;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  const int r = rowOff + static_cast<int>(lane & 15u);
+  const int c = colOff + static_cast<int>((lane >> 4) << 3);
+  const int cSwz = c ^ (((r >> 1) & 3) << 3);
+  const unsigned short* rowPtr = sBase + r * 32 + cSwz;
+  unsigned int smemAddr = static_cast<unsigned int>(__cvta_generic_to_shared(rowPtr));
+  asm volatile(
+    "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+    : "=r"(f.r[0]), "=r"(f.r[1]), "=r"(f.r[2]), "=r"(f.r[3])
+    : "r"(smemAddr));
+#else
+  const unsigned int g = lane >> 2;
+  const unsigned int t = lane & 3u;
+  const int r0 = rowOff + static_cast<int>(g);
+  const int r1 = rowOff + static_cast<int>(g + 8u);
+  const int sw0 = ((r0 >> 1) & 3) << 3;
+  const int sw1 = ((r1 >> 1) & 3) << 3;
+  const unsigned int* p00 = reinterpret_cast<const unsigned int*>(sBase + r0 * 32 + (colOff ^ sw0));
+  const unsigned int* p01 = reinterpret_cast<const unsigned int*>(sBase + r0 * 32 + ((colOff + 8) ^ sw0));
+  const unsigned int* p10 = reinterpret_cast<const unsigned int*>(sBase + r1 * 32 + (colOff ^ sw1));
+  const unsigned int* p11 = reinterpret_cast<const unsigned int*>(sBase + r1 * 32 + ((colOff + 8) ^ sw1));
+  f.r[0] = p00[t];
+  f.r[1] = p10[t];
+  f.r[2] = p01[t];
+  f.r[3] = p11[t];
+#endif
+  return f;
+}
+
+// Opt #179: Direct 12-shuffle, 4-half2 pack of softmax P[q=lane&15, k=(lane>>4)+2*i]
+// straight into native m16n8k16 HippoCudaMmaFrag4 (eliminates intermediate HippoWmmaHalf16,
+// saving 4 warp shuffles + 4 __floats2half2_rn per 16-key half).
+static __device__ __forceinline__ HippoCudaMmaFrag4 hippoCudaPackPToFrag4(
+    float p0, float p1, float p2, float p3, float p4, float p5, float p6, float p7) {
+  unsigned int lane;
+  asm("mov.u32 %0, %%laneid;" : "=r"(lane));
+  const unsigned int mask = 0xFFFFFFFFu;
+  const unsigned int hi = lane >> 4;
+  const float o0 = __shfl_xor_sync(mask, hi ? p0 : p2, 16);
+  const float o1 = __shfl_xor_sync(mask, hi ? p1 : p3, 16);
+  const float o2 = __shfl_xor_sync(mask, hi ? p4 : p6, 16);
+  const float o3 = __shfl_xor_sync(mask, hi ? p5 : p7, 16);
+  union { __half2 h2; unsigned int u; } u0, u1, u2, u3;
+  u0.h2 = __floats2half2_rn(hi ? o0 : p0, hi ? p2 : o0);
+  u1.h2 = __floats2half2_rn(hi ? o1 : p1, hi ? p3 : o1);
+  u2.h2 = __floats2half2_rn(hi ? o2 : p4, hi ? p6 : o2);
+  u3.h2 = __floats2half2_rn(hi ? o3 : p5, hi ? p7 : o3);
+  const unsigned int g = lane >> 2;
+  const unsigned int t = lane & 3u;
+  const unsigned int srcLo = g | ((t & 2u) << 3);
+  const unsigned int srcHi = (g + 8u) | ((t & 2u) << 3);
+  const unsigned int a0 = __shfl_sync(mask, u0.u, srcLo);
+  const unsigned int a1 = __shfl_sync(mask, u1.u, srcLo);
+  const unsigned int b0 = __shfl_sync(mask, u0.u, srcHi);
+  const unsigned int b1 = __shfl_sync(mask, u1.u, srcHi);
+  const unsigned int c0 = __shfl_sync(mask, u2.u, srcLo);
+  const unsigned int c1 = __shfl_sync(mask, u3.u, srcLo);
+  const unsigned int d0 = __shfl_sync(mask, u2.u, srcHi);
+  const unsigned int d1 = __shfl_sync(mask, u3.u, srcHi);
+  HippoCudaMmaFrag4 f;
+  f.r[0] = (t & 1u) ? a1 : a0;
+  f.r[1] = (t & 1u) ? b1 : b0;
+  f.r[2] = (t & 1u) ? c1 : c0;
+  f.r[3] = (t & 1u) ? d1 : d0;
+  return f;
+}
+
 // Pack a row-major HippoCudaWmmaHalf16 (lane L holds row L&15, cols 0..15) into
 // native m16n8k16 HippoCudaMmaFrag4 (8 warp shuffles, executed once before a K/KV loop).
 static __device__ __forceinline__ HippoCudaMmaFrag4 hippoCudaPackFrag4FromHalf16(

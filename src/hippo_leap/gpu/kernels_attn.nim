@@ -2737,28 +2737,32 @@ when HasWmma16:
       let skRow1 = int(lr1) * FaWmmaKvStride256
 
       when declared(hippoLoadU64):
+        let swz0 = when HippoRuntime == "CUDA": (int(lr0) and 7) shl 3 else: 0
+        let swz1 = when HippoRuntime == "CUDA": (int(lr1) and 7) shl 3 else: 0
         if ok0:
           for pass in 0 ..< 4:
             let c = loadCol0 + cint(pass * 64)
+            let cDst = int(c) xor swz0
             when kvQ8:
-              cast[ptr uint64](addr sK[skRow0 + int(c)])[] = kvLoadHalf4Q8(kCache, kvScaleOffBytes, src0 + int64(c))
+              cast[ptr uint64](addr sK[skRow0 + cDst])[] = kvLoadHalf4Q8(kCache, kvScaleOffBytes, src0 + int64(c))
             else:
-              cast[ptr uint64](addr sK[skRow0 + int(c)])[] = hippoLoadU64(cast[ptr uint8](addr kArr[src0 + int64(c)]))
+              cast[ptr uint64](addr sK[skRow0 + cDst])[] = hippoLoadU64(cast[ptr uint8](addr kArr[src0 + int64(c)]))
         else:
           for pass in 0 ..< 4:
             let c = loadCol0 + cint(pass * 64)
-            cast[ptr uint64](addr sK[skRow0 + int(c)])[] = 0'u64
+            cast[ptr uint64](addr sK[skRow0 + (int(c) xor swz0)])[] = 0'u64
         if ok1:
           for pass in 0 ..< 4:
             let c = loadCol0 + cint(pass * 64)
+            let cDst = int(c) xor swz1
             when kvQ8:
-              cast[ptr uint64](addr sK[skRow1 + int(c)])[] = kvLoadHalf4Q8(kCache, kvScaleOffBytes, src1 + int64(c))
+              cast[ptr uint64](addr sK[skRow1 + cDst])[] = kvLoadHalf4Q8(kCache, kvScaleOffBytes, src1 + int64(c))
             else:
-              cast[ptr uint64](addr sK[skRow1 + int(c)])[] = hippoLoadU64(cast[ptr uint8](addr kArr[src1 + int64(c)]))
+              cast[ptr uint64](addr sK[skRow1 + cDst])[] = hippoLoadU64(cast[ptr uint8](addr kArr[src1 + int64(c)]))
         else:
           for pass in 0 ..< 4:
             let c = loadCol0 + cint(pass * 64)
-            cast[ptr uint64](addr sK[skRow1 + int(c)])[] = 0'u64
+            cast[ptr uint64](addr sK[skRow1 + (int(c) xor swz1)])[] = 0'u64
         hippoSyncthreads()
 
         var v00, v01, v02, v03: uint64
@@ -2817,8 +2821,12 @@ when HasWmma16:
         block:
           var fK0 {.noinit.}: HippoWmmaTileFrag
           var fK1 {.noinit.}: HippoWmmaTileFrag
-          wmmaLoadTile16(fK0, addr sK[dOffI + dSub], FaWmmaKvStride256, lane16)
-          wmmaLoadTile16(fK1, addr sK[16 * FaWmmaKvStride256 + dOffI + dSub], FaWmmaKvStride256, lane16)
+          when HippoRuntime == "CUDA" and declared(hippoLoadU64):
+            wmmaLoadTile16Swz256(fK0, addr sK[0], 0, dOffI + dSub)
+            wmmaLoadTile16Swz256(fK1, addr sK[0], 16, dOffI + dSub)
+          else:
+            wmmaLoadTile16(fK0, addr sK[dOffI + dSub], FaWmmaKvStride256, lane16)
+            wmmaLoadTile16(fK1, addr sK[16 * FaWmmaKvStride256 + dOffI + dSub], FaWmmaKvStride256, lane16)
           sPart0 = wmmaMmaNative(fK0, qf, sPart0)
           sPart1 = wmmaMmaNative(fK1, qf, sPart1)
       qkStep2(0, qn0); qkStep2(16, qn1); qkStep2(32, qn2); qkStep2(48, qn3)
@@ -2832,10 +2840,18 @@ when HasWmma16:
       when declared(hippoLoadU64):
         template stVT(pv: uint64, cOff: static int, lrV: cint) =
           let ci = int(loadCol0) + cOff
-          sVT[(ci + 0) * FaWmmaVtStride32 + int(lrV)] = uint16(pv and 0xFFFF'u64)
-          sVT[(ci + 1) * FaWmmaVtStride32 + int(lrV)] = uint16((pv shr 16'u64) and 0xFFFF'u64)
-          sVT[(ci + 2) * FaWmmaVtStride32 + int(lrV)] = uint16((pv shr 32'u64) and 0xFFFF'u64)
-          sVT[(ci + 3) * FaWmmaVtStride32 + int(lrV)] = uint16(pv shr 48'u64)
+          when HippoRuntime == "CUDA":
+            let l0 = int(lrV) xor (((ci shr 1) and 3) shl 3)
+            let l2 = int(lrV) xor ((((ci + 2) shr 1) and 3) shl 3)
+            sVT[(ci + 0) * FaWmmaVtStride32 + l0] = uint16(pv and 0xFFFF'u64)
+            sVT[(ci + 1) * FaWmmaVtStride32 + l0] = uint16((pv shr 16'u64) and 0xFFFF'u64)
+            sVT[(ci + 2) * FaWmmaVtStride32 + l2] = uint16((pv shr 32'u64) and 0xFFFF'u64)
+            sVT[(ci + 3) * FaWmmaVtStride32 + l2] = uint16(pv shr 48'u64)
+          else:
+            sVT[(ci + 0) * FaWmmaVtStride32 + int(lrV)] = uint16(pv and 0xFFFF'u64)
+            sVT[(ci + 1) * FaWmmaVtStride32 + int(lrV)] = uint16((pv shr 16'u64) and 0xFFFF'u64)
+            sVT[(ci + 2) * FaWmmaVtStride32 + int(lrV)] = uint16((pv shr 32'u64) and 0xFFFF'u64)
+            sVT[(ci + 3) * FaWmmaVtStride32 + int(lrV)] = uint16(pv shr 48'u64)
         stVT(v00, 0, lr0); stVT(v01, 64, lr0); stVT(v02, 128, lr0); stVT(v03, 192, lr0)
         stVT(v10, 0, lr1); stVT(v11, 64, lr1); stVT(v12, 128, lr1); stVT(v13, 192, lr1)
       hippoSyncthreads()
@@ -2887,38 +2903,60 @@ when HasWmma16:
           faRescaleAcc(o4, oldScale); faRescaleAcc(o5, oldScale)
           faRescaleAcc(o6, oldScale); faRescaleAcc(o7, oldScale)
 
-      template expAndPack(r0, r1, r2, r3, r4, r5, r6, r7: cfloat, fP, sumV: untyped) =
-        block:
-          let p0 = faFastExp2f(r0 - safeMax); let p1 = faFastExp2f(r1 - safeMax)
-          let p2 = faFastExp2f(r2 - safeMax); let p3 = faFastExp2f(r3 - safeMax)
-          let p4 = faFastExp2f(r4 - safeMax); let p5 = faFastExp2f(r5 - safeMax)
-          let p6 = faFastExp2f(r6 - safeMax); let p7 = faFastExp2f(r7 - safeMax)
-          sumV = sumV + ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7))
-          let fp = cast[ptr UncheckedArray[uint32]](addr fP)
-          template pk(idx: static int, v: cfloat) =
-            let oth = hippoShflXor(v, 16'i32)
-            let ev = if laneHi == 0'i32: v else: oth
-            let od = if laneHi == 0'i32: oth else: v
-            fp[idx] = wmmaPackHalf2Dev(ev, od)
-          pk(0, p0); pk(1, p1); pk(2, p2); pk(3, p3)
-          pk(4, p4); pk(5, p5); pk(6, p6); pk(7, p7)
-      var fragP {.noinit.}: HippoWmmaHalf16
       var localSum = 0.0'f32
-      expAndPack(a0, a1, a2, a3, a4, a5, a6, a7, fragP, localSum)
-      template pvHalf(vOff: static int) =
-        block:
-          let fragPN = wmmaPackTileFromHalf16(fragP)
-          template step(acc: var HippoWmmaFloat8, dSub: static int) =
-            var fV {.noinit.}: HippoWmmaTileFrag
-            wmmaLoadTile16(fV, addr sVT[(dOffI + dSub) * FaWmmaVtStride32 + vOff], FaWmmaVtStride32, lane16)
-            acc = wmmaMmaNative(fV, fragPN, acc)
-          step(o0, 0); step(o1, 16); step(o2, 32); step(o3, 48)
-          step(o4, 64); step(o5, 80); step(o6, 96); step(o7, 112)
-      pvHalf(0)
+      when HippoRuntime == "CUDA":
+        template pvHalfCuda(r0, r1, r2, r3, r4, r5, r6, r7: cfloat, vOff: static int) =
+          block:
+            let p0 = faFastExp2f(r0 - safeMax); let p1 = faFastExp2f(r1 - safeMax)
+            let p2 = faFastExp2f(r2 - safeMax); let p3 = faFastExp2f(r3 - safeMax)
+            let p4 = faFastExp2f(r4 - safeMax); let p5 = faFastExp2f(r5 - safeMax)
+            let p6 = faFastExp2f(r6 - safeMax); let p7 = faFastExp2f(r7 - safeMax)
+            localSum = localSum + ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7))
+            let fragPN = wmmaPackPToTile(p0, p1, p2, p3, p4, p5, p6, p7)
+            template step(acc: var HippoWmmaFloat8, dSub: static int) =
+              var fV {.noinit.}: HippoWmmaTileFrag
+              when declared(hippoLoadU64):
+                wmmaLoadTile16Swz32(fV, addr sVT[0], dOffI + dSub, vOff)
+              else:
+                wmmaLoadTile16(fV, addr sVT[(dOffI + dSub) * FaWmmaVtStride32 + vOff], FaWmmaVtStride32, lane16)
+              acc = wmmaMmaNative(fV, fragPN, acc)
+            step(o0, 0); step(o1, 16); step(o2, 32); step(o3, 48)
+            step(o4, 64); step(o5, 80); step(o6, 96); step(o7, 112)
+        pvHalfCuda(a0, a1, a2, a3, a4, a5, a6, a7, 0)
+        pvHalfCuda(b0, b1, b2, b3, b4, b5, b6, b7, 16)
+        rowSum = rowSum + (localSum + hippoShflXor(localSum, 16))
+      else:
+        template expAndPack(r0, r1, r2, r3, r4, r5, r6, r7: cfloat, fP, sumV: untyped) =
+          block:
+            let p0 = faFastExp2f(r0 - safeMax); let p1 = faFastExp2f(r1 - safeMax)
+            let p2 = faFastExp2f(r2 - safeMax); let p3 = faFastExp2f(r3 - safeMax)
+            let p4 = faFastExp2f(r4 - safeMax); let p5 = faFastExp2f(r5 - safeMax)
+            let p6 = faFastExp2f(r6 - safeMax); let p7 = faFastExp2f(r7 - safeMax)
+            sumV = sumV + ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7))
+            let fp = cast[ptr UncheckedArray[uint32]](addr fP)
+            template pk(idx: static int, v: cfloat) =
+              let oth = hippoShflXor(v, 16'i32)
+              let ev = if laneHi == 0'i32: v else: oth
+              let od = if laneHi == 0'i32: oth else: v
+              fp[idx] = wmmaPackHalf2Dev(ev, od)
+            pk(0, p0); pk(1, p1); pk(2, p2); pk(3, p3)
+            pk(4, p4); pk(5, p5); pk(6, p6); pk(7, p7)
+        var fragP {.noinit.}: HippoWmmaHalf16
+        expAndPack(a0, a1, a2, a3, a4, a5, a6, a7, fragP, localSum)
+        template pvHalf(vOff: static int) =
+          block:
+            let fragPN = wmmaPackTileFromHalf16(fragP)
+            template step(acc: var HippoWmmaFloat8, dSub: static int) =
+              var fV {.noinit.}: HippoWmmaTileFrag
+              wmmaLoadTile16(fV, addr sVT[(dOffI + dSub) * FaWmmaVtStride32 + vOff], FaWmmaVtStride32, lane16)
+              acc = wmmaMmaNative(fV, fragPN, acc)
+            step(o0, 0); step(o1, 16); step(o2, 32); step(o3, 48)
+            step(o4, 64); step(o5, 80); step(o6, 96); step(o7, 112)
+        pvHalf(0)
 
-      expAndPack(b0, b1, b2, b3, b4, b5, b6, b7, fragP, localSum)
-      rowSum = rowSum + (localSum + hippoShflXor(localSum, 16))
-      pvHalf(16)
+        expAndPack(b0, b1, b2, b3, b4, b5, b6, b7, fragP, localSum)
+        rowSum = rowSum + (localSum + hippoShflXor(localSum, 16))
+        pvHalf(16)
 
       hippoSyncthreads()
       kBase = kBase + 32'i32
