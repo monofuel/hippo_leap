@@ -17406,6 +17406,202 @@ proc testOpt167FlatGridQuadAndTripleLora(stream: HippoStream) =
     checkBuf(dY2Ref, dY2T, sl * Out2, "triple y2 sl=" & $sl)
   echo "PASS: testOpt167FlatGridQuadAndTripleLora"
 
+proc testOpt168BitTrickExactQ6K(stream: HippoStream) =
+  ## Verify Opt #168 Q6_K exact FP32-scale BitTrick (vs FP64 CPU), Q4_K BitTrick Dual/Triple, and HC Down/Up.
+  const
+    NCols = 512
+    NRows = 128
+    Hc = 4
+    HcNEmb = 256
+    HcDim = Hc * HcNEmb
+    HcLr = 256
+    MaxSl = 4
+  var rng = 0x1680B171'u32
+  proc nextU32(): uint32 =
+    rng = rng xor (rng shl 13); rng = rng xor (rng shr 17); rng = rng xor (rng shl 5); rng
+  proc makeQ4Bytes(nRows, nCols: int): seq[uint8] =
+    let rb = (nCols div 256) * 144
+    result = newSeq[uint8](nRows * rb)
+    for b in 0 ..< nRows * (nCols div 256):
+      let o = b * 144
+      result[o] = 0x66'u8; result[o + 1] = 0x26'u8 # ~0.025
+      result[o + 2] = 0x33'u8; result[o + 3] = 0x22'u8 # ~0.012
+      for j in 4 ..< 16: result[o + j] = uint8(nextU32() and 0x3F'u32)
+      for j in 16 ..< 144: result[o + j] = uint8(nextU32() and 0xFF'u32)
+  proc makeQ6Bytes(nRows, nCols: int): seq[uint8] =
+    let rb = (nCols div 256) * 210
+    result = newSeq[uint8](nRows * rb)
+    for b in 0 ..< nRows * (nCols div 256):
+      let o = b * 210
+      for j in 0 ..< 192: result[o + j] = uint8(nextU32() and 0xFF'u32)
+      for j in 192 ..< 208: result[o + j] = uint8(int8((nextU32() mod 61'u32).int - 30))
+      result[o + 208] = 0x66'u8; result[o + 209] = 0x22'u8 # ~0.012
+
+  var hQ4 = makeQ4Bytes(NRows, NCols)
+  var hQ6A = makeQ6Bytes(NRows, NCols)
+  var hQ6B = makeQ6Bytes(NRows, NCols)
+  var hX = newSeq[float32](MaxSl * NCols)
+  var hX16 = newSeq[uint16](MaxSl * NCols)
+  for i in 0 ..< hX.len:
+    hX[i] = (float32(nextU32() and 1023'u32) / 512.0'f32 - 1.0'f32) * 0.6'f32
+    hX16[i] = quant.floatToHalf(hX[i])
+
+  proc cpuRefMat(wBytes: seq[uint8], qType: int32, nRows, nCols, sl: int, useX16: bool): seq[float32] =
+    result = newSeq[float32](sl * nRows)
+    let rb = if qType == GgmlTypeQ4K: (nCols div 256) * 144 else: (nCols div 256) * 210
+    var rowF32 = newSeq[float32](nCols)
+    for r in 0 ..< nRows:
+      if qType == GgmlTypeQ4K:
+        quant.dequantRowQ4K(cast[ptr UncheckedArray[byte]](addr wBytes[r * rb]),
+                            cast[ptr UncheckedArray[float32]](addr rowF32[0]), nCols)
+      else:
+        quant.dequantRowQ6K(cast[ptr UncheckedArray[byte]](addr wBytes[r * rb]),
+                            cast[ptr UncheckedArray[float32]](addr rowF32[0]), nCols)
+      for t in 0 ..< sl:
+        var acc = 0.0'f64
+        for c in 0 ..< nCols:
+          let xv = if useX16: float64(quant.halfToFloat(hX16[t * nCols + c])) else: float64(hX[t * nCols + c])
+          acc += float64(rowF32[c]) * xv
+        result[t * nRows + r] = float32(acc)
+
+  var dQ4 = uploadGpuBuf(addr hQ4[0], hQ4.len, stream)
+  var dQ6A = uploadGpuBuf(addr hQ6A[0], hQ6A.len, stream)
+  var dQ6B = uploadGpuBuf(addr hQ6B[0], hQ6B.len, stream)
+  var dX32 = uploadGpuBuf(addr hX[0], hX.len * 4, stream)
+  var dX16 = uploadGpuBuf(addr hX16[0], hX16.len * 2, stream)
+  var dY0 = allocGpuBuf(MaxSl * NRows * 4)
+  var dY1 = allocGpuBuf(MaxSl * NRows * 4)
+  var dY2 = allocGpuBuf(MaxSl * NRows * 4)
+
+  var hHcDnQ4 = makeQ4Bytes(HcLr, HcDim)
+  var hHcDnQ6 = makeQ6Bytes(HcLr, HcDim)
+  var hHcInj = makeQ4Bytes(Hc, HcDim)
+  var hHcUpQ4 = makeQ4Bytes(HcNEmb, HcLr)
+  var hHcX = newSeq[float32](MaxSl * HcDim)
+  var hHcX16 = newSeq[uint16](MaxSl * HcDim)
+  var hHcLo = newSeq[float32](MaxSl * HcLr)
+  for i in 0 ..< hHcX.len:
+    hHcX[i] = (float32(nextU32() and 1023'u32) / 512.0'f32 - 1.0'f32) * 0.5'f32
+    hHcX16[i] = quant.floatToHalf(hHcX[i])
+  for i in 0 ..< hHcLo.len:
+    hHcLo[i] = (float32(nextU32() and 1023'u32) / 512.0'f32 - 1.0'f32) * 0.4'f32
+  var dHcDnQ4 = uploadGpuBuf(addr hHcDnQ4[0], hHcDnQ4.len, stream)
+  var dHcDnQ6 = uploadGpuBuf(addr hHcDnQ6[0], hHcDnQ6.len, stream)
+  var dHcInj = uploadGpuBuf(addr hHcInj[0], hHcInj.len, stream)
+  var dHcUpQ4 = uploadGpuBuf(addr hHcUpQ4[0], hHcUpQ4.len, stream)
+  var dHcX32 = uploadGpuBuf(addr hHcX[0], hHcX.len * 4, stream)
+  var dHcX16 = uploadGpuBuf(addr hHcX16[0], hHcX16.len * 2, stream)
+  var dHcLo = uploadGpuBuf(addr hHcLo[0], hHcLo.len * 4, stream)
+  var dDnRef = allocGpuBuf(MaxSl * HcLr * 4)
+  var dDnTst = allocGpuBuf(MaxSl * HcLr * 4)
+  var dInjRef = allocGpuBuf(MaxSl * Hc * 4)
+  var dInjTst = allocGpuBuf(MaxSl * Hc * 4)
+  var dUpRef = allocGpuBuf(MaxSl * HcNEmb * 4)
+  var dUpTst = allocGpuBuf(MaxSl * HcNEmb * 4)
+  defer:
+    freeGpuBuf(dQ4); freeGpuBuf(dQ6A); freeGpuBuf(dQ6B); freeGpuBuf(dX32); freeGpuBuf(dX16)
+    freeGpuBuf(dY0); freeGpuBuf(dY1); freeGpuBuf(dY2)
+    freeGpuBuf(dHcDnQ4); freeGpuBuf(dHcDnQ6); freeGpuBuf(dHcInj); freeGpuBuf(dHcUpQ4)
+    freeGpuBuf(dHcX32); freeGpuBuf(dHcX16); freeGpuBuf(dHcLo)
+    freeGpuBuf(dDnRef); freeGpuBuf(dDnTst); freeGpuBuf(dInjRef); freeGpuBuf(dInjTst)
+    freeGpuBuf(dUpRef); freeGpuBuf(dUpTst)
+
+  let mQ4 = GpuQuantMatrix(buf: dQ4, qType: GgmlTypeQ4K, nRows: NRows, nCols: NCols)
+  let mQ6A = GpuQuantMatrix(buf: dQ6A, qType: GgmlTypeQ6K, nRows: NRows, nCols: NCols)
+  let mQ6B = GpuQuantMatrix(buf: dQ6B, qType: GgmlTypeQ6K, nRows: NRows, nCols: NCols)
+
+  proc checkCpu(tag: string, refCpu: seq[float32], tstB: GpuBuf, tol: float32) =
+    var got = newSeq[float32](refCpu.len)
+    hippoMemcpy(addr got[0], tstB.devPtr, got.len * 4, HippoMemcpyDeviceToHost)
+    var md = 0.0'f32
+    for i in 0 ..< got.len: md = max(md, abs(got[i] - refCpu[i]))
+    doAssert md < tol, "opt168 " & tag & " maxErr=" & $md & " tol=" & $tol
+
+  for sl in [2, 3, 4]:
+    let refQ6A32 = cpuRefMat(hQ6A, GgmlTypeQ6K, NRows, NCols, sl, false)
+    let refQ6A16 = cpuRefMat(hQ6A, GgmlTypeQ6K, NRows, NCols, sl, true)
+    let refQ6B16 = cpuRefMat(hQ6B, GgmlTypeQ6K, NRows, NCols, sl, true)
+    let refQ4_16 = cpuRefMat(hQ4, GgmlTypeQ4K, NRows, NCols, sl, true)
+
+    # 1. Exact FP32-scale Q6_K BitTrick single (F32 x and F16 x) vs FP64 CPU reference.
+    gpuLinear(dY0.devPtr, dX32.devPtr, mQ6A, sl, stream, xIsFp16 = false)
+    gpuLinear(dY1.devPtr, dX16.devPtr, mQ6A, sl, stream, xIsFp16 = true)
+    hippoStreamSynchronize(stream)
+    checkCpu("Q6K F32x sl=" & $sl, refQ6A32, dY0, 2e-3'f32)
+    checkCpu("Q6K F16x sl=" & $sl, refQ6A16, dY1, 1e-3'f32)
+
+    # 2. Dual Q6_K + Triple Q4_K/Q6_K/Q6_K (F16 x) vs FP64 CPU reference.
+    gpuLinearDual(dY0.devPtr, dY1.devPtr, dX16.devPtr, mQ6A, mQ6B, sl, stream, xIsFp16 = true)
+    hippoStreamSynchronize(stream)
+    checkCpu("DualQ6K A sl=" & $sl, refQ6A16, dY0, 1e-3'f32)
+    checkCpu("DualQ6K B sl=" & $sl, refQ6B16, dY1, 1e-3'f32)
+
+    gpuLinearTriple(dY0.devPtr, dY1.devPtr, dY2.devPtr, dX16.devPtr, mQ4, mQ6A, mQ6B, sl, stream, xIsFp16 = true)
+    hippoStreamSynchronize(stream)
+    checkCpu("Triple466 Q4 sl=" & $sl, refQ4_16, dY0, 2e-2'f32)
+    checkCpu("Triple466 Q6A sl=" & $sl, refQ6A16, dY1, 1e-3'f32)
+    checkCpu("Triple466 Q6B sl=" & $sl, refQ6B16, dY2, 1e-3'f32)
+
+    # 3. HC Down (1-row/blk BitTrick Q4_K + Q6_K) & HC Up (128T pre-permuted sLo BitTrick Q4_K) vs sl=1 per-token ref.
+    for t in 0 ..< sl:
+      let xOff = cast[pointer](cast[uint](dHcX32.devPtr) + uint(t * HcDim * 4))
+      let loOff = cast[pointer](cast[uint](dHcLo.devPtr) + uint(t * HcLr * 4))
+      let dnOff = cast[pointer](cast[uint](dDnRef.devPtr) + uint(t * HcLr * 4))
+      let injOff = cast[pointer](cast[uint](dInjRef.devPtr) + uint(t * Hc * 4))
+      let upOff = cast[pointer](cast[uint](dUpRef.devPtr) + uint(t * HcNEmb * 4))
+      discard gpuHcDownInjectSiluQuant(dnOff, injOff, xOff, dHcDnQ6.devPtr, dHcInj.devPtr,
+                                       GgmlTypeQ6K, GgmlTypeQ4K, HcDim, HcLr, Hc, 1,
+                                       wantInject = true, separateInj = true, stream = stream)
+      discard gpuHcUpGatedMeanQuant(upOff, xOff, loOff, dHcUpQ4.devPtr,
+                                    GgmlTypeQ4K, Hc, HcNEmb, HcLr, 1, stream)
+    let okDn6 = gpuHcDownInjectSiluQuant(dDnTst.devPtr, dInjTst.devPtr, dHcX16.devPtr,
+                                         dHcDnQ6.devPtr, dHcInj.devPtr,
+                                         GgmlTypeQ6K, GgmlTypeQ4K, HcDim, HcLr, Hc, sl,
+                                         wantInject = true, separateInj = true, stream = stream, xnIsFp16 = true)
+    let okUp4 = gpuHcUpGatedMeanQuant(dUpTst.devPtr, dHcX16.devPtr, dHcLo.devPtr, dHcUpQ4.devPtr,
+                                      GgmlTypeQ4K, Hc, HcNEmb, HcLr, sl, stream, xnIsFp16 = true)
+    hippoStreamSynchronize(stream)
+    if okDn6:
+      var refDn = newSeq[float32](sl * HcLr); var tstDn = newSeq[float32](sl * HcLr)
+      var refInj = newSeq[float32](sl * Hc); var tstInj = newSeq[float32](sl * Hc)
+      hippoMemcpy(addr refDn[0], dDnRef.devPtr, refDn.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr tstDn[0], dDnTst.devPtr, tstDn.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr refInj[0], dInjRef.devPtr, refInj.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr tstInj[0], dInjTst.devPtr, tstInj.len * 4, HippoMemcpyDeviceToHost)
+      var mdDn = 0.0'f32; var mdInj = 0.0'f32
+      for i in 0 ..< refDn.len: mdDn = max(mdDn, abs(refDn[i] - tstDn[i]))
+      for i in 0 ..< refInj.len: mdInj = max(mdInj, abs(refInj[i] - tstInj[i]))
+      doAssert mdDn < 1e-2'f32, "opt168 hcDown Q6K sl=" & $sl & " mismatch: " & $mdDn
+      doAssert mdInj < 1e-2'f32, "opt168 hcInj Q4K sl=" & $sl & " mismatch: " & $mdInj
+    if okUp4:
+      var refUp = newSeq[float32](sl * HcNEmb); var tstUp = newSeq[float32](sl * HcNEmb)
+      hippoMemcpy(addr refUp[0], dUpRef.devPtr, refUp.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr tstUp[0], dUpTst.devPtr, tstUp.len * 4, HippoMemcpyDeviceToHost)
+      var mdUp = 0.0'f32
+      for i in 0 ..< refUp.len: mdUp = max(mdUp, abs(refUp[i] - tstUp[i]))
+      doAssert mdUp < 2e-2'f32, "opt168 hcUp Q4K sl=" & $sl & " mismatch: " & $mdUp
+    # Also verify HC Down Q4_K path.
+    for t in 0 ..< sl:
+      let xOff = cast[pointer](cast[uint](dHcX32.devPtr) + uint(t * HcDim * 4))
+      let dnOff = cast[pointer](cast[uint](dDnRef.devPtr) + uint(t * HcLr * 4))
+      let injOff = cast[pointer](cast[uint](dInjRef.devPtr) + uint(t * Hc * 4))
+      discard gpuHcDownInjectSiluQuant(dnOff, injOff, xOff, dHcDnQ4.devPtr, dHcInj.devPtr,
+                                       GgmlTypeQ4K, GgmlTypeQ4K, HcDim, HcLr, Hc, 1,
+                                       wantInject = true, separateInj = true, stream = stream)
+    let okDn4 = gpuHcDownInjectSiluQuant(dDnTst.devPtr, dInjTst.devPtr, dHcX16.devPtr,
+                                         dHcDnQ4.devPtr, dHcInj.devPtr,
+                                         GgmlTypeQ4K, GgmlTypeQ4K, HcDim, HcLr, Hc, sl,
+                                         wantInject = true, separateInj = true, stream = stream, xnIsFp16 = true)
+    hippoStreamSynchronize(stream)
+    if okDn4:
+      var refDn = newSeq[float32](sl * HcLr); var tstDn = newSeq[float32](sl * HcLr)
+      hippoMemcpy(addr refDn[0], dDnRef.devPtr, refDn.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr tstDn[0], dDnTst.devPtr, tstDn.len * 4, HippoMemcpyDeviceToHost)
+      var mdDn = 0.0'f32
+      for i in 0 ..< refDn.len: mdDn = max(mdDn, abs(refDn[i] - tstDn[i]))
+      doAssert mdDn < 1e-2'f32, "opt168 hcDown Q4K sl=" & $sl & " mismatch: " & $mdDn
+  echo "PASS: testOpt168BitTrickExactQ6K"
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -17532,6 +17728,7 @@ proc main() =
   testOpt165MoeTile4PipeWSeq5To8(stream)
   testOpt166DraftLmHeadShortlist(stream)
   testOpt167FlatGridQuadAndTripleLora(stream)
+  testOpt168BitTrickExactQ6K(stream)
 
 when isMainModule:
   main()

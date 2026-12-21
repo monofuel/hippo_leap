@@ -5121,6 +5121,10 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16):
   proc wmmaLoad16BNtDev*(dst: ptr WmmaX16Dev, src: ptr uint16) {.importc: "wmmaLoad16BNtDev", header: WmmaDevHelpersHeader.}
   proc wmmaStore16BNtDev*(dst: ptr uint16, lo, hi: uint64) {.importc: "wmmaStore16BNtDev", header: WmmaDevHelpersHeader.}
   proc wmmaFdot2Dev*(a, b: uint32, acc: cfloat): cfloat {.importc: "wmmaFdot2Dev", header: WmmaDevHelpersHeader.}
+  proc wmmaPermB32Dev*(hi, lo, sel: uint32): uint32 {.importc: "wmmaPermB32Dev", header: WmmaDevHelpersHeader.}
+  proc wmmaPackSameHalf2Dev*(v: cfloat): uint32 {.importc: "wmmaPackSameHalf2Dev", header: WmmaDevHelpersHeader.}
+  proc wmmaUnpackQ4Half2Dev*(bits02, dsH2, mdH2: uint32): uint32 {.importc: "wmmaUnpackQ4Half2Dev", header: WmmaDevHelpersHeader.}
+  proc wmmaUnpackQ6Sub32Half2Dev*(bits02: uint32): uint32 {.importc: "wmmaUnpackQ6Sub32Half2Dev", header: WmmaDevHelpersHeader.}
   proc wmmaDsSwizzleXor16F32Dev*(v: cfloat): cfloat {.importc: "wmmaDsSwizzleXor16F32Dev", header: WmmaDevHelpersHeader.}
   proc wmmaWarpAllReduceSumSwizzleDev*(v: cfloat): cfloat {.importc: "wmmaWarpAllReduceSumSwizzleDev", header: WmmaDevHelpersHeader.}
   proc wmmaAtomicAddF32Dev*(p: ptr cfloat, v: cfloat) {.importc: "wmmaAtomicAddF32Dev", header: WmmaDevHelpersHeader.}
@@ -8220,18 +8224,20 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16) and declared(
     s = s + hippoShflXor(s, 1'i32)
     s
 
-  template opt162LoadX4Pack(xPtr: pointer, idx: cint, xF16: static bool, p01, p23: var uint32) =
+  template opt168LoadX4Pack0213(xPtr: pointer, idx: cint, xF16: static bool, p02, p13: var uint32) =
     when xF16:
       let x16 = cast[ptr UncheckedArray[uint16]](xPtr)
       let v = opt162LoadU64(addr x16[idx])
-      p01 = uint32(v and 0xFFFFFFFF'u64)
-      p23 = uint32(v shr 32'u64)
+      let loV = uint32(v and 0xFFFFFFFF'u64)
+      let hiV = uint32(v shr 32'u64)
+      p02 = wmmaPermB32Dev(hiV, loV, 0x05040100'u32)
+      p13 = wmmaPermB32Dev(hiV, loV, 0x07060302'u32)
     else:
       let x32 = cast[ptr UncheckedArray[cfloat]](xPtr)
       var f0, f1, f2, f3: cfloat
       loadX4(x32, idx, f0, f1, f2, f3)
-      p01 = wmmaPackHalf2Dev(f0, f1)
-      p23 = wmmaPackHalf2Dev(f2, f3)
+      p02 = wmmaPackHalf2Dev(f0, f2)
+      p13 = wmmaPackHalf2Dev(f1, f3)
 
   template q4k2RowPipeWFdot2Body(dst: ptr UncheckedArray[cfloat], xPtr: pointer,
                                  w: ptr UncheckedArray[uint8], nCols, nRows, seqLen, row0, lane: cint,
@@ -8280,46 +8286,46 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16) and declared(
           var sc00, mn00, sc01, mn01, sc10, mn10, sc11, mn11: uint32
           getScaleMinK4PairWords(sub2, sw00, sw01, sw02, sc00, mn00, sc01, mn01)
           getScaleMinK4PairWords(sub2, sw10, sw11, sw12, sc10, mn10, sc11, mn11)
-          let ds00 = d0 * cfloat(sc00); let md00 = -(dm0 * cfloat(mn00))
-          let ds01 = d0 * cfloat(sc01); let md01 = -(dm0 * cfloat(mn01))
-          let ds10 = d1 * cfloat(sc10); let md10 = -(dm1 * cfloat(mn10))
-          let ds11 = d1 * cfloat(sc11); let md11 = -(dm1 * cfloat(mn11))
+          let ds00 = wmmaPackSameHalf2Dev(d0 * cfloat(sc00)); let md00 = wmmaPackSameHalf2Dev(-(dm0 * cfloat(mn00)))
+          let ds01 = wmmaPackSameHalf2Dev(d0 * cfloat(sc01)); let md01 = wmmaPackSameHalf2Dev(-(dm0 * cfloat(mn01)))
+          let ds10 = wmmaPackSameHalf2Dev(d1 * cfloat(sc10)); let md10 = wmmaPackSameHalf2Dev(-(dm1 * cfloat(mn10)))
+          let ds11 = wmmaPackSameHalf2Dev(d1 * cfloat(sc11)); let md11 = wmmaPackSameHalf2Dev(-(dm1 * cfloat(mn11)))
           let xb = curBlk * 256'i32 + xOff
           block:
-            let w01 = wmmaPackHalf2Dev(hippoFmaf(ds00, cfloat(q0a and 0x0F'u32), md00), hippoFmaf(ds00, cfloat((q0a shr 8'u32) and 0x0F'u32), md00))
-            let w23 = wmmaPackHalf2Dev(hippoFmaf(ds00, cfloat((q0a shr 16'u32) and 0x0F'u32), md00), hippoFmaf(ds00, cfloat((q0a shr 24'u32) and 0x0F'u32), md00))
-            let w45 = wmmaPackHalf2Dev(hippoFmaf(ds00, cfloat(q0b and 0x0F'u32), md00), hippoFmaf(ds00, cfloat((q0b shr 8'u32) and 0x0F'u32), md00))
-            let w67 = wmmaPackHalf2Dev(hippoFmaf(ds00, cfloat((q0b shr 16'u32) and 0x0F'u32), md00), hippoFmaf(ds00, cfloat((q0b shr 24'u32) and 0x0F'u32), md00))
-            let v01 = wmmaPackHalf2Dev(hippoFmaf(ds10, cfloat(q1a and 0x0F'u32), md10), hippoFmaf(ds10, cfloat((q1a shr 8'u32) and 0x0F'u32), md10))
-            let v23 = wmmaPackHalf2Dev(hippoFmaf(ds10, cfloat((q1a shr 16'u32) and 0x0F'u32), md10), hippoFmaf(ds10, cfloat((q1a shr 24'u32) and 0x0F'u32), md10))
-            let v45 = wmmaPackHalf2Dev(hippoFmaf(ds10, cfloat(q1b and 0x0F'u32), md10), hippoFmaf(ds10, cfloat((q1b shr 8'u32) and 0x0F'u32), md10))
-            let v67 = wmmaPackHalf2Dev(hippoFmaf(ds10, cfloat((q1b shr 16'u32) and 0x0F'u32), md10), hippoFmaf(ds10, cfloat((q1b shr 24'u32) and 0x0F'u32), md10))
+            let w02 = wmmaUnpackQ4Half2Dev(q0a and 0x000F000F'u32, ds00, md00)
+            let w13 = wmmaUnpackQ4Half2Dev((q0a shr 8'u32) and 0x000F000F'u32, ds00, md00)
+            let w46 = wmmaUnpackQ4Half2Dev(q0b and 0x000F000F'u32, ds00, md00)
+            let w57 = wmmaUnpackQ4Half2Dev((q0b shr 8'u32) and 0x000F000F'u32, ds00, md00)
+            let v02 = wmmaUnpackQ4Half2Dev(q1a and 0x000F000F'u32, ds10, md10)
+            let v13 = wmmaUnpackQ4Half2Dev((q1a shr 8'u32) and 0x000F000F'u32, ds10, md10)
+            let v46 = wmmaUnpackQ4Half2Dev(q1b and 0x000F000F'u32, ds10, md10)
+            let v57 = wmmaUnpackQ4Half2Dev((q1b shr 8'u32) and 0x000F000F'u32, ds10, md10)
             template doT(tOff: cint, accA, accB: var cfloat) =
-              var x01, x23, x45, x67: uint32
-              opt162LoadX4Pack(xPtr, tOff + xb, xF16, x01, x23)
-              opt162LoadX4Pack(xPtr, tOff + xb + 4'i32, xF16, x45, x67)
-              accA = wmmaFdot2Dev(w67, x67, wmmaFdot2Dev(w45, x45, wmmaFdot2Dev(w23, x23, wmmaFdot2Dev(w01, x01, accA))))
-              accB = wmmaFdot2Dev(v67, x67, wmmaFdot2Dev(v45, x45, wmmaFdot2Dev(v23, x23, wmmaFdot2Dev(v01, x01, accB))))
+              var x02, x13, x46, x57: uint32
+              opt168LoadX4Pack0213(xPtr, tOff + xb, xF16, x02, x13)
+              opt168LoadX4Pack0213(xPtr, tOff + xb + 4'i32, xF16, x46, x57)
+              accA = wmmaFdot2Dev(w57, x57, wmmaFdot2Dev(w46, x46, wmmaFdot2Dev(w13, x13, wmmaFdot2Dev(w02, x02, accA))))
+              accB = wmmaFdot2Dev(v57, x57, wmmaFdot2Dev(v46, x46, wmmaFdot2Dev(v13, x13, wmmaFdot2Dev(v02, x02, accB))))
             if seqLen == 4'i32: doT(t0, a0, b0); doT(t1, a1, b1); doT(t2, a2, b2); doT(t3, a3, b3)
             elif seqLen == 3'i32: doT(t0, a0, b0); doT(t1, a1, b1); doT(t2, a2, b2)
             else:
               doT(t0, a0, b0)
               if seqLen > 1'i32: doT(t1, a1, b1)
           block:
-            let w01 = wmmaPackHalf2Dev(hippoFmaf(ds01, cfloat((q0a shr 4'u32) and 0x0F'u32), md01), hippoFmaf(ds01, cfloat((q0a shr 12'u32) and 0x0F'u32), md01))
-            let w23 = wmmaPackHalf2Dev(hippoFmaf(ds01, cfloat((q0a shr 20'u32) and 0x0F'u32), md01), hippoFmaf(ds01, cfloat(q0a shr 28'u32), md01))
-            let w45 = wmmaPackHalf2Dev(hippoFmaf(ds01, cfloat((q0b shr 4'u32) and 0x0F'u32), md01), hippoFmaf(ds01, cfloat((q0b shr 12'u32) and 0x0F'u32), md01))
-            let w67 = wmmaPackHalf2Dev(hippoFmaf(ds01, cfloat((q0b shr 20'u32) and 0x0F'u32), md01), hippoFmaf(ds01, cfloat(q0b shr 28'u32), md01))
-            let v01 = wmmaPackHalf2Dev(hippoFmaf(ds11, cfloat((q1a shr 4'u32) and 0x0F'u32), md11), hippoFmaf(ds11, cfloat((q1a shr 12'u32) and 0x0F'u32), md11))
-            let v23 = wmmaPackHalf2Dev(hippoFmaf(ds11, cfloat((q1a shr 20'u32) and 0x0F'u32), md11), hippoFmaf(ds11, cfloat(q1a shr 28'u32), md11))
-            let v45 = wmmaPackHalf2Dev(hippoFmaf(ds11, cfloat((q1b shr 4'u32) and 0x0F'u32), md11), hippoFmaf(ds11, cfloat((q1b shr 12'u32) and 0x0F'u32), md11))
-            let v67 = wmmaPackHalf2Dev(hippoFmaf(ds11, cfloat((q1b shr 20'u32) and 0x0F'u32), md11), hippoFmaf(ds11, cfloat(q1b shr 28'u32), md11))
+            let w02 = wmmaUnpackQ4Half2Dev((q0a shr 4'u32) and 0x000F000F'u32, ds01, md01)
+            let w13 = wmmaUnpackQ4Half2Dev((q0a shr 12'u32) and 0x000F000F'u32, ds01, md01)
+            let w46 = wmmaUnpackQ4Half2Dev((q0b shr 4'u32) and 0x000F000F'u32, ds01, md01)
+            let w57 = wmmaUnpackQ4Half2Dev((q0b shr 12'u32) and 0x000F000F'u32, ds01, md01)
+            let v02 = wmmaUnpackQ4Half2Dev((q1a shr 4'u32) and 0x000F000F'u32, ds11, md11)
+            let v13 = wmmaUnpackQ4Half2Dev((q1a shr 12'u32) and 0x000F000F'u32, ds11, md11)
+            let v46 = wmmaUnpackQ4Half2Dev((q1b shr 4'u32) and 0x000F000F'u32, ds11, md11)
+            let v57 = wmmaUnpackQ4Half2Dev((q1b shr 12'u32) and 0x000F000F'u32, ds11, md11)
             template doT(tOff: cint, accA, accB: var cfloat) =
-              var x01, x23, x45, x67: uint32
-              opt162LoadX4Pack(xPtr, tOff + xb + 32'i32, xF16, x01, x23)
-              opt162LoadX4Pack(xPtr, tOff + xb + 36'i32, xF16, x45, x67)
-              accA = wmmaFdot2Dev(w67, x67, wmmaFdot2Dev(w45, x45, wmmaFdot2Dev(w23, x23, wmmaFdot2Dev(w01, x01, accA))))
-              accB = wmmaFdot2Dev(v67, x67, wmmaFdot2Dev(v45, x45, wmmaFdot2Dev(v23, x23, wmmaFdot2Dev(v01, x01, accB))))
+              var x02, x13, x46, x57: uint32
+              opt168LoadX4Pack0213(xPtr, tOff + xb + 32'i32, xF16, x02, x13)
+              opt168LoadX4Pack0213(xPtr, tOff + xb + 36'i32, xF16, x46, x57)
+              accA = wmmaFdot2Dev(w57, x57, wmmaFdot2Dev(w46, x46, wmmaFdot2Dev(w13, x13, wmmaFdot2Dev(w02, x02, accA))))
+              accB = wmmaFdot2Dev(v57, x57, wmmaFdot2Dev(v46, x46, wmmaFdot2Dev(v13, x13, wmmaFdot2Dev(v02, x02, accB))))
             if seqLen == 4'i32: doT(t0, a0, b0); doT(t1, a1, b1); doT(t2, a2, b2); doT(t3, a3, b3)
             elif seqLen == 3'i32: doT(t0, a0, b0); doT(t1, a1, b1); doT(t2, a2, b2)
             else:
@@ -8340,117 +8346,72 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16) and declared(
         if lane < seqLen:
           dst[lane * nRows + row1] = if lane == 0'i32: r0 elif lane == 1'i32: r1 elif lane == 2'i32: r2 else: r3
 
-  template q6k2RowPipeWFdot2Body(dst: ptr UncheckedArray[cfloat], xPtr: pointer,
-                                 w: ptr UncheckedArray[uint8], nCols, nRows, seqLen, row0, lane: cint,
-                                 xF16: static bool) =
+  template q6k1RowBitTrickFdot2Body(dst: ptr UncheckedArray[cfloat], xPtr: pointer,
+                                    w: ptr UncheckedArray[uint8], nCols, nRows, seqLen, row, lane: cint,
+                                    xF16: static bool) =
     block:
-      let row1 = row0 + 1'i32
-      let hasR1 = row1 < nRows
       let nBlocks = nCols shr 8'i32
-      let rb0 = int64(row0) * int64(nBlocks) * 210'i64
-      let rb1 = if hasR1: int64(row1) * int64(nBlocks) * 210'i64 else: rb0
+      let rb = int64(row) * int64(nBlocks) * 210'i64
       let half = lane shr 4'i32
-      let sub = (lane shr 3'i32) and 1'i32
-      let blkPar = (lane shr 2'i32) and 1'i32
-      let lOff = sub * 16'i32 + (lane and 3'i32) * 4'i32
-      let ql0Off = int64(half * 64'i32 + lOff)
-      let ql1Off = int64(half * 64'i32 + 32'i32 + lOff)
-      let qhOff = 128'i64 + int64(half * 32'i32 + lOff)
-      let scOff = 192'i64 + int64(half * 8'i32 + sub)
+      let group = (lane shr 3'i32) and 1'i32
+      let sub = (lane shr 2'i32) and 1'i32
+      let lOff = (lane and 3'i32) * 4'i32
+      let qlOff = int64(half * 64'i32 + group * 32'i32 + sub * 16'i32 + lOff)
+      let qhOff = int64(128'i32 + half * 32'i32 + sub * 16'i32 + lOff)
+      let scIdx0 = int64(192'i32 + half * 8'i32 + group * 2'i32 + sub)
+      let scIdx1 = scIdx0 + 4'i64
+      let xBase0 = half * 128'i32 + group * 32'i32 + sub * 16'i32 + lOff
+      let qhShift0 = uint32(group * 2'i32)
+      let qhShift1 = qhShift0 + 4'u32
       let t0 = 0'i32; let t1 = nCols; let t2 = 2'i32 * nCols; let t3 = 3'i32 * nCols
-
       var a0 = 0.0'f32; var a1 = 0.0'f32; var a2 = 0.0'f32; var a3 = 0.0'f32
-      var b0 = 0.0'f32; var b1 = 0.0'f32; var b2 = 0.0'f32; var b3 = 0.0'f32
       var blkIdx = 0'i32
-      var ql0A, ql1A, qhA, ql0B, ql1B, qhB: uint32
-      var dA, dB: uint16
-      var s0A, s1A, s2A, s3A, s0B, s1B, s2B, s3B: int8
-      template pfQ6(bs: int64, ql0, ql1, qh: var uint32, d: var uint16, s0, s1, s2, s3: var int8) =
-        ql0 = hippoLoadU32(addr w[bs + ql0Off])
-        ql1 = hippoLoadU32(addr w[bs + ql1Off])
-        qh = hippoLoadU32(addr w[bs + qhOff])
-        d = uint16(w[bs + 208'i64]) or (uint16(w[bs + 209'i64]) shl 8)
-        s0 = cast[int8](w[bs + scOff]); s1 = cast[int8](w[bs + scOff + 2'i64])
-        s2 = cast[int8](w[bs + scOff + 4'i64]); s3 = cast[int8](w[bs + scOff + 6'i64])
-
-      if blkPar < nBlocks:
-        pfQ6(rb0 + int64(blkPar) * 210'i64, ql0A, ql1A, qhA, dA, s0A, s1A, s2A, s3A)
-        pfQ6(rb1 + int64(blkPar) * 210'i64, ql0B, ql1B, qhB, dB, s0B, s1B, s2B, s3B)
-
       while blkIdx < nBlocks:
-        let curBlk = blkIdx + blkPar
-        if curBlk < nBlocks:
-          let cQl0A = ql0A; let cQl1A = ql1A; let cQhA = qhA; let cDA = dA
-          let cS0A = s0A; let cS1A = s1A; let cS2A = s2A; let cS3A = s3A
-          let cQl0B = ql0B; let cQl1B = ql1B; let cQhB = qhB; let cDB = dB
-          let cS0B = s0B; let cS1B = s1B; let cS2B = s2B; let cS3B = s3B
-          let nxtBlk = curBlk + 2'i32
-          if nxtBlk < nBlocks:
-            pfQ6(rb0 + int64(nxtBlk) * 210'i64, ql0A, ql1A, qhA, dA, s0A, s1A, s2A, s3A)
-            pfQ6(rb1 + int64(nxtBlk) * 210'i64, ql0B, ql1B, qhB, dB, s0B, s1B, s2B, s3B)
-          let dfA = hippoHalfToFloat(cDA); let dfB = hippoHalfToFloat(cDB)
-          let f0A = dfA * cfloat(cS0A); let f1A = dfA * cfloat(cS1A); let f2A = dfA * cfloat(cS2A); let f3A = dfA * cfloat(cS3A)
-          let f0B = dfB * cfloat(cS0B); let f1B = dfB * cfloat(cS1B); let f2B = dfB * cfloat(cS2B); let f3B = dfB * cfloat(cS3B)
-          template unpack4(ql0w, ql1w, qhw: uint32, fs0, fs1, fs2, fs3: cfloat,
-                           p01, p23, p45, p67, p89, pAB, pCD, pEF: var uint32) =
-            block:
-              template dqP(shA, shB: uint32, o0, o1, o2, o3: var uint32) =
-                let q0a = (ql0w shr shA) and 0xFF'u32; let q1a = (ql1w shr shA) and 0xFF'u32; let aha = (qhw shr shA) and 0xFF'u32
-                let q0b = (ql0w shr shB) and 0xFF'u32; let q1b = (ql1w shr shB) and 0xFF'u32; let ahb = (qhw shr shB) and 0xFF'u32
-                o0 = wmmaPackHalf2Dev(fs0 * cfloat(cint((q0a and 0x0F'u32) or ((aha and 3'u32) shl 4'u32)) - 32'i32),
-                                      fs0 * cfloat(cint((q0b and 0x0F'u32) or ((ahb and 3'u32) shl 4'u32)) - 32'i32))
-                o1 = wmmaPackHalf2Dev(fs1 * cfloat(cint((q1a and 0x0F'u32) or (((aha shr 2'u32) and 3'u32) shl 4'u32)) - 32'i32),
-                                      fs1 * cfloat(cint((q1b and 0x0F'u32) or (((ahb shr 2'u32) and 3'u32) shl 4'u32)) - 32'i32))
-                o2 = wmmaPackHalf2Dev(fs2 * cfloat(cint((q0a shr 4'u32) or (((aha shr 4'u32) and 3'u32) shl 4'u32)) - 32'i32),
-                                      fs2 * cfloat(cint((q0b shr 4'u32) or (((ahb shr 4'u32) and 3'u32) shl 4'u32)) - 32'i32))
-                o3 = wmmaPackHalf2Dev(fs3 * cfloat(cint((q1a shr 4'u32) or (((aha shr 6'u32) and 3'u32) shl 4'u32)) - 32'i32),
-                                      fs3 * cfloat(cint((q1b shr 4'u32) or (((ahb shr 6'u32) and 3'u32) shl 4'u32)) - 32'i32))
-              dqP(0'u32, 8'u32, p01, p45, p89, pCD)
-              dqP(16'u32, 24'u32, p23, p67, pAB, pEF)
-          var w01, w23, w45, w67, w89, wAB, wCD, wEF: uint32
-          var u01, u23, u45, u67, u89, uAB, uCD, uEF: uint32
-          unpack4(cQl0A, cQl1A, cQhA, f0A, f1A, f2A, f3A, w01, w23, w45, w67, w89, wAB, wCD, wEF)
-          unpack4(cQl0B, cQl1B, cQhB, f0B, f1B, f2B, f3B, u01, u23, u45, u67, u89, uAB, uCD, uEF)
-          let xb = curBlk * 256'i32 + half * 128'i32 + lOff
-          template doT(tOff: cint, accA, accB: var cfloat) =
-            let tb = tOff + xb
-            var x0a, x0b, x1a, x1b, x2a, x2b, x3a, x3b: uint32
-            opt162LoadX4Pack(xPtr, tb, xF16, x0a, x0b)
-            opt162LoadX4Pack(xPtr, tb + 32'i32, xF16, x1a, x1b)
-            opt162LoadX4Pack(xPtr, tb + 64'i32, xF16, x2a, x2b)
-            opt162LoadX4Pack(xPtr, tb + 96'i32, xF16, x3a, x3b)
-            accA = wmmaFdot2Dev(w01, x0a, accA); accB = wmmaFdot2Dev(u01, x0a, accB)
-            accA = wmmaFdot2Dev(w23, x0b, accA); accB = wmmaFdot2Dev(u23, x0b, accB)
-            accA = wmmaFdot2Dev(w45, x1a, accA); accB = wmmaFdot2Dev(u45, x1a, accB)
-            accA = wmmaFdot2Dev(w67, x1b, accA); accB = wmmaFdot2Dev(u67, x1b, accB)
-            accA = wmmaFdot2Dev(w89, x2a, accA); accB = wmmaFdot2Dev(u89, x2a, accB)
-            accA = wmmaFdot2Dev(wAB, x2b, accA); accB = wmmaFdot2Dev(uAB, x2b, accB)
-            accA = wmmaFdot2Dev(wCD, x3a, accA); accB = wmmaFdot2Dev(uCD, x3a, accB)
-            accA = wmmaFdot2Dev(wEF, x3b, accA); accB = wmmaFdot2Dev(uEF, x3b, accB)
-          if seqLen == 4'i32: doT(t0, a0, b0); doT(t1, a1, b1); doT(t2, a2, b2); doT(t3, a3, b3)
-          elif seqLen == 3'i32: doT(t0, a0, b0); doT(t1, a1, b1); doT(t2, a2, b2)
+        let bs = rb + int64(blkIdx) * 210'i64
+        let ql = hippoLoadU32(addr w[bs + qlOff])
+        let qh = hippoLoadU32(addr w[bs + qhOff])
+        let d = hippoHalfToFloat(uint16(w[bs + 208'i64]) or (uint16(w[bs + 209'i64]) shl 8'u16))
+        let ds0 = d * cfloat(cast[int8](w[bs + scIdx0]))
+        let ds1 = d * cfloat(cast[int8](w[bs + scIdx1]))
+        let xb = blkIdx * 256'i32 + xBase0
+        block:
+          let qhS = qh shr qhShift0
+          let w02 = wmmaUnpackQ6Sub32Half2Dev((ql and 0x000F000F'u32) or ((qhS and 0x00030003'u32) shl 4'u32))
+          let w13 = wmmaUnpackQ6Sub32Half2Dev(((ql shr 8'u32) and 0x000F000F'u32) or (((qhS shr 8'u32) and 0x00030003'u32) shl 4'u32))
+          template doT(tOff: cint, acc: var cfloat) =
+            var x02, x13: uint32
+            opt168LoadX4Pack0213(xPtr, tOff + xb, xF16, x02, x13)
+            acc = hippoFmaf(ds0, wmmaFdot2Dev(w13, x13, wmmaFdot2Dev(w02, x02, 0.0'f32)), acc)
+          if seqLen == 4'i32: doT(t0, a0); doT(t1, a1); doT(t2, a2); doT(t3, a3)
+          elif seqLen == 3'i32: doT(t0, a0); doT(t1, a1); doT(t2, a2)
           else:
-            doT(t0, a0, b0)
-            if seqLen > 1'i32: doT(t1, a1, b1)
-        blkIdx = blkIdx + 2'i32
+            doT(t0, a0)
+            if seqLen > 1'i32: doT(t1, a1)
+        block:
+          let qhS = qh shr qhShift1
+          let w02 = wmmaUnpackQ6Sub32Half2Dev(((ql shr 4'u32) and 0x000F000F'u32) or ((qhS and 0x00030003'u32) shl 4'u32))
+          let w13 = wmmaUnpackQ6Sub32Half2Dev(((ql shr 12'u32) and 0x000F000F'u32) or (((qhS shr 8'u32) and 0x00030003'u32) shl 4'u32))
+          template doT(tOff: cint, acc: var cfloat) =
+            var x02, x13: uint32
+            opt168LoadX4Pack0213(xPtr, tOff + xb + 64'i32, xF16, x02, x13)
+            acc = hippoFmaf(ds1, wmmaFdot2Dev(w13, x13, wmmaFdot2Dev(w02, x02, 0.0'f32)), acc)
+          if seqLen == 4'i32: doT(t0, a0); doT(t1, a1); doT(t2, a2); doT(t3, a3)
+          elif seqLen == 3'i32: doT(t0, a0); doT(t1, a1); doT(t2, a2)
+          else:
+            doT(t0, a0)
+            if seqLen > 1'i32: doT(t1, a1)
+        blkIdx = blkIdx + 1'i32
       let s0 = opt162WarpSumXor(a0)
       let s1 = if seqLen > 1'i32: opt162WarpSumXor(a1) else: 0.0'f32
       let s2 = if seqLen > 2'i32: opt162WarpSumXor(a2) else: 0.0'f32
       let s3 = if seqLen > 3'i32: opt162WarpSumXor(a3) else: 0.0'f32
       if lane < seqLen:
-        dst[lane * nRows + row0] = if lane == 0'i32: s0 elif lane == 1'i32: s1 elif lane == 2'i32: s2 else: s3
-      if hasR1:
-        let r0 = opt162WarpSumXor(b0)
-        let r1 = if seqLen > 1'i32: opt162WarpSumXor(b1) else: 0.0'f32
-        let r2 = if seqLen > 2'i32: opt162WarpSumXor(b2) else: 0.0'f32
-        let r3 = if seqLen > 3'i32: opt162WarpSumXor(b3) else: 0.0'f32
-        if lane < seqLen:
-          dst[lane * nRows + row1] = if lane == 0'i32: r0 elif lane == 1'i32: r1 elif lane == 2'i32: r2 else: r3
+        dst[lane * nRows + row] = if lane == 0'i32: s0 elif lane == 1'i32: s1 elif lane == 2'i32: s2 else: s3
 
   template defineOpt162Linear2Row4WKernels(suf: untyped, xF16: static bool) =
     proc `linearQ4K2Row4W suf`(dstPtr, xPtr: ptr cfloat, wPtr: ptr uint8,
                                nCols, nRows, seqLen: cint) {.hippoGlobal.} =
-      ## Opt #162: Zero-barrier 4W (128T, 8 rows/blk) PipeW Q4_K fdot2 linear (seqLen 2..4).
+      ## Opt #162/#168: Zero-barrier 4W (128T, 8 rows/blk) BitTrick PipeW Q4_K fdot2 linear (seqLen 2..4).
       let tid = cint(threadIdx.x)
       let row0 = (cint(blockIdx.x) * 4'i32 + (tid shr 5'i32)) * 2'i32
       if row0 >= nRows: return
@@ -8459,16 +8420,16 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16) and declared(
 
     proc `linearQ6K2Row4W suf`(dstPtr, xPtr: ptr cfloat, wPtr: ptr uint8,
                                nCols, nRows, seqLen: cint) {.hippoGlobal.} =
-      ## Opt #162: Zero-barrier 4W (128T, 8 rows/blk) PipeW Q6_K fdot2 linear (seqLen 2..4).
+      ## Opt #168: Zero-barrier 4W (128T, 4 rows/blk, 1 row/warp) BitTrick Q6_K fdot2 linear (seqLen 2..4).
       let tid = cint(threadIdx.x)
-      let row0 = (cint(blockIdx.x) * 4'i32 + (tid shr 5'i32)) * 2'i32
-      if row0 >= nRows: return
-      q6k2RowPipeWFdot2Body(cast[ptr UncheckedArray[cfloat]](dstPtr), cast[pointer](xPtr),
-                            cast[ptr UncheckedArray[uint8]](wPtr), nCols, nRows, seqLen, row0, tid and 31'i32, xF16)
+      let row = cint(blockIdx.x) * 4'i32 + (tid shr 5'i32)
+      if row >= nRows: return
+      q6k1RowBitTrickFdot2Body(cast[ptr UncheckedArray[cfloat]](dstPtr), cast[pointer](xPtr),
+                               cast[ptr UncheckedArray[uint8]](wPtr), nCols, nRows, seqLen, row, tid and 31'i32, xF16)
 
     proc `linearDualQ4K_Q4K2Row4W suf`(dstA, dstB, xPtr: ptr cfloat, wA, wB: ptr uint8,
                                        nCols, nRowsA, nRowsB, blocksA, seqLen: cint) {.hippoGlobal.} =
-      ## Opt #162: Zero-barrier 4W (128T) PipeW Dual Q4_K+Q4_K fdot2 linear (seqLen 2..4).
+      ## Opt #162/#168: Zero-barrier 4W (128T) BitTrick PipeW Dual Q4_K+Q4_K fdot2 linear (seqLen 2..4).
       let tid = cint(threadIdx.x)
       let warpId = tid shr 5'i32; let lane = tid and 31'i32
       let bx = cint(blockIdx.x)
@@ -8485,32 +8446,32 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16) and declared(
 
     proc `linearDualQ6K_Q6K2Row4W suf`(dstA, dstB, xPtr: ptr cfloat, wA, wB: ptr uint8,
                                        nCols, nRowsA, nRowsB, blocksA, seqLen: cint) {.hippoGlobal.} =
-      ## Opt #162: Zero-barrier 4W (128T) PipeW Dual Q6_K+Q6_K fdot2 linear (seqLen 2..4).
+      ## Opt #168: Zero-barrier 4W (128T, 1 row/warp) BitTrick Dual Q6_K+Q6_K fdot2 linear (seqLen 2..4).
       let tid = cint(threadIdx.x)
       let warpId = tid shr 5'i32; let lane = tid and 31'i32
       let bx = cint(blockIdx.x)
       if bx < blocksA:
-        let row0 = (bx * 4'i32 + warpId) * 2'i32
-        if row0 >= nRowsA: return
-        q6k2RowPipeWFdot2Body(cast[ptr UncheckedArray[cfloat]](dstA), cast[pointer](xPtr),
-                              cast[ptr UncheckedArray[uint8]](wA), nCols, nRowsA, seqLen, row0, lane, xF16)
+        let row = bx * 4'i32 + warpId
+        if row >= nRowsA: return
+        q6k1RowBitTrickFdot2Body(cast[ptr UncheckedArray[cfloat]](dstA), cast[pointer](xPtr),
+                                 cast[ptr UncheckedArray[uint8]](wA), nCols, nRowsA, seqLen, row, lane, xF16)
       else:
-        let row0 = ((bx - blocksA) * 4'i32 + warpId) * 2'i32
-        if row0 >= nRowsB: return
-        q6k2RowPipeWFdot2Body(cast[ptr UncheckedArray[cfloat]](dstB), cast[pointer](xPtr),
-                              cast[ptr UncheckedArray[uint8]](wB), nCols, nRowsB, seqLen, row0, lane, xF16)
+        let row = (bx - blocksA) * 4'i32 + warpId
+        if row >= nRowsB: return
+        q6k1RowBitTrickFdot2Body(cast[ptr UncheckedArray[cfloat]](dstB), cast[pointer](xPtr),
+                                 cast[ptr UncheckedArray[uint8]](wB), nCols, nRowsB, seqLen, row, lane, xF16)
 
     proc `linearDualQ6K_Q4K2Row4W suf`(dstA, dstB, xPtr: ptr cfloat, wA, wB: ptr uint8,
                                        nCols, nRowsA, nRowsB, blocksA, seqLen: cint) {.hippoGlobal.} =
-      ## Opt #162: Zero-barrier 4W (128T) PipeW Dual Q6_K+Q4_K fdot2 linear (seqLen 2..4).
+      ## Opt #168: Zero-barrier 4W (128T) BitTrick Dual Q6_K (1R/W) + Q4_K (2R/W) fdot2 linear (seqLen 2..4).
       let tid = cint(threadIdx.x)
       let warpId = tid shr 5'i32; let lane = tid and 31'i32
       let bx = cint(blockIdx.x)
       if bx < blocksA:
-        let row0 = (bx * 4'i32 + warpId) * 2'i32
-        if row0 >= nRowsA: return
-        q6k2RowPipeWFdot2Body(cast[ptr UncheckedArray[cfloat]](dstA), cast[pointer](xPtr),
-                              cast[ptr UncheckedArray[uint8]](wA), nCols, nRowsA, seqLen, row0, lane, xF16)
+        let row = bx * 4'i32 + warpId
+        if row >= nRowsA: return
+        q6k1RowBitTrickFdot2Body(cast[ptr UncheckedArray[cfloat]](dstA), cast[pointer](xPtr),
+                                 cast[ptr UncheckedArray[uint8]](wA), nCols, nRowsA, seqLen, row, lane, xF16)
       else:
         let row0 = ((bx - blocksA) * 4'i32 + warpId) * 2'i32
         if row0 >= nRowsB: return
@@ -8519,7 +8480,7 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16) and declared(
 
     proc `linearTripleQ4K2Row4W suf`(dstA, dstB, dstC, xPtr: ptr cfloat, wA, wB, wC: ptr uint8,
                                      nCols, nRowsA, nRowsB, nRowsC, blocksA, blocksAB, seqLen: cint) {.hippoGlobal.} =
-      ## Opt #162: Zero-barrier 4W (128T) PipeW Triple Q4_K fdot2 linear (seqLen 2..4).
+      ## Opt #162/#168: Zero-barrier 4W (128T) BitTrick PipeW Triple Q4_K fdot2 linear (seqLen 2..4).
       let tid = cint(threadIdx.x)
       let warpId = tid shr 5'i32; let lane = tid and 31'i32
       let bx = cint(blockIdx.x)
@@ -8541,29 +8502,29 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16) and declared(
 
     proc `linearTripleQ6K2Row4W suf`(dstA, dstB, dstC, xPtr: ptr cfloat, wA, wB, wC: ptr uint8,
                                      nCols, nRowsA, nRowsB, nRowsC, blocksA, blocksAB, seqLen: cint) {.hippoGlobal.} =
-      ## Opt #162: Zero-barrier 4W (128T) PipeW Triple Q6_K fdot2 linear (seqLen 2..4).
+      ## Opt #168: Zero-barrier 4W (128T, 1 row/warp) BitTrick Triple Q6_K fdot2 linear (seqLen 2..4).
       let tid = cint(threadIdx.x)
       let warpId = tid shr 5'i32; let lane = tid and 31'i32
       let bx = cint(blockIdx.x)
       if bx < blocksA:
-        let row0 = (bx * 4'i32 + warpId) * 2'i32
-        if row0 >= nRowsA: return
-        q6k2RowPipeWFdot2Body(cast[ptr UncheckedArray[cfloat]](dstA), cast[pointer](xPtr),
-                              cast[ptr UncheckedArray[uint8]](wA), nCols, nRowsA, seqLen, row0, lane, xF16)
+        let row = bx * 4'i32 + warpId
+        if row >= nRowsA: return
+        q6k1RowBitTrickFdot2Body(cast[ptr UncheckedArray[cfloat]](dstA), cast[pointer](xPtr),
+                                 cast[ptr UncheckedArray[uint8]](wA), nCols, nRowsA, seqLen, row, lane, xF16)
       elif bx < blocksAB:
-        let row0 = ((bx - blocksA) * 4'i32 + warpId) * 2'i32
-        if row0 >= nRowsB: return
-        q6k2RowPipeWFdot2Body(cast[ptr UncheckedArray[cfloat]](dstB), cast[pointer](xPtr),
-                              cast[ptr UncheckedArray[uint8]](wB), nCols, nRowsB, seqLen, row0, lane, xF16)
+        let row = (bx - blocksA) * 4'i32 + warpId
+        if row >= nRowsB: return
+        q6k1RowBitTrickFdot2Body(cast[ptr UncheckedArray[cfloat]](dstB), cast[pointer](xPtr),
+                                 cast[ptr UncheckedArray[uint8]](wB), nCols, nRowsB, seqLen, row, lane, xF16)
       else:
-        let row0 = ((bx - blocksAB) * 4'i32 + warpId) * 2'i32
-        if row0 >= nRowsC: return
-        q6k2RowPipeWFdot2Body(cast[ptr UncheckedArray[cfloat]](dstC), cast[pointer](xPtr),
-                              cast[ptr UncheckedArray[uint8]](wC), nCols, nRowsC, seqLen, row0, lane, xF16)
+        let row = (bx - blocksAB) * 4'i32 + warpId
+        if row >= nRowsC: return
+        q6k1RowBitTrickFdot2Body(cast[ptr UncheckedArray[cfloat]](dstC), cast[pointer](xPtr),
+                                 cast[ptr UncheckedArray[uint8]](wC), nCols, nRowsC, seqLen, row, lane, xF16)
 
     proc `linearTripleQ4K_Q6K_Q6K2Row4W suf`(dstA, dstB, dstC, xPtr: ptr cfloat, wA, wB, wC: ptr uint8,
                                              nCols, nRowsA, nRowsB, nRowsC, blocksA, blocksAB, seqLen: cint) {.hippoGlobal.} =
-      ## Opt #162: Zero-barrier 4W (128T) PipeW Triple Q4_K+Q6_K+Q6_K fdot2 linear (seqLen 2..4).
+      ## Opt #168: Zero-barrier 4W (128T) BitTrick Triple Q4_K (2R/W) + Q6_K (1R/W) + Q6_K (1R/W) fdot2 linear (seqLen 2..4).
       let tid = cint(threadIdx.x)
       let warpId = tid shr 5'i32; let lane = tid and 31'i32
       let bx = cint(blockIdx.x)
@@ -8573,15 +8534,15 @@ when HippoRuntime == "HIP" and declared(hippoWmmaF32_16x16x16_f16) and declared(
         q4k2RowPipeWFdot2Body(cast[ptr UncheckedArray[cfloat]](dstA), cast[pointer](xPtr),
                               cast[ptr UncheckedArray[uint8]](wA), nCols, nRowsA, seqLen, row0, lane, xF16)
       elif bx < blocksAB:
-        let row0 = ((bx - blocksA) * 4'i32 + warpId) * 2'i32
-        if row0 >= nRowsB: return
-        q6k2RowPipeWFdot2Body(cast[ptr UncheckedArray[cfloat]](dstB), cast[pointer](xPtr),
-                              cast[ptr UncheckedArray[uint8]](wB), nCols, nRowsB, seqLen, row0, lane, xF16)
+        let row = (bx - blocksA) * 4'i32 + warpId
+        if row >= nRowsB: return
+        q6k1RowBitTrickFdot2Body(cast[ptr UncheckedArray[cfloat]](dstB), cast[pointer](xPtr),
+                                 cast[ptr UncheckedArray[uint8]](wB), nCols, nRowsB, seqLen, row, lane, xF16)
       else:
-        let row0 = ((bx - blocksAB) * 4'i32 + warpId) * 2'i32
-        if row0 >= nRowsC: return
-        q6k2RowPipeWFdot2Body(cast[ptr UncheckedArray[cfloat]](dstC), cast[pointer](xPtr),
-                              cast[ptr UncheckedArray[uint8]](wC), nCols, nRowsC, seqLen, row0, lane, xF16)
+        let row = (bx - blocksAB) * 4'i32 + warpId
+        if row >= nRowsC: return
+        q6k1RowBitTrickFdot2Body(cast[ptr UncheckedArray[cfloat]](dstC), cast[pointer](xPtr),
+                                 cast[ptr UncheckedArray[uint8]](wC), nCols, nRowsC, seqLen, row, lane, xF16)
 
   defineOpt162Linear2Row4WKernels(Kernel, false)
   defineOpt162Linear2Row4WKernels(F16XKernel, true)
@@ -8886,7 +8847,7 @@ proc gpuLinear*(dst, x: pointer, w: GpuQuantMatrix, seqLen: int,
         when declared(wmmaFdot2Dev):
           if xIsFp16 and seqLen >= 2 and seqLen <= 4 and (not outIsFp16) and
              w.nRows >= 512 and w.nCols >= 1024 and (w.nCols and 255) == 0:
-            let g4 = newDim3(((w.nRows + 7) div 8).uint32)
+            let g4 = newDim3(((w.nRows + 3) div 4).uint32)
             var sl = seqLen.cint
             hippoLaunchKernel(linearQ6K2Row4WF16XKernel, gridDim = g4, blockDim = newDim3(128'u32),
                               stream = stream, args = hippoArgs(dPtr, xPtr, wPtr, nc, nr, sl))
@@ -10832,8 +10793,8 @@ proc gpuLinearDual*(dstA, dstB, x: pointer, matA, matB: GpuQuantMatrix,
             swap(mA, mB)
           var xPtr = x; var wAPtr = mA.buf.devPtr; var wBPtr = mB.buf.devPtr
           var nc = mA.nCols.cint; var nrA = mA.nRows.cint; var nrB = mB.nRows.cint
-          var bA = cint((mA.nRows + 7) div 8)
-          let bB = cint((mB.nRows + 7) div 8)
+          var bA = cint(if mA.qType == GgmlTypeQ6K: (mA.nRows + 3) div 4 else: (mA.nRows + 7) div 8)
+          let bB = cint(if mB.qType == GgmlTypeQ6K: (mB.nRows + 3) div 4 else: (mB.nRows + 7) div 8)
           var sl = seqLen.cint
           let grid4 = newDim3(uint32(bA + bB))
           let blk4 = newDim3(128'u32)
@@ -11294,9 +11255,9 @@ proc gpuLinearTriple*(dstA, dstB, dstC, x: pointer, matA, matB, matC: GpuQuantMa
             var dA = dstA; var dB = dstB; var dC = dstC; var xPtr = x
             var wA = matA.buf.devPtr; var wB = matB.buf.devPtr; var wC = matC.buf.devPtr
             var nc = matA.nCols.cint; var nrA = matA.nRows.cint; var nrB = matB.nRows.cint; var nrC = matC.nRows.cint
-            var bA = cint((matA.nRows + 7) div 8)
-            let bB = cint((matB.nRows + 7) div 8)
-            let bC = cint((matC.nRows + 7) div 8)
+            var bA = cint(if qA == GgmlTypeQ6K: (matA.nRows + 3) div 4 else: (matA.nRows + 7) div 8)
+            let bB = cint(if qB == GgmlTypeQ6K: (matB.nRows + 3) div 4 else: (matB.nRows + 7) div 8)
+            let bC = cint(if qC == GgmlTypeQ6K: (matC.nRows + 3) div 4 else: (matC.nRows + 7) div 8)
             var bAB = bA + bB
             var sl = seqLen.cint
             let grid4 = newDim3(uint32(bAB + bC))

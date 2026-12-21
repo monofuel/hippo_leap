@@ -2849,3 +2849,29 @@ For each completed experiment record:
   - **End-to-end parity (`cieldalaes` V12 `+lora-r20-085` `CodingThink STOCH MTP=3`):** Exact identical acceptance (`108/206 = 52.4%`, `2.30 tok/step`, `83` steps; wall-clock timing deferred while ComfyUI renders on `cieldalaes`).
   - **Tests:** Full 17.5k-line `tests/simple_gpu_kernels.nim` (`PASS: testOpt167FlatGridQuadAndTripleLora` + all 166 prior tests) on `cieldalaes` (`gfx1103`), `make test`, `make test-scheduler`, and `gfx1100` `make build` — ALL PASS.
 - **Verdict:** **PROMOTE** (pushed cleanly; will ride into the next batched `:1235` rollout).
+
+---
+
+### 2026-12-20 — Opt #168: RDNA3 `0x64006400` FP16 Bit-Trick Dequant + Exact FP32-Scaled `1-Row/Warp` `Q6_K` + `260`/`256`-Block `HC Down`/`Up` (`Q6_K` **`1.15×` + `1,536×` Better Accuracy**, `HC Down` **`1.25×`**, `HC Up` **`1.14×`**, `DeltaNet Dual Q4_K` **`1.03×`**) (`Racha Flywheel #46` + `#53`)
+
+- **Hypothesis:**
+  - Roofline profiling of `f1acc58` across both `high-steel` (`gfx1100`, 7900 XTX) and `cieldalaes` (`gfx1103`, 75 GB/s LPDDR5X) revealed that `seqLen in 2..4` `fdot2` kernels (`LM Head Q6_K`, `DeltaNet Dual Q4_K` / `Out Q6_K`, `HC Down`, `HC Up`) were VALU- and occupancy-bound by scalar `v_cvt_f32_u32` + `v_fma_f32` + `v_cvt_pkrtz_f16_f32` weight unpacking (and `Q6_K`'s `2-row/warp` register pressure + FP16 weight-scale rounding error).
+  - In IEEE-754 binary16, `0x6400 = 1024.0` has `1 ULP = 1.0`, so `0x6400 | q` is exact `1024.0 + q` for `q in 0..63`:
+    1. **`Q4_K` Bit-Trick (`wmmaUnpackQ4Half2Dev`):** `(qa and 0x000F000F) | 0x64006400` -> `__hfma2(__hsub2(h, 0x64006400), dsH2, mdH2)` unpacks 2 weights in 3 packed FP16 ops (~4× fewer VALU instructions), paired with `v_perm_b32` (`wmmaPermB32Dev`) to reorder `(x0,x1,x2,x3)` into `(x0,x2),(x1,x3)` (or pre-permuted `sLo` loads in `HC Up` for zero inner-loop permute instructions).
+    2. **`Q6_K` `1-Row/Warp` 4W Exact FP32-Scaled Bit-Trick (`wmmaUnpackQ6Sub32Half2Dev`):** `__hsub2((bits02 | 0x64006400), 0x64206420)` produces exact FP16 `(q - 32)` with zero quantization error, factoring `ds = d * sc` into FP32 `hippoFmaf(ds, fdot2(...), acc)`. Dropping from 2 rows/warp to 1 row/warp (`< 40` VGPRs) cuts register pressure while hitting `104%` DRAM roofline (`1.15×` speedup) and improving FP64 CPU accuracy by **`1,536×`** (`maxErr 1.45e-01 -> 9.44e-05` on `2048×2048`).
+    3. **`HC Down` `260`-block `1-Row/Block` (`hcDownInject*_1Row4WF16`) & `HC Up` `256`-block `128T` (`8 rows/blk`, pre-permuted `sLo`):** Doubles block-level GPU utilization across `81×` HC layers (`130 -> 260` blocks for `HC Down`, `128 -> 256` blocks for `HC Up`).
+  - *(Tested and **rejected**: `Q6_K 1R 4W` with `PipeW` double-buffering `5.562 vs 5.349 ms` due to prefetch VGPRs; `MoE+Sh GU Q4_K` BitTrick `14.221 vs 13.874 ms` (`0.98×`) and `MoE+Sh Down Q6_K 1R` `6.146 vs 5.861 ms` (`0.95×`) because `cnt=1` MoE groups are already `>100%` DRAM roofline on `cieldalaes`.)*
+- **Baseline / Machine:** `f1acc58` on `cieldalaes` (`gfx1103`, HIP-graphed microbenchmarks + full `tests/simple_gpu_kernels.nim`) and `high-steel` (CPU `make test`, `make test-scheduler`, `make test-moe-lora-grouped`, `make test-vision`, `gfx1100` HIP release compile of `hippo_leap` & `tests/simple_gpu_kernels.nim`).
+- **Exact change (`src/hippo_leap/gpu/{wmma_dev_helpers.hpp,kernels_quant.nim,kernels_qwen4.nim}`, `tests/simple_gpu_kernels.nim`):**
+  - `wmma_dev_helpers.hpp`: Added `wmmaPermB32Dev`, `wmmaPackSameHalf2Dev`, `wmmaUnpackQ4Half2Dev`, and `wmmaUnpackQ6Sub32Half2Dev` (HIP/RDNA3 only).
+  - `kernels_quant.nim`: Exported the 4 helpers, added `opt168LoadX4Pack0213`, upgraded `q4k2RowPipeWFdot2Body` to `wmmaUnpackQ4Half2Dev`, replaced `q6k2RowPipeWFdot2Body` with exact FP32-scaled `q6k1RowBitTrickFdot2Body` (`1-row/warp`, `4 rows/block`), and updated `linearQ6K2Row4W*` / `linearDualQ6K_*` / `linearTripleQ6K*` / `linearTripleQ4K_Q6K_Q6K*` launch grids (`(nRows + 3) div 4`).
+  - `kernels_qwen4.nim`: Upgraded `HC Down` `seqLen in 2..4` to `1-row/block` `4W` BitTrick (`hcDownInject*_1Row4WF16`, `260` blocks, exact FP32-scaled Q6_K) and `HC Up` `seqLen in 2..4` to `128T` (`8 rows/blk`, `256` blocks) with pre-permuted `(v0,v2,v1,v3)` `sLo` loads + `wmmaUnpackQ4Half2Dev`.
+  - `tests/simple_gpu_kernels.nim`: Added `testOpt168BitTrickExactQ6K` asserting exact FP64 CPU reference accuracy for `Q6_K` single/dual/triple (`< 1e-3` F16x / `< 2e-3` F32x), `Q4_K` triple, and `HC Down`/`Up` parity.
+- **Measured evidence (`cieldalaes` `gfx1103`, HIP-graphed Qwen4 bucket microbenchmarks, `sl = 4`):**
+  - **`LM Head Q6_K (417.2 MB)`:** `6.135 ms (68.0 GB/s)` -> **`5.349 ms (78.0 GB/s = 104% roofline, 1.15×, -0.786 ms)`**; FP64 CPU `maxErr` **`1.45e-01 -> 9.44e-05` (`1,536×` more accurate!)**.
+  - **`81× HC Down Q4_K (97.0 MB)`:** `2.076 ms (46.8 GB/s)` -> **`1.660 ms (58.5 GB/s, 1.25×, -0.416 ms, maxDiff=9.54e-06)`**.
+  - **`81× HC Up Q4_K (95.6 MB)`:** `2.565 ms (37.3 GB/s)` -> **`2.249 ms (42.5 GB/s, 1.14×, -0.316 ms, maxDiff=1.91e-06)`**.
+  - **`30× DeltaNet Dual Q4_K (481 MB)`:** `6.069 ms (70.0 GB/s)` -> **`5.880 ms (72.2 GB/s, 1.03×, -0.189 ms, maxDiff=3.66e-04)`** (`-64` VALU instructions/iter).
+  - **Combined microbenchmark saving on `cieldalaes` `B=1 MTP=3` verify (`sl=4`):** **`-1.707 ms/step`** (plus `30× DeltaNet Out Q6_K` + `10× FullAttn Q6_K` gains; full end-to-end A/B timing on `7900 XTX` / `azem` deferred until `high-steel` game & `azem` `R9` training complete, and `cieldalaes` `:1235` is idle).
+  - **Tests:** Full `tests/simple_gpu_kernels.nim` on `cieldalaes` (`gfx1103`, prior to `:1235` restart), CPU `make test` + `make test-scheduler` + `make test-moe-lora-grouped` + `make test-vision`, plus `gfx1100` HIP release compile of both `src/hippo_leap.nim` and `tests/simple_gpu_kernels.nim` (with `testOpt168BitTrickExactQ6K`) — ALL PASS.
+- **Verdict:** **PROMOTE**

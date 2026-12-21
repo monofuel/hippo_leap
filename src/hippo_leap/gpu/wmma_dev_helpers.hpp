@@ -137,6 +137,37 @@ static __device__ __forceinline__ float wmmaFdot2Dev(unsigned int a, unsigned in
   return __builtin_amdgcn_fdot2(va, vb, acc, false);
 }
 
+static __device__ __forceinline__ unsigned int wmmaPermB32Dev(unsigned int hi, unsigned int lo, unsigned int sel) {
+  return __builtin_amdgcn_perm(hi, lo, sel);
+}
+
+static __device__ __forceinline__ unsigned int wmmaPackSameHalf2Dev(float v) {
+  union { __half2 h2; unsigned int u; } r;
+  r.h2 = __float2half2_rn(v);
+  return r.u;
+}
+
+static __device__ __forceinline__ unsigned int wmmaUnpackQ4Half2Dev(unsigned int bits02, unsigned int dsH2, unsigned int mdH2) {
+  unsigned int b1024 = 0x64006400u;
+  unsigned int hBits = bits02 | b1024;
+  __half2 h = *reinterpret_cast<__half2*>(&hBits);
+  __half2 bias = *reinterpret_cast<__half2*>(&b1024);
+  __half2 ds = *reinterpret_cast<__half2*>(&dsH2);
+  __half2 md = *reinterpret_cast<__half2*>(&mdH2);
+  __half2 w = __hfma2(__hsub2(h, bias), ds, md);
+  return *reinterpret_cast<unsigned int*>(&w);
+}
+
+static __device__ __forceinline__ unsigned int wmmaUnpackQ6Sub32Half2Dev(unsigned int bits02) {
+  unsigned int b1024 = 0x64006400u;
+  unsigned int b1056 = 0x64206420u;
+  unsigned int hBits = bits02 | b1024;
+  __half2 h = *reinterpret_cast<__half2*>(&hBits);
+  __half2 bias = *reinterpret_cast<__half2*>(&b1056);
+  __half2 q = __hsub2(h, bias);
+  return *reinterpret_cast<unsigned int*>(&q);
+}
+
 static __device__ __forceinline__ float wmmaDsSwizzleXor16F32Dev(float v) {
   return __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x401F));
 }
