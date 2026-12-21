@@ -7635,7 +7635,9 @@ when HasWmma16:
     let mBlocks = (nRows + WmmaBm - 1) div WmmaBm
     let nBlocks128 = (seqLen + 127) div 128
     let cu = getCachedQuantCuCount()
-    let minBlocks = if cu <= 16: 24 else: 64
+    let minBlocks = if cu <= 16: 24
+                    elif HippoRuntime == "CUDA" and cu >= 64 and seqLen >= 256: 32
+                    else: 64
     if seqLen >= 128 and mBlocks * nBlocks128 >= minBlocks:
       var mb = mBlocks.cint; var nb = nBlocks128.cint
       var gn = if HippoRuntime == "CUDA" and cu >= 64 and mBlocks >= 32:
@@ -14383,7 +14385,8 @@ proc canLinearF32SmallRowFp16X*(w: GpuQuantMatrix, seqLen: int): bool =
 proc canFuseQ6KLmHeadArgmaxBatch*(qType: int32, nCols, nRows, seqLen, scratchBytes: int): bool =
   ## Check whether fused greedy Q6_K LM Head + argmax is supported for this shape and scratch budget.
   when HasWmma16:
-    gpuSupportsWmma16() and qType == GgmlTypeQ6K.int32 and seqLen >= 4 and seqLen <= 32 and
+    ((gpuSupportsSmallWmma16() and seqLen >= 4) or (gpuSupportsWmma16() and seqLen >= 9)) and
+      qType == GgmlTypeQ6K.int32 and seqLen <= 32 and
       nCols > 0 and (nCols and 255) == 0 and nRows > 0 and
       scratchBytes >= lmHeadArgmaxBatchScratchBytes(nRows, seqLen)
   else:

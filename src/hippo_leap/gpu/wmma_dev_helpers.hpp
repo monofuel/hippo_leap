@@ -4,6 +4,7 @@
 #ifdef __CUDACC__
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#include <cuda_bf16.h>
 #include <stdint.h>
 #else
 #include <hip/hip_fp16.h>
@@ -43,6 +44,12 @@ static __device__ __forceinline__ void wmmaStoreF32x4Dev(float* p, float a, floa
 }
 
 static __device__ __forceinline__ unsigned long long wmmaPackBf16x4Dev(float a, float b, float c, float d) {
+#if defined(__CUDACC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  union { __nv_bfloat162 b2; unsigned int u; } lo, hi;
+  lo.b2 = __floats2bfloat162_rn(a, b);
+  hi.b2 = __floats2bfloat162_rn(c, d);
+  return static_cast<unsigned long long>(lo.u) | (static_cast<unsigned long long>(hi.u) << 32);
+#else
   unsigned int ua = __float_as_uint(a);
   unsigned int ub = __float_as_uint(b);
   unsigned int uc = __float_as_uint(c);
@@ -52,6 +59,7 @@ static __device__ __forceinline__ unsigned long long wmmaPackBf16x4Dev(float a, 
   unsigned long long b2 = (uc + 0x7FFFu + ((uc >> 16) & 1u)) >> 16;
   unsigned long long b3 = (ud + 0x7FFFu + ((ud >> 16) & 1u)) >> 16;
   return b0 | (b1 << 16) | (b2 << 32) | (b3 << 48);
+#endif
 }
 
 static __device__ __forceinline__ float wmmaBf16ToF32Dev(unsigned short h) {
@@ -178,7 +186,7 @@ static __device__ __forceinline__ int wmmaWarpAnyDev(int pred) {
 
 static __device__ __forceinline__ void wmmaLoad16BNtDev(WmmaX16Dev* dst, const unsigned short* src) {
 #ifdef __CUDACC__
-  dst->a = __ldcs(reinterpret_cast<const uint4*>(src));
+  dst->a = *reinterpret_cast<const uint4*>(src);
 #else
   typedef unsigned int u32x4 __attribute__((ext_vector_type(4)));
   u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(src));
@@ -193,7 +201,7 @@ static __device__ __forceinline__ void wmmaStore16BNtDev(unsigned short* dst, un
     static_cast<unsigned int>(lo >> 32),
     static_cast<unsigned int>(hi),
     static_cast<unsigned int>(hi >> 32));
-  __stcs(reinterpret_cast<uint4*>(dst), v);
+  *reinterpret_cast<uint4*>(dst) = v;
 #else
   typedef unsigned int u32x4 __attribute__((ext_vector_type(4)));
   u32x4 v = {

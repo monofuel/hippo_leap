@@ -13032,7 +13032,8 @@ proc testOpt121FusedQ6KLmHeadArgmax(stream: HippoStream) =
 
     for sl in [4, 5, 8, 16, 17, 24, 32]:
       let scratchBytes = max(lmHeadArgmaxBatchScratchBytes(NRows, sl), sl * NRows * sizeof(float32))
-      doAssert canFuseQ6KLmHeadArgmaxBatch(GgmlTypeQ6K, NCols, NRows, sl, scratchBytes)
+      let expectEligible = gpuSupportsSmallWmma16() or sl >= 9
+      doAssert canFuseQ6KLmHeadArgmaxBatch(GgmlTypeQ6K, NCols, NRows, sl, scratchBytes) == expectEligible
       var xH = newSeq[float32](sl * NCols)
       for t in 0 ..< sl:
         for c in 0 ..< NCols:

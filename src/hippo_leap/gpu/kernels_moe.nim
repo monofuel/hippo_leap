@@ -4778,7 +4778,7 @@ when HasWmma16:
           if hasHi:
             wmmaLoad16BOutDev(addr xv1, addr x16[myXTok1 * nCols + xColOff], ok1)
 
-      const usePipeW = xIsFp16 and tileBn == WmmaBn64 and declared(hippoLoadU64)
+      const usePipeW = xIsFp16 and declared(hippoLoadU64)
       var ha = 0'u64; var hb = 0'u64; var q64a = 0'u64; var q64b = 0'u64
       when usePipeW:
         if rowOk:
