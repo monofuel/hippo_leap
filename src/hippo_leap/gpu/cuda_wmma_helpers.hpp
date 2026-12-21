@@ -63,6 +63,42 @@ static __device__ __forceinline__ HippoCudaMmaFrag4 hippoCudaLdmatrix16x16(
   return f;
 }
 
+// Opt #180: Zero-bank-conflict XOR-swizzled ldmatrix for 64-uint16-stride sW/sX:
+// physical col = logical_col ^ ((row & 7) << 3). Preserves 16B alignment and shrinks smem by 11%.
+static __device__ __forceinline__ HippoCudaMmaFrag4 hippoCudaLdmatrix16x16Swz64(
+    const unsigned short* sBase, int rowOff, int colOff) {
+  unsigned int lane;
+  asm("mov.u32 %0, %%laneid;" : "=r"(lane));
+  HippoCudaMmaFrag4 f;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  const int r = rowOff + static_cast<int>(lane & 15u);
+  const int c = colOff + static_cast<int>((lane >> 4) << 3);
+  const int cSwz = c ^ ((r & 7) << 3);
+  const unsigned short* rowPtr = sBase + r * 64 + cSwz;
+  unsigned int smemAddr = static_cast<unsigned int>(__cvta_generic_to_shared(rowPtr));
+  asm volatile(
+    "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+    : "=r"(f.r[0]), "=r"(f.r[1]), "=r"(f.r[2]), "=r"(f.r[3])
+    : "r"(smemAddr));
+#else
+  const unsigned int g = lane >> 2;
+  const unsigned int t = lane & 3u;
+  const int r0 = rowOff + static_cast<int>(g);
+  const int r1 = rowOff + static_cast<int>(g + 8u);
+  const int sw0 = (r0 & 7) << 3;
+  const int sw1 = (r1 & 7) << 3;
+  const unsigned int* p00 = reinterpret_cast<const unsigned int*>(sBase + r0 * 64 + (colOff ^ sw0));
+  const unsigned int* p01 = reinterpret_cast<const unsigned int*>(sBase + r0 * 64 + ((colOff + 8) ^ sw0));
+  const unsigned int* p10 = reinterpret_cast<const unsigned int*>(sBase + r1 * 64 + (colOff ^ sw1));
+  const unsigned int* p11 = reinterpret_cast<const unsigned int*>(sBase + r1 * 64 + ((colOff + 8) ^ sw1));
+  f.r[0] = p00[t];
+  f.r[1] = p10[t];
+  f.r[2] = p01[t];
+  f.r[3] = p11[t];
+#endif
+  return f;
+}
+
 // Opt #179: Zero-bank-conflict XOR-swizzled ldmatrix for 256-uint16-stride sK:
 // physical col = logical_col ^ ((row & 7) << 3). Preserves 16B alignment and 0 extra smem bytes.
 static __device__ __forceinline__ HippoCudaMmaFrag4 hippoCudaLdmatrix16x16Swz256(

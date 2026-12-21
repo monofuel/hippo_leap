@@ -43,6 +43,20 @@ static __device__ __forceinline__ void wmmaStoreF32x4Dev(float* p, float a, floa
 #endif
 }
 
+static __device__ __forceinline__ unsigned int wmmaPackBf16PairDev(float a, float b) {
+#if defined(__CUDACC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  union { __nv_bfloat162 b2; unsigned int u; } lo;
+  lo.b2 = __floats2bfloat162_rn(a, b);
+  return lo.u;
+#else
+  unsigned int ua = __float_as_uint(a);
+  unsigned int ub = __float_as_uint(b);
+  unsigned int b0 = (ua + 0x7FFFu + ((ua >> 16) & 1u)) >> 16;
+  unsigned int b1 = (ub + 0x7FFFu + ((ub >> 16) & 1u)) >> 16;
+  return b0 | (b1 << 16);
+#endif
+}
+
 static __device__ __forceinline__ unsigned long long wmmaPackBf16x4Dev(float a, float b, float c, float d) {
 #if defined(__CUDACC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
   union { __nv_bfloat162 b2; unsigned int u; } lo, hi;
@@ -84,6 +98,21 @@ static __device__ __forceinline__ void wmmaLoad32BOutDev(WmmaX32Dev* dst, const 
     dst->a = make_uint4(0, 0, 0, 0);
     dst->b = make_uint4(0, 0, 0, 0);
   }
+}
+
+static __device__ __forceinline__ void wmmaStore32BToLdsPairDev(
+    unsigned short* dst0, unsigned short* dst1, const WmmaX32Dev* v) {
+#ifdef __CUDACC__
+  *reinterpret_cast<uint4*>(dst0) = v->a;
+  *reinterpret_cast<uint4*>(dst1) = v->b;
+#else
+  unsigned long long* d0 = (unsigned long long*)dst0;
+  unsigned long long* d1 = (unsigned long long*)dst1;
+  d0[0] = ((unsigned long long)v->a.x) | (((unsigned long long)v->a.y) << 32);
+  d0[1] = ((unsigned long long)v->a.z) | (((unsigned long long)v->a.w) << 32);
+  d1[0] = ((unsigned long long)v->b.x) | (((unsigned long long)v->b.y) << 32);
+  d1[1] = ((unsigned long long)v->b.z) | (((unsigned long long)v->b.w) << 32);
+#endif
 }
 
 static __device__ __forceinline__ void wmmaStore32BToLdsDev(unsigned short* dst, const WmmaX32Dev* v) {
@@ -244,6 +273,39 @@ static __device__ __forceinline__ float wmmaHalf4DotF32Dev(
   return s0 + s1;
 #else
   return fmaf(f1.y, a3, fmaf(f1.x, a2, fmaf(f0.y, a1, fmaf(f0.x, a0, acc))));
+#endif
+}
+
+static __device__ __forceinline__ void wmmaUnpackHalf4F32Dev(
+    unsigned long long a4, float* a0, float* a1, float* a2, float* a3) {
+  unsigned int lo = static_cast<unsigned int>(a4);
+  unsigned int hi = static_cast<unsigned int>(a4 >> 32);
+  float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&lo));
+  float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&hi));
+  *a0 = f0.x;
+  *a1 = f0.y;
+  *a2 = f1.x;
+  *a3 = f1.y;
+}
+
+static __device__ __forceinline__ float wmmaHalf4DotHalf4F32Dev(
+    unsigned long long a4, unsigned long long x4, float acc) {
+  unsigned int alo = static_cast<unsigned int>(a4);
+  unsigned int ahi = static_cast<unsigned int>(a4 >> 32);
+  unsigned int xlo = static_cast<unsigned int>(x4);
+  unsigned int xhi = static_cast<unsigned int>(x4 >> 32);
+  float2 fa0 = __half22float2(*reinterpret_cast<const __half2*>(&alo));
+  float2 fa1 = __half22float2(*reinterpret_cast<const __half2*>(&ahi));
+  float2 fx0 = __half22float2(*reinterpret_cast<const __half2*>(&xlo));
+  float2 fx1 = __half22float2(*reinterpret_cast<const __half2*>(&xhi));
+#ifdef __CUDACC__
+  float s0 = fmaf(fx0.x, fa0.x, acc);
+  float s1 = fx0.y * fa0.y;
+  s0 = fmaf(fx1.x, fa1.x, s0);
+  s1 = fmaf(fx1.y, fa1.y, s1);
+  return s0 + s1;
+#else
+  return fmaf(fx1.y, fa1.y, fmaf(fx1.x, fa1.x, fmaf(fx0.y, fa0.y, fmaf(fx0.x, fa0.x, acc))));
 #endif
 }
 

@@ -112,6 +112,8 @@ elif HippoRuntime == "CUDA":
       importcpp: "hippoCudaWmmaF32_16x16x16_f16(@)", header: CudaWmmaHelpersHeader.}
     proc cCudaLdmatrix16x16*(tileBase: ptr uint16, strideU16: cint): HippoCudaMmaFrag4 {.
       importcpp: "hippoCudaLdmatrix16x16(@)", header: CudaWmmaHelpersHeader.}
+    proc cCudaLdmatrix16x16Swz64*(sBase: ptr uint16, rowOff, colOff: cint): HippoCudaMmaFrag4 {.
+      importcpp: "hippoCudaLdmatrix16x16Swz64(@)", header: CudaWmmaHelpersHeader.}
     proc cCudaLdmatrix16x16Swz256*(sBase: ptr uint16, rowOff, colOff: cint): HippoCudaMmaFrag4 {.
       importcpp: "hippoCudaLdmatrix16x16Swz256(@)", header: CudaWmmaHelpersHeader.}
     proc cCudaLdmatrix16x16Swz32*(sBase: ptr uint16, rowOff, colOff: cint): HippoCudaMmaFrag4 {.
