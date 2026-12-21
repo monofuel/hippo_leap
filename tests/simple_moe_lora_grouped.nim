@@ -5,7 +5,7 @@ import
   std/[math, random, strformat],
   hippo,
   ../src/hippo_leap/[model, quant],
-  ../src/hippo_leap/gpu/[types, kernels_lora, kernels_moe, kernels_norm, kernels_quant]
+  ../src/hippo_leap/gpu/[types, kernels_deltanet, kernels_lora, kernels_moe, kernels_norm, kernels_quant, kernels_qwen4]
 
 proc buildCsrTiles(indices: seq[int32], nExperts, topK, seqLen, tileBn: int): tuple[
     counts, offsets, tiles, pairs: seq[int32], maxTiles: int] =
@@ -903,9 +903,211 @@ proc testMultiTargetLoraEquivalence() =
       checkCpu(cpuY2, dY2Tri, "gpuLoraAddTriple y2")
       echo &"PASS Multi-target LoRA (single/dual/triple, F32+F16 y) seqLen={seqLen} xIsFp16={useF16}"
 
+proc testOpt175FusedMoeShAndQuadGateEquivalence() =
+  ## Opt #175: Verify combined routed+shared MoE LoRA (GateUp & 2x-grid Down) and QuadB+DeltaNetGate parity.
+  var rng = initRand(175175)
+
+  # 1. Combined routed-MoE (r=8) + shared-expert (r=32) GateUp and 2x-grid Down (outDim=2048) for seqLen=4 & 16, F16 & F32.
+  const
+    NExperts = 16
+    TopK = 4
+    InDim = 256
+    ShInter = 512
+    OutDim = 2048
+    RoutedRank = 8
+    SharedRank = 32
+  let guA = packF16(randF32(rng, NExperts * RoutedRank * InDim, 0.25'f32))
+  let guBT = packF16(randF32(rng, NExperts * RoutedRank * (2 * ShInter), 0.25'f32))
+  let dnA = packF16(randF32(rng, NExperts * RoutedRank * ShInter, 0.25'f32))
+  let dnBT = packF16(randF32(rng, NExperts * RoutedRank * OutDim, 0.25'f32))
+  let shGA = packF16(randF32(rng, SharedRank * InDim, 0.25'f32))
+  let shGBT = packF16(randF32(rng, SharedRank * ShInter, 0.25'f32))
+  let shUA = packF16(randF32(rng, SharedRank * InDim, 0.25'f32))
+  let shUBT = packF16(randF32(rng, SharedRank * ShInter, 0.25'f32))
+  let shDA = packF16(randF32(rng, SharedRank * ShInter, 0.25'f32))
+  let shDBT = packF16(randF32(rng, SharedRank * OutDim, 0.25'f32))
+
+  let dGuA = uploadGpuBuf(unsafeAddr guA[0], guA.len * sizeof(uint16))
+  let dGuBT = uploadGpuBuf(unsafeAddr guBT[0], guBT.len * sizeof(uint16))
+  let dDnA = uploadGpuBuf(unsafeAddr dnA[0], dnA.len * sizeof(uint16))
+  let dDnBT = uploadGpuBuf(unsafeAddr dnBT[0], dnBT.len * sizeof(uint16))
+  let dShGA = uploadGpuBuf(unsafeAddr shGA[0], shGA.len * sizeof(uint16))
+  let dShGBT = uploadGpuBuf(unsafeAddr shGBT[0], shGBT.len * sizeof(uint16))
+  let dShUA = uploadGpuBuf(unsafeAddr shUA[0], shUA.len * sizeof(uint16))
+  let dShUBT = uploadGpuBuf(unsafeAddr shUBT[0], shUBT.len * sizeof(uint16))
+  let dShDA = uploadGpuBuf(unsafeAddr shDA[0], shDA.len * sizeof(uint16))
+  let dShDBT = uploadGpuBuf(unsafeAddr shDBT[0], shDBT.len * sizeof(uint16))
+
+  for seqLenVal in [4, 16]:
+    let seqLen = seqLenVal
+    let totalPairs = seqLen * TopK
+    let totalSlots = TopK + 1
+    var indices = newSeq[int32](totalPairs)
+    var weightsSh = newSeq[float32](seqLen * totalSlots)
+    for t in 0 ..< seqLen:
+      for s in 0 ..< TopK:
+        indices[t * TopK + s] = int32((t * 5 + s * 3) mod NExperts)
+        weightsSh[t * totalSlots + s] = float32(rng.rand(0.1 .. 0.9))
+      weightsSh[t * totalSlots + TopK] = float32(rng.rand(0.2 .. 0.8))
+    let gm = buildGrpMeta(indices, NExperts, TopK, seqLen, metaStride = 6)
+    let xF32 = randF32(rng, seqLen * InDim, 0.4'f32)
+    let xF16 = packF16(xF32)
+    let interF32 = randF32(rng, seqLen * totalSlots * ShInter, 0.4'f32)
+    let interF16 = packF16(interF32)
+    let pairInit = randF32(rng, seqLen * totalSlots * OutDim, 0.5'f32)
+
+    let dMeta = uploadGpuBuf(unsafeAddr gm.meta[0], gm.meta.len * sizeof(int32))
+    let dWSh = uploadGpuBuf(unsafeAddr weightsSh[0], weightsSh.len * sizeof(float32))
+    let dXF32 = uploadGpuBuf(unsafeAddr xF32[0], xF32.len * sizeof(float32))
+    let dXF16 = uploadGpuBuf(unsafeAddr xF16[0], xF16.len * sizeof(uint16))
+    let dInterF32 = uploadGpuBuf(unsafeAddr interF32[0], interF32.len * sizeof(float32))
+    let dInterF16 = uploadGpuBuf(unsafeAddr interF16[0], interF16.len * sizeof(uint16))
+    let dTmp = allocGpuBuf(max(totalPairs * RoutedRank, seqLen * 2 * SharedRank) * sizeof(float32))
+
+    for useFp16Val in [false, true]:
+      let useFp16 = useFp16Val
+      let xPtr = if useFp16: dXF16.devPtr else: dXF32.devPtr
+      let interPtr = if useFp16: dInterF16.devPtr else: dInterF32.devPtr
+      let dRefGu = allocGpuBuf(totalPairs * (2 * ShInter) * sizeof(float32))
+      let dRefShGu = allocGpuBuf(seqLen * (2 * ShInter) * sizeof(float32))
+      let dFusGu = allocGpuBuf(totalPairs * (2 * ShInter) * sizeof(float32))
+      let dFusShGu = allocGpuBuf(seqLen * (2 * ShInter) * sizeof(float32))
+
+      gpuMoeLoraGateUpDeltaGroupedMeta(dRefGu.devPtr, dTmp.devPtr, xPtr, dGuA.devPtr, dGuBT.devPtr,
+                                       dMeta.devPtr, InDim, 2 * ShInter, RoutedRank, TopK,
+                                       metaStride = 6, maxGroups = gm.maxGroups, 1.35'f32, xIsFp16 = useFp16)
+      gpuLoraWriteGateUpPair(dRefShGu.devPtr, dTmp.devPtr, xPtr,
+                             dShGA.devPtr, dShGBT.devPtr, dShUA.devPtr, dShUBT.devPtr,
+                             InDim, ShInter, SharedRank, SharedRank, seqLen,
+                             1.15'f32, 0.95'f32, xIsFp16 = useFp16)
+      gpuMoeLoraGateUpWithShGroupedMeta(dFusGu.devPtr, dFusShGu.devPtr, dTmp.devPtr, xPtr,
+                                        dGuA.devPtr, dGuBT.devPtr, dMeta.devPtr,
+                                        dShGA.devPtr, dShGBT.devPtr, dShUA.devPtr, dShUBT.devPtr,
+                                        InDim, 2 * ShInter, RoutedRank, TopK,
+                                        metaStride = 6, maxGroups = gm.maxGroups,
+                                        ShInter, SharedRank, SharedRank, seqLen,
+                                        1.35'f32, 1.15'f32, 0.95'f32, xIsFp16 = useFp16)
+
+      let dRefPair = uploadGpuBuf(unsafeAddr pairInit[0], pairInit.len * sizeof(float32))
+      let dFusPair = uploadGpuBuf(unsafeAddr pairInit[0], pairInit.len * sizeof(float32))
+      gpuMoeLoraDownAddGroupedMeta(dRefPair.devPtr, dTmp.devPtr, interPtr,
+                                   dDnA.devPtr, dDnBT.devPtr, dMeta.devPtr, dWSh.devPtr,
+                                   ShInter, OutDim, RoutedRank, TopK, totalSlots, totalSlots,
+                                   metaStride = 6, maxGroups = gm.maxGroups, 1.45'f32,
+                                   interIsFp16 = useFp16, dstIsPairOut = true)
+      gpuLoraAddWeightedSlot(dRefPair.devPtr, dTmp.devPtr, interPtr,
+                             dShDA.devPtr, dShDBT.devPtr, dWSh.devPtr,
+                             ShInter, OutDim, SharedRank, TopK, totalSlots, totalSlots,
+                             seqLen, 0.85'f32, interIsFp16 = useFp16, dstIsPairOut = true)
+      gpuMoeLoraDownWithShGroupedMeta(dFusPair.devPtr, dTmp.devPtr, interPtr,
+                                      dDnA.devPtr, dDnBT.devPtr, dMeta.devPtr, dWSh.devPtr,
+                                      dShDA.devPtr, dShDBT.devPtr,
+                                      ShInter, OutDim, RoutedRank, TopK, totalSlots, totalSlots,
+                                      metaStride = 6, maxGroups = gm.maxGroups,
+                                      SharedRank, TopK, seqLen, 1.45'f32, 0.85'f32,
+                                      interIsFp16 = useFp16, dstIsPairOut = true)
+      hippoSynchronize()
+
+      proc checkPairBuf(refB, fusB: GpuBuf, nElems: int, tol: float32, tag: string) =
+        var rH = newSeq[float32](nElems)
+        var fH = newSeq[float32](nElems)
+        hippoMemcpy(addr rH[0], refB.devPtr, nElems * sizeof(float32), HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr fH[0], fusB.devPtr, nElems * sizeof(float32), HippoMemcpyDeviceToHost)
+        var md = 0.0'f32
+        for i in 0 ..< nElems:
+          let d = abs(rH[i] - fH[i])
+          if d > md: md = d
+        doAssert md < tol, &"{tag} (seqLen={seqLen}, fp16={useFp16}) failed: maxDiff={md} (tol={tol})"
+
+      checkPairBuf(dRefGu, dFusGu, totalPairs * 2 * ShInter, 1e-4'f32, "Opt175 routed GateUp")
+      checkPairBuf(dRefShGu, dFusShGu, seqLen * 2 * ShInter, 5e-2'f32, "Opt175 shared GateUp")
+      checkPairBuf(dRefPair, dFusPair, seqLen * totalSlots * OutDim, 5e-2'f32, "Opt175 routed+shared Down pairOut")
+      echo &"PASS Opt175 Fused Routed+Shared MoE LoRA seqLen={seqLen} fp16={useFp16}"
+
+  # 2. QuadB fused packed-BA split + DeltaNetGate parity for seqLen=4 (Tile8) & seqLen=16 (WMMA 64x16 / Tile16).
+  const
+    QIn = 256
+    QOut0 = 256
+    QOut1 = 128
+    NVHeads = 32
+    QRank = 32
+  let qA0 = packF16(randF32(rng, QRank * QIn, 0.25'f32))
+  let qBT0 = packF16(randF32(rng, QRank * QOut0, 0.25'f32))
+  let qA1 = packF16(randF32(rng, QRank * QIn, 0.25'f32))
+  let qBT1 = packF16(randF32(rng, QRank * QOut1, 0.25'f32))
+  let qA2 = packF16(randF32(rng, QRank * QIn, 0.25'f32))
+  let qBT2 = packF16(randF32(rng, QRank * NVHeads, 0.25'f32))
+  let qA3 = packF16(randF32(rng, QRank * QIn, 0.25'f32))
+  let qBT3 = packF16(randF32(rng, QRank * NVHeads, 0.25'f32))
+  let dtBiasH = randF32(rng, NVHeads, 1.0'f32)
+  let ssmAH = randF32(rng, NVHeads, 1.0'f32)
+  let dQA0 = uploadGpuBuf(unsafeAddr qA0[0], qA0.len * sizeof(uint16))
+  let dQBT0 = uploadGpuBuf(unsafeAddr qBT0[0], qBT0.len * sizeof(uint16))
+  let dQA1 = uploadGpuBuf(unsafeAddr qA1[0], qA1.len * sizeof(uint16))
+  let dQBT1 = uploadGpuBuf(unsafeAddr qBT1[0], qBT1.len * sizeof(uint16))
+  let dQA2 = uploadGpuBuf(unsafeAddr qA2[0], qA2.len * sizeof(uint16))
+  let dQBT2 = uploadGpuBuf(unsafeAddr qBT2[0], qBT2.len * sizeof(uint16))
+  let dQA3 = uploadGpuBuf(unsafeAddr qA3[0], qA3.len * sizeof(uint16))
+  let dQBT3 = uploadGpuBuf(unsafeAddr qBT3[0], qBT3.len * sizeof(uint16))
+  let dDtBias = uploadGpuBuf(unsafeAddr dtBiasH[0], dtBiasH.len * sizeof(float32))
+  let dSsmA = uploadGpuBuf(unsafeAddr ssmAH[0], ssmAH.len * sizeof(float32))
+
+  for seqLen in [4, 16]:
+    if not canLoraAddQuadFusedGate(QIn, NVHeads, NVHeads, QRank, QRank, QRank, seqLen):
+      echo &"SKIP Opt175 QuadB+SplitBA+DeltaNetGate seqLen={seqLen} (runtime does not support TileB Quad fusion)"
+      continue
+    let qXF16 = packF16(randF32(rng, seqLen * QIn, 0.35'f32))
+    let y0I = randF32(rng, seqLen * QOut0, 0.5'f32)
+    let y1I = randF32(rng, seqLen * QOut1, 0.5'f32)
+    let baPacked = randF32(rng, seqLen * 2 * NVHeads, 1.2'f32)
+    let dQX = uploadGpuBuf(unsafeAddr qXF16[0], qXF16.len * sizeof(uint16))
+    let dBaPk = uploadGpuBuf(unsafeAddr baPacked[0], baPacked.len * sizeof(float32))
+    let dQTmp = allocGpuBuf(seqLen * 4 * QRank * sizeof(float32))
+
+    let dY0Ref = uploadGpuBuf(unsafeAddr y0I[0], y0I.len * sizeof(float32))
+    let dY1Ref = uploadGpuBuf(unsafeAddr y1I[0], y1I.len * sizeof(float32))
+    let dG2Ref = allocGpuBuf(seqLen * NVHeads * sizeof(float32))
+    let dB3Ref = allocGpuBuf(seqLen * NVHeads * sizeof(float32))
+    gpuSplitCols(dB3Ref.devPtr, dG2Ref.devPtr, dBaPk.devPtr, NVHeads, NVHeads, seqLen, nil)
+    gpuLoraAddQuad(dY0Ref.devPtr, dY1Ref.devPtr, dG2Ref.devPtr, dB3Ref.devPtr, dQTmp.devPtr, dQX.devPtr,
+                   dQA0.devPtr, dQBT0.devPtr, dQA1.devPtr, dQBT1.devPtr,
+                   dQA2.devPtr, dQBT2.devPtr, dQA3.devPtr, dQBT3.devPtr,
+                   QIn, QOut0, QOut1, NVHeads, NVHeads, QRank, QRank, QRank, QRank, seqLen,
+                   1.2'f32, 0.9'f32, 1.1'f32, 0.8'f32, xIsFp16 = true)
+    gpuDeltaNetGate(dG2Ref.devPtr, dB3Ref.devPtr, dG2Ref.devPtr, dDtBias.devPtr, dSsmA.devPtr,
+                    dB3Ref.devPtr, NVHeads, seqLen, nil)
+
+    let dY0Fus = uploadGpuBuf(unsafeAddr y0I[0], y0I.len * sizeof(float32))
+    let dY1Fus = uploadGpuBuf(unsafeAddr y1I[0], y1I.len * sizeof(float32))
+    let dG2Fus = allocGpuBuf(seqLen * NVHeads * sizeof(float32))
+    let dB3Fus = allocGpuBuf(seqLen * NVHeads * sizeof(float32))
+    gpuLoraAddQuad(dY0Fus.devPtr, dY1Fus.devPtr, dG2Fus.devPtr, dB3Fus.devPtr, dQTmp.devPtr, dQX.devPtr,
+                   dQA0.devPtr, dQBT0.devPtr, dQA1.devPtr, dQBT1.devPtr,
+                   dQA2.devPtr, dQBT2.devPtr, dQA3.devPtr, dQBT3.devPtr,
+                   QIn, QOut0, QOut1, NVHeads, NVHeads, QRank, QRank, QRank, QRank, seqLen,
+                   1.2'f32, 0.9'f32, 1.1'f32, 0.8'f32, xIsFp16 = true,
+                   baRawPacked = dBaPk.devPtr, dtBias = dDtBias.devPtr, ssmA = dSsmA.devPtr)
+    hippoSynchronize()
+
+    for item in [("y0", dY0Ref, dY0Fus, seqLen * QOut0),
+                 ("y1", dY1Ref, dY1Fus, seqLen * QOut1),
+                 ("gate", dG2Ref, dG2Fus, seqLen * NVHeads),
+                 ("beta", dB3Ref, dB3Fus, seqLen * NVHeads)]:
+      var rH = newSeq[float32](item[3])
+      var fH = newSeq[float32](item[3])
+      hippoMemcpy(addr rH[0], item[1].devPtr, item[3] * sizeof(float32), HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr fH[0], item[2].devPtr, item[3] * sizeof(float32), HippoMemcpyDeviceToHost)
+      var md = 0.0'f32
+      for i in 0 ..< item[3]:
+        let d = abs(rH[i] - fH[i])
+        if d > md: md = d
+      doAssert md < 1e-4'f32, &"Opt175 QuadB+Gate {item[0]} (seqLen={seqLen}) failed: maxDiff={md}"
+    echo &"PASS Opt175 QuadB+SplitBA+DeltaNetGate seqLen={seqLen}"
+
 proc main() =
   ## Run focused numerical equivalence suite for CSR tile-grouped and grpMeta-grouped routed-MoE LoRA.
   testMultiTargetLoraEquivalence()
+  testOpt175FusedMoeShAndQuadGateEquivalence()
   # CSR tile-grouped prefill (tileBn=32 & 64, F32 & FP16 inputs, rank=8 & rank=20 > LoraRegRankMax).
   testCsrTileEquivalence(tileBn = 32, seqLen = 40, nExperts = 12, topK = 4,
                          inDim = 128, guOutDim = 256, dnInDim = 128, dnOutDim = 128,

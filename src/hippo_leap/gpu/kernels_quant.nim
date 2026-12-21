@@ -7637,7 +7637,10 @@ when HasWmma16:
     let minBlocks = if cu <= 16: 24 else: 64
     if seqLen >= 128 and mBlocks * nBlocks128 >= minBlocks:
       var mb = mBlocks.cint; var nb = nBlocks128.cint
-      var gn = if nCols <= 2048 and nBlocks128 >= 2 and mBlocks >= 32 and cu > 16 and cu <= 40: 2'i32 else: 1'i32
+      var gn = if HippoRuntime == "CUDA" and cu >= 64 and mBlocks >= 32:
+                 if nBlocks128 >= 4: 4'i32 elif nBlocks128 >= 2: 2'i32 else: 1'i32
+               elif nCols <= 2048 and nBlocks128 >= 2 and mBlocks >= 32 and cu > 16 and cu <= 40: 2'i32
+               else: 1'i32
       hippoLaunchKernel(k64x128, gridDim = newDim3(uint32(mBlocks * nBlocks128)),
                         blockDim = newDim3(256'u32), stream = stream,
                         args = hippoArgs(dP, xP, wP, nc, nr, sl, out16, mb, nb, gn))

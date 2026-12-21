@@ -3142,6 +3142,8 @@ when HippoWarpSize >= 32:
     ## O(total/256) LDS-atomic histogram + scatter CSR builder for grouped MoE prefill.
     var sCount {.hippoShared.}: array[512, int32]
     var sCursor {.hippoShared.}: array[512, int32]
+    var sTileOff {.hippoShared.}: array[512, int32]
+    var sTotalTiles {.hippoShared.}: int32
     let tid = cint(threadIdx.x)
     let total = seqLen * topK
     let indices = cast[ptr UncheckedArray[int32]](indicesData)
@@ -4624,6 +4626,8 @@ when HasWmma16:
     ## Build CSR pairs + flat (eidx, pStart) tile list in a single 256T block.
     var sCount {.hippoShared.}: array[512, int32]
     var sCursor {.hippoShared.}: array[512, int32]
+    var sTileOff {.hippoShared.}: array[512, int32]
+    var sTotalTiles {.hippoShared.}: int32
     let tid = cint(threadIdx.x)
     let total = seqLen * topK
     let indices = cast[ptr UncheckedArray[int32]](indicesData)
@@ -4655,17 +4659,29 @@ when HasWmma16:
         counts[ex] = c
         offsets[ex] = running
         sCursor[ex] = running
-        var ps = 0'i32
-        while ps < c:
-          tiles[nTiles] = (ex shl 16'i32) or ps
-          nTiles = nTiles + 1'i32
-          ps = ps + tileBn
+        sTileOff[ex] = nTiles
+        if c > 0'i32:
+          nTiles = nTiles + (c + tileBn - 1'i32) div tileBn
         running = running + c
         ex = ex + 1'i32
-      while nTiles < maxTiles:
-        tiles[nTiles] = -1'i32
-        nTiles = nTiles + 1'i32
+      sTotalTiles = nTiles
     hippoSyncthreads()
+
+    var exP = tid
+    while exP < nExperts:
+      let c = sCount[exP]
+      if c > 0'i32:
+        var tIdx = sTileOff[exP]
+        var ps = 0'i32
+        while ps < c:
+          tiles[tIdx] = (exP shl 16'i32) or ps
+          tIdx = tIdx + 1'i32
+          ps = ps + tileBn
+      exP = exP + GpuBlockSize.cint
+    var nt = sTotalTiles + tid
+    while nt < maxTiles:
+      tiles[nt] = -1'i32
+      nt = nt + GpuBlockSize.cint
 
     i = tid
     while i < total:
@@ -4911,6 +4927,58 @@ when HasWmma16:
         when tileBn == WmmaBn64:
           if activeWarp1:
             wmmaFinalizeAcc(cg1); wmmaFinalizeAcc(cu1)
+      if (expertRows and 63'i32) == 0'i32 and rowBase + 64'i32 <= expertRows:
+        # Opt #175: Coalesced 128-bit cacheable interOut epilogue reusing dead sWg (keeps interOut hot in L2 for moeDown).
+        const EpStride = 68
+        let rLocal = warpM * 16'i32 + lane16
+        let r = rowBase + rLocal
+        let dArr = cast[ptr UncheckedArray[uint16]](dGateUp)
+        if activeWarp:
+          let tokBase = warpN * 16'i32 + laneHi
+          for i in 0 ..< 8:
+            let lt = tokBase + cint(i * 2)
+            if lt < pLen:
+              var gv = hippoWmmaGetF32(cg, i)
+              var uv = hippoWmmaGetF32(cu, i)
+              if dGateUp != nil:
+                let pos = baseOff + pStart + lt
+                let dBase = int64(pos) * int64(2'i32 * expertRows)
+                gv = gv + hippoHalfToFloat(dArr[dBase + int64(r)])
+                uv = uv + hippoHalfToFloat(dArr[dBase + int64(expertRows + r)])
+              sWg[int(lt) * EpStride + int(rLocal)] = hippoFloatToHalf(wmmaFastSiluDev(gv) * uv)
+          when tileBn == WmmaBn64:
+            if activeWarp1:
+              let tokBase1 = warpN * 16'i32 + 32'i32 + laneHi
+              for i in 0 ..< 8:
+                let lt = tokBase1 + cint(i * 2)
+                if lt < pLen:
+                  var gv = hippoWmmaGetF32(cg1, i)
+                  var uv = hippoWmmaGetF32(cu1, i)
+                  if dGateUp != nil:
+                    let pos = baseOff + pStart + lt
+                    let dBase = int64(pos) * int64(2'i32 * expertRows)
+                    gv = gv + hippoHalfToFloat(dArr[dBase + int64(r)])
+                    uv = uv + hippoHalfToFloat(dArr[dBase + int64(expertRows + r)])
+                  sWg[int(lt) * EpStride + int(rLocal)] = hippoFloatToHalf(wmmaFastSiluDev(gv) * uv)
+        hippoSyncthreads()
+        let cOff = (tid and 7'i32) * 8'i32
+        let tOff = tid shr 3'i32
+        if tOff < pLen:
+          let pos = baseOff + pStart + tOff
+          let dstOff = pos * expertRows + rowBase + cOff
+          let sOff = int(tOff) * EpStride + int(cOff)
+          cast[ptr uint64](addr dst[dstOff])[] = cast[ptr uint64](addr sWg[sOff])[]
+          cast[ptr uint64](addr dst[dstOff + 4'i32])[] = cast[ptr uint64](addr sWg[sOff + 4])[]
+        when tileBn == WmmaBn64:
+          if hasHi:
+            let lt1 = tOff + 32'i32
+            if lt1 < pLen:
+              let pos = baseOff + pStart + lt1
+              let dstOff = pos * expertRows + rowBase + cOff
+              let sOff = int(lt1) * EpStride + int(cOff)
+              cast[ptr uint64](addr dst[dstOff])[] = cast[ptr uint64](addr sWg[sOff])[]
+              cast[ptr uint64](addr dst[dstOff + 4'i32])[] = cast[ptr uint64](addr sWg[sOff + 4])[]
+        return
       let r = rowBase + warpM * 16'i32 + lane16
       if r < expertRows and activeWarp:
         let dArr = cast[ptr UncheckedArray[uint16]](dGateUp)
@@ -5408,6 +5476,58 @@ when HasWmma16:
         when tileBn == WmmaBn64:
           if activeWarp1:
             wmmaFinalizeAcc(cg1); wmmaFinalizeAcc(cu1)
+      if (expertRows and 63'i32) == 0'i32 and rowBase + 64'i32 <= expertRows:
+        # Opt #175: Coalesced 128-bit cacheable interOut epilogue reusing dead sWg (keeps interOut hot in L2 for moeDown).
+        const EpStride = 68
+        let rLocal = warpM * 16'i32 + lane16
+        let r = rowBase + rLocal
+        let dArr = cast[ptr UncheckedArray[uint16]](dGateUp)
+        if activeWarp:
+          let tokBase = warpN * 16'i32 + laneHi
+          for i in 0 ..< 8:
+            let lt = tokBase + cint(i * 2)
+            if lt < pLen:
+              var gv = hippoWmmaGetF32(cg, i)
+              var uv = hippoWmmaGetF32(cu, i)
+              if dGateUp != nil:
+                let pos = baseOff + pStart + lt
+                let dBase = int64(pos) * int64(2'i32 * expertRows)
+                gv = gv + hippoHalfToFloat(dArr[dBase + int64(r)])
+                uv = uv + hippoHalfToFloat(dArr[dBase + int64(expertRows + r)])
+              sWg[int(lt) * EpStride + int(rLocal)] = hippoFloatToHalf(wmmaFastSiluDev(gv) * uv)
+          when tileBn == WmmaBn64:
+            if activeWarp1:
+              let tokBase1 = warpN * 16'i32 + 32'i32 + laneHi
+              for i in 0 ..< 8:
+                let lt = tokBase1 + cint(i * 2)
+                if lt < pLen:
+                  var gv = hippoWmmaGetF32(cg1, i)
+                  var uv = hippoWmmaGetF32(cu1, i)
+                  if dGateUp != nil:
+                    let pos = baseOff + pStart + lt
+                    let dBase = int64(pos) * int64(2'i32 * expertRows)
+                    gv = gv + hippoHalfToFloat(dArr[dBase + int64(r)])
+                    uv = uv + hippoHalfToFloat(dArr[dBase + int64(expertRows + r)])
+                  sWg[int(lt) * EpStride + int(rLocal)] = hippoFloatToHalf(wmmaFastSiluDev(gv) * uv)
+        hippoSyncthreads()
+        let cOff = (tid and 7'i32) * 8'i32
+        let tOff = tid shr 3'i32
+        if tOff < pLen:
+          let pos = baseOff + pStart + tOff
+          let dstOff = pos * expertRows + rowBase + cOff
+          let sOff = int(tOff) * EpStride + int(cOff)
+          cast[ptr uint64](addr dst[dstOff])[] = cast[ptr uint64](addr sWg[sOff])[]
+          cast[ptr uint64](addr dst[dstOff + 4'i32])[] = cast[ptr uint64](addr sWg[sOff + 4])[]
+        when tileBn == WmmaBn64:
+          if hasHi:
+            let lt1 = tOff + 32'i32
+            if lt1 < pLen:
+              let pos = baseOff + pStart + lt1
+              let dstOff = pos * expertRows + rowBase + cOff
+              let sOff = int(lt1) * EpStride + int(cOff)
+              cast[ptr uint64](addr dst[dstOff])[] = cast[ptr uint64](addr sWg[sOff])[]
+              cast[ptr uint64](addr dst[dstOff + 4'i32])[] = cast[ptr uint64](addr sWg[sOff + 4])[]
+        return
       let r = rowBase + warpM * 16'i32 + lane16
       if r < expertRows and activeWarp:
         let dArr = cast[ptr UncheckedArray[uint16]](dGateUp)
@@ -7196,7 +7316,7 @@ proc canMoePrefillFlatWithShGate*(gateExps, upExps, downExps: GpuQuantMatrix,
       return false
     let totalPairs = seqLen * topK
     let minWmmaAvg = if gateExps.qType == GgmlTypeQ6K: MoeWmmaMinAvg16 else: 1
-    let flat64MinAvg = if getMoeCuCount() < 32: 16 else: 24
+    let flat64MinAvg = if HippoRuntime == "CUDA" or getMoeCuCount() < 32: 12 else: 24
     let useFlat64 = totalPairs >= flat64MinAvg * nExperts
     let tileBn = if useFlat64: WmmaBn64 else: WmmaBn32
     let maxTilesF = totalPairs div tileBn + nExperts
@@ -7261,7 +7381,7 @@ proc gpuMoePrefillGrouped*(dstOut, interBuf, x, indices, weights: pointer,
     when HasWmma16:
       let totalPairs = seqLen * topK
       let minWmmaAvg = if gateExps.qType == GgmlTypeQ6K: MoeWmmaMinAvg16 else: 1
-      let flat64MinAvg = if getMoeCuCount() < 32: 16 else: 24
+      let flat64MinAvg = if HippoRuntime == "CUDA" or getMoeCuCount() < 32: 12 else: 24
       let useFlat64 = totalPairs >= flat64MinAvg * nExperts
       let tileBn = if useFlat64: WmmaBn64 else: WmmaBn32
       let maxTilesF = totalPairs div tileBn + nExperts

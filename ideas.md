@@ -3018,4 +3018,36 @@ For each completed experiment record:
   - **Live NVIDIA CUDA parity (`burtgang` GTX 1070 `sm_61`, ZERO new Xid errors `10 -> 10`, 9/9 PASS with `[OK]` verified):**
     - Default `sm_61`, `HIPPO_LEAP_FORCE_CUDA_WMMA=large` (exact `sm_120` mode), and `HIPPO_LEAP_FORCE_CUDA_WMMA=1` across `simple_gpu_kernels`, `simple_moe_lora_grouped`, and `simple_vision_kernels` — ALL 9/9 PASS.
   - **Cross-compiles + CPU tests (`high-steel`, `nice -n 19`, zero local GPU runs):** `sm_120`, `sm_90`, `sm_80` CUDA & `gfx1100` AMD HIP release builds + `make test`, `make test-scheduler`, `make test-moe-lora-grouped`, `make test-vision` — ALL PASS.
+- **Verdict:** **PROMOTE** (live Blackwell G4 verified: **`11,861.07 tok/s` `pp2048` (`11.71×`, `+3,942 tok/s`!)**, **`6,963.55 tok/s` `pp512` (`6.70×`)**, **`531.24 tok/s` `b4_mtp0_base` (`+5.1%`, new record!)**, **`503.51` `b4_mtp3_base`**, **`368.42` `b4_mtp3_lora_stoch` (`+11.1%`)**, and **`3/3` native `sm_120` CUDA parity PASS**!).
+
+### 2026-12-21 — Opt #175: Combined Single-Launch Routed+Shared MoE LoRA (`-160` Launches, `2×`-Grid Down) + Fused `QuadB+SplitBA+DeltaNetGate` (`-60` Launches) + CUDA `Flat64` `pp512` & Coalesced `sWg` GateUp Epilogue + L2 `groupN` Swizzle
+
+- **Hypothesis:**
+  - Inspecting live Blackwell G4 `d1256e1` (`11,861.07 tok/s` `pp2048`, `6,963.55 tok/s` `pp512`, `368.42 tok/s` `b4_mtp3_lora_stoch` vs `503.51` `b4_mtp3_base`, `188` vs `288` gpu tok/s `b1_mtp3`) revealed two high-leverage remaining bottlenecks:
+    1. **LoRA decode launch & SM-occupancy overhead (`+460` extra sequential kernel launches per verify pass across 40 layers, `+7.0 ms/batched-step` at `B=4` and `+3.4 ms/step` at `B=1` despite `< 0.3 ms` theoretical weight bandwidth):**
+       - Every MoE layer (`40×`) ran **3 sequential launches** for Gate+Up LoRA (`moeLoraGroupedMetaGateUp` + `shGateUp Stage-A` + `shGateUp Stage-B`, the last launching only `16` blocks on 188 SMs!) and **3 sequential launches** for Down LoRA (`moeLoraGroupedMetaDown` with `grid.x=1` doing 2 serial `halfPass` loops + `shDown Stage-A` + `shDown Stage-B` launching only `32` blocks!). Combining routed-MoE (`r <= 8`) + shared-expert (`r <= 32`, fused A+B in `sTmp[4*32]` with zero global `loraTmp` traffic) into **1 launch for Gate+Up** and **1 `2×`-grid (`1024 cols/block`) launch for Down** eliminates **`160` kernel launches/step** and doubles `moeDown` LoRA SM occupancy on Blackwell.
+       - Every DeltaNet layer (`30×`) with `ssmAlpha/ssmBeta` LoRA ran `gpuSplitCols` + `gpuLoraAddQuad` + `gpuDeltaNetGate` (4 launches). Fusing packed-BA read and `softplus*ssmA` / `sigmoid` activation directly into `loraProjectQuadBAdd{Wmma64x16,Tile8,Tile16}` eliminates **`60` kernel launches/step** (`220` launches eliminated total!).
+       - Upgrading `loraProjectB*Wmma64x16` epilogue stores from scalar float writes to 128-bit `wmmaStoreF32x4Dev` finishes coalescing Stage-B writes.
+    2. **Prefill `pp512` (`6,964 tok/s`, `78.5 ms`) & `pp2048` (`11,861 tok/s`, `181.7 ms`) bottlenecks:**
+       - `flat64MinAvg` was `24` for `cu >= 32`, forcing `pp512` (`547 × 8 / 256 = 17.1` avg pairs/expert) onto `Flat32` (no PipeW prefetch, no `128×64` Down reuse, no 128-bit NT epilogue). Lowering `flat64MinAvg` to `12` on CUDA immediately upgrades `pp512` to `Flat64ParSkip` + `moeDownFlat128x64Pair` while leaving AMD HIP unchanged.
+       - `defineMoeGateUpFlatQ4K` wrote `interOut` (`708 MB` across 40 layers at `pp2048`) via scalar 16-bit stores; reusing dead `sWg` (`EpStride = 68`) emits coalesced 128-bit cacheable stores keeping `interOut` hot in Blackwell's 96 MiB L2 for `moeDownFlat128x64`.
+       - Parallelizing tile & sentinel writes in `moeBuildTilesKernel`, enabling `groupN = 4` L2 swizzle on large-CU CUDA (`cu >= 64`) in `linear*Wmma64x128` and `hcUpGatedMeanWmma64x128`, and capping CUDA `hcDownInj1MBlk32` `maxSplits` to `12` (cutting `pp512` from 21 to 12 partial-sum slices) trim remaining prefill overhead.
+- **Baseline / Machine:** `d1256e1` live Blackwell G4 baseline (`11,861.07` `pp2048`, `6,963.55` `pp512`, `531.24` `b4_mtp0_base`, `503.51` `b4_mtp3_base`, `368.42` `b4_mtp3_lora_stoch`, `172.16` `b1_mtp3_lora_greedy`).
+- **Exact change:**
+  - `src/hippo_leap/gpu/kernels_lora.nim`:
+    - Added single-launch combined routed+shared kernels `moeLoraGroupedMetaGateUpWithShFusedVec4F16Kernel` & `moeLoraGroupedMetaDownWithShFusedVec4F16Kernel` (with `grid.x = ceil((outDim/4)/256)` = `2` for `outDim = 2048`, zero global `loraTmp` for shared expert) and dispatch procs `gpuMoeLoraGateUpWithShGroupedMeta` / `gpuMoeLoraDownWithShGroupedMeta`; upgraded standalone CUDA `gpuMoeLoraDownAddGroupedMeta` to use the `2×`-grid kernel.
+    - Added optional `baRawPacked`, `dtBias`, `ssmA` fused split + `DeltaNetGate` epilogue to `loraProjectQuadBAddWmma64x16F32Kernel`, `loraProjectQuadBAddTile8/16F16Kernel`, `gpuLoraAddQuad`, and `canLoraAddQuadFusedGate`.
+    - Upgraded `loraProjectB*Wmma64x16` epilogue stores to 128-bit `wmmaStoreF32x4Dev`.
+  - `src/hippo_leap/gpu/engine.nim`:
+    - Wired `gpuMoeLoraGateUpWithShGroupedMeta` and `gpuMoeLoraDownWithShGroupedMeta` across all Tile4 MoE decode/verify paths (`seqLen in 2..4` and `5..16`), and wired fused `maybeLoraAddQuad(..., baRawPacked = s2, dtBias = ..., ssmA = ...)` across both batched and unbatched DeltaNet paths.
+  - `src/hippo_leap/gpu/kernels_moe.nim`:
+    - Lowered `flat64MinAvg` to `12` on CUDA (`canMoePrefillFlatWithShGate` & `gpuMoePrefillGrouped`), added coalesced 128-bit cacheable `sWg` epilogue to `defineMoeGateUpFlatQ4K`, and parallelized tile + `-1` tail emission in `moeBuildTilesKernel`.
+  - `src/hippo_leap/gpu/kernels_quant.nim` & `src/hippo_leap/gpu/kernels_qwen4.nim`:
+    - Enabled `groupN = 4` (or `2`) L2 swizzle on large-CU CUDA (`cu >= 64`) in `launchWmmaPrefill128F16X` and `gpuHcUpGatedMeanQuant`; capped CUDA `hcDownInj1MBlk32` `maxSplits` at `12`.
+  - `tests/simple_moe_lora_grouped.nim`:
+    - Added `testOpt175FusedMoeShAndQuadGateEquivalence` verifying combined routed+shared GateUp & 2×-grid Down (`seqLen = 4, 16`, F32 & FP16) and fused `QuadB+SplitBA+DeltaNetGate` (`seqLen = 4, 16`) against reference paths.
+- **Verification evidence:**
+  - **Live NVIDIA CUDA parity (`burtgang` GTX 1070 `sm_61`, ZERO new Xid errors `10 -> 10`, 9/9 PASS with `[OK]` verified):**
+    - Default `sm_61`, `HIPPO_LEAP_FORCE_CUDA_WMMA=large`, and `HIPPO_LEAP_FORCE_CUDA_WMMA=1` across `simple_gpu_kernels`, `simple_moe_lora_grouped` (including all 6 new Opt #175 GPU parity checks!), and `simple_vision_kernels` — ALL 9/9 PASS.
+  - **Cross-compiles + CPU tests (`high-steel`, `nice -n 19`, zero local GPU runs):** `sm_120`, `sm_90`, `sm_80` CUDA & `gfx1100` AMD HIP release builds + `make test`, `make test-scheduler`, `make test-moe-lora-grouped`, `make test-vision`, `test_vision_image`, `test_responses_api` — ALL PASS.
 - **Verdict:** **PROMOTE** (ready for live Blackwell G4 re-benchmark!).

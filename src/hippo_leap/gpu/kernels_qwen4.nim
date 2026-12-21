@@ -6195,7 +6195,9 @@ proc gpuHcUpGatedMeanQuant*(mixedOut, xn, lo, wUpData: pointer,
         let blk256 = newDim3(256'u32)
         var lo16F = if loIsFp16: 1'i32 else: 0'i32
         var mb = dBlks.cint; var nb = tBlks128.cint
-        var gn = if getCachedGpuCuCount() <= 16: 1'i32
+        var gn = if HippoRuntime == "CUDA" and getCachedGpuCuCount() >= 64:
+                   if tBlks128 >= 4: 4'i32 elif tBlks128 >= 2: 2'i32 else: 1'i32
+                 elif getCachedGpuCuCount() <= 16: 1'i32
                  elif tBlks128 >= 2 and getCachedGpuCuCount() <= 40: 4'i32
                  else: 1'i32
         if xnIsFp16:
@@ -14122,7 +14124,7 @@ proc gpuHcDownInjectSiluPrefillWmma*(loOut, injectOut, partBuf, xn, wDownData, w
     # Align grid = tBlks * kSplits to exact full waves (2 waves on 96-CU gfx1100, 4 on 40-CU gfx1151, 1 on small iGPUs).
     let targetBlocks = if cu >= 64: cu * 2 elif cu >= 16: cu * 4 else: max(1, cu * 2)
     var kSplits = max(1, (targetBlocks + tBlks - 1) div tBlks)
-    let maxSplits = if useBn32: 24 else: 16
+    let maxSplits = if HippoRuntime == "CUDA" and useBn32: 12 elif useBn32: 24 else: 16
     if kSplits > maxSplits:
       kSplits = maxSplits
     if kSplits > kTiles:
