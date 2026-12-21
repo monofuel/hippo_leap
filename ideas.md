@@ -2947,4 +2947,28 @@ For each completed experiment record:
     - `HIPPO_LEAP_FORCE_CUDA_WMMA=large` (exact `sm_120` default mode): `simple_gpu_kernels`, `simple_moe_lora_grouped`, `simple_vision_kernels` — ALL PASS.
     - `HIPPO_LEAP_FORCE_CUDA_WMMA=1` (full small+large WMMA parity): `simple_gpu_kernels`, `simple_moe_lora_grouped`, `simple_vision_kernels` — ALL PASS.
   - **Cross-compiles + CPU tests (`high-steel`):** `sm_120`, `sm_80`, `gfx1100` HIP release builds + `make test`, `make test-scheduler`, `make test-moe-lora-grouped`, `make test-vision` — ALL PASS.
+- **Verdict:** **PROMOTE** (live Blackwell G4 verified: `6,471.37 tok/s` `pp2048` `6.38×`, `5,984.80 tok/s` `pp512` `5.76×`, `524.08 tok/s` `b4_mtp0`, `514.14 tok/s` `b4_mtp3`, `309.38 tok/s` `b4_mtp3_lora_stoch`, `3/3` native `sm_120` parity PASS).
+
+### 2026-12-21 — Opt #172: FP16 Bit-Trick (`PRMT` + `0x64006400` + `HFMA2`/`HMUL2`) `Q4_K`/`Q6_K` Prefill Tile Unpack + High-Occupancy 64T `Tile8`/`Tile16` LoRA Stage-B & Branch-Free Aligned LoRA Stage-A
+
+- **Hypothesis:**
+  - Live Blackwell G4 `52dbc38` achieved `6,471.37 tok/s` `pp2048` (`333.6 ms`) and `514.14 tok/s` `b4_mtp3_base` vs `309.38 tok/s` `b4_mtp3_lora_stoch` (`+9.04 ms/step` pure LoRA GPU overhead for `390` dense `r=32` LoRA pairs at `seqLen=16`) and `190.82 tok/s` `b1_mtp3_lora_greedy` (`+3.23 ms/step` at `seqLen=4`).
+  - **Prefill (`pp2048`/`pp512`) bottleneck:** All 16 hot `Q4_K` & `Q6_K` WMMA prefill and LM-head kernels (`linearQ4K/Q6K 64×128`, `fusedGateUpQ4K`, `defineMoeGateUpFlatQ4K`, `moeDownFlat128x64Pair{Q4K,Q6K}`, `defineMoeDownFlatQ6K`, `hcUpGatedMean64x128Q4K{,Fast256}`, `hcDownInj4MBlk128{Q4K,Q6K,Q6K_Q4K}`, `lmHeadArgmaxQ6K`) were still unpacking weights via scalar FP32 `I2F + FFMA + F2FP` (~44–48 scalar ops/thread per 4–8 weights) instead of packed `PRMT`/`v_perm_b32` + FP16 bit-trick `0x64006400` (`HADD2 + HFMA2`/`HMUL2`).
+  - **LoRA decode (`b4_mtp3_lora_stoch` & `b1_mtp3_lora_greedy`) bottleneck:**
+    1. All 6 Stage-B `Tile8` kernels launched `256` threads/block -> only `4–34` blocks across Blackwell's `188` SMs (2–18% SM utilization!), AND at `seqLen=16` (`b4_mtp3`) launched `grid.y=2`, reading every `B_T` matrix twice from GDDR7.
+    2. Stage-A `loraATileDotBody` (all `390` dense pairs) issued `18` alignment-branched `hippoLoadU64`/`hippoLoadF32x4` per loop iteration on guaranteed 16B-aligned `(inDim and 7) == 0` buffers, and on CUDA called `wmmaFdot2Dev` inside `for t in 0 ..< tileT`, redundantly converting `a0..a7` from FP16->FP32 `16×` per iteration.
+    3. Non-fused Full-Attention `wk`/`wv` fallback paths split `gpuLinearDual` into 2 separate base GEMMs + 2 separate `maybeLoraAdd` calls when `hasLora` was true.
+- **Baseline / Machine:** `52dbc38` live Blackwell G4 baseline (`6,471.37` `pp2048`, `5,984.80` `pp512`, `524.08` `b4_mtp0`, `514.14` `b4_mtp3`, `309.38` `b4_mtp3_lora_stoch`, `190.82` `b1_mtp3_lora_greedy`).
+- **Exact change:**
+  - `src/hippo_leap/gpu/wmma_dev_helpers.hpp`: Added `wmmaUnpackQ4LoHi4U64Dev` (`__byte_perm`/`__builtin_amdgcn_perm` + `0x64006400` + `__hsub2` + `__hfma2`) and `wmmaUnpackQ6Half4U64Dev` (word-level nibble/2-bit extract + `__byte_perm`/`__builtin_amdgcn_perm` + `0x64206420` + `__hsub2` + `__hmul2`), keeping `< sm_53` scalar fallback cleanly guarded.
+  - `src/hippo_leap/gpu/{kernels_quant,kernels_moe,kernels_qwen4}.nim`: Wired `wmmaUnpackQ4LoHi4U64Dev` and `wmmaUnpackQ6Half4U64Dev` across all 16 hot `Q4_K`/`Q6_K` WMMA prefill, MoE, HC, and LM-head kernels (plus `hippoLoadU64Aligned` on `Q4_K` HC inject loaders).
+  - `src/hippo_leap/gpu/kernels_lora.nim`:
+    - Parameterized all 6 Stage-B tiled kernels (`Single`, `Dual`, `Triple`, `Quad`, `DualBWrite`, `BAddWeighted`) via `defineLoraBTileKernels` with **`LoraTileBThreads = 64`** (**4× more blocks across SMs** — `32–130` blocks) and generated both **`Tile8`** (`seqLen <= 8`) and **`Tile16`** (`seqLen > 8`, **1× `B_T` DRAM read** at `seqLen = 16`).
+    - Replaced alignment-branched `hippoLoadU64`/`hippoLoadF32x4` with branch-free **`hippoLoadU64Aligned`/`hippoLoadF32x4Aligned`** across `loraATileDotBody`, LoRA WMMA Stage-A/B kernels, and `moeLoraGroupedMeta*` kernels; hoisted `a` FP16->FP32 conversion outside the token loop on CUDA (`HippoRuntime != "CUDA"` keeps HIP `v_dot2_f32_f16`).
+  - `src/hippo_leap/gpu/engine.nim`: Kept `gpuLinearDual(wk, wv)` + `maybeLoraAddDual(wk, wv)` fused when `hasLora` is active.
+  - `tests/simple_gpu_kernels.nim`: Made `testOpt91` Q4_K MoE Down BF16 `pairOut` check cancellation-aware (`sumAbs`) for 1-BF16-ULP rounding on cancelled expert sums.
+- **Verification evidence:**
+  - **Live NVIDIA CUDA parity (`burtgang` GTX 1070 `sm_61`, ZERO new Xid errors `10 -> 10`, 9/9 PASS):**
+    - Default `sm_61`, `HIPPO_LEAP_FORCE_CUDA_WMMA=large` (exact `sm_120` mode), and `HIPPO_LEAP_FORCE_CUDA_WMMA=1` across `simple_gpu_kernels`, `simple_moe_lora_grouped`, and `simple_vision_kernels` — ALL 9/9 PASS.
+  - **Cross-compiles + CPU tests (`high-steel`, `nice -n 19`, zero local GPU runs):** `sm_120`, `sm_80`, `gfx1100` AMD HIP release builds + `make test`, `make test-scheduler`, `make test-moe-lora-grouped`, `make test-vision` — ALL PASS.
 - **Verdict:** **PROMOTE** (ready for live Blackwell G4 re-benchmark!).

@@ -4046,13 +4046,11 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                                  hp.nHead, hp.headDim, ropeDim, seqLen,
                                  hasQGate = false, hp.rmsEps, hp.ropeFreqBase, neox, stream)
 
-    if not hasLora:
-      gpuLinearDual(s1, s3, xNorm, lw.wk, lw.wv, seqLen, stream)
-    else:
-      gpuLinear(s1, xNorm, lw.wk, seqLen, stream)
-      maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].wk, seqLen)
-      gpuLinear(s3, xNorm, lw.wv, seqLen, stream)
-      maybeLoraAdd(engine, s3, xNorm, engine.lora.layers[layerIdx].wv, seqLen)
+    gpuLinearDual(s1, s3, xNorm, lw.wk, lw.wv, seqLen, stream)
+    if hasLora:
+      maybeLoraAddDual(engine, s1, s3, xNorm,
+                       engine.lora.layers[layerIdx].wk,
+                       engine.lora.layers[layerIdx].wv, seqLen)
     gpuPrepKvRmsRopeStoreBatched(kvKPtr, kvVPtr, s1, s3, lw.attnKNorm.devPtr,
                                  engine.ws.batchPosBuf.devPtr, engine.ws.batchSlotBuf.devPtr,
                                  hp.nHeadKv, hp.headDim, ropeDim, engine.maxContextLen, seqLen,
@@ -4377,13 +4375,12 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
           maybeLoraAddDual(engine, s1, s3, xF16,
                            engine.lora.layers[layerIdx].wk,
                            engine.lora.layers[layerIdx].wv, seqLen, xIsFp16 = true)
-    elif not hasLora:
-      gpuLinearDual(s1, s3, xNorm, lw.wk, lw.wv, seqLen, stream)
     else:
-      gpuLinear(s1, xNorm, lw.wk, seqLen, stream)
-      maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].wk, seqLen)
-      gpuLinear(s3, xNorm, lw.wv, seqLen, stream)
-      maybeLoraAdd(engine, s3, xNorm, engine.lora.layers[layerIdx].wv, seqLen)
+      gpuLinearDual(s1, s3, xNorm, lw.wk, lw.wv, seqLen, stream)
+      if hasLora:
+        maybeLoraAddDual(engine, s1, s3, xNorm,
+                         engine.lora.layers[layerIdx].wk,
+                         engine.lora.layers[layerIdx].wv, seqLen)
     if useDevPos:
       gpuPrepKvRmsRopeStoreDevPos(kvKPtr, kvVPtr,
                                   s1, s3, lw.attnKNorm.devPtr, posPtr,
@@ -4701,13 +4698,12 @@ proc runGatedAttentionKvOnly(engine: var HippoEngine, lw: GpuLayer, layerIdx: in
       maybeLoraAddDual(engine, s1, s3, xF16,
                        engine.lora.layers[layerIdx].wk,
                        engine.lora.layers[layerIdx].wv, seqLen, xIsFp16 = true)
-  elif not hasLora:
-    gpuLinearDual(s1, s3, xNorm, lw.wk, lw.wv, seqLen, stream)
   else:
-    gpuLinear(s1, xNorm, lw.wk, seqLen, stream)
-    maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].wk, seqLen)
-    gpuLinear(s3, xNorm, lw.wv, seqLen, stream)
-    maybeLoraAdd(engine, s3, xNorm, engine.lora.layers[layerIdx].wv, seqLen)
+    gpuLinearDual(s1, s3, xNorm, lw.wk, lw.wv, seqLen, stream)
+    if hasLora:
+      maybeLoraAddDual(engine, s1, s3, xNorm,
+                       engine.lora.layers[layerIdx].wk,
+                       engine.lora.layers[layerIdx].wv, seqLen)
 
   if isBatch:
     gpuPrepKvRmsRopeStoreBatched(kvKPtr, kvVPtr, s1, s3, lw.attnKNorm.devPtr,

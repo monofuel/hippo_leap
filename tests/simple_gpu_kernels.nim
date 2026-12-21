@@ -8429,6 +8429,7 @@ proc testOpt91CompactStage1MoeDown128Q4KAndPleConv16(stream: HippoStream) =
     var dRowTmp = newSeq[float32](MInter)
     for t in [0, 33, 65, 67]:
       var accTok = newSeq[float32](MEmb)
+      var sumAbs = newSeq[float32](MEmb)
       for s in 0 ..< MTopK:
         let ex = int(idxH[t * MTopK + s])
         let wt = wtsH[t * MTopK + s]
@@ -8449,8 +8450,9 @@ proc testOpt91CompactStage1MoeDown128Q4KAndPleConv16(stream: HippoStream) =
           var dd = 0.0'f32
           for c in 0 ..< MInter: dd += dRowTmp[c] * interTok[c]
           accTok[r] += wt * dd
+          sumAbs[r] += abs(wt * dd)
       for r in 0 ..< MEmb:
-        doAssert approxEq(hGot[t * MEmb + r], accTok[r], max(2e-2'f32, abs(accTok[r]) * 3e-2'f32)),
+        doAssert approxEq(hGot[t * MEmb + r], accTok[r], max(2e-2'f32, max(abs(accTok[r]) * 3e-2'f32, sumAbs[r] * 1.5e-2'f32))),
           "opt91 MoE Down 128x64 Q4K mismatch at tok=" & $t & " r=" & $r
     freeGpuBuf(mGB); freeGpuBuf(mUB); freeGpuBuf(mDB)
     freeGpuBuf(x32B); freeGpuBuf(x16B); freeGpuBuf(idxB); freeGpuBuf(wtsB)

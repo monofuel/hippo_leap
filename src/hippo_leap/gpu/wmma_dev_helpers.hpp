@@ -275,6 +275,88 @@ static __device__ __forceinline__ unsigned int wmmaUnpackQ6Sub32Half2Dev(unsigne
 #endif
 }
 
+// Fast FP16 bit-trick unpack of 4 Q4_K bytes -> two uint64 (4x FP16 lo nibbles, 4x FP16 hi nibbles).
+static __device__ __forceinline__ void wmmaUnpackQ4LoHi4U64Dev(
+    unsigned int q4w, unsigned int ds0H2, unsigned int md0H2,
+    unsigned int ds1H2, unsigned int md1H2,
+    void* outLo, void* outHi) {
+#if defined(__CUDACC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 530)
+  unsigned int lo01 = (q4w & 0x0000000Fu) | ((q4w & 0x00000F00u) << 8);
+  unsigned int lo23 = ((q4w >> 16) & 0x0000000Fu) | ((q4w >> 8) & 0x000F0000u);
+  unsigned int hi01 = ((q4w >> 4) & 0x0000000Fu) | ((q4w & 0x0000F000u) << 4);
+  unsigned int hi23 = ((q4w >> 20) & 0x0000000Fu) | ((q4w >> 12) & 0x000F0000u);
+  unsigned int rLo01 = wmmaUnpackQ4Half2Dev(lo01, ds0H2, md0H2);
+  unsigned int rLo23 = wmmaUnpackQ4Half2Dev(lo23, ds0H2, md0H2);
+  unsigned int rHi01 = wmmaUnpackQ4Half2Dev(hi01, ds1H2, md1H2);
+  unsigned int rHi23 = wmmaUnpackQ4Half2Dev(hi23, ds1H2, md1H2);
+#else
+  unsigned int lo4b = q4w & 0x0F0F0F0Fu;
+  unsigned int hi4b = (q4w >> 4) & 0x0F0F0F0Fu;
+#ifdef __CUDACC__
+  unsigned int hLo01 = __byte_perm(lo4b, 0x00006400u, 0x5150u);
+  unsigned int hLo23 = __byte_perm(lo4b, 0x00006400u, 0x5352u);
+  unsigned int hHi01 = __byte_perm(hi4b, 0x00006400u, 0x5150u);
+  unsigned int hHi23 = __byte_perm(hi4b, 0x00006400u, 0x5352u);
+#else
+  unsigned int hLo01 = __builtin_amdgcn_perm(0x00006400u, lo4b, 0x05010500u);
+  unsigned int hLo23 = __builtin_amdgcn_perm(0x00006400u, lo4b, 0x05030502u);
+  unsigned int hHi01 = __builtin_amdgcn_perm(0x00006400u, hi4b, 0x05010500u);
+  unsigned int hHi23 = __builtin_amdgcn_perm(0x00006400u, hi4b, 0x05030502u);
+#endif
+  unsigned int b1024 = 0x64006400u;
+  __half2 bias = *reinterpret_cast<__half2*>(&b1024);
+  __half2 ds0 = *reinterpret_cast<__half2*>(&ds0H2);
+  __half2 md0 = *reinterpret_cast<__half2*>(&md0H2);
+  __half2 ds1 = *reinterpret_cast<__half2*>(&ds1H2);
+  __half2 md1 = *reinterpret_cast<__half2*>(&md1H2);
+  __half2 wLo01 = __hfma2(__hsub2(*reinterpret_cast<__half2*>(&hLo01), bias), ds0, md0);
+  __half2 wLo23 = __hfma2(__hsub2(*reinterpret_cast<__half2*>(&hLo23), bias), ds0, md0);
+  __half2 wHi01 = __hfma2(__hsub2(*reinterpret_cast<__half2*>(&hHi01), bias), ds1, md1);
+  __half2 wHi23 = __hfma2(__hsub2(*reinterpret_cast<__half2*>(&hHi23), bias), ds1, md1);
+  unsigned int rLo01 = *reinterpret_cast<unsigned int*>(&wLo01);
+  unsigned int rLo23 = *reinterpret_cast<unsigned int*>(&wLo23);
+  unsigned int rHi01 = *reinterpret_cast<unsigned int*>(&wHi01);
+  unsigned int rHi23 = *reinterpret_cast<unsigned int*>(&wHi23);
+#endif
+  *reinterpret_cast<unsigned long long*>(outLo) = static_cast<unsigned long long>(rLo01) | (static_cast<unsigned long long>(rLo23) << 32);
+  *reinterpret_cast<unsigned long long*>(outHi) = static_cast<unsigned long long>(rHi01) | (static_cast<unsigned long long>(rHi23) << 32);
+}
+
+// Fast FP16 bit-trick unpack of 4 Q6_K quants -> uint64 (4x FP16).
+static __device__ __forceinline__ unsigned long long wmmaUnpackQ6Half4U64Dev(
+    unsigned int qlw, unsigned int qhw, unsigned int qlSh, unsigned int qhSh, unsigned int scH2) {
+  unsigned int q4b = ((qlw >> qlSh) & 0x0F0F0F0Fu) | (((qhw >> qhSh) & 0x03030303u) << 4);
+#if defined(__CUDACC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 530)
+  unsigned int p01 = (q4b & 0x000000FFu) | ((q4b & 0x0000FF00u) << 8);
+  unsigned int p23 = ((q4b >> 16) & 0x000000FFu) | ((q4b >> 8) & 0x00FF0000u);
+  unsigned int q01 = wmmaUnpackQ6Sub32Half2Dev(p01);
+  unsigned int q23 = wmmaUnpackQ6Sub32Half2Dev(p23);
+  float2 sc = __half22float2(*reinterpret_cast<__half2*>(&scH2));
+  float2 f01 = __half22float2(*reinterpret_cast<__half2*>(&q01));
+  float2 f23 = __half22float2(*reinterpret_cast<__half2*>(&q23));
+  __half2 r01h = __floats2half2_rn(f01.x * sc.x, f01.y * sc.y);
+  __half2 r23h = __floats2half2_rn(f23.x * sc.x, f23.y * sc.y);
+  unsigned int r01 = *reinterpret_cast<unsigned int*>(&r01h);
+  unsigned int r23 = *reinterpret_cast<unsigned int*>(&r23h);
+#else
+#ifdef __CUDACC__
+  unsigned int h01 = __byte_perm(q4b, 0x00006400u, 0x5150u);
+  unsigned int h23 = __byte_perm(q4b, 0x00006400u, 0x5352u);
+#else
+  unsigned int h01 = __builtin_amdgcn_perm(0x00006400u, q4b, 0x05010500u);
+  unsigned int h23 = __builtin_amdgcn_perm(0x00006400u, q4b, 0x05030502u);
+#endif
+  unsigned int b1056 = 0x64206420u;
+  __half2 bias = *reinterpret_cast<__half2*>(&b1056);
+  __half2 sc = *reinterpret_cast<__half2*>(&scH2);
+  __half2 r01h = __hmul2(__hsub2(*reinterpret_cast<__half2*>(&h01), bias), sc);
+  __half2 r23h = __hmul2(__hsub2(*reinterpret_cast<__half2*>(&h23), bias), sc);
+  unsigned int r01 = *reinterpret_cast<unsigned int*>(&r01h);
+  unsigned int r23 = *reinterpret_cast<unsigned int*>(&r23h);
+#endif
+  return static_cast<unsigned long long>(r01) | (static_cast<unsigned long long>(r23) << 32);
+}
+
 static __device__ __forceinline__ float wmmaDsSwizzleXor16F32Dev(float v) {
 #ifdef __CUDACC__
   return __shfl_xor_sync(0xFFFFFFFFu, v, 16);

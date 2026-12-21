@@ -5155,6 +5155,8 @@ when HasWmma16:
   proc wmmaPackSameHalf2Dev*(v: cfloat): uint32 {.importc: "wmmaPackSameHalf2Dev", header: WmmaDevHelpersHeader.}
   proc wmmaUnpackQ4Half2Dev*(bits02, dsH2, mdH2: uint32): uint32 {.importc: "wmmaUnpackQ4Half2Dev", header: WmmaDevHelpersHeader.}
   proc wmmaUnpackQ6Sub32Half2Dev*(bits02: uint32): uint32 {.importc: "wmmaUnpackQ6Sub32Half2Dev", header: WmmaDevHelpersHeader.}
+  proc wmmaUnpackQ4LoHi4U64Dev*(q4w, ds0H2, md0H2, ds1H2, md1H2: uint32, outLo, outHi: ptr uint64) {.importc: "wmmaUnpackQ4LoHi4U64Dev", header: WmmaDevHelpersHeader.}
+  proc wmmaUnpackQ6Half4U64Dev*(qlw, qhw, qlSh, qhSh, scH2: uint32): uint64 {.importc: "wmmaUnpackQ6Half4U64Dev", header: WmmaDevHelpersHeader.}
   proc wmmaDsSwizzleXor16F32Dev*(v: cfloat): cfloat {.importc: "wmmaDsSwizzleXor16F32Dev", header: WmmaDevHelpersHeader.}
   proc wmmaWarpAllReduceSumSwizzleDev*(v: cfloat): cfloat {.importc: "wmmaWarpAllReduceSumSwizzleDev", header: WmmaDevHelpersHeader.}
   proc wmmaAtomicAddF32Dev*(p: ptr cfloat, v: cfloat) {.importc: "wmmaAtomicAddF32Dev", header: WmmaDevHelpersHeader.}
@@ -6198,21 +6200,14 @@ when HasWmma16:
         let dMin = hippoHalfToFloat(uint16(h0 shr 16'u32))
         var sc0, mn0, sc1, mn1: uint32
         getScaleMinK4PairWords(sp, h1, h2, h3, sc0, mn0, sc1, mn1)
-        let d0 = dAll * cfloat(sc0); let m0 = -(dMin * cfloat(mn0))
-        let d1 = dAll * cfloat(sc1); let m1 = -(dMin * cfloat(mn1))
+        let ds0H2 = wmmaPackSameHalf2Dev(dAll * cfloat(sc0))
+        let md0H2 = wmmaPackSameHalf2Dev(-(dMin * cfloat(mn0)))
+        let ds1H2 = wmmaPackSameHalf2Dev(dAll * cfloat(sc1))
+        let md1H2 = wmmaPackSameHalf2Dev(-(dMin * cfloat(mn1)))
         template u4(q4w: uint32, qOff: static int) =
-          let b0 = q4w and 0xFF'u32; let b1 = (q4w shr 8'u32) and 0xFF'u32
-          let b2 = (q4w shr 16'u32) and 0xFF'u32; let b3 = q4w shr 24'u32
-          cast[ptr uint64](addr sW[oLo + qOff])[] = wmmaPackHalf4Dev(
-            hippoFmaf(d0, cfloat(b0 and 0x0F'u32), m0),
-            hippoFmaf(d0, cfloat(b1 and 0x0F'u32), m0),
-            hippoFmaf(d0, cfloat(b2 and 0x0F'u32), m0),
-            hippoFmaf(d0, cfloat(b3 and 0x0F'u32), m0))
-          cast[ptr uint64](addr sW[oLo + 32 + qOff])[] = wmmaPackHalf4Dev(
-            hippoFmaf(d1, cfloat(b0 shr 4'u32), m1),
-            hippoFmaf(d1, cfloat(b1 shr 4'u32), m1),
-            hippoFmaf(d1, cfloat(b2 shr 4'u32), m1),
-            hippoFmaf(d1, cfloat(b3 shr 4'u32), m1))
+          wmmaUnpackQ4LoHi4U64Dev(q4w, ds0H2, md0H2, ds1H2, md1H2,
+                                  cast[ptr uint64](addr sW[oLo + qOff]),
+                                  cast[ptr uint64](addr sW[oLo + 32 + qOff]))
         u4(uint32(q64 and 0xFFFFFFFF'u64), 0)
         u4(uint32(q64 shr 32'u64), 4)
       else:
@@ -6339,25 +6334,14 @@ when HasWmma16:
       let hIdx = (kCol shr 7'i32) and 1'i32
       if okRow:
         let scSh = sh0 + uint32(spRel * 32'i32)
-        let dA = dVal * cfloat(cast[int8](uint8((sc64 shr scSh) and 0xFF'u64)))
-        let dB = dVal * cfloat(cast[int8](uint8((sc64 shr (scSh + 16'u32)) and 0xFF'u64)))
+        let dAH2 = wmmaPackSameHalf2Dev(dVal * cfloat(cast[int8](uint8((sc64 shr scSh) and 0xFF'u64))))
+        let dBH2 = wmmaPackSameHalf2Dev(dVal * cfloat(cast[int8](uint8((sc64 shr (scSh + 16'u32)) and 0xFF'u64))))
         let qlSh = uint32(spRel * 4'i32)
         let qhSh0 = uint32(spRel * 4'i32)
         let qhSh1 = qhSh0 + 2'u32
         template u4(qlw0, qlw1, qhw: uint32, off: static int) =
-          block:
-            let hb0 = qhw and 0xFF'u32; let hb1 = (qhw shr 8'u32) and 0xFF'u32
-            let hb2 = (qhw shr 16'u32) and 0xFF'u32; let hb3 = qhw shr 24'u32
-            let a0 = dA * cfloat(cint((((qlw0 and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb0 shr qhSh0) and 3'u32) shl 4'u32)) - 32'i32)
-            let a1 = dA * cfloat(cint(((((qlw0 shr 8'u32) and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb1 shr qhSh0) and 3'u32) shl 4'u32)) - 32'i32)
-            let a2 = dA * cfloat(cint(((((qlw0 shr 16'u32) and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb2 shr qhSh0) and 3'u32) shl 4'u32)) - 32'i32)
-            let a3 = dA * cfloat(cint((((qlw0 shr 24'u32) shr qlSh) and 0x0F'u32) or (((hb3 shr qhSh0) and 3'u32) shl 4'u32)) - 32'i32)
-            cast[ptr uint64](addr sW[oLo + off])[] = wmmaPackHalf4Dev(a0, a1, a2, a3)
-            let b0 = dB * cfloat(cint((((qlw1 and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb0 shr qhSh1) and 3'u32) shl 4'u32)) - 32'i32)
-            let b1 = dB * cfloat(cint(((((qlw1 shr 8'u32) and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb1 shr qhSh1) and 3'u32) shl 4'u32)) - 32'i32)
-            let b2 = dB * cfloat(cint(((((qlw1 shr 16'u32) and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb2 shr qhSh1) and 3'u32) shl 4'u32)) - 32'i32)
-            let b3 = dB * cfloat(cint((((qlw1 shr 24'u32) shr qlSh) and 0x0F'u32) or (((hb3 shr qhSh1) and 3'u32) shl 4'u32)) - 32'i32)
-            cast[ptr uint64](addr sW[oLo + 32 + off])[] = wmmaPackHalf4Dev(b0, b1, b2, b3)
+          cast[ptr uint64](addr sW[oLo + off])[] = wmmaUnpackQ6Half4U64Dev(qlw0, qhw, qlSh, qhSh0, dAH2)
+          cast[ptr uint64](addr sW[oLo + 32 + off])[] = wmmaUnpackQ6Half4U64Dev(qlw1, qhw, qlSh, qhSh1, dBH2)
         u4(uint32(ql0_64 and 0xFFFFFFFF'u64), uint32(ql1_64 and 0xFFFFFFFF'u64), uint32(qh_64 and 0xFFFFFFFF'u64), 0)
         u4(uint32(ql0_64 shr 32'u64), uint32(ql1_64 shr 32'u64), uint32(qh_64 shr 32'u64), 4)
       else:
@@ -6467,25 +6451,14 @@ when HasWmma16:
         let hIdx = (kCol shr 7'i32) and 1'i32
         if okRow:
           let scSh = sh0 + uint32(spRel * 32'i32)
-          let dA = dVal * cfloat(cast[int8](uint8((sc64 shr scSh) and 0xFF'u64)))
-          let dB = dVal * cfloat(cast[int8](uint8((sc64 shr (scSh + 16'u32)) and 0xFF'u64)))
+          let dAH2 = wmmaPackSameHalf2Dev(dVal * cfloat(cast[int8](uint8((sc64 shr scSh) and 0xFF'u64))))
+          let dBH2 = wmmaPackSameHalf2Dev(dVal * cfloat(cast[int8](uint8((sc64 shr (scSh + 16'u32)) and 0xFF'u64))))
           let qlSh = uint32(spRel * 4'i32)
           let qhSh0 = uint32(spRel * 4'i32)
           let qhSh1 = qhSh0 + 2'u32
           template u4(qlw0, qlw1, qhw: uint32, off: static int) =
-            block:
-              let hb0 = qhw and 0xFF'u32; let hb1 = (qhw shr 8'u32) and 0xFF'u32
-              let hb2 = (qhw shr 16'u32) and 0xFF'u32; let hb3 = qhw shr 24'u32
-              cast[ptr uint64](addr sW[oLo + off])[] = wmmaPackHalf4Dev(
-                dA * cfloat(cint((((qlw0 and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb0 shr qhSh0) and 3'u32) shl 4'u32)) - 32'i32),
-                dA * cfloat(cint(((((qlw0 shr 8'u32) and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb1 shr qhSh0) and 3'u32) shl 4'u32)) - 32'i32),
-                dA * cfloat(cint(((((qlw0 shr 16'u32) and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb2 shr qhSh0) and 3'u32) shl 4'u32)) - 32'i32),
-                dA * cfloat(cint((((qlw0 shr 24'u32) shr qlSh) and 0x0F'u32) or (((hb3 shr qhSh0) and 3'u32) shl 4'u32)) - 32'i32))
-              cast[ptr uint64](addr sW[oLo + 32 + off])[] = wmmaPackHalf4Dev(
-                dB * cfloat(cint((((qlw1 and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb0 shr qhSh1) and 3'u32) shl 4'u32)) - 32'i32),
-                dB * cfloat(cint(((((qlw1 shr 8'u32) and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb1 shr qhSh1) and 3'u32) shl 4'u32)) - 32'i32),
-                dB * cfloat(cint(((((qlw1 shr 16'u32) and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb2 shr qhSh1) and 3'u32) shl 4'u32)) - 32'i32),
-                dB * cfloat(cint((((qlw1 shr 24'u32) shr qlSh) and 0x0F'u32) or (((hb3 shr qhSh1) and 3'u32) shl 4'u32)) - 32'i32))
+            cast[ptr uint64](addr sW[oLo + off])[] = wmmaUnpackQ6Half4U64Dev(qlw0, qhw, qlSh, qhSh0, dAH2)
+            cast[ptr uint64](addr sW[oLo + 32 + off])[] = wmmaUnpackQ6Half4U64Dev(qlw1, qhw, qlSh, qhSh1, dBH2)
           u4(uint32(ql0_64 and 0xFFFFFFFF'u64), uint32(ql1_64 and 0xFFFFFFFF'u64), uint32(qh_64 and 0xFFFFFFFF'u64), 0)
           u4(uint32(ql0_64 shr 32'u64), uint32(ql1_64 shr 32'u64), uint32(qh_64 shr 32'u64), 4)
         else:
@@ -6727,25 +6700,14 @@ when HasWmma16:
         let hIdx = (kCol shr 7'i32) and 1'i32
         if okRow:
           let scSh = sh0 + uint32(spRel * 32'i32)
-          let dA = dVal * cfloat(cast[int8](uint8((sc64 shr scSh) and 0xFF'u64)))
-          let dB = dVal * cfloat(cast[int8](uint8((sc64 shr (scSh + 16'u32)) and 0xFF'u64)))
+          let dAH2 = wmmaPackSameHalf2Dev(dVal * cfloat(cast[int8](uint8((sc64 shr scSh) and 0xFF'u64))))
+          let dBH2 = wmmaPackSameHalf2Dev(dVal * cfloat(cast[int8](uint8((sc64 shr (scSh + 16'u32)) and 0xFF'u64))))
           let qlSh = uint32(spRel * 4'i32)
           let qhSh0 = uint32(spRel * 4'i32)
           let qhSh1 = qhSh0 + 2'u32
           template u4(qlw0, qlw1, qhw: uint32, off: static int) =
-            block:
-              let hb0 = qhw and 0xFF'u32; let hb1 = (qhw shr 8'u32) and 0xFF'u32
-              let hb2 = (qhw shr 16'u32) and 0xFF'u32; let hb3 = qhw shr 24'u32
-              cast[ptr uint64](addr sW[oLo + off])[] = wmmaPackHalf4Dev(
-                dA * cfloat(cint((((qlw0 and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb0 shr qhSh0) and 3'u32) shl 4'u32)) - 32'i32),
-                dA * cfloat(cint(((((qlw0 shr 8'u32) and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb1 shr qhSh0) and 3'u32) shl 4'u32)) - 32'i32),
-                dA * cfloat(cint(((((qlw0 shr 16'u32) and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb2 shr qhSh0) and 3'u32) shl 4'u32)) - 32'i32),
-                dA * cfloat(cint((((qlw0 shr 24'u32) shr qlSh) and 0x0F'u32) or (((hb3 shr qhSh0) and 3'u32) shl 4'u32)) - 32'i32))
-              cast[ptr uint64](addr sW[oLo + 32 + off])[] = wmmaPackHalf4Dev(
-                dB * cfloat(cint((((qlw1 and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb0 shr qhSh1) and 3'u32) shl 4'u32)) - 32'i32),
-                dB * cfloat(cint(((((qlw1 shr 8'u32) and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb1 shr qhSh1) and 3'u32) shl 4'u32)) - 32'i32),
-                dB * cfloat(cint(((((qlw1 shr 16'u32) and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb2 shr qhSh1) and 3'u32) shl 4'u32)) - 32'i32),
-                dB * cfloat(cint((((qlw1 shr 24'u32) shr qlSh) and 0x0F'u32) or (((hb3 shr qhSh1) and 3'u32) shl 4'u32)) - 32'i32))
+            cast[ptr uint64](addr sW[oLo + off])[] = wmmaUnpackQ6Half4U64Dev(qlw0, qhw, qlSh, qhSh0, dAH2)
+            cast[ptr uint64](addr sW[oLo + 32 + off])[] = wmmaUnpackQ6Half4U64Dev(qlw1, qhw, qlSh, qhSh1, dBH2)
           u4(uint32(ql0_64 and 0xFFFFFFFF'u64), uint32(ql1_64 and 0xFFFFFFFF'u64), uint32(qh_64 and 0xFFFFFFFF'u64), 0)
           u4(uint32(ql0_64 shr 32'u64), uint32(ql1_64 shr 32'u64), uint32(qh_64 shr 32'u64), 4)
         else:
@@ -8140,17 +8102,13 @@ when HasWmma16:
         if rowOk:
           var sc0, mn0, sc1, mn1: uint32
           getScaleMinK4PairWords(sp, h1, h2, h3, sc0, mn0, sc1, mn1)
-          let d0 = dAll * cfloat(sc0); let m0 = -(dMin * cfloat(mn0))
-          let d1 = dAll * cfloat(sc1); let m1 = -(dMin * cfloat(mn1))
+          let ds0H2 = wmmaPackSameHalf2Dev(dAll * cfloat(sc0))
+          let md0H2 = wmmaPackSameHalf2Dev(-(dMin * cfloat(mn0)))
+          let ds1H2 = wmmaPackSameHalf2Dev(dAll * cfloat(sc1))
+          let md1H2 = wmmaPackSameHalf2Dev(-(dMin * cfloat(mn1)))
           template u4(q4w: uint32, qOff: static int) =
-            let b0 = q4w and 0xFF'u32; let b1 = (q4w shr 8'u32) and 0xFF'u32
-            let b2 = (q4w shr 16'u32) and 0xFF'u32; let b3 = q4w shr 24'u32
-            let pLo = wmmaPackHalf4Dev(
-              hippoFmaf(d0, cfloat(b0 and 0x0F'u32), m0), hippoFmaf(d0, cfloat(b1 and 0x0F'u32), m0),
-              hippoFmaf(d0, cfloat(b2 and 0x0F'u32), m0), hippoFmaf(d0, cfloat(b3 and 0x0F'u32), m0))
-            let pHi = wmmaPackHalf4Dev(
-              hippoFmaf(d1, cfloat(b0 shr 4'u32), m1), hippoFmaf(d1, cfloat(b1 shr 4'u32), m1),
-              hippoFmaf(d1, cfloat(b2 shr 4'u32), m1), hippoFmaf(d1, cfloat(b3 shr 4'u32), m1))
+            var pLo, pHi: uint64
+            wmmaUnpackQ4LoHi4U64Dev(q4w, ds0H2, md0H2, ds1H2, md1H2, addr pLo, addr pHi)
             if wIsUp == 0'i32:
               cast[ptr uint64](addr sWg[oLo + qOff])[] = pLo
               cast[ptr uint64](addr sWg[oLo + 32 + qOff])[] = pHi
@@ -10459,25 +10417,14 @@ when HasWmma16:
         let hIdx = (kCol shr 7'i32) and 1'i32
         if okRow:
           let scSh = sh0 + uint32(spRel * 32'i32)
-          let dA = dVal * cfloat(cast[int8](uint8((sc64 shr scSh) and 0xFF'u64)))
-          let dB = dVal * cfloat(cast[int8](uint8((sc64 shr (scSh + 16'u32)) and 0xFF'u64)))
+          let dAH2 = wmmaPackSameHalf2Dev(dVal * cfloat(cast[int8](uint8((sc64 shr scSh) and 0xFF'u64))))
+          let dBH2 = wmmaPackSameHalf2Dev(dVal * cfloat(cast[int8](uint8((sc64 shr (scSh + 16'u32)) and 0xFF'u64))))
           let qlSh = uint32(spRel * 4'i32)
           let qhSh0 = uint32(spRel * 4'i32)
           let qhSh1 = qhSh0 + 2'u32
           template u4(qlw0, qlw1, qhw: uint32, off: static int) =
-            block:
-              let hb0 = qhw and 0xFF'u32; let hb1 = (qhw shr 8'u32) and 0xFF'u32
-              let hb2 = (qhw shr 16'u32) and 0xFF'u32; let hb3 = qhw shr 24'u32
-              cast[ptr uint64](addr sW[oLo + off])[] = wmmaPackHalf4Dev(
-                dA * cfloat(cint((((qlw0 and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb0 shr qhSh0) and 3'u32) shl 4'u32)) - 32'i32),
-                dA * cfloat(cint(((((qlw0 shr 8'u32) and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb1 shr qhSh0) and 3'u32) shl 4'u32)) - 32'i32),
-                dA * cfloat(cint(((((qlw0 shr 16'u32) and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb2 shr qhSh0) and 3'u32) shl 4'u32)) - 32'i32),
-                dA * cfloat(cint((((qlw0 shr 24'u32) shr qlSh) and 0x0F'u32) or (((hb3 shr qhSh0) and 3'u32) shl 4'u32)) - 32'i32))
-              cast[ptr uint64](addr sW[oLo + 32 + off])[] = wmmaPackHalf4Dev(
-                dB * cfloat(cint((((qlw1 and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb0 shr qhSh1) and 3'u32) shl 4'u32)) - 32'i32),
-                dB * cfloat(cint(((((qlw1 shr 8'u32) and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb1 shr qhSh1) and 3'u32) shl 4'u32)) - 32'i32),
-                dB * cfloat(cint(((((qlw1 shr 16'u32) and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb2 shr qhSh1) and 3'u32) shl 4'u32)) - 32'i32),
-                dB * cfloat(cint((((qlw1 shr 24'u32) shr qlSh) and 0x0F'u32) or (((hb3 shr qhSh1) and 3'u32) shl 4'u32)) - 32'i32))
+            cast[ptr uint64](addr sW[oLo + off])[] = wmmaUnpackQ6Half4U64Dev(qlw0, qhw, qlSh, qhSh0, dAH2)
+            cast[ptr uint64](addr sW[oLo + 32 + off])[] = wmmaUnpackQ6Half4U64Dev(qlw1, qhw, qlSh, qhSh1, dBH2)
           u4(uint32(ql0_64 and 0xFFFFFFFF'u64), uint32(ql1_64 and 0xFFFFFFFF'u64), uint32(qh_64 and 0xFFFFFFFF'u64), 0)
           u4(uint32(ql0_64 shr 32'u64), uint32(ql1_64 shr 32'u64), uint32(qh_64 shr 32'u64), 4)
         else:
@@ -10703,25 +10650,14 @@ when HasWmma16:
         let hIdx = (kCol shr 7'i32) and 1'i32
         if okRow:
           let scSh = sh0 + uint32(spRel * 32'i32)
-          let dA = dVal * cfloat(cast[int8](uint8((sc64 shr scSh) and 0xFF'u64)))
-          let dB = dVal * cfloat(cast[int8](uint8((sc64 shr (scSh + 16'u32)) and 0xFF'u64)))
+          let dAH2 = wmmaPackSameHalf2Dev(dVal * cfloat(cast[int8](uint8((sc64 shr scSh) and 0xFF'u64))))
+          let dBH2 = wmmaPackSameHalf2Dev(dVal * cfloat(cast[int8](uint8((sc64 shr (scSh + 16'u32)) and 0xFF'u64))))
           let qlSh = uint32(spRel * 4'i32)
           let qhSh0 = uint32(spRel * 4'i32)
           let qhSh1 = qhSh0 + 2'u32
           template u4(qlw0, qlw1, qhw: uint32, off: static int) =
-            block:
-              let hb0 = qhw and 0xFF'u32; let hb1 = (qhw shr 8'u32) and 0xFF'u32
-              let hb2 = (qhw shr 16'u32) and 0xFF'u32; let hb3 = qhw shr 24'u32
-              cast[ptr uint64](addr sW[oLo + off])[] = wmmaPackHalf4Dev(
-                dA * cfloat(cint((((qlw0 and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb0 shr qhSh0) and 3'u32) shl 4'u32)) - 32'i32),
-                dA * cfloat(cint(((((qlw0 shr 8'u32) and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb1 shr qhSh0) and 3'u32) shl 4'u32)) - 32'i32),
-                dA * cfloat(cint(((((qlw0 shr 16'u32) and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb2 shr qhSh0) and 3'u32) shl 4'u32)) - 32'i32),
-                dA * cfloat(cint((((qlw0 shr 24'u32) shr qlSh) and 0x0F'u32) or (((hb3 shr qhSh0) and 3'u32) shl 4'u32)) - 32'i32))
-              cast[ptr uint64](addr sW[oLo + 32 + off])[] = wmmaPackHalf4Dev(
-                dB * cfloat(cint((((qlw1 and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb0 shr qhSh1) and 3'u32) shl 4'u32)) - 32'i32),
-                dB * cfloat(cint(((((qlw1 shr 8'u32) and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb1 shr qhSh1) and 3'u32) shl 4'u32)) - 32'i32),
-                dB * cfloat(cint(((((qlw1 shr 16'u32) and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb2 shr qhSh1) and 3'u32) shl 4'u32)) - 32'i32),
-                dB * cfloat(cint((((qlw1 shr 24'u32) shr qlSh) and 0x0F'u32) or (((hb3 shr qhSh1) and 3'u32) shl 4'u32)) - 32'i32))
+            cast[ptr uint64](addr sW[oLo + off])[] = wmmaUnpackQ6Half4U64Dev(qlw0, qhw, qlSh, qhSh0, dAH2)
+            cast[ptr uint64](addr sW[oLo + 32 + off])[] = wmmaUnpackQ6Half4U64Dev(qlw1, qhw, qlSh, qhSh1, dBH2)
           u4(uint32(ql0_64 and 0xFFFFFFFF'u64), uint32(ql1_64 and 0xFFFFFFFF'u64), uint32(qh_64 and 0xFFFFFFFF'u64), 0)
           u4(uint32(ql0_64 shr 32'u64), uint32(ql1_64 shr 32'u64), uint32(qh_64 shr 32'u64), 4)
         else:
@@ -14057,25 +13993,14 @@ when HasWmma16:
         let hIdx = (kCol shr 7'i32) and 1'i32
         if okRow:
           let scSh = sh0 + uint32(spRel * 32'i32)
-          let dA = dVal * cfloat(cast[int8](uint8((sc64 shr scSh) and 0xFF'u64)))
-          let dB = dVal * cfloat(cast[int8](uint8((sc64 shr (scSh + 16'u32)) and 0xFF'u64)))
+          let dAH2 = wmmaPackSameHalf2Dev(dVal * cfloat(cast[int8](uint8((sc64 shr scSh) and 0xFF'u64))))
+          let dBH2 = wmmaPackSameHalf2Dev(dVal * cfloat(cast[int8](uint8((sc64 shr (scSh + 16'u32)) and 0xFF'u64))))
           let qlSh = uint32(spRel * 4'i32)
           let qhSh0 = uint32(spRel * 4'i32)
           let qhSh1 = qhSh0 + 2'u32
           template u4(qlw0, qlw1, qhw: uint32, off: static int) =
-            block:
-              let hb0 = qhw and 0xFF'u32; let hb1 = (qhw shr 8'u32) and 0xFF'u32
-              let hb2 = (qhw shr 16'u32) and 0xFF'u32; let hb3 = qhw shr 24'u32
-              cast[ptr uint64](addr sW[oLo + off])[] = wmmaPackHalf4Dev(
-                dA * cfloat(cint((((qlw0 and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb0 shr qhSh0) and 3'u32) shl 4'u32)) - 32'i32),
-                dA * cfloat(cint(((((qlw0 shr 8'u32) and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb1 shr qhSh0) and 3'u32) shl 4'u32)) - 32'i32),
-                dA * cfloat(cint(((((qlw0 shr 16'u32) and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb2 shr qhSh0) and 3'u32) shl 4'u32)) - 32'i32),
-                dA * cfloat(cint((((qlw0 shr 24'u32) shr qlSh) and 0x0F'u32) or (((hb3 shr qhSh0) and 3'u32) shl 4'u32)) - 32'i32))
-              cast[ptr uint64](addr sW[oLo + 32 + off])[] = wmmaPackHalf4Dev(
-                dB * cfloat(cint((((qlw1 and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb0 shr qhSh1) and 3'u32) shl 4'u32)) - 32'i32),
-                dB * cfloat(cint(((((qlw1 shr 8'u32) and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb1 shr qhSh1) and 3'u32) shl 4'u32)) - 32'i32),
-                dB * cfloat(cint(((((qlw1 shr 16'u32) and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb2 shr qhSh1) and 3'u32) shl 4'u32)) - 32'i32),
-                dB * cfloat(cint((((qlw1 shr 24'u32) shr qlSh) and 0x0F'u32) or (((hb3 shr qhSh1) and 3'u32) shl 4'u32)) - 32'i32))
+            cast[ptr uint64](addr sW[oLo + off])[] = wmmaUnpackQ6Half4U64Dev(qlw0, qhw, qlSh, qhSh0, dAH2)
+            cast[ptr uint64](addr sW[oLo + 32 + off])[] = wmmaUnpackQ6Half4U64Dev(qlw1, qhw, qlSh, qhSh1, dBH2)
           u4(uint32(ql0_64 and 0xFFFFFFFF'u64), uint32(ql1_64 and 0xFFFFFFFF'u64), uint32(qh_64 and 0xFFFFFFFF'u64), 0)
           u4(uint32(ql0_64 shr 32'u64), uint32(ql1_64 shr 32'u64), uint32(qh_64 shr 32'u64), 4)
         else:
@@ -14222,25 +14147,14 @@ when HasWmma16:
         let hIdx = (kCol shr 7'i32) and 1'i32
         if okRow:
           let scSh = sh0 + uint32(spRel * 32'i32)
-          let dA = dVal * cfloat(cast[int8](uint8((sc64 shr scSh) and 0xFF'u64)))
-          let dB = dVal * cfloat(cast[int8](uint8((sc64 shr (scSh + 16'u32)) and 0xFF'u64)))
+          let dAH2 = wmmaPackSameHalf2Dev(dVal * cfloat(cast[int8](uint8((sc64 shr scSh) and 0xFF'u64))))
+          let dBH2 = wmmaPackSameHalf2Dev(dVal * cfloat(cast[int8](uint8((sc64 shr (scSh + 16'u32)) and 0xFF'u64))))
           let qlSh = uint32(spRel * 4'i32)
           let qhSh0 = uint32(spRel * 4'i32)
           let qhSh1 = qhSh0 + 2'u32
           template u4(qlw0, qlw1, qhw: uint32, off: static int) =
-            block:
-              let hb0 = qhw and 0xFF'u32; let hb1 = (qhw shr 8'u32) and 0xFF'u32
-              let hb2 = (qhw shr 16'u32) and 0xFF'u32; let hb3 = qhw shr 24'u32
-              cast[ptr uint64](addr sW[oLo + off])[] = wmmaPackHalf4Dev(
-                dA * cfloat(cint((((qlw0 and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb0 shr qhSh0) and 3'u32) shl 4'u32)) - 32'i32),
-                dA * cfloat(cint(((((qlw0 shr 8'u32) and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb1 shr qhSh0) and 3'u32) shl 4'u32)) - 32'i32),
-                dA * cfloat(cint(((((qlw0 shr 16'u32) and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb2 shr qhSh0) and 3'u32) shl 4'u32)) - 32'i32),
-                dA * cfloat(cint((((qlw0 shr 24'u32) shr qlSh) and 0x0F'u32) or (((hb3 shr qhSh0) and 3'u32) shl 4'u32)) - 32'i32))
-              cast[ptr uint64](addr sW[oLo + 32 + off])[] = wmmaPackHalf4Dev(
-                dB * cfloat(cint((((qlw1 and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb0 shr qhSh1) and 3'u32) shl 4'u32)) - 32'i32),
-                dB * cfloat(cint(((((qlw1 shr 8'u32) and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb1 shr qhSh1) and 3'u32) shl 4'u32)) - 32'i32),
-                dB * cfloat(cint(((((qlw1 shr 16'u32) and 0xFF'u32) shr qlSh) and 0x0F'u32) or (((hb2 shr qhSh1) and 3'u32) shl 4'u32)) - 32'i32),
-                dB * cfloat(cint((((qlw1 shr 24'u32) shr qlSh) and 0x0F'u32) or (((hb3 shr qhSh1) and 3'u32) shl 4'u32)) - 32'i32))
+            cast[ptr uint64](addr sW[oLo + off])[] = wmmaUnpackQ6Half4U64Dev(qlw0, qhw, qlSh, qhSh0, dAH2)
+            cast[ptr uint64](addr sW[oLo + 32 + off])[] = wmmaUnpackQ6Half4U64Dev(qlw1, qhw, qlSh, qhSh1, dBH2)
           u4(uint32(ql0_64 and 0xFFFFFFFF'u64), uint32(ql1_64 and 0xFFFFFFFF'u64), uint32(qh_64 and 0xFFFFFFFF'u64), 0)
           u4(uint32(ql0_64 shr 32'u64), uint32(ql1_64 shr 32'u64), uint32(qh_64 shr 32'u64), 4)
         else:
