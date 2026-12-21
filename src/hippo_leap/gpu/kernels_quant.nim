@@ -8878,7 +8878,7 @@ proc gpuLinear*(dst, x: pointer, w: GpuQuantMatrix, seqLen: int,
       when HasWmma16:
         if gpuSupportsWmma16():
           when declared(wmmaFdot2Dev):
-            if xIsFp16 and seqLen >= 2 and seqLen <= 4 and (not outIsFp16) and
+            if gpuSupportsSmallWmma16() and xIsFp16 and seqLen >= 2 and seqLen <= 4 and (not outIsFp16) and
                w.nRows >= 512 and w.nRows <= 16384 and w.nCols >= 1024 and (w.nCols and 255) == 0:
               let g4 = newDim3(((w.nRows + 7) div 8).uint32)
               var sl = seqLen.cint
@@ -9002,7 +9002,7 @@ proc gpuLinear*(dst, x: pointer, w: GpuQuantMatrix, seqLen: int,
       when HasWmma16:
         if gpuSupportsWmma16():
           when declared(wmmaFdot2Dev):
-            if xIsFp16 and seqLen >= 2 and seqLen <= 4 and (not outIsFp16) and
+            if gpuSupportsSmallWmma16() and xIsFp16 and seqLen >= 2 and seqLen <= 4 and (not outIsFp16) and
                w.nRows >= 512 and w.nCols >= 1024 and (w.nCols and 255) == 0:
               let g4 = newDim3(((w.nRows + 3) div 4).uint32)
               var sl = seqLen.cint
@@ -10914,7 +10914,7 @@ proc gpuLinearDual*(dstA, dstB, x: pointer, matA, matB: GpuQuantMatrix,
       return
     when HasWmma16:
       when declared(wmmaFdot2Dev):
-        if gpuSupportsWmma16() and ((xIsFp16 and seqLen >= 2 and seqLen <= 4) or seqLen == 4) and matA.nCols == matB.nCols and
+        if gpuSupportsSmallWmma16() and ((xIsFp16 and seqLen >= 2 and seqLen <= 4) or seqLen == 4) and matA.nCols == matB.nCols and
            matA.nCols >= 1024 and (matA.nCols and 255) == 0 and
            matA.nRows >= 512 and matB.nRows >= 512 and
            matA.qType in [GgmlTypeQ4K, GgmlTypeQ6K] and matB.qType in [GgmlTypeQ4K, GgmlTypeQ6K]:
@@ -11376,7 +11376,7 @@ proc gpuLinearTriple*(dstA, dstB, dstC, x: pointer, matA, matB, matC: GpuQuantMa
   when HippoWarpSize >= 32:
     when HasWmma16:
       when declared(wmmaFdot2Dev):
-        if gpuSupportsWmma16() and ((xIsFp16 and seqLen >= 2 and seqLen <= 4) or seqLen == 4) and matA.nCols == matB.nCols and matA.nCols == matC.nCols and
+        if gpuSupportsSmallWmma16() and ((xIsFp16 and seqLen >= 2 and seqLen <= 4) or seqLen == 4) and matA.nCols == matB.nCols and matA.nCols == matC.nCols and
            matA.nCols >= 1024 and (matA.nCols and 255) == 0 and
            matA.nRows >= 512 and matB.nRows >= 512 and matC.nRows >= 512:
           let qA = matA.qType; let qB = matB.qType; let qC = matC.qType

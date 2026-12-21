@@ -16517,7 +16517,7 @@ proc testOpt161HcFdot2Tile4(stream: HippoStream) =
     let okQ4 = gpuHcDownInjectSiluQuant(dLoTst.devPtr, dInjTst.devPtr, dXn16.devPtr, dWDownQ4.devPtr, nil,
                                         GgmlTypeQ4K, GgmlTypeQ4K, HcDim, Lr, Hc, sl, true, false, stream,
                                         xnIsFp16 = true)
-    if gpuSupportsWmma16():
+    if gpuSupportsSmallWmma16():
       block:
         doAssert okQ4
         hippoStreamSynchronize(stream)
@@ -16543,7 +16543,7 @@ proc testOpt161HcFdot2Tile4(stream: HippoStream) =
     let okQ6 = gpuHcDownInjectSiluQuant(dLoTst.devPtr, dInjTst.devPtr, dXn16.devPtr, dWDownQ6.devPtr, dWInjQ4.devPtr,
                                         GgmlTypeQ6K, GgmlTypeQ4K, HcDim, Lr, Hc, sl, true, true, stream,
                                         xnIsFp16 = true)
-    if gpuSupportsWmma16():
+    if gpuSupportsSmallWmma16():
       block:
         doAssert okQ6
         hippoStreamSynchronize(stream)
@@ -16573,7 +16573,7 @@ proc testOpt161HcFdot2Tile4(stream: HippoStream) =
     let okUp16 = gpuHcUpGatedMeanQuant(dUpTst.devPtr, dXn16.devPtr, dLoIn.devPtr, dWUpQ4.devPtr,
                                        GgmlTypeQ4K, Hc, NEmb, Lr, sl, stream, xnIsFp16 = true,
                                        xFp16Out = dUpF16.devPtr, skipF32Out = true)
-    if gpuSupportsWmma16():
+    if gpuSupportsSmallWmma16():
       block:
         doAssert okUp and okUp16
         hippoStreamSynchronize(stream)
