@@ -5510,38 +5510,63 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                                grpMeta = grpMetaPtr, xIsFp16 = useTile4X16)
     let tile4MaxGroups = ((seqLen + 3) div 4) + seqLen * hp.nExpertsUsed
     var guDeltaPtr: pointer = nil
-    if hasMoeGu:
-      ensureGpuBuf(engine.ws.scratch2, seqLen * hp.nExpertsUsed * moeGuBank.outDim * sizeof(float32))
-      ensureGpuBuf(engine.ws.loraTmp, seqLen * hp.nExpertsUsed * moeGuBank.rank * sizeof(float32))
-      if useGroupedTile4:
-        gpuMoeLoraGateUpDeltaGroupedMeta(engine.ws.scratch2.devPtr, engine.ws.loraTmp.devPtr, xUse,
-                                         moeGuBank.a.devPtr, moeGuBank.bT.devPtr, grpMetaPtr,
-                                         moeGuBank.inDim, moeGuBank.outDim, moeGuBank.rank,
-                                         hp.nExpertsUsed, metaStride = 6, maxGroups = tile4MaxGroups,
-                                         moeGuBank.scale, xIsFp16 = useTile4X16, stream = stream)
-      else:
+    var shGuDeltaPtr: pointer = nil
+    if useGroupedTile4 and (hasMoeGu or hasShGu):
+      let shInter = lw.moeShGate.nRows
+      var needTmp = 0
+      if hasMoeGu:
+        ensureGpuBuf(engine.ws.scratch2, seqLen * hp.nExpertsUsed * moeGuBank.outDim * sizeof(float32))
+        needTmp = max(needTmp, seqLen * hp.nExpertsUsed * moeGuBank.rank * sizeof(float32))
+        guDeltaPtr = engine.ws.scratch2.devPtr
+      let rG = if hasShGate: shGateLora.rank else: 0
+      let rU = if hasShUp: shUpLora.rank else: 0
+      if hasShGu:
+        ensureGpuBuf(engine.ws.moeDownBuf, seqLen * 2 * shInter * sizeof(float32))
+        needTmp = max(needTmp, seqLen * (rG + rU) * sizeof(float32))
+        shGuDeltaPtr = engine.ws.moeDownBuf.devPtr
+      if needTmp > 0:
+        ensureGpuBuf(engine.ws.loraTmp, needTmp)
+      gpuMoeLoraGateUpWithShGroupedMeta(guDeltaPtr, shGuDeltaPtr, engine.ws.loraTmp.devPtr, xUse,
+                                        (if hasMoeGu: moeGuBank.a.devPtr else: nil),
+                                        (if hasMoeGu: moeGuBank.bT.devPtr else: nil),
+                                        grpMetaPtr,
+                                        (if hasShGate: shGateLora.a.devPtr else: nil),
+                                        (if hasShGate: shGateLora.bT.devPtr else: nil),
+                                        (if hasShUp: shUpLora.a.devPtr else: nil),
+                                        (if hasShUp: shUpLora.bT.devPtr else: nil),
+                                        hp.nEmb, (if hasMoeGu: moeGuBank.outDim else: 0),
+                                        (if hasMoeGu: moeGuBank.rank else: 0),
+                                        hp.nExpertsUsed, metaStride = 6, maxGroups = tile4MaxGroups,
+                                        shInter, rG, rU, seqLen,
+                                        (if hasMoeGu: moeGuBank.scale else: 0.0'f32),
+                                        (if hasShGate: shGateLora.scale else: 0.0'f32),
+                                        (if hasShUp: shUpLora.scale else: 0.0'f32),
+                                        xIsFp16 = useTile4X16, stream = stream)
+    else:
+      if hasMoeGu:
+        ensureGpuBuf(engine.ws.scratch2, seqLen * hp.nExpertsUsed * moeGuBank.outDim * sizeof(float32))
+        ensureGpuBuf(engine.ws.loraTmp, seqLen * hp.nExpertsUsed * moeGuBank.rank * sizeof(float32))
         gpuMoeLoraGateUpDelta(engine.ws.scratch2.devPtr, engine.ws.loraTmp.devPtr, xNorm,
                               moeGuBank.a.devPtr, moeGuBank.bT.devPtr, engine.ws.moeIndices.devPtr,
                               moeGuBank.inDim, moeGuBank.outDim, moeGuBank.rank,
                               hp.nExpertsUsed, seqLen, moeGuBank.scale, stream = stream)
-      guDeltaPtr = engine.ws.scratch2.devPtr
-    var shGuDeltaPtr: pointer = nil
-    if hasShGu:
-      let shInter = lw.moeShGate.nRows
-      ensureGpuBuf(engine.ws.moeDownBuf, seqLen * 2 * shInter * sizeof(float32))
-      let rG = if hasShGate: shGateLora.rank else: 0
-      let rU = if hasShUp: shUpLora.rank else: 0
-      ensureGpuBuf(engine.ws.loraTmp, seqLen * (rG + rU) * sizeof(float32))
-      gpuLoraWriteGateUpPair(engine.ws.moeDownBuf.devPtr, engine.ws.loraTmp.devPtr, xUse,
-                             (if hasShGate: shGateLora.a.devPtr else: nil),
-                             (if hasShGate: shGateLora.bT.devPtr else: nil),
-                             (if hasShUp: shUpLora.a.devPtr else: nil),
-                             (if hasShUp: shUpLora.bT.devPtr else: nil),
-                             hp.nEmb, shInter, rG, rU, seqLen,
-                             (if hasShGate: shGateLora.scale else: 0.0'f32),
-                             (if hasShUp: shUpLora.scale else: 0.0'f32),
-                             xIsFp16 = useTile4X16, stream = stream)
-      shGuDeltaPtr = engine.ws.moeDownBuf.devPtr
+        guDeltaPtr = engine.ws.scratch2.devPtr
+      if hasShGu:
+        let shInter = lw.moeShGate.nRows
+        ensureGpuBuf(engine.ws.moeDownBuf, seqLen * 2 * shInter * sizeof(float32))
+        let rG = if hasShGate: shGateLora.rank else: 0
+        let rU = if hasShUp: shUpLora.rank else: 0
+        ensureGpuBuf(engine.ws.loraTmp, seqLen * (rG + rU) * sizeof(float32))
+        gpuLoraWriteGateUpPair(engine.ws.moeDownBuf.devPtr, engine.ws.loraTmp.devPtr, xUse,
+                               (if hasShGate: shGateLora.a.devPtr else: nil),
+                               (if hasShGate: shGateLora.bT.devPtr else: nil),
+                               (if hasShUp: shUpLora.a.devPtr else: nil),
+                               (if hasShUp: shUpLora.bT.devPtr else: nil),
+                               hp.nEmb, shInter, rG, rU, seqLen,
+                               (if hasShGate: shGateLora.scale else: 0.0'f32),
+                               (if hasShUp: shUpLora.scale else: 0.0'f32),
+                               xIsFp16 = useTile4X16, stream = stream)
+        shGuDeltaPtr = engine.ws.moeDownBuf.devPtr
     if useGroupedTile4:
       gpuMoeGateUpSiluGroupedTile4WithSh(engine.ws.moeInter.devPtr, xUse, grpMetaPtr,
                                          lw.moeGateExps, lw.moeUpExps, lw.moeShGate, lw.moeShUp,
@@ -5562,31 +5587,35 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                                         engine.ws.moeWeights.devPtr, grpMetaPtr,
                                         lw.moeDownExps, lw.moeShDown, hp.nExpertsUsed, seqLen, stream,
                                         interIsFp16 = useTile4InterF16)
-      if usePairOutMoeDown:
-        ensureGpuBuf(engine.ws.loraTmp, seqLen * hp.nExpertsUsed * moeDownBank.rank * sizeof(float32))
-        gpuMoeLoraDownAddGroupedMeta(engine.ws.scratch1.devPtr, engine.ws.loraTmp.devPtr,
-                                     engine.ws.moeInter.devPtr,
-                                     moeDownBank.a.devPtr, moeDownBank.bT.devPtr,
-                                     grpMetaPtr, engine.ws.moeWeights.devPtr,
-                                     moeDownBank.inDim, moeDownBank.outDim, moeDownBank.rank,
-                                     hp.nExpertsUsed,
-                                     weightStride = hp.nExpertsUsed + 1,
-                                     interSlotStride = hp.nExpertsUsed + 1,
-                                     metaStride = 6, maxGroups = tile4MaxGroups,
-                                     moeDownBank.scale, interIsFp16 = useTile4InterF16,
-                                     dstIsPairOut = true, stream = stream)
-      if hasShDown:
-        ensureGpuBuf(engine.ws.loraTmp, seqLen * shDownLora.rank * sizeof(float32))
-        gpuLoraAddWeightedSlot(engine.ws.scratch1.devPtr, engine.ws.loraTmp.devPtr,
-                               engine.ws.moeInter.devPtr,
-                               shDownLora.a.devPtr, shDownLora.bT.devPtr,
-                               engine.ws.moeWeights.devPtr,
-                               shDownLora.inDim, shDownLora.outDim, shDownLora.rank,
-                               slotIdx = hp.nExpertsUsed,
-                               slotStride = hp.nExpertsUsed + 1,
-                               weightStride = hp.nExpertsUsed + 1,
-                               seqLen = seqLen, scale = shDownLora.scale,
-                               interIsFp16 = useTile4InterF16, dstIsPairOut = true, stream = stream)
+      if usePairOutMoeDown or hasShDown:
+        var needTmp = 0
+        if usePairOutMoeDown:
+          needTmp = max(needTmp, seqLen * hp.nExpertsUsed * moeDownBank.rank * sizeof(float32))
+        if hasShDown:
+          needTmp = max(needTmp, seqLen * shDownLora.rank * sizeof(float32))
+        if needTmp > 0:
+          ensureGpuBuf(engine.ws.loraTmp, needTmp)
+        let dnInDim = if usePairOutMoeDown: moeDownBank.inDim else: shDownLora.inDim
+        let dnOutDim = if usePairOutMoeDown: moeDownBank.outDim else: shDownLora.outDim
+        gpuMoeLoraDownWithShGroupedMeta(engine.ws.scratch1.devPtr, engine.ws.loraTmp.devPtr,
+                                        engine.ws.moeInter.devPtr,
+                                        (if usePairOutMoeDown: moeDownBank.a.devPtr else: nil),
+                                        (if usePairOutMoeDown: moeDownBank.bT.devPtr else: nil),
+                                        grpMetaPtr, engine.ws.moeWeights.devPtr,
+                                        (if hasShDown: shDownLora.a.devPtr else: nil),
+                                        (if hasShDown: shDownLora.bT.devPtr else: nil),
+                                        dnInDim, dnOutDim,
+                                        (if usePairOutMoeDown: moeDownBank.rank else: 0),
+                                        hp.nExpertsUsed,
+                                        weightStride = hp.nExpertsUsed + 1,
+                                        interSlotStride = hp.nExpertsUsed + 1,
+                                        metaStride = 6, maxGroups = tile4MaxGroups,
+                                        (if hasShDown: shDownLora.rank else: 0),
+                                        shSlotIdx = hp.nExpertsUsed, seqLen = seqLen,
+                                        (if usePairOutMoeDown: moeDownBank.scale else: 0.0'f32),
+                                        (if hasShDown: shDownLora.scale else: 0.0'f32),
+                                        interIsFp16 = useTile4InterF16,
+                                        dstIsPairOut = true, stream = stream)
       gpuMoeReduceTile4WithSh(engine.ws.scratch0.devPtr, engine.ws.scratch1.devPtr,
                               lw.moeDownExps.nRows, hp.nExpertsUsed, seqLen, stream,
                               hcXnOut = downHcXn, hcResHc = hcResOut,
@@ -5657,32 +5686,38 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                                    xIsFp16 = true)
     let tile4MaxGroups = ((seqLen + 3) div 4) + seqLen * hp.nExpertsUsed
     var guDeltaPtr: pointer = nil
-    if hasMoeGu:
-      ensureGpuBuf(engine.ws.scratch2, seqLen * hp.nExpertsUsed * moeGuBank.outDim * sizeof(float32))
-      ensureGpuBuf(engine.ws.loraTmp, seqLen * hp.nExpertsUsed * moeGuBank.rank * sizeof(float32))
-      gpuMoeLoraGateUpDeltaGroupedMeta(engine.ws.scratch2.devPtr, engine.ws.loraTmp.devPtr, moeXPtr,
-                                       moeGuBank.a.devPtr, moeGuBank.bT.devPtr, engine.ws.moeGrpMeta.devPtr,
-                                       moeGuBank.inDim, moeGuBank.outDim, moeGuBank.rank,
-                                       hp.nExpertsUsed, metaStride = 6, maxGroups = tile4MaxGroups,
-                                       moeGuBank.scale, xIsFp16 = true, stream = stream)
-      guDeltaPtr = engine.ws.scratch2.devPtr
     var shGuDeltaPtr: pointer = nil
-    if hasShGu:
+    if hasMoeGu or hasShGu:
       let shInter = lw.moeShGate.nRows
-      ensureGpuBuf(engine.ws.moeDownBuf, seqLen * 2 * shInter * sizeof(float32))
+      var needTmp = 0
+      if hasMoeGu:
+        ensureGpuBuf(engine.ws.scratch2, seqLen * hp.nExpertsUsed * moeGuBank.outDim * sizeof(float32))
+        needTmp = max(needTmp, seqLen * hp.nExpertsUsed * moeGuBank.rank * sizeof(float32))
+        guDeltaPtr = engine.ws.scratch2.devPtr
       let rG = if hasShGate: shGateLora.rank else: 0
       let rU = if hasShUp: shUpLora.rank else: 0
-      ensureGpuBuf(engine.ws.loraTmp, seqLen * (rG + rU) * sizeof(float32))
-      gpuLoraWriteGateUpPair(engine.ws.moeDownBuf.devPtr, engine.ws.loraTmp.devPtr, moeXPtr,
-                             (if hasShGate: shGateLora.a.devPtr else: nil),
-                             (if hasShGate: shGateLora.bT.devPtr else: nil),
-                             (if hasShUp: shUpLora.a.devPtr else: nil),
-                             (if hasShUp: shUpLora.bT.devPtr else: nil),
-                             hp.nEmb, shInter, rG, rU, seqLen,
-                             (if hasShGate: shGateLora.scale else: 0.0'f32),
-                             (if hasShUp: shUpLora.scale else: 0.0'f32),
-                             xIsFp16 = true, stream = stream)
-      shGuDeltaPtr = engine.ws.moeDownBuf.devPtr
+      if hasShGu:
+        ensureGpuBuf(engine.ws.moeDownBuf, seqLen * 2 * shInter * sizeof(float32))
+        needTmp = max(needTmp, seqLen * (rG + rU) * sizeof(float32))
+        shGuDeltaPtr = engine.ws.moeDownBuf.devPtr
+      if needTmp > 0:
+        ensureGpuBuf(engine.ws.loraTmp, needTmp)
+      gpuMoeLoraGateUpWithShGroupedMeta(guDeltaPtr, shGuDeltaPtr, engine.ws.loraTmp.devPtr, moeXPtr,
+                                        (if hasMoeGu: moeGuBank.a.devPtr else: nil),
+                                        (if hasMoeGu: moeGuBank.bT.devPtr else: nil),
+                                        engine.ws.moeGrpMeta.devPtr,
+                                        (if hasShGate: shGateLora.a.devPtr else: nil),
+                                        (if hasShGate: shGateLora.bT.devPtr else: nil),
+                                        (if hasShUp: shUpLora.a.devPtr else: nil),
+                                        (if hasShUp: shUpLora.bT.devPtr else: nil),
+                                        hp.nEmb, (if hasMoeGu: moeGuBank.outDim else: 0),
+                                        (if hasMoeGu: moeGuBank.rank else: 0),
+                                        hp.nExpertsUsed, metaStride = 6, maxGroups = tile4MaxGroups,
+                                        shInter, rG, rU, seqLen,
+                                        (if hasMoeGu: moeGuBank.scale else: 0.0'f32),
+                                        (if hasShGate: shGateLora.scale else: 0.0'f32),
+                                        (if hasShUp: shUpLora.scale else: 0.0'f32),
+                                        xIsFp16 = true, stream = stream)
     gpuMoeGateUpSiluGroupedTile4WithSh(engine.ws.moeInter.devPtr, moeXPtr, engine.ws.moeGrpMeta.devPtr,
                                        lw.moeGateExps, lw.moeUpExps, lw.moeShGate, lw.moeShUp,
                                        hp.nExpertsUsed, seqLen, stream,
@@ -5694,31 +5729,34 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                                       engine.ws.moeWeights.devPtr, engine.ws.moeGrpMeta.devPtr,
                                       lw.moeDownExps, lw.moeShDown, hp.nExpertsUsed, seqLen, stream,
                                       interIsFp16 = true)
-    if usePairOutMoeDown:
-      ensureGpuBuf(engine.ws.loraTmp, seqLen * hp.nExpertsUsed * moeDownBank.rank * sizeof(float32))
-      gpuMoeLoraDownAddGroupedMeta(engine.ws.scratch1.devPtr, engine.ws.loraTmp.devPtr,
-                                   engine.ws.moeInter.devPtr,
-                                   moeDownBank.a.devPtr, moeDownBank.bT.devPtr,
-                                   engine.ws.moeGrpMeta.devPtr, engine.ws.moeWeights.devPtr,
-                                   moeDownBank.inDim, moeDownBank.outDim, moeDownBank.rank,
-                                   hp.nExpertsUsed,
-                                   weightStride = hp.nExpertsUsed + 1,
-                                   interSlotStride = hp.nExpertsUsed + 1,
-                                   metaStride = 6, maxGroups = tile4MaxGroups,
-                                   moeDownBank.scale, interIsFp16 = true,
-                                   dstIsPairOut = true, stream = stream)
-    if hasShDown:
-      ensureGpuBuf(engine.ws.loraTmp, seqLen * shDownLora.rank * sizeof(float32))
-      gpuLoraAddWeightedSlot(engine.ws.scratch1.devPtr, engine.ws.loraTmp.devPtr,
-                             engine.ws.moeInter.devPtr,
-                             shDownLora.a.devPtr, shDownLora.bT.devPtr,
-                             engine.ws.moeWeights.devPtr,
-                             shDownLora.inDim, shDownLora.outDim, shDownLora.rank,
-                             slotIdx = hp.nExpertsUsed,
-                             slotStride = hp.nExpertsUsed + 1,
-                             weightStride = hp.nExpertsUsed + 1,
-                             seqLen = seqLen, scale = shDownLora.scale,
-                             interIsFp16 = true, dstIsPairOut = true, stream = stream)
+    if usePairOutMoeDown or hasShDown:
+      var needTmp = 0
+      if usePairOutMoeDown:
+        needTmp = max(needTmp, seqLen * hp.nExpertsUsed * moeDownBank.rank * sizeof(float32))
+      if hasShDown:
+        needTmp = max(needTmp, seqLen * shDownLora.rank * sizeof(float32))
+      if needTmp > 0:
+        ensureGpuBuf(engine.ws.loraTmp, needTmp)
+      let dnInDim = if usePairOutMoeDown: moeDownBank.inDim else: shDownLora.inDim
+      let dnOutDim = if usePairOutMoeDown: moeDownBank.outDim else: shDownLora.outDim
+      gpuMoeLoraDownWithShGroupedMeta(engine.ws.scratch1.devPtr, engine.ws.loraTmp.devPtr,
+                                      engine.ws.moeInter.devPtr,
+                                      (if usePairOutMoeDown: moeDownBank.a.devPtr else: nil),
+                                      (if usePairOutMoeDown: moeDownBank.bT.devPtr else: nil),
+                                      engine.ws.moeGrpMeta.devPtr, engine.ws.moeWeights.devPtr,
+                                      (if hasShDown: shDownLora.a.devPtr else: nil),
+                                      (if hasShDown: shDownLora.bT.devPtr else: nil),
+                                      dnInDim, dnOutDim,
+                                      (if usePairOutMoeDown: moeDownBank.rank else: 0),
+                                      hp.nExpertsUsed,
+                                      weightStride = hp.nExpertsUsed + 1,
+                                      interSlotStride = hp.nExpertsUsed + 1,
+                                      metaStride = 6, maxGroups = tile4MaxGroups,
+                                      (if hasShDown: shDownLora.rank else: 0),
+                                      shSlotIdx = hp.nExpertsUsed, seqLen = seqLen,
+                                      (if usePairOutMoeDown: moeDownBank.scale else: 0.0'f32),
+                                      (if hasShDown: shDownLora.scale else: 0.0'f32),
+                                      interIsFp16 = true, dstIsPairOut = true, stream = stream)
     gpuMoeReduceTile4WithSh(engine.ws.scratch0.devPtr, engine.ws.scratch1.devPtr,
                             lw.moeDownExps.nRows, hp.nExpertsUsed, seqLen, stream,
                             hcXnOut = downHcXn, hcResHc = hcResOut,
@@ -5761,32 +5799,38 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                                          xIsFp16 = moeUseF16X)
     let tile32MaxGroups = 1 + min(hp.nExperts, seqLen * hp.nExpertsUsed)
     var guDeltaPtr: pointer = nil
-    if hasMoeGu:
-      ensureGpuBuf(engine.ws.scratch2, seqLen * hp.nExpertsUsed * moeGuBank.outDim * sizeof(float32))
-      ensureGpuBuf(engine.ws.loraTmp, seqLen * hp.nExpertsUsed * moeGuBank.rank * sizeof(float32))
-      gpuMoeLoraGateUpDeltaGroupedMeta(engine.ws.scratch2.devPtr, engine.ws.loraTmp.devPtr, moeXPtr,
-                                       moeGuBank.a.devPtr, moeGuBank.bT.devPtr, engine.ws.moeGrpMeta.devPtr,
-                                       moeGuBank.inDim, moeGuBank.outDim, moeGuBank.rank,
-                                       hp.nExpertsUsed, metaStride = 34, maxGroups = tile32MaxGroups,
-                                       moeGuBank.scale, xIsFp16 = moeUseF16X, stream = stream)
-      guDeltaPtr = engine.ws.scratch2.devPtr
     var shGuDeltaPtr: pointer = nil
-    if hasShGu:
+    if hasMoeGu or hasShGu:
       let shInter = lw.moeShGate.nRows
-      ensureGpuBuf(engine.ws.moeDownBuf, seqLen * 2 * shInter * sizeof(float32))
+      var needTmp = 0
+      if hasMoeGu:
+        ensureGpuBuf(engine.ws.scratch2, seqLen * hp.nExpertsUsed * moeGuBank.outDim * sizeof(float32))
+        needTmp = max(needTmp, seqLen * hp.nExpertsUsed * moeGuBank.rank * sizeof(float32))
+        guDeltaPtr = engine.ws.scratch2.devPtr
       let rG = if hasShGate: shGateLora.rank else: 0
       let rU = if hasShUp: shUpLora.rank else: 0
-      ensureGpuBuf(engine.ws.loraTmp, seqLen * (rG + rU) * sizeof(float32))
-      gpuLoraWriteGateUpPair(engine.ws.moeDownBuf.devPtr, engine.ws.loraTmp.devPtr, moeXPtr,
-                             (if hasShGate: shGateLora.a.devPtr else: nil),
-                             (if hasShGate: shGateLora.bT.devPtr else: nil),
-                             (if hasShUp: shUpLora.a.devPtr else: nil),
-                             (if hasShUp: shUpLora.bT.devPtr else: nil),
-                             hp.nEmb, shInter, rG, rU, seqLen,
-                             (if hasShGate: shGateLora.scale else: 0.0'f32),
-                             (if hasShUp: shUpLora.scale else: 0.0'f32),
-                             xIsFp16 = moeUseF16X, stream = stream)
-      shGuDeltaPtr = engine.ws.moeDownBuf.devPtr
+      if hasShGu:
+        ensureGpuBuf(engine.ws.moeDownBuf, seqLen * 2 * shInter * sizeof(float32))
+        needTmp = max(needTmp, seqLen * (rG + rU) * sizeof(float32))
+        shGuDeltaPtr = engine.ws.moeDownBuf.devPtr
+      if needTmp > 0:
+        ensureGpuBuf(engine.ws.loraTmp, needTmp)
+      gpuMoeLoraGateUpWithShGroupedMeta(guDeltaPtr, shGuDeltaPtr, engine.ws.loraTmp.devPtr, moeXPtr,
+                                        (if hasMoeGu: moeGuBank.a.devPtr else: nil),
+                                        (if hasMoeGu: moeGuBank.bT.devPtr else: nil),
+                                        engine.ws.moeGrpMeta.devPtr,
+                                        (if hasShGate: shGateLora.a.devPtr else: nil),
+                                        (if hasShGate: shGateLora.bT.devPtr else: nil),
+                                        (if hasShUp: shUpLora.a.devPtr else: nil),
+                                        (if hasShUp: shUpLora.bT.devPtr else: nil),
+                                        hp.nEmb, (if hasMoeGu: moeGuBank.outDim else: 0),
+                                        (if hasMoeGu: moeGuBank.rank else: 0),
+                                        hp.nExpertsUsed, metaStride = 34, maxGroups = tile32MaxGroups,
+                                        shInter, rG, rU, seqLen,
+                                        (if hasMoeGu: moeGuBank.scale else: 0.0'f32),
+                                        (if hasShGate: shGateLora.scale else: 0.0'f32),
+                                        (if hasShUp: shUpLora.scale else: 0.0'f32),
+                                        xIsFp16 = moeUseF16X, stream = stream)
     gpuMoeGateUpSiluGroupedTile32WmmaWithSh(engine.ws.moeInter.devPtr, moeXPtr, engine.ws.moeGrpMeta.devPtr,
                                             lw.moeGateExps, lw.moeUpExps, lw.moeShGate, lw.moeShUp,
                                             hp.nExperts, hp.nExpertsUsed, seqLen, stream,
@@ -5802,30 +5846,34 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                                          hcMult = (if downHcXn != nil: hp.hcMult else: 0),
                                          hcEps = hp.rmsEps,
                                          hcCombinedOut = hcCombinedOut)
-    if hasMoeDown:
-      ensureGpuBuf(engine.ws.loraTmp, seqLen * hp.nExpertsUsed * moeDownBank.rank * sizeof(float32))
-      gpuMoeLoraDownAddGroupedMeta(engine.ws.scratch0.devPtr, engine.ws.loraTmp.devPtr,
-                                   engine.ws.moeInter.devPtr,
-                                   moeDownBank.a.devPtr, moeDownBank.bT.devPtr,
-                                   engine.ws.moeGrpMeta.devPtr, engine.ws.moeWeights.devPtr,
-                                   moeDownBank.inDim, moeDownBank.outDim, moeDownBank.rank,
-                                   hp.nExpertsUsed,
-                                   weightStride = hp.nExpertsUsed + 1,
-                                   interSlotStride = hp.nExpertsUsed + 1,
-                                   metaStride = 34, maxGroups = tile32MaxGroups,
-                                   moeDownBank.scale, interIsFp16 = true, stream = stream)
-    if hasShDown:
-      ensureGpuBuf(engine.ws.loraTmp, seqLen * shDownLora.rank * sizeof(float32))
-      gpuLoraAddWeightedSlot(engine.ws.scratch0.devPtr, engine.ws.loraTmp.devPtr,
-                             engine.ws.moeInter.devPtr,
-                             shDownLora.a.devPtr, shDownLora.bT.devPtr,
-                             engine.ws.moeWeights.devPtr,
-                             shDownLora.inDim, shDownLora.outDim, shDownLora.rank,
-                             slotIdx = hp.nExpertsUsed,
-                             slotStride = hp.nExpertsUsed + 1,
-                             weightStride = hp.nExpertsUsed + 1,
-                             seqLen = seqLen, scale = shDownLora.scale,
-                             interIsFp16 = true, stream = stream)
+    if hasMoeDown or hasShDown:
+      var needTmp = 0
+      if hasMoeDown:
+        needTmp = max(needTmp, seqLen * hp.nExpertsUsed * moeDownBank.rank * sizeof(float32))
+      if hasShDown:
+        needTmp = max(needTmp, seqLen * shDownLora.rank * sizeof(float32))
+      if needTmp > 0:
+        ensureGpuBuf(engine.ws.loraTmp, needTmp)
+      let dnInDim = if hasMoeDown: moeDownBank.inDim else: shDownLora.inDim
+      let dnOutDim = if hasMoeDown: moeDownBank.outDim else: shDownLora.outDim
+      gpuMoeLoraDownWithShGroupedMeta(engine.ws.scratch0.devPtr, engine.ws.loraTmp.devPtr,
+                                      engine.ws.moeInter.devPtr,
+                                      (if hasMoeDown: moeDownBank.a.devPtr else: nil),
+                                      (if hasMoeDown: moeDownBank.bT.devPtr else: nil),
+                                      engine.ws.moeGrpMeta.devPtr, engine.ws.moeWeights.devPtr,
+                                      (if hasShDown: shDownLora.a.devPtr else: nil),
+                                      (if hasShDown: shDownLora.bT.devPtr else: nil),
+                                      dnInDim, dnOutDim,
+                                      (if hasMoeDown: moeDownBank.rank else: 0),
+                                      hp.nExpertsUsed,
+                                      weightStride = hp.nExpertsUsed + 1,
+                                      interSlotStride = hp.nExpertsUsed + 1,
+                                      metaStride = 34, maxGroups = tile32MaxGroups,
+                                      (if hasShDown: shDownLora.rank else: 0),
+                                      shSlotIdx = hp.nExpertsUsed, seqLen = seqLen,
+                                      (if hasMoeDown: moeDownBank.scale else: 0.0'f32),
+                                      (if hasShDown: shDownLora.scale else: 0.0'f32),
+                                      interIsFp16 = true, dstIsPairOut = false, stream = stream)
     return
 
   if seqLen >= 5 and seqLen <= 16 and canFuseSharedBase and
