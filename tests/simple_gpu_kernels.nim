@@ -17667,6 +17667,98 @@ proc testOpt185F32RouterWmma32x32Pipe(stream: HippoStream) =
     discard stream
   echo "PASS: testOpt185F32RouterWmma32x32Pipe"
 
+proc testOpt187Q5kMoePrefillPipeSwz(stream: HippoStream) =
+  ## Verify Opt #187 PipeX+Swz64+aligned-load Q5_K MoE Flat32 and Flat64 Gate+Up and Down against non-WMMA reference.
+  when HasWmma16:
+    if not gpuSupportsWmma16():
+      echo "SKIP: testOpt187Q5kMoePrefillPipeSwz (WMMA unsupported on this device)"
+      return
+    const
+      MCols = 512 # 2 Q5_K super-blocks to verify PipeX across K-block boundaries
+      MInter = 512
+      MTopK = 2
+    for cfg in [(16, 64), (4, 131)]:
+      let nExp = cfg[0]
+      let sl = cfg[1]
+      proc makeQ5Exp(nRows, nCols, seed: int): GpuQuantMatrix =
+        let rb = (nCols div 256) * 176
+        let slB = nRows * rb
+        var data = newSeq[uint8](nExp * slB)
+        for b in 0 ..< (data.len div 176):
+          let o = b * 176
+          data[o] = 0x00'u8; data[o + 1] = 0x18'u8 # dAll = 2^-9
+          data[o + 2] = 0x00'u8; data[o + 3] = 0x28'u8 # dMin = 2^-5 = 16*dAll (zero-centered Q5_K weights)
+          for i in 4 ..< 16: data[o + i] = uint8((b * 3 + i + seed) and 0x1F)
+          for i in 16 ..< 176: data[o + i] = uint8((b * 11 + i * 7 + seed) and 0xFF)
+        GpuQuantMatrix(buf: uploadGpuBuf(addr data[0], data.len, stream),
+                       qType: int32(GgmlTypeQ5K), nCols: nCols, nRows: nRows, sliceBytes: slB)
+      var mG = makeQ5Exp(MInter, MCols, 201)
+      var mU = makeQ5Exp(MInter, MCols, 202)
+      var mD = makeQ5Exp(MCols, MInter, 203)
+      var x32H = newSeq[float32](sl * MCols)
+      var x16H = newSeq[uint16](sl * MCols)
+      for i in 0 ..< x32H.len:
+        let h = quant.floatToHalf(float32(((i * 9 + 3) mod 23) - 11) * 0.025'f32)
+        x16H[i] = h
+        x32H[i] = quant.halfToFloat(h)
+      var idxH = newSeq[int32](sl * MTopK)
+      var wtsH = newSeq[float32](sl * MTopK)
+      for t in 0 ..< sl:
+        idxH[t * MTopK + 0] = int32(t mod nExp); wtsH[t * MTopK + 0] = 0.65'f32
+        idxH[t * MTopK + 1] = int32((t * 3 + 1) mod nExp); wtsH[t * MTopK + 1] = 0.35'f32
+      var x32B = uploadGpuBuf(addr x32H[0], x32H.len * 4, stream)
+      var x16B = uploadGpuBuf(addr x16H[0], x16H.len * 2, stream)
+      var idxB = uploadGpuBuf(addr idxH[0], idxH.len * 4, stream)
+      var wtsB = uploadGpuBuf(addr wtsH[0], wtsH.len * 4, stream)
+      var interRefB = allocGpuBuf(sl * MTopK * MInter * 4)
+      var interWmmaB = allocGpuBuf(sl * MTopK * MInter * 2)
+      var cntB = allocGpuBuf(nExp * 4); var offB = allocGpuBuf(nExp * 4)
+      var actB = allocGpuBuf((sl * MTopK + nExp) * 4); var prsB = allocGpuBuf(sl * MTopK * 4)
+      var pairOut = allocGpuBuf(sl * MTopK * MCols * 2)
+      var outRefB = allocGpuBuf(sl * MCols * 4)
+      var outF32B = allocGpuBuf(sl * MCols * 4)
+      var outF16B = allocGpuBuf(sl * MCols * 4)
+
+      # Exact non-WMMA reference: gpuMoeGateUpSilu + gpuMoeDownSum.
+      gpuMoeGateUpSilu(interRefB.devPtr, x32B.devPtr, idxB.devPtr, mG, mU, MTopK, sl, stream)
+      gpuMoeDownSum(outRefB.devPtr, interRefB.devPtr, idxB.devPtr, wtsB.devPtr, mD, MTopK, sl, stream)
+
+      doAssert gpuMoePrefillGrouped(outF32B.devPtr, interWmmaB.devPtr, x32B.devPtr, idxB.devPtr, wtsB.devPtr,
+                                    cntB.devPtr, offB.devPtr, actB.devPtr, prsB.devPtr,
+                                    mG, mU, mD, nExp, MTopK, sl, stream,
+                                    pairOutBuf = pairOut.devPtr, pairOutBytes = pairOut.sizeBytes,
+                                    activeBufBytes = actB.sizeBytes)
+      doAssert gpuMoePrefillGrouped(outF16B.devPtr, interWmmaB.devPtr, x32B.devPtr, idxB.devPtr, wtsB.devPtr,
+                                    cntB.devPtr, offB.devPtr, actB.devPtr, prsB.devPtr,
+                                    mG, mU, mD, nExp, MTopK, sl, stream,
+                                    pairOutBuf = pairOut.devPtr, pairOutBytes = pairOut.sizeBytes,
+                                    activeBufBytes = actB.sizeBytes, xFp16 = x16B.devPtr)
+      hippoStreamSynchronize(stream)
+      var hRef = newSeq[float32](sl * MCols)
+      var hF32 = newSeq[float32](sl * MCols)
+      var hF16 = newSeq[float32](sl * MCols)
+      hippoMemcpy(addr hRef[0], outRefB.devPtr, hRef.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hF32[0], outF32B.devPtr, hF32.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hF16[0], outF16B.devPtr, hF16.len * 4, HippoMemcpyDeviceToHost)
+      for i in 0 ..< hRef.len:
+        let tol = max(2e-2'f32, abs(hRef[i]) * 2e-2'f32)
+        doAssert approxEq(hF32[i], hRef[i], tol),
+          "opt187 Q5K MoE F32X mismatch nExp=" & $nExp & " sl=" & $sl & " i=" & $i &
+          " got=" & $hF32[i] & " ref=" & $hRef[i]
+        doAssert approxEq(hF16[i], hRef[i], tol),
+          "opt187 Q5K MoE F16X mismatch nExp=" & $nExp & " sl=" & $sl & " i=" & $i &
+          " got=" & $hF16[i] & " ref=" & $hRef[i]
+        doAssert approxEq(hF16[i], hF32[i], max(1e-3'f32, abs(hF32[i]) * 1e-3'f32)),
+          "opt187 Q5K MoE F16X vs F32X mismatch nExp=" & $nExp & " sl=" & $sl & " i=" & $i
+      freeGpuBuf(mG.buf); freeGpuBuf(mU.buf); freeGpuBuf(mD.buf)
+      freeGpuBuf(x32B); freeGpuBuf(x16B); freeGpuBuf(idxB); freeGpuBuf(wtsB)
+      freeGpuBuf(interRefB); freeGpuBuf(interWmmaB)
+      freeGpuBuf(cntB); freeGpuBuf(offB); freeGpuBuf(actB); freeGpuBuf(prsB)
+      freeGpuBuf(pairOut); freeGpuBuf(outRefB); freeGpuBuf(outF32B); freeGpuBuf(outF16B)
+  else:
+    discard stream
+  echo "PASS: testOpt187Q5kMoePrefillPipeSwz"
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -17801,6 +17893,7 @@ proc main() =
   runSubTest(testOpt167FlatGridQuadAndTripleLora)
   runSubTest(testOpt168BitTrickExactQ6K)
   runSubTest(testOpt185F32RouterWmma32x32Pipe)
+  runSubTest(testOpt187Q5kMoePrefillPipeSwz)
 
 when isMainModule:
   main()
