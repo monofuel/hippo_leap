@@ -45,6 +45,7 @@ Options:
   --image-max-tokens <int>   Max merged vision tokens per image (default: 2116)
   --image <path>             Optional input image file to attach to prompt (repeatable)
   --no-vram-check            Skip preflight discrete-GPU VRAM budget check
+  --profile-stages           Print per-stage CUDA/HIP event GPU timings (or HIPPO_PROFILE_STAGES=1)
   --raw                      Send prompt verbatim without chat template"""
 
 proc cmdBench*(args: seq[string]) =
@@ -59,6 +60,7 @@ proc cmdBench*(args: seq[string]) =
   var batchSize = 1
   var sampling = defaultSamplingParams()
   var rawPrompt = false
+  var profileStages = isStageProfileEnabled()
   var prefixCache = false
   var reasoningEffort = ""
   var loraSpecs: seq[string]
@@ -274,6 +276,8 @@ proc cmdBench*(args: seq[string]) =
       imagePaths.add(args[i])
     of "--no-vram-check":
       skipVramCheck = true
+    of "--profile-stages":
+      profileStages = true
     of "--raw":
       rawPrompt = true
     of "--help", "-h":
@@ -384,6 +388,8 @@ proc cmdBench*(args: seq[string]) =
       imgContent.add(prompt)
       imageTurns = @[ChatTurn(role: "user", content: imgContent, images: imagePaths)]
 
+    if profileStages:
+      setStageProfileEnabled(false)
     for w in 0 ..< warmup:
       echo &"Warmup {w + 1}/{warmup}..."
       stdout.flushFile()
@@ -410,6 +416,10 @@ proc cmdBench*(args: seq[string]) =
     var lastMtpSteps = 0
     var lastMtpDrafts = 0
     var lastMtpAccepted = 0
+
+    if profileStages:
+      setStageProfileEnabled(true)
+      resetStageProfile()
 
     for r in 0 ..< runs:
       let res = block:
@@ -458,5 +468,7 @@ proc cmdBench*(args: seq[string]) =
       let accRate = 100.0 * float64(lastMtpAccepted) / float64(lastMtpDrafts)
       let tokPerStep = float64(lastMtpAccepted + lastMtpSteps) / float64(lastMtpSteps)
       echo &"MTP : {lastMtpAccepted}/{lastMtpDrafts} drafts accepted ({accRate:.1f}%), {tokPerStep:.2f} tok/step over {lastMtpSteps} steps"
+    if profileStages:
+      printStageProfileSummary()
     echo ""
     echo "Output: ", lastText

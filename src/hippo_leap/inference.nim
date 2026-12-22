@@ -7,8 +7,8 @@ import
 const UseHippoEngine* = not defined(backendNaive) and not defined(backendMegakernel)
 
 when UseHippoEngine:
-  import ./gpu/[types, engine, vision_encoder]
-  export types, engine, vision_encoder
+  import ./gpu/[types, stage_profile, engine, vision_encoder]
+  export types, stage_profile, engine, vision_encoder
 elif defined(backendNaive):
   import ./backend_types
   import ./backends/naive
@@ -17,6 +17,23 @@ else:
   import ./backend_types
   import ./backends/megakernel
   export backend_types, megakernel
+
+when not UseHippoEngine:
+  proc setStageProfileEnabled*(enabled: bool) =
+    ## No-op stage profiler hook for non-HippoEngine backends.
+    discard enabled
+
+  proc isStageProfileEnabled*(): bool =
+    ## Return false for non-HippoEngine backends.
+    false
+
+  proc resetStageProfile*() =
+    ## No-op stage profiler reset for non-HippoEngine backends.
+    discard
+
+  proc printStageProfileSummary*() =
+    ## No-op stage profiler summary printer for non-HippoEngine backends.
+    discard
 
 type
   TokenCallback* = proc(delta: string) {.closure.}

@@ -9,7 +9,7 @@ when not defined(cpp):
 import hippo except hippoLoadU32, hippoLoadU64, hippoLoadF32x4
 import
   ../model,
-  ./[types, kernels_norm, kernels_quant, kernels_lora]
+  ./[types, stage_profile, kernels_norm, kernels_quant, kernels_lora]
 
 # ---------------------------------------------------------------------------
 # Top-K MoE router (softmax -> top-K -> renormalize) on GPU, zero host sync!
@@ -8154,14 +8154,15 @@ proc gpuMoePrefillGrouped*(dstOut, interBuf, x, indices, weights: pointer,
         var dGuPtr: pointer = nil
         var xFlatPtr = if xFp16 != nil: xFp16 else: xPtr
         if hasMoeGu:
-          gpuMoeLoraGateUpDeltaGroupedTiles(loraGuDelta, loraTmp, xFlatPtr,
-                                            moeGu.a.devPtr, moeGu.bT.devPtr,
-                                            cPtr, oPtr, aPtr, pPtr,
-                                            moeGu.inDim, moeGu.outDim, moeGu.rank,
-                                            tileBn, maxTilesF, moeGu.scale,
-                                            xIsFp16 = (xFp16 != nil),
-                                            outIsFp16 = true, totalPairs = totalPairs,
-                                            stream = stream)
+          withStage(psMoeLoraRouted, stream):
+            gpuMoeLoraGateUpDeltaGroupedTiles(loraGuDelta, loraTmp, xFlatPtr,
+                                              moeGu.a.devPtr, moeGu.bT.devPtr,
+                                              cPtr, oPtr, aPtr, pPtr,
+                                              moeGu.inDim, moeGu.outDim, moeGu.rank,
+                                              tileBn, maxTilesF, moeGu.scale,
+                                              xIsFp16 = (xFp16 != nil),
+                                              outIsFp16 = true, totalPairs = totalPairs,
+                                              stream = stream)
           dGuPtr = loraGuDelta
         let guGridF = newDim3(((gateExps.nRows + WmmaBm - 1) div WmmaBm).uint32, maxTilesF.uint32)
         let dnGridF = newDim3(((downExps.nRows + WmmaBm - 1) div WmmaBm).uint32, maxTilesF.uint32)
@@ -8359,23 +8360,24 @@ proc gpuMoePrefillGrouped*(dstOut, interBuf, x, indices, weights: pointer,
             return false
         var loraDownPtr: pointer = nil
         if hasMoeDown:
-          if loraGuDelta != nil:
-            loraDownPtr = loraGuDelta
-            gpuMoeLoraDownAddGroupedTiles(loraDownPtr, loraTmp, interPtr,
-                                          moeDown.a.devPtr, moeDown.bT.devPtr,
-                                          cPtr, oPtr, aPtr, pPtr, wPtr,
-                                          moeDown.inDim, moeDown.outDim, moeDown.rank,
-                                          topK, tileBn, maxTilesF, moeDown.scale,
-                                          interIsFp16 = true, indices = iPtr,
-                                          seqLen = seqLen, overwriteDst = true,
-                                          stream = stream)
-          else:
-            gpuMoeLoraDownAddPairsGroupedTiles(pairPtr, loraTmp, interPtr,
-                                               moeDown.a.devPtr, moeDown.bT.devPtr,
-                                               cPtr, oPtr, aPtr, pPtr, wPtr,
-                                               moeDown.inDim, moeDown.outDim, moeDown.rank,
-                                               topK, tileBn, maxTilesF, moeDown.scale,
-                                               interIsFp16 = true, stream = stream)
+          withStage(psMoeLoraRouted, stream):
+            if loraGuDelta != nil:
+              loraDownPtr = loraGuDelta
+              gpuMoeLoraDownAddGroupedTiles(loraDownPtr, loraTmp, interPtr,
+                                            moeDown.a.devPtr, moeDown.bT.devPtr,
+                                            cPtr, oPtr, aPtr, pPtr, wPtr,
+                                            moeDown.inDim, moeDown.outDim, moeDown.rank,
+                                            topK, tileBn, maxTilesF, moeDown.scale,
+                                            interIsFp16 = true, indices = iPtr,
+                                            seqLen = seqLen, overwriteDst = true,
+                                            stream = stream)
+            else:
+              gpuMoeLoraDownAddPairsGroupedTiles(pairPtr, loraTmp, interPtr,
+                                                 moeDown.a.devPtr, moeDown.bT.devPtr,
+                                                 cPtr, oPtr, aPtr, pPtr, wPtr,
+                                                 moeDown.inDim, moeDown.outDim, moeDown.rank,
+                                                 topK, tileBn, maxTilesF, moeDown.scale,
+                                                 interIsFp16 = true, stream = stream)
         if shOutFp16 != nil and shInpFp16 != nil and shGateW != nil and downExps.nRows == 2048:
           var shO = shOutFp16; var shI = shInpFp16; var shG = shGateW
           if hcXnOut != nil and hcResOut != nil and hcResIn != nil and

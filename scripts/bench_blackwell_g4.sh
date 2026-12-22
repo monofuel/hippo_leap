@@ -33,6 +33,7 @@ JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
 SKIP_TESTS="${SKIP_TESTS:-0}"
 SKIP_ROOFLINE="${SKIP_ROOFLINE:-0}"
 SKIP_BENCH="${SKIP_BENCH:-0}"
+PROFILE_STAGES="${PROFILE_STAGES:-0}"
 BUILD_CACHE="${BUILD_CACHE:-/tmp/hippo_leap_sm120_cache}"
 DEPS_DIR="${DEPS_DIR:-/tmp/hippo_leap_sm120_deps}"
 
@@ -357,6 +358,10 @@ run_case() {
   shift 2
   local logfile="$OUT_DIR/bench_${name}.log"
   log "Running benchmark [$name]: $desc"
+  local prof_args=()
+  if [ "$PROFILE_STAGES" = "1" ]; then
+    prof_args+=(--profile-stages)
+  fi
   "$HIPPO_BIN" bench \
     --model "$MODEL_PATH" \
     --no-host-emb \
@@ -364,6 +369,7 @@ run_case() {
     --context "$CONTEXT" \
     --runs "$RUNS" \
     --warmup "$WARMUP" \
+    "${prof_args[@]}" \
     "$@" 2>&1 | tee "$logfile"
 
   CASE_NAMES+=("$name")

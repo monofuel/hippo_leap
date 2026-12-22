@@ -10,7 +10,7 @@ import
   std/[algorithm, math, os, random, strformat, strutils, tables, times],
   hippo,
   ../[config, gguf_loader, model, quant, safetensors, sampling, tensor],
-  ./[types, kernels_norm, kernels_quant, kernels_attn, kernels_deltanet, kernels_moe, kernels_qwen4, kernels_lora, kernels_vision]
+  ./[types, stage_profile, kernels_norm, kernels_quant, kernels_attn, kernels_deltanet, kernels_moe, kernels_qwen4, kernels_lora, kernels_vision]
 
 when defined(profileHippo):
 
@@ -51,8 +51,18 @@ when defined(profileHippo):
     else:
       body
 else:
+  template timeOpStage(field: untyped): ProfStage =
+    when astToStr(field) == "hcMs": psHc
+    elif astToStr(field) == "pleMs": psPle
+    elif astToStr(field) == "deltaNetMs": psDeltaNet
+    elif astToStr(field) == "fullAttnMs": psQsa
+    elif astToStr(field) == "moeRoutedMs": psMoeExp
+    elif astToStr(field) == "lmHeadMs": psLmHead
+    else: psOther
+
   template timeOp(field: untyped, streamExpr: HippoStream, body: untyped) =
-    body
+    withStage(timeOpStage(field), streamExpr):
+      body
 
 const
   ZeroCopyPageBytes = 4096
@@ -3190,9 +3200,10 @@ proc maybeLoraAdd(engine: HippoEngine, y, x: pointer, pair: GpuLoraPair, seqLen:
                   xIsFp16 = false, yIsFp16 = false) {.inline.} =
   ## Apply a LoRA delta in-place if the pair is populated.
   if pair.rank > 0 and pair.a.devPtr != nil and pair.scale != 0.0'f32:
-    gpuLoraAdd(y, engine.ws.loraTmp.devPtr, x, pair.a.devPtr, pair.bT.devPtr,
-               pair.inDim, pair.outDim, pair.rank, seqLen, pair.scale, engine.ws.stream,
-               xIsFp16 = xIsFp16, yIsFp16 = yIsFp16)
+    withStage(psTrunkLora, engine.ws.stream):
+      gpuLoraAdd(y, engine.ws.loraTmp.devPtr, x, pair.a.devPtr, pair.bT.devPtr,
+                 pair.inDim, pair.outDim, pair.rank, seqLen, pair.scale, engine.ws.stream,
+                 xIsFp16 = xIsFp16, yIsFp16 = yIsFp16)
 
 proc maybeLoraAddDual(engine: HippoEngine, y0, y1, x: pointer, p0, p1: GpuLoraPair,
                       seqLen: int, xIsFp16 = false, yIsFp16 = false) {.inline.} =
@@ -3200,11 +3211,12 @@ proc maybeLoraAddDual(engine: HippoEngine, y0, y1, x: pointer, p0, p1: GpuLoraPa
   let a0 = p0.rank > 0 and p0.a.devPtr != nil and p0.scale != 0.0'f32
   let a1 = p1.rank > 0 and p1.a.devPtr != nil and p1.scale != 0.0'f32
   if a0 and a1:
-    gpuLoraAddDual(y0, y1, engine.ws.loraTmp.devPtr, x,
-                   p0.a.devPtr, p0.bT.devPtr, p1.a.devPtr, p1.bT.devPtr,
-                   p0.inDim, p0.outDim, p1.outDim, p0.rank, p1.rank, seqLen,
-                   p0.scale, p1.scale, xIsFp16 = xIsFp16, yIsFp16 = yIsFp16,
-                   stream = engine.ws.stream)
+    withStage(psTrunkLora, engine.ws.stream):
+      gpuLoraAddDual(y0, y1, engine.ws.loraTmp.devPtr, x,
+                     p0.a.devPtr, p0.bT.devPtr, p1.a.devPtr, p1.bT.devPtr,
+                     p0.inDim, p0.outDim, p1.outDim, p0.rank, p1.rank, seqLen,
+                     p0.scale, p1.scale, xIsFp16 = xIsFp16, yIsFp16 = yIsFp16,
+                     stream = engine.ws.stream)
   elif a0:
     maybeLoraAdd(engine, y0, x, p0, seqLen, xIsFp16 = xIsFp16, yIsFp16 = yIsFp16)
   elif a1:
@@ -3219,16 +3231,17 @@ proc maybeLoraAddTriple(engine: HippoEngine, y0, y1, y2, x: pointer,
   let cnt = ord(a0) + ord(a1) + ord(a2)
   if cnt >= 2:
     let inD = if a0: p0.inDim elif a1: p1.inDim else: p2.inDim
-    gpuLoraAddTriple(y0, y1, y2, engine.ws.loraTmp.devPtr, x,
-                     (if a0: p0.a.devPtr else: nil), (if a0: p0.bT.devPtr else: nil),
-                     (if a1: p1.a.devPtr else: nil), (if a1: p1.bT.devPtr else: nil),
-                     (if a2: p2.a.devPtr else: nil), (if a2: p2.bT.devPtr else: nil),
-                     inD,
-                     (if a0: p0.outDim else: 0), (if a1: p1.outDim else: 0), (if a2: p2.outDim else: 0),
-                     (if a0: p0.rank else: 0), (if a1: p1.rank else: 0), (if a2: p2.rank else: 0),
-                     seqLen,
-                     (if a0: p0.scale else: 0.0'f32), (if a1: p1.scale else: 0.0'f32), (if a2: p2.scale else: 0.0'f32),
-                     xIsFp16 = xIsFp16, stream = engine.ws.stream)
+    withStage(psTrunkLora, engine.ws.stream):
+      gpuLoraAddTriple(y0, y1, y2, engine.ws.loraTmp.devPtr, x,
+                       (if a0: p0.a.devPtr else: nil), (if a0: p0.bT.devPtr else: nil),
+                       (if a1: p1.a.devPtr else: nil), (if a1: p1.bT.devPtr else: nil),
+                       (if a2: p2.a.devPtr else: nil), (if a2: p2.bT.devPtr else: nil),
+                       inD,
+                       (if a0: p0.outDim else: 0), (if a1: p1.outDim else: 0), (if a2: p2.outDim else: 0),
+                       (if a0: p0.rank else: 0), (if a1: p1.rank else: 0), (if a2: p2.rank else: 0),
+                       seqLen,
+                       (if a0: p0.scale else: 0.0'f32), (if a1: p1.scale else: 0.0'f32), (if a2: p2.scale else: 0.0'f32),
+                       xIsFp16 = xIsFp16, stream = engine.ws.stream)
   elif a0:
     maybeLoraAdd(engine, y0, x, p0, seqLen, xIsFp16 = xIsFp16)
   elif a1:
@@ -3247,21 +3260,22 @@ proc maybeLoraAddQuad(engine: HippoEngine, y0, y1, y2, y3, x: pointer,
   let cnt = ord(a0) + ord(a1) + ord(a2) + ord(a3)
   if cnt >= 2:
     let inD = if a0: p0.inDim elif a1: p1.inDim elif a2: p2.inDim else: p3.inDim
-    gpuLoraAddQuad(y0, y1, y2, y3, engine.ws.loraTmp.devPtr, x,
-                   (if a0: p0.a.devPtr else: nil), (if a0: p0.bT.devPtr else: nil),
-                   (if a1: p1.a.devPtr else: nil), (if a1: p1.bT.devPtr else: nil),
-                   (if a2: p2.a.devPtr else: nil), (if a2: p2.bT.devPtr else: nil),
-                   (if a3: p3.a.devPtr else: nil), (if a3: p3.bT.devPtr else: nil),
-                   inD,
-                   (if a0: p0.outDim else: 0), (if a1: p1.outDim else: 0),
-                   (if a2: p2.outDim else: 0), (if a3: p3.outDim else: 0),
-                   (if a0: p0.rank else: 0), (if a1: p1.rank else: 0),
-                   (if a2: p2.rank else: 0), (if a3: p3.rank else: 0),
-                   seqLen,
-                   (if a0: p0.scale else: 0.0'f32), (if a1: p1.scale else: 0.0'f32),
-                   (if a2: p2.scale else: 0.0'f32), (if a3: p3.scale else: 0.0'f32),
-                   xIsFp16 = xIsFp16, stream = engine.ws.stream,
-                   baRawPacked = baRawPacked, dtBias = dtBias, ssmA = ssmA)
+    withStage(psTrunkLora, engine.ws.stream):
+      gpuLoraAddQuad(y0, y1, y2, y3, engine.ws.loraTmp.devPtr, x,
+                     (if a0: p0.a.devPtr else: nil), (if a0: p0.bT.devPtr else: nil),
+                     (if a1: p1.a.devPtr else: nil), (if a1: p1.bT.devPtr else: nil),
+                     (if a2: p2.a.devPtr else: nil), (if a2: p2.bT.devPtr else: nil),
+                     (if a3: p3.a.devPtr else: nil), (if a3: p3.bT.devPtr else: nil),
+                     inD,
+                     (if a0: p0.outDim else: 0), (if a1: p1.outDim else: 0),
+                     (if a2: p2.outDim else: 0), (if a3: p3.outDim else: 0),
+                     (if a0: p0.rank else: 0), (if a1: p1.rank else: 0),
+                     (if a2: p2.rank else: 0), (if a3: p3.rank else: 0),
+                     seqLen,
+                     (if a0: p0.scale else: 0.0'f32), (if a1: p1.scale else: 0.0'f32),
+                     (if a2: p2.scale else: 0.0'f32), (if a3: p3.scale else: 0.0'f32),
+                     xIsFp16 = xIsFp16, stream = engine.ws.stream,
+                     baRawPacked = baRawPacked, dtBias = dtBias, ssmA = ssmA)
   elif a0:
     maybeLoraAdd(engine, y0, x, p0, seqLen, xIsFp16 = xIsFp16)
   elif a1:
@@ -4322,18 +4336,20 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
           faTmpQ = engine.ws.loraTmp.devPtr
           faTmpK = cast[pointer](cast[uint](faTmpQ) + uint(seqLen * pQ.rank * sizeof(float32)))
           faTmpV = cast[pointer](cast[uint](faTmpK) + uint(seqLen * pK.rank * sizeof(float32)))
-          gpuLoraProjectTripleA(faTmpQ, faTmpK, faTmpV, xF16,
-                                pQ.a.devPtr, pK.a.devPtr, pV.a.devPtr,
-                                hp.nEmb, pQ.rank, pK.rank, pV.rank, seqLen,
-                                xIsFp16 = true, stream = stream)
+          withStage(psTrunkLora, stream):
+            gpuLoraProjectTripleA(faTmpQ, faTmpK, faTmpV, xF16,
+                                  pQ.a.devPtr, pK.a.devPtr, pV.a.devPtr,
+                                  hp.nEmb, pQ.rank, pK.rank, pV.rank, seqLen,
+                                  xIsFp16 = true, stream = stream)
     if hasQGate:
       let wqOutF16 = linearMaybeFp16X(s3, xNorm, xF16, lw.wq, seqLen, stream,
                                       outIsFp16 = not useDevPos)
       if hasLora:
         if faTmpQ != nil:
           let pQ = engine.lora.layers[layerIdx].wq
-          gpuLoraProjectBAdd(s3, faTmpQ, pQ.bT.devPtr, pQ.outDim, pQ.rank, seqLen,
-                             pQ.scale, stream = stream, yIsFp16 = wqOutF16)
+          withStage(psTrunkLora, stream):
+            gpuLoraProjectBAdd(s3, faTmpQ, pQ.bT.devPtr, pQ.outDim, pQ.rank, seqLen,
+                               pQ.scale, stream = stream, yIsFp16 = wqOutF16)
         else:
           maybeLoraAdd(engine, s3, (if xF16 != nil: xF16 else: xNorm),
                        engine.lora.layers[layerIdx].wq, seqLen,
@@ -4352,8 +4368,9 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
       if hasLora:
         if faTmpQ != nil:
           let pQ = engine.lora.layers[layerIdx].wq
-          gpuLoraProjectBAdd(s0, faTmpQ, pQ.bT.devPtr, pQ.outDim, pQ.rank, seqLen,
-                             pQ.scale, stream = stream)
+          withStage(psTrunkLora, stream):
+            gpuLoraProjectBAdd(s0, faTmpQ, pQ.bT.devPtr, pQ.outDim, pQ.rank, seqLen,
+                               pQ.scale, stream = stream)
         else:
           maybeLoraAdd(engine, s0, (if xF16 != nil: xF16 else: xNorm),
                        engine.lora.layers[layerIdx].wq, seqLen, xIsFp16 = (xF16 != nil))
@@ -4373,8 +4390,9 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
         if faTmpK != nil:
           let pK = engine.lora.layers[layerIdx].wk
           let pV = engine.lora.layers[layerIdx].wv
-          gpuLoraProjectBAdd(s1, faTmpK, pK.bT.devPtr, pK.outDim, pK.rank, seqLen, pK.scale, stream = stream)
-          gpuLoraProjectBAdd(s3, faTmpV, pV.bT.devPtr, pV.outDim, pV.rank, seqLen, pV.scale, stream = stream)
+          withStage(psTrunkLora, stream):
+            gpuLoraProjectBAdd(s1, faTmpK, pK.bT.devPtr, pK.outDim, pK.rank, seqLen, pK.scale, stream = stream)
+            gpuLoraProjectBAdd(s3, faTmpV, pV.bT.devPtr, pV.outDim, pV.rank, seqLen, pV.scale, stream = stream)
         else:
           maybeLoraAddDual(engine, s1, s3, xF16,
                            engine.lora.layers[layerIdx].wk,
@@ -4942,18 +4960,20 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
         dnTmpZ = cast[pointer](cast[uint](dnTmpWqkv) + uint(seqLen * pQkv.rank * sizeof(float32)))
         dnTmpAlpha = cast[pointer](cast[uint](dnTmpZ) + uint(seqLen * pZ.rank * sizeof(float32)))
         dnTmpBeta = cast[pointer](cast[uint](dnTmpAlpha) + uint(seqLen * pAl.rank * sizeof(float32)))
-        gpuLoraProjectQuadA(dnTmpWqkv, dnTmpZ, dnTmpAlpha, dnTmpBeta, xF16,
-                            pQkv.a.devPtr, pZ.a.devPtr, pAl.a.devPtr, pBe.a.devPtr,
-                            hp.nEmb, pQkv.rank, pZ.rank, pAl.rank, pBe.rank, seqLen,
-                            xIsFp16 = true, stream = stream)
+        withStage(psTrunkLora, stream):
+          gpuLoraProjectQuadA(dnTmpWqkv, dnTmpZ, dnTmpAlpha, dnTmpBeta, xF16,
+                              pQkv.a.devPtr, pZ.a.devPtr, pAl.a.devPtr, pBe.a.devPtr,
+                              hp.nEmb, pQkv.rank, pZ.rank, pAl.rank, pBe.rank, seqLen,
+                              xIsFp16 = true, stream = stream)
     elif aQkv and aZ and (not hasSsmBaLora):
       let maxR = max(pQkv.rank, pZ.rank)
       let needBytes = seqLen * (pQkv.rank + pZ.rank) * sizeof(float32)
       if canLoraMultiAWmma(hp.nEmb, seqLen, true, maxR) and engine.ws.loraTmp.sizeBytes >= needBytes:
         dnTmpWqkv = engine.ws.loraTmp.devPtr
         dnTmpZ = cast[pointer](cast[uint](dnTmpWqkv) + uint(seqLen * pQkv.rank * sizeof(float32)))
-        gpuLoraProjectDualA(dnTmpWqkv, dnTmpZ, xF16, pQkv.a.devPtr, pZ.a.devPtr,
-                            hp.nEmb, pQkv.rank, pZ.rank, seqLen, xIsFp16 = true, stream = stream)
+        withStage(psTrunkLora, stream):
+          gpuLoraProjectDualA(dnTmpWqkv, dnTmpZ, xF16, pQkv.a.devPtr, pZ.a.devPtr,
+                              hp.nEmb, pQkv.rank, pZ.rank, seqLen, xIsFp16 = true, stream = stream)
   if isBatch:
     template launchBatchConv(zOutPtr, inPtr: pointer, inStrideVal: int) =
       if batchVerifyLen > 1:
@@ -5202,8 +5222,9 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
         if hasLora:
           if dnTmpWqkv != nil:
             let pQkv = engine.lora.layers[layerIdx].wqkv
-            gpuLoraProjectBAdd(s1, dnTmpWqkv, pQkv.bT.devPtr, pQkv.outDim, pQkv.rank, seqLen,
-                               pQkv.scale, stream = stream, yIsFp16 = wqkvF16)
+            withStage(psTrunkLora, stream):
+              gpuLoraProjectBAdd(s1, dnTmpWqkv, pQkv.bT.devPtr, pQkv.outDim, pQkv.rank, seqLen,
+                                 pQkv.scale, stream = stream, yIsFp16 = wqkvF16)
           else:
             maybeLoraAdd(engine, s1, (if xF16 != nil: xF16 else: xNorm),
                          engine.lora.layers[layerIdx].wqkv, seqLen,
@@ -5308,8 +5329,9 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
       if dnTmpAlpha != nil:
         let pAl = engine.lora.layers[layerIdx].ssmAlpha
         let pBe = engine.lora.layers[layerIdx].ssmBeta
-        gpuLoraProjectBAdd(alphaPtr, dnTmpAlpha, pAl.bT.devPtr, pAl.outDim, pAl.rank, seqLen, pAl.scale, stream = stream)
-        gpuLoraProjectBAdd(betaRawPtr, dnTmpBeta, pBe.bT.devPtr, pBe.outDim, pBe.rank, seqLen, pBe.scale, stream = stream)
+        withStage(psTrunkLora, stream):
+          gpuLoraProjectBAdd(alphaPtr, dnTmpAlpha, pAl.bT.devPtr, pAl.outDim, pAl.rank, seqLen, pAl.scale, stream = stream)
+          gpuLoraProjectBAdd(betaRawPtr, dnTmpBeta, pBe.bT.devPtr, pBe.outDim, pBe.rank, seqLen, pBe.scale, stream = stream)
       else:
         maybeLoraAddDual(engine, alphaPtr, betaRawPtr, baX,
                          engine.lora.layers[layerIdx].ssmAlpha,
@@ -5326,8 +5348,9 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
     if hasLora:
       if dnTmpZ != nil:
         let pZ = engine.lora.layers[layerIdx].ssmGate
-        gpuLoraProjectBAdd(s1, dnTmpZ, pZ.bT.devPtr, pZ.outDim, pZ.rank, seqLen,
-                           pZ.scale, stream = stream, yIsFp16 = zIsFp16)
+        withStage(psTrunkLora, stream):
+          gpuLoraProjectBAdd(s1, dnTmpZ, pZ.bT.devPtr, pZ.outDim, pZ.rank, seqLen,
+                             pZ.scale, stream = stream, yIsFp16 = zIsFp16)
       else:
         maybeLoraAdd(engine, s1, (if xF16 != nil: xF16 else: xNorm),
                      engine.lora.layers[layerIdx].ssmGate, seqLen,
@@ -5503,27 +5526,29 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                                            engine.ws.scratch1.sizeBytes)
     let xUse = if useTile4X16: engine.ws.xFp16.devPtr else: xNorm
     let grpMetaPtr = if useGroupedTile4: engine.ws.moeGrpMeta.devPtr else: nil
-    gpuMoeRouterTopKWithShGate(engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
-                               engine.ws.scratch1.devPtr, xUse, lw.moeRouterW,
-                               lw.moeShGateScalar.devPtr, engine.ws.moeRouterDone.devPtr,
-                               hp.nExperts, hp.nExpertsUsed, hp.nEmb, seqLen, stream,
-                               grpMeta = grpMetaPtr, xIsFp16 = useTile4X16)
+    withStage(psMoeRouter, stream):
+      gpuMoeRouterTopKWithShGate(engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
+                                 engine.ws.scratch1.devPtr, xUse, lw.moeRouterW,
+                                 lw.moeShGateScalar.devPtr, engine.ws.moeRouterDone.devPtr,
+                                 hp.nExperts, hp.nExpertsUsed, hp.nEmb, seqLen, stream,
+                                 grpMeta = grpMetaPtr, xIsFp16 = useTile4X16)
     let tile4MaxGroups = ((seqLen + 3) div 4) + seqLen * hp.nExpertsUsed
     var guDeltaPtr: pointer = nil
     if hasMoeGu:
       ensureGpuBuf(engine.ws.scratch2, seqLen * hp.nExpertsUsed * moeGuBank.outDim * sizeof(float32))
       ensureGpuBuf(engine.ws.loraTmp, seqLen * hp.nExpertsUsed * moeGuBank.rank * sizeof(float32))
-      if useGroupedTile4:
-        gpuMoeLoraGateUpDeltaGroupedMeta(engine.ws.scratch2.devPtr, engine.ws.loraTmp.devPtr, xUse,
-                                         moeGuBank.a.devPtr, moeGuBank.bT.devPtr, grpMetaPtr,
-                                         moeGuBank.inDim, moeGuBank.outDim, moeGuBank.rank,
-                                         hp.nExpertsUsed, metaStride = 6, maxGroups = tile4MaxGroups,
-                                         moeGuBank.scale, xIsFp16 = useTile4X16, stream = stream)
-      else:
-        gpuMoeLoraGateUpDelta(engine.ws.scratch2.devPtr, engine.ws.loraTmp.devPtr, xNorm,
-                              moeGuBank.a.devPtr, moeGuBank.bT.devPtr, engine.ws.moeIndices.devPtr,
-                              moeGuBank.inDim, moeGuBank.outDim, moeGuBank.rank,
-                              hp.nExpertsUsed, seqLen, moeGuBank.scale, stream = stream)
+      withStage(psMoeLoraRouted, stream):
+        if useGroupedTile4:
+          gpuMoeLoraGateUpDeltaGroupedMeta(engine.ws.scratch2.devPtr, engine.ws.loraTmp.devPtr, xUse,
+                                           moeGuBank.a.devPtr, moeGuBank.bT.devPtr, grpMetaPtr,
+                                           moeGuBank.inDim, moeGuBank.outDim, moeGuBank.rank,
+                                           hp.nExpertsUsed, metaStride = 6, maxGroups = tile4MaxGroups,
+                                           moeGuBank.scale, xIsFp16 = useTile4X16, stream = stream)
+        else:
+          gpuMoeLoraGateUpDelta(engine.ws.scratch2.devPtr, engine.ws.loraTmp.devPtr, xNorm,
+                                moeGuBank.a.devPtr, moeGuBank.bT.devPtr, engine.ws.moeIndices.devPtr,
+                                moeGuBank.inDim, moeGuBank.outDim, moeGuBank.rank,
+                                hp.nExpertsUsed, seqLen, moeGuBank.scale, stream = stream)
       guDeltaPtr = engine.ws.scratch2.devPtr
     var shGuDeltaPtr: pointer = nil
     if hasShGu:
@@ -5532,15 +5557,16 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
       let rG = if hasShGate: shGateLora.rank else: 0
       let rU = if hasShUp: shUpLora.rank else: 0
       ensureGpuBuf(engine.ws.loraTmp, seqLen * (rG + rU) * sizeof(float32))
-      gpuLoraWriteGateUpPair(engine.ws.moeDownBuf.devPtr, engine.ws.loraTmp.devPtr, xUse,
-                             (if hasShGate: shGateLora.a.devPtr else: nil),
-                             (if hasShGate: shGateLora.bT.devPtr else: nil),
-                             (if hasShUp: shUpLora.a.devPtr else: nil),
-                             (if hasShUp: shUpLora.bT.devPtr else: nil),
-                             hp.nEmb, shInter, rG, rU, seqLen,
-                             (if hasShGate: shGateLora.scale else: 0.0'f32),
-                             (if hasShUp: shUpLora.scale else: 0.0'f32),
-                             xIsFp16 = useTile4X16, stream = stream)
+      withStageOpaque(psMoeLoraShared, stream):
+        gpuLoraWriteGateUpPair(engine.ws.moeDownBuf.devPtr, engine.ws.loraTmp.devPtr, xUse,
+                               (if hasShGate: shGateLora.a.devPtr else: nil),
+                               (if hasShGate: shGateLora.bT.devPtr else: nil),
+                               (if hasShUp: shUpLora.a.devPtr else: nil),
+                               (if hasShUp: shUpLora.bT.devPtr else: nil),
+                               hp.nEmb, shInter, rG, rU, seqLen,
+                               (if hasShGate: shGateLora.scale else: 0.0'f32),
+                               (if hasShUp: shUpLora.scale else: 0.0'f32),
+                               xIsFp16 = useTile4X16, stream = stream)
       shGuDeltaPtr = engine.ws.moeDownBuf.devPtr
     if useGroupedTile4:
       gpuMoeGateUpSiluGroupedTile4WithSh(engine.ws.moeInter.devPtr, xUse, grpMetaPtr,
@@ -5564,29 +5590,31 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                                         interIsFp16 = useTile4InterF16)
       if usePairOutMoeDown:
         ensureGpuBuf(engine.ws.loraTmp, seqLen * hp.nExpertsUsed * moeDownBank.rank * sizeof(float32))
-        gpuMoeLoraDownAddGroupedMeta(engine.ws.scratch1.devPtr, engine.ws.loraTmp.devPtr,
-                                     engine.ws.moeInter.devPtr,
-                                     moeDownBank.a.devPtr, moeDownBank.bT.devPtr,
-                                     grpMetaPtr, engine.ws.moeWeights.devPtr,
-                                     moeDownBank.inDim, moeDownBank.outDim, moeDownBank.rank,
-                                     hp.nExpertsUsed,
-                                     weightStride = hp.nExpertsUsed + 1,
-                                     interSlotStride = hp.nExpertsUsed + 1,
-                                     metaStride = 6, maxGroups = tile4MaxGroups,
-                                     moeDownBank.scale, interIsFp16 = useTile4InterF16,
-                                     dstIsPairOut = true, stream = stream)
+        withStage(psMoeLoraRouted, stream):
+          gpuMoeLoraDownAddGroupedMeta(engine.ws.scratch1.devPtr, engine.ws.loraTmp.devPtr,
+                                       engine.ws.moeInter.devPtr,
+                                       moeDownBank.a.devPtr, moeDownBank.bT.devPtr,
+                                       grpMetaPtr, engine.ws.moeWeights.devPtr,
+                                       moeDownBank.inDim, moeDownBank.outDim, moeDownBank.rank,
+                                       hp.nExpertsUsed,
+                                       weightStride = hp.nExpertsUsed + 1,
+                                       interSlotStride = hp.nExpertsUsed + 1,
+                                       metaStride = 6, maxGroups = tile4MaxGroups,
+                                       moeDownBank.scale, interIsFp16 = useTile4InterF16,
+                                       dstIsPairOut = true, stream = stream)
       if hasShDown:
         ensureGpuBuf(engine.ws.loraTmp, seqLen * shDownLora.rank * sizeof(float32))
-        gpuLoraAddWeightedSlot(engine.ws.scratch1.devPtr, engine.ws.loraTmp.devPtr,
-                               engine.ws.moeInter.devPtr,
-                               shDownLora.a.devPtr, shDownLora.bT.devPtr,
-                               engine.ws.moeWeights.devPtr,
-                               shDownLora.inDim, shDownLora.outDim, shDownLora.rank,
-                               slotIdx = hp.nExpertsUsed,
-                               slotStride = hp.nExpertsUsed + 1,
-                               weightStride = hp.nExpertsUsed + 1,
-                               seqLen = seqLen, scale = shDownLora.scale,
-                               interIsFp16 = useTile4InterF16, dstIsPairOut = true, stream = stream)
+        withStageOpaque(psMoeLoraShared, stream):
+          gpuLoraAddWeightedSlot(engine.ws.scratch1.devPtr, engine.ws.loraTmp.devPtr,
+                                 engine.ws.moeInter.devPtr,
+                                 shDownLora.a.devPtr, shDownLora.bT.devPtr,
+                                 engine.ws.moeWeights.devPtr,
+                                 shDownLora.inDim, shDownLora.outDim, shDownLora.rank,
+                                 slotIdx = hp.nExpertsUsed,
+                                 slotStride = hp.nExpertsUsed + 1,
+                                 weightStride = hp.nExpertsUsed + 1,
+                                 seqLen = seqLen, scale = shDownLora.scale,
+                                 interIsFp16 = useTile4InterF16, dstIsPairOut = true, stream = stream)
       gpuMoeReduceTile4WithSh(engine.ws.scratch0.devPtr, engine.ws.scratch1.devPtr,
                               lw.moeDownExps.nRows, hp.nExpertsUsed, seqLen, stream,
                               hcXnOut = downHcXn, hcResHc = hcResOut,
@@ -5597,43 +5625,46 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                               hcXnFp16 = hcXnFp16)
       if hasMoeDown and not usePairOutMoeDown:
         ensureGpuBuf(engine.ws.loraTmp, seqLen * hp.nExpertsUsed * moeDownBank.rank * sizeof(float32))
-        gpuMoeLoraDownAddGroupedMeta(engine.ws.scratch0.devPtr, engine.ws.loraTmp.devPtr,
-                                     engine.ws.moeInter.devPtr,
-                                     moeDownBank.a.devPtr, moeDownBank.bT.devPtr,
-                                     grpMetaPtr, engine.ws.moeWeights.devPtr,
-                                     moeDownBank.inDim, moeDownBank.outDim, moeDownBank.rank,
-                                     hp.nExpertsUsed,
-                                     weightStride = hp.nExpertsUsed + 1,
-                                     interSlotStride = hp.nExpertsUsed + 1,
-                                     metaStride = 6, maxGroups = tile4MaxGroups,
-                                     moeDownBank.scale, interIsFp16 = useTile4InterF16, stream = stream)
+        withStage(psMoeLoraRouted, stream):
+          gpuMoeLoraDownAddGroupedMeta(engine.ws.scratch0.devPtr, engine.ws.loraTmp.devPtr,
+                                       engine.ws.moeInter.devPtr,
+                                       moeDownBank.a.devPtr, moeDownBank.bT.devPtr,
+                                       grpMetaPtr, engine.ws.moeWeights.devPtr,
+                                       moeDownBank.inDim, moeDownBank.outDim, moeDownBank.rank,
+                                       hp.nExpertsUsed,
+                                       weightStride = hp.nExpertsUsed + 1,
+                                       interSlotStride = hp.nExpertsUsed + 1,
+                                       metaStride = 6, maxGroups = tile4MaxGroups,
+                                       moeDownBank.scale, interIsFp16 = useTile4InterF16, stream = stream)
     else:
       gpuMoeDownSumWithSh(engine.ws.scratch0.devPtr, engine.ws.moeInter.devPtr,
                           engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
                           lw.moeDownExps, lw.moeShDown, hp.nExpertsUsed, seqLen, stream)
       if hasMoeDown:
         ensureGpuBuf(engine.ws.loraTmp, seqLen * hp.nExpertsUsed * moeDownBank.rank * sizeof(float32))
-        gpuMoeLoraDownAdd(engine.ws.scratch0.devPtr, engine.ws.loraTmp.devPtr,
-                          engine.ws.moeInter.devPtr,
-                          moeDownBank.a.devPtr, moeDownBank.bT.devPtr,
-                          engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
-                          moeDownBank.inDim, moeDownBank.outDim, moeDownBank.rank,
-                          hp.nExpertsUsed, seqLen, moeDownBank.scale,
-                          interSlotStride = hp.nExpertsUsed + 1,
-                          weightStride = hp.nExpertsUsed + 1,
-                          stream = stream)
+        withStage(psMoeLoraRouted, stream):
+          gpuMoeLoraDownAdd(engine.ws.scratch0.devPtr, engine.ws.loraTmp.devPtr,
+                            engine.ws.moeInter.devPtr,
+                            moeDownBank.a.devPtr, moeDownBank.bT.devPtr,
+                            engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
+                            moeDownBank.inDim, moeDownBank.outDim, moeDownBank.rank,
+                            hp.nExpertsUsed, seqLen, moeDownBank.scale,
+                            interSlotStride = hp.nExpertsUsed + 1,
+                            weightStride = hp.nExpertsUsed + 1,
+                            stream = stream)
       if hasShDown:
         ensureGpuBuf(engine.ws.loraTmp, seqLen * shDownLora.rank * sizeof(float32))
-        gpuLoraAddWeightedSlot(engine.ws.scratch0.devPtr, engine.ws.loraTmp.devPtr,
-                               engine.ws.moeInter.devPtr,
-                               shDownLora.a.devPtr, shDownLora.bT.devPtr,
-                               engine.ws.moeWeights.devPtr,
-                               shDownLora.inDim, shDownLora.outDim, shDownLora.rank,
-                               slotIdx = hp.nExpertsUsed,
-                               slotStride = hp.nExpertsUsed + 1,
-                               weightStride = hp.nExpertsUsed + 1,
-                               seqLen = seqLen, scale = shDownLora.scale,
-                               interIsFp16 = false, stream = stream)
+        withStageOpaque(psMoeLoraShared, stream):
+          gpuLoraAddWeightedSlot(engine.ws.scratch0.devPtr, engine.ws.loraTmp.devPtr,
+                                 engine.ws.moeInter.devPtr,
+                                 shDownLora.a.devPtr, shDownLora.bT.devPtr,
+                                 engine.ws.moeWeights.devPtr,
+                                 shDownLora.inDim, shDownLora.outDim, shDownLora.rank,
+                                 slotIdx = hp.nExpertsUsed,
+                                 slotStride = hp.nExpertsUsed + 1,
+                                 weightStride = hp.nExpertsUsed + 1,
+                                 seqLen = seqLen, scale = shDownLora.scale,
+                                 interIsFp16 = false, stream = stream)
     return
 
   # Opt #165/#173: Use zero-barrier Tile4 PipeW FP16-x (with fused moeDown/shDown pairOut + HC combine)
@@ -5649,22 +5680,24 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
      canMoeDownGroupedTile4PipeWF16WithSh(lw.moeDownExps, lw.moeShDown, hp.nExpertsUsed, seqLen,
                                           engine.ws.scratch1.sizeBytes):
     let moeXPtr = engine.ws.xFp16.devPtr
-    gpuLinear(engine.ws.scratch1.devPtr, moeXPtr, lw.moeRouterW, seqLen, stream, xIsFp16 = true)
-    gpuMoeTopKWithShGateAndGroup16(engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
-                                   engine.ws.moeGrpMeta.devPtr, engine.ws.scratch1.devPtr,
-                                   moeXPtr, lw.moeShGateScalar.devPtr,
-                                   hp.nExperts, hp.nExpertsUsed, hp.nEmb, seqLen, stream,
-                                   xIsFp16 = true)
+    withStage(psMoeRouter, stream):
+      gpuLinear(engine.ws.scratch1.devPtr, moeXPtr, lw.moeRouterW, seqLen, stream, xIsFp16 = true)
+      gpuMoeTopKWithShGateAndGroup16(engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
+                                     engine.ws.moeGrpMeta.devPtr, engine.ws.scratch1.devPtr,
+                                     moeXPtr, lw.moeShGateScalar.devPtr,
+                                     hp.nExperts, hp.nExpertsUsed, hp.nEmb, seqLen, stream,
+                                     xIsFp16 = true)
     let tile4MaxGroups = ((seqLen + 3) div 4) + seqLen * hp.nExpertsUsed
     var guDeltaPtr: pointer = nil
     if hasMoeGu:
       ensureGpuBuf(engine.ws.scratch2, seqLen * hp.nExpertsUsed * moeGuBank.outDim * sizeof(float32))
       ensureGpuBuf(engine.ws.loraTmp, seqLen * hp.nExpertsUsed * moeGuBank.rank * sizeof(float32))
-      gpuMoeLoraGateUpDeltaGroupedMeta(engine.ws.scratch2.devPtr, engine.ws.loraTmp.devPtr, moeXPtr,
-                                       moeGuBank.a.devPtr, moeGuBank.bT.devPtr, engine.ws.moeGrpMeta.devPtr,
-                                       moeGuBank.inDim, moeGuBank.outDim, moeGuBank.rank,
-                                       hp.nExpertsUsed, metaStride = 6, maxGroups = tile4MaxGroups,
-                                       moeGuBank.scale, xIsFp16 = true, stream = stream)
+      withStage(psMoeLoraRouted, stream):
+        gpuMoeLoraGateUpDeltaGroupedMeta(engine.ws.scratch2.devPtr, engine.ws.loraTmp.devPtr, moeXPtr,
+                                         moeGuBank.a.devPtr, moeGuBank.bT.devPtr, engine.ws.moeGrpMeta.devPtr,
+                                         moeGuBank.inDim, moeGuBank.outDim, moeGuBank.rank,
+                                         hp.nExpertsUsed, metaStride = 6, maxGroups = tile4MaxGroups,
+                                         moeGuBank.scale, xIsFp16 = true, stream = stream)
       guDeltaPtr = engine.ws.scratch2.devPtr
     var shGuDeltaPtr: pointer = nil
     if hasShGu:
@@ -5673,15 +5706,16 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
       let rG = if hasShGate: shGateLora.rank else: 0
       let rU = if hasShUp: shUpLora.rank else: 0
       ensureGpuBuf(engine.ws.loraTmp, seqLen * (rG + rU) * sizeof(float32))
-      gpuLoraWriteGateUpPair(engine.ws.moeDownBuf.devPtr, engine.ws.loraTmp.devPtr, moeXPtr,
-                             (if hasShGate: shGateLora.a.devPtr else: nil),
-                             (if hasShGate: shGateLora.bT.devPtr else: nil),
-                             (if hasShUp: shUpLora.a.devPtr else: nil),
-                             (if hasShUp: shUpLora.bT.devPtr else: nil),
-                             hp.nEmb, shInter, rG, rU, seqLen,
-                             (if hasShGate: shGateLora.scale else: 0.0'f32),
-                             (if hasShUp: shUpLora.scale else: 0.0'f32),
-                             xIsFp16 = true, stream = stream)
+      withStageOpaque(psMoeLoraShared, stream):
+        gpuLoraWriteGateUpPair(engine.ws.moeDownBuf.devPtr, engine.ws.loraTmp.devPtr, moeXPtr,
+                               (if hasShGate: shGateLora.a.devPtr else: nil),
+                               (if hasShGate: shGateLora.bT.devPtr else: nil),
+                               (if hasShUp: shUpLora.a.devPtr else: nil),
+                               (if hasShUp: shUpLora.bT.devPtr else: nil),
+                               hp.nEmb, shInter, rG, rU, seqLen,
+                               (if hasShGate: shGateLora.scale else: 0.0'f32),
+                               (if hasShUp: shUpLora.scale else: 0.0'f32),
+                               xIsFp16 = true, stream = stream)
       shGuDeltaPtr = engine.ws.moeDownBuf.devPtr
     gpuMoeGateUpSiluGroupedTile4WithSh(engine.ws.moeInter.devPtr, moeXPtr, engine.ws.moeGrpMeta.devPtr,
                                        lw.moeGateExps, lw.moeUpExps, lw.moeShGate, lw.moeShUp,
@@ -5696,29 +5730,31 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                                       interIsFp16 = true)
     if usePairOutMoeDown:
       ensureGpuBuf(engine.ws.loraTmp, seqLen * hp.nExpertsUsed * moeDownBank.rank * sizeof(float32))
-      gpuMoeLoraDownAddGroupedMeta(engine.ws.scratch1.devPtr, engine.ws.loraTmp.devPtr,
-                                   engine.ws.moeInter.devPtr,
-                                   moeDownBank.a.devPtr, moeDownBank.bT.devPtr,
-                                   engine.ws.moeGrpMeta.devPtr, engine.ws.moeWeights.devPtr,
-                                   moeDownBank.inDim, moeDownBank.outDim, moeDownBank.rank,
-                                   hp.nExpertsUsed,
-                                   weightStride = hp.nExpertsUsed + 1,
-                                   interSlotStride = hp.nExpertsUsed + 1,
-                                   metaStride = 6, maxGroups = tile4MaxGroups,
-                                   moeDownBank.scale, interIsFp16 = true,
-                                   dstIsPairOut = true, stream = stream)
+      withStage(psMoeLoraRouted, stream):
+        gpuMoeLoraDownAddGroupedMeta(engine.ws.scratch1.devPtr, engine.ws.loraTmp.devPtr,
+                                     engine.ws.moeInter.devPtr,
+                                     moeDownBank.a.devPtr, moeDownBank.bT.devPtr,
+                                     engine.ws.moeGrpMeta.devPtr, engine.ws.moeWeights.devPtr,
+                                     moeDownBank.inDim, moeDownBank.outDim, moeDownBank.rank,
+                                     hp.nExpertsUsed,
+                                     weightStride = hp.nExpertsUsed + 1,
+                                     interSlotStride = hp.nExpertsUsed + 1,
+                                     metaStride = 6, maxGroups = tile4MaxGroups,
+                                     moeDownBank.scale, interIsFp16 = true,
+                                     dstIsPairOut = true, stream = stream)
     if hasShDown:
       ensureGpuBuf(engine.ws.loraTmp, seqLen * shDownLora.rank * sizeof(float32))
-      gpuLoraAddWeightedSlot(engine.ws.scratch1.devPtr, engine.ws.loraTmp.devPtr,
-                             engine.ws.moeInter.devPtr,
-                             shDownLora.a.devPtr, shDownLora.bT.devPtr,
-                             engine.ws.moeWeights.devPtr,
-                             shDownLora.inDim, shDownLora.outDim, shDownLora.rank,
-                             slotIdx = hp.nExpertsUsed,
-                             slotStride = hp.nExpertsUsed + 1,
-                             weightStride = hp.nExpertsUsed + 1,
-                             seqLen = seqLen, scale = shDownLora.scale,
-                             interIsFp16 = true, dstIsPairOut = true, stream = stream)
+      withStageOpaque(psMoeLoraShared, stream):
+        gpuLoraAddWeightedSlot(engine.ws.scratch1.devPtr, engine.ws.loraTmp.devPtr,
+                               engine.ws.moeInter.devPtr,
+                               shDownLora.a.devPtr, shDownLora.bT.devPtr,
+                               engine.ws.moeWeights.devPtr,
+                               shDownLora.inDim, shDownLora.outDim, shDownLora.rank,
+                               slotIdx = hp.nExpertsUsed,
+                               slotStride = hp.nExpertsUsed + 1,
+                               weightStride = hp.nExpertsUsed + 1,
+                               seqLen = seqLen, scale = shDownLora.scale,
+                               interIsFp16 = true, dstIsPairOut = true, stream = stream)
     gpuMoeReduceTile4WithSh(engine.ws.scratch0.devPtr, engine.ws.scratch1.devPtr,
                             lw.moeDownExps.nRows, hp.nExpertsUsed, seqLen, stream,
                             hcXnOut = downHcXn, hcResHc = hcResOut,
@@ -5729,16 +5765,17 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                             hcXnFp16 = hcXnFp16)
     if hasMoeDown and not usePairOutMoeDown:
       ensureGpuBuf(engine.ws.loraTmp, seqLen * hp.nExpertsUsed * moeDownBank.rank * sizeof(float32))
-      gpuMoeLoraDownAddGroupedMeta(engine.ws.scratch0.devPtr, engine.ws.loraTmp.devPtr,
-                                   engine.ws.moeInter.devPtr,
-                                   moeDownBank.a.devPtr, moeDownBank.bT.devPtr,
-                                   engine.ws.moeGrpMeta.devPtr, engine.ws.moeWeights.devPtr,
-                                   moeDownBank.inDim, moeDownBank.outDim, moeDownBank.rank,
-                                   hp.nExpertsUsed,
-                                   weightStride = hp.nExpertsUsed + 1,
-                                   interSlotStride = hp.nExpertsUsed + 1,
-                                   metaStride = 6, maxGroups = tile4MaxGroups,
-                                   moeDownBank.scale, interIsFp16 = true, stream = stream)
+      withStage(psMoeLoraRouted, stream):
+        gpuMoeLoraDownAddGroupedMeta(engine.ws.scratch0.devPtr, engine.ws.loraTmp.devPtr,
+                                     engine.ws.moeInter.devPtr,
+                                     moeDownBank.a.devPtr, moeDownBank.bT.devPtr,
+                                     engine.ws.moeGrpMeta.devPtr, engine.ws.moeWeights.devPtr,
+                                     moeDownBank.inDim, moeDownBank.outDim, moeDownBank.rank,
+                                     hp.nExpertsUsed,
+                                     weightStride = hp.nExpertsUsed + 1,
+                                     interSlotStride = hp.nExpertsUsed + 1,
+                                     metaStride = 6, maxGroups = tile4MaxGroups,
+                                     moeDownBank.scale, interIsFp16 = true, stream = stream)
     return
 
   if seqLen >= 5 and seqLen <= 32 and canFuseSharedBase and
@@ -5752,23 +5789,25 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                      engine.ws.xFp16.sizeBytes >= seqLen * hp.nEmb * sizeof(uint16) and
                      canLinearF32SmallRowFp16X(lw.moeRouterW, seqLen)
     let moeXPtr = if moeUseF16X: engine.ws.xFp16.devPtr else: xNorm
-    gpuLinear(engine.ws.scratch1.devPtr, moeXPtr, lw.moeRouterW, seqLen, stream, xIsFp16 = moeUseF16X)
-    # Opt #133: Use Tile32 PipeW WMMA (64 VGPRs, Occ=16, dynamic K-split for cnt<=16) for all seqLen in 5..32.
-    gpuMoeTopKWithShGateAndGroup32Single(engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
-                                         engine.ws.moeGrpMeta.devPtr, engine.ws.scratch1.devPtr,
-                                         moeXPtr, lw.moeShGateScalar.devPtr,
-                                         hp.nExperts, hp.nExpertsUsed, hp.nEmb, seqLen, stream,
-                                         xIsFp16 = moeUseF16X)
+    withStage(psMoeRouter, stream):
+      gpuLinear(engine.ws.scratch1.devPtr, moeXPtr, lw.moeRouterW, seqLen, stream, xIsFp16 = moeUseF16X)
+      # Opt #133: Use Tile32 PipeW WMMA (64 VGPRs, Occ=16, dynamic K-split for cnt<=16) for all seqLen in 5..32.
+      gpuMoeTopKWithShGateAndGroup32Single(engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
+                                           engine.ws.moeGrpMeta.devPtr, engine.ws.scratch1.devPtr,
+                                           moeXPtr, lw.moeShGateScalar.devPtr,
+                                           hp.nExperts, hp.nExpertsUsed, hp.nEmb, seqLen, stream,
+                                           xIsFp16 = moeUseF16X)
     let tile32MaxGroups = 1 + min(hp.nExperts, seqLen * hp.nExpertsUsed)
     var guDeltaPtr: pointer = nil
     if hasMoeGu:
       ensureGpuBuf(engine.ws.scratch2, seqLen * hp.nExpertsUsed * moeGuBank.outDim * sizeof(float32))
       ensureGpuBuf(engine.ws.loraTmp, seqLen * hp.nExpertsUsed * moeGuBank.rank * sizeof(float32))
-      gpuMoeLoraGateUpDeltaGroupedMeta(engine.ws.scratch2.devPtr, engine.ws.loraTmp.devPtr, moeXPtr,
-                                       moeGuBank.a.devPtr, moeGuBank.bT.devPtr, engine.ws.moeGrpMeta.devPtr,
-                                       moeGuBank.inDim, moeGuBank.outDim, moeGuBank.rank,
-                                       hp.nExpertsUsed, metaStride = 34, maxGroups = tile32MaxGroups,
-                                       moeGuBank.scale, xIsFp16 = moeUseF16X, stream = stream)
+      withStage(psMoeLoraRouted, stream):
+        gpuMoeLoraGateUpDeltaGroupedMeta(engine.ws.scratch2.devPtr, engine.ws.loraTmp.devPtr, moeXPtr,
+                                         moeGuBank.a.devPtr, moeGuBank.bT.devPtr, engine.ws.moeGrpMeta.devPtr,
+                                         moeGuBank.inDim, moeGuBank.outDim, moeGuBank.rank,
+                                         hp.nExpertsUsed, metaStride = 34, maxGroups = tile32MaxGroups,
+                                         moeGuBank.scale, xIsFp16 = moeUseF16X, stream = stream)
       guDeltaPtr = engine.ws.scratch2.devPtr
     var shGuDeltaPtr: pointer = nil
     if hasShGu:
@@ -5777,15 +5816,16 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
       let rG = if hasShGate: shGateLora.rank else: 0
       let rU = if hasShUp: shUpLora.rank else: 0
       ensureGpuBuf(engine.ws.loraTmp, seqLen * (rG + rU) * sizeof(float32))
-      gpuLoraWriteGateUpPair(engine.ws.moeDownBuf.devPtr, engine.ws.loraTmp.devPtr, moeXPtr,
-                             (if hasShGate: shGateLora.a.devPtr else: nil),
-                             (if hasShGate: shGateLora.bT.devPtr else: nil),
-                             (if hasShUp: shUpLora.a.devPtr else: nil),
-                             (if hasShUp: shUpLora.bT.devPtr else: nil),
-                             hp.nEmb, shInter, rG, rU, seqLen,
-                             (if hasShGate: shGateLora.scale else: 0.0'f32),
-                             (if hasShUp: shUpLora.scale else: 0.0'f32),
-                             xIsFp16 = moeUseF16X, stream = stream)
+      withStageOpaque(psMoeLoraShared, stream):
+        gpuLoraWriteGateUpPair(engine.ws.moeDownBuf.devPtr, engine.ws.loraTmp.devPtr, moeXPtr,
+                               (if hasShGate: shGateLora.a.devPtr else: nil),
+                               (if hasShGate: shGateLora.bT.devPtr else: nil),
+                               (if hasShUp: shUpLora.a.devPtr else: nil),
+                               (if hasShUp: shUpLora.bT.devPtr else: nil),
+                               hp.nEmb, shInter, rG, rU, seqLen,
+                               (if hasShGate: shGateLora.scale else: 0.0'f32),
+                               (if hasShUp: shUpLora.scale else: 0.0'f32),
+                               xIsFp16 = moeUseF16X, stream = stream)
       shGuDeltaPtr = engine.ws.moeDownBuf.devPtr
     gpuMoeGateUpSiluGroupedTile32WmmaWithSh(engine.ws.moeInter.devPtr, moeXPtr, engine.ws.moeGrpMeta.devPtr,
                                             lw.moeGateExps, lw.moeUpExps, lw.moeShGate, lw.moeShUp,
@@ -5804,28 +5844,30 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                                          hcCombinedOut = hcCombinedOut)
     if hasMoeDown:
       ensureGpuBuf(engine.ws.loraTmp, seqLen * hp.nExpertsUsed * moeDownBank.rank * sizeof(float32))
-      gpuMoeLoraDownAddGroupedMeta(engine.ws.scratch0.devPtr, engine.ws.loraTmp.devPtr,
-                                   engine.ws.moeInter.devPtr,
-                                   moeDownBank.a.devPtr, moeDownBank.bT.devPtr,
-                                   engine.ws.moeGrpMeta.devPtr, engine.ws.moeWeights.devPtr,
-                                   moeDownBank.inDim, moeDownBank.outDim, moeDownBank.rank,
-                                   hp.nExpertsUsed,
-                                   weightStride = hp.nExpertsUsed + 1,
-                                   interSlotStride = hp.nExpertsUsed + 1,
-                                   metaStride = 34, maxGroups = tile32MaxGroups,
-                                   moeDownBank.scale, interIsFp16 = true, stream = stream)
+      withStage(psMoeLoraRouted, stream):
+        gpuMoeLoraDownAddGroupedMeta(engine.ws.scratch0.devPtr, engine.ws.loraTmp.devPtr,
+                                     engine.ws.moeInter.devPtr,
+                                     moeDownBank.a.devPtr, moeDownBank.bT.devPtr,
+                                     engine.ws.moeGrpMeta.devPtr, engine.ws.moeWeights.devPtr,
+                                     moeDownBank.inDim, moeDownBank.outDim, moeDownBank.rank,
+                                     hp.nExpertsUsed,
+                                     weightStride = hp.nExpertsUsed + 1,
+                                     interSlotStride = hp.nExpertsUsed + 1,
+                                     metaStride = 34, maxGroups = tile32MaxGroups,
+                                     moeDownBank.scale, interIsFp16 = true, stream = stream)
     if hasShDown:
       ensureGpuBuf(engine.ws.loraTmp, seqLen * shDownLora.rank * sizeof(float32))
-      gpuLoraAddWeightedSlot(engine.ws.scratch0.devPtr, engine.ws.loraTmp.devPtr,
-                             engine.ws.moeInter.devPtr,
-                             shDownLora.a.devPtr, shDownLora.bT.devPtr,
-                             engine.ws.moeWeights.devPtr,
-                             shDownLora.inDim, shDownLora.outDim, shDownLora.rank,
-                             slotIdx = hp.nExpertsUsed,
-                             slotStride = hp.nExpertsUsed + 1,
-                             weightStride = hp.nExpertsUsed + 1,
-                             seqLen = seqLen, scale = shDownLora.scale,
-                             interIsFp16 = true, stream = stream)
+      withStageOpaque(psMoeLoraShared, stream):
+        gpuLoraAddWeightedSlot(engine.ws.scratch0.devPtr, engine.ws.loraTmp.devPtr,
+                               engine.ws.moeInter.devPtr,
+                               shDownLora.a.devPtr, shDownLora.bT.devPtr,
+                               engine.ws.moeWeights.devPtr,
+                               shDownLora.inDim, shDownLora.outDim, shDownLora.rank,
+                               slotIdx = hp.nExpertsUsed,
+                               slotStride = hp.nExpertsUsed + 1,
+                               weightStride = hp.nExpertsUsed + 1,
+                               seqLen = seqLen, scale = shDownLora.scale,
+                               interIsFp16 = true, stream = stream)
     return
 
   if seqLen >= 5 and seqLen <= 16 and canFuseSharedBase and
@@ -5835,21 +5877,23 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                                     hp.nExpertsUsed, seqLen) and
      canMoeDownGroupedTile4WithSh(lw.moeDownExps, lw.moeShDown, hp.nExpertsUsed, seqLen,
                                   engine.ws.scratch1.sizeBytes):
-    gpuLinear(engine.ws.scratch1.devPtr, xNorm, lw.moeRouterW, seqLen, stream)
-    gpuMoeTopKWithShGateAndGroup16(engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
-                                   engine.ws.moeGrpMeta.devPtr, engine.ws.scratch1.devPtr,
-                                   xNorm, lw.moeShGateScalar.devPtr,
-                                   hp.nExperts, hp.nExpertsUsed, hp.nEmb, seqLen, stream)
+    withStage(psMoeRouter, stream):
+      gpuLinear(engine.ws.scratch1.devPtr, xNorm, lw.moeRouterW, seqLen, stream)
+      gpuMoeTopKWithShGateAndGroup16(engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
+                                     engine.ws.moeGrpMeta.devPtr, engine.ws.scratch1.devPtr,
+                                     xNorm, lw.moeShGateScalar.devPtr,
+                                     hp.nExperts, hp.nExpertsUsed, hp.nEmb, seqLen, stream)
     let tile4MaxGroups = ((seqLen + 3) div 4) + seqLen * hp.nExpertsUsed
     var guDeltaPtr: pointer = nil
     if hasMoeGu:
       ensureGpuBuf(engine.ws.scratch2, seqLen * hp.nExpertsUsed * moeGuBank.outDim * sizeof(float32))
       ensureGpuBuf(engine.ws.loraTmp, seqLen * hp.nExpertsUsed * moeGuBank.rank * sizeof(float32))
-      gpuMoeLoraGateUpDeltaGroupedMeta(engine.ws.scratch2.devPtr, engine.ws.loraTmp.devPtr, xNorm,
-                                       moeGuBank.a.devPtr, moeGuBank.bT.devPtr, engine.ws.moeGrpMeta.devPtr,
-                                       moeGuBank.inDim, moeGuBank.outDim, moeGuBank.rank,
-                                       hp.nExpertsUsed, metaStride = 6, maxGroups = tile4MaxGroups,
-                                       moeGuBank.scale, xIsFp16 = false, stream = stream)
+      withStage(psMoeLoraRouted, stream):
+        gpuMoeLoraGateUpDeltaGroupedMeta(engine.ws.scratch2.devPtr, engine.ws.loraTmp.devPtr, xNorm,
+                                         moeGuBank.a.devPtr, moeGuBank.bT.devPtr, engine.ws.moeGrpMeta.devPtr,
+                                         moeGuBank.inDim, moeGuBank.outDim, moeGuBank.rank,
+                                         hp.nExpertsUsed, metaStride = 6, maxGroups = tile4MaxGroups,
+                                         moeGuBank.scale, xIsFp16 = false, stream = stream)
       guDeltaPtr = engine.ws.scratch2.devPtr
     var shGuDeltaPtr: pointer = nil
     if hasShGu:
@@ -5858,15 +5902,16 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
       let rG = if hasShGate: shGateLora.rank else: 0
       let rU = if hasShUp: shUpLora.rank else: 0
       ensureGpuBuf(engine.ws.loraTmp, seqLen * (rG + rU) * sizeof(float32))
-      gpuLoraWriteGateUpPair(engine.ws.moeDownBuf.devPtr, engine.ws.loraTmp.devPtr, xNorm,
-                             (if hasShGate: shGateLora.a.devPtr else: nil),
-                             (if hasShGate: shGateLora.bT.devPtr else: nil),
-                             (if hasShUp: shUpLora.a.devPtr else: nil),
-                             (if hasShUp: shUpLora.bT.devPtr else: nil),
-                             hp.nEmb, shInter, rG, rU, seqLen,
-                             (if hasShGate: shGateLora.scale else: 0.0'f32),
-                             (if hasShUp: shUpLora.scale else: 0.0'f32),
-                             xIsFp16 = false, stream = stream)
+      withStageOpaque(psMoeLoraShared, stream):
+        gpuLoraWriteGateUpPair(engine.ws.moeDownBuf.devPtr, engine.ws.loraTmp.devPtr, xNorm,
+                               (if hasShGate: shGateLora.a.devPtr else: nil),
+                               (if hasShGate: shGateLora.bT.devPtr else: nil),
+                               (if hasShUp: shUpLora.a.devPtr else: nil),
+                               (if hasShUp: shUpLora.bT.devPtr else: nil),
+                               hp.nEmb, shInter, rG, rU, seqLen,
+                               (if hasShGate: shGateLora.scale else: 0.0'f32),
+                               (if hasShUp: shUpLora.scale else: 0.0'f32),
+                               xIsFp16 = false, stream = stream)
       shGuDeltaPtr = engine.ws.moeDownBuf.devPtr
     gpuMoeGateUpSiluGroupedTile4WithSh(engine.ws.moeInter.devPtr, xNorm, engine.ws.moeGrpMeta.devPtr,
                                        lw.moeGateExps, lw.moeUpExps, lw.moeShGate, lw.moeShUp,
@@ -5879,29 +5924,31 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                                       lw.moeDownExps, lw.moeShDown, hp.nExpertsUsed, seqLen, stream)
     if usePairOutMoeDown:
       ensureGpuBuf(engine.ws.loraTmp, seqLen * hp.nExpertsUsed * moeDownBank.rank * sizeof(float32))
-      gpuMoeLoraDownAddGroupedMeta(engine.ws.scratch1.devPtr, engine.ws.loraTmp.devPtr,
-                                   engine.ws.moeInter.devPtr,
-                                   moeDownBank.a.devPtr, moeDownBank.bT.devPtr,
-                                   engine.ws.moeGrpMeta.devPtr, engine.ws.moeWeights.devPtr,
-                                   moeDownBank.inDim, moeDownBank.outDim, moeDownBank.rank,
-                                   hp.nExpertsUsed,
-                                   weightStride = hp.nExpertsUsed + 1,
-                                   interSlotStride = hp.nExpertsUsed + 1,
-                                   metaStride = 6, maxGroups = tile4MaxGroups,
-                                   moeDownBank.scale, interIsFp16 = false,
-                                   dstIsPairOut = true, stream = stream)
+      withStage(psMoeLoraRouted, stream):
+        gpuMoeLoraDownAddGroupedMeta(engine.ws.scratch1.devPtr, engine.ws.loraTmp.devPtr,
+                                     engine.ws.moeInter.devPtr,
+                                     moeDownBank.a.devPtr, moeDownBank.bT.devPtr,
+                                     engine.ws.moeGrpMeta.devPtr, engine.ws.moeWeights.devPtr,
+                                     moeDownBank.inDim, moeDownBank.outDim, moeDownBank.rank,
+                                     hp.nExpertsUsed,
+                                     weightStride = hp.nExpertsUsed + 1,
+                                     interSlotStride = hp.nExpertsUsed + 1,
+                                     metaStride = 6, maxGroups = tile4MaxGroups,
+                                     moeDownBank.scale, interIsFp16 = false,
+                                     dstIsPairOut = true, stream = stream)
     if hasShDown:
       ensureGpuBuf(engine.ws.loraTmp, seqLen * shDownLora.rank * sizeof(float32))
-      gpuLoraAddWeightedSlot(engine.ws.scratch1.devPtr, engine.ws.loraTmp.devPtr,
-                             engine.ws.moeInter.devPtr,
-                             shDownLora.a.devPtr, shDownLora.bT.devPtr,
-                             engine.ws.moeWeights.devPtr,
-                             shDownLora.inDim, shDownLora.outDim, shDownLora.rank,
-                             slotIdx = hp.nExpertsUsed,
-                             slotStride = hp.nExpertsUsed + 1,
-                             weightStride = hp.nExpertsUsed + 1,
-                             seqLen = seqLen, scale = shDownLora.scale,
-                             interIsFp16 = false, dstIsPairOut = true, stream = stream)
+      withStageOpaque(psMoeLoraShared, stream):
+        gpuLoraAddWeightedSlot(engine.ws.scratch1.devPtr, engine.ws.loraTmp.devPtr,
+                               engine.ws.moeInter.devPtr,
+                               shDownLora.a.devPtr, shDownLora.bT.devPtr,
+                               engine.ws.moeWeights.devPtr,
+                               shDownLora.inDim, shDownLora.outDim, shDownLora.rank,
+                               slotIdx = hp.nExpertsUsed,
+                               slotStride = hp.nExpertsUsed + 1,
+                               weightStride = hp.nExpertsUsed + 1,
+                               seqLen = seqLen, scale = shDownLora.scale,
+                               interIsFp16 = false, dstIsPairOut = true, stream = stream)
     gpuMoeReduceTile4WithSh(engine.ws.scratch0.devPtr, engine.ws.scratch1.devPtr,
                             lw.moeDownExps.nRows, hp.nExpertsUsed, seqLen, stream,
                             hcXnOut = downHcXn, hcResHc = hcResOut,
@@ -5912,16 +5959,17 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                             hcXnFp16 = hcXnFp16)
     if hasMoeDown and not usePairOutMoeDown:
       ensureGpuBuf(engine.ws.loraTmp, seqLen * hp.nExpertsUsed * moeDownBank.rank * sizeof(float32))
-      gpuMoeLoraDownAddGroupedMeta(engine.ws.scratch0.devPtr, engine.ws.loraTmp.devPtr,
-                                   engine.ws.moeInter.devPtr,
-                                   moeDownBank.a.devPtr, moeDownBank.bT.devPtr,
-                                   engine.ws.moeGrpMeta.devPtr, engine.ws.moeWeights.devPtr,
-                                   moeDownBank.inDim, moeDownBank.outDim, moeDownBank.rank,
-                                   hp.nExpertsUsed,
-                                   weightStride = hp.nExpertsUsed + 1,
-                                   interSlotStride = hp.nExpertsUsed + 1,
-                                   metaStride = 6, maxGroups = tile4MaxGroups,
-                                   moeDownBank.scale, interIsFp16 = false, stream = stream)
+      withStage(psMoeLoraRouted, stream):
+        gpuMoeLoraDownAddGroupedMeta(engine.ws.scratch0.devPtr, engine.ws.loraTmp.devPtr,
+                                     engine.ws.moeInter.devPtr,
+                                     moeDownBank.a.devPtr, moeDownBank.bT.devPtr,
+                                     engine.ws.moeGrpMeta.devPtr, engine.ws.moeWeights.devPtr,
+                                     moeDownBank.inDim, moeDownBank.outDim, moeDownBank.rank,
+                                     hp.nExpertsUsed,
+                                     weightStride = hp.nExpertsUsed + 1,
+                                     interSlotStride = hp.nExpertsUsed + 1,
+                                     metaStride = 6, maxGroups = tile4MaxGroups,
+                                     moeDownBank.scale, interIsFp16 = false, stream = stream)
     return
 
   var xF16: pointer = nil
@@ -5932,12 +5980,14 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
       if not xFp16Precomputed:
         gpuConvertF32ToF16(xF16, xNorm, seqLen * hp.nEmb, stream)
 
-  linearMaybeFp16X(engine.ws.scratch1.devPtr, xNorm, xF16, lw.moeRouterW, seqLen, stream)
+  withStage(psMoeRouter, stream):
+    linearMaybeFp16X(engine.ws.scratch1.devPtr, xNorm, xF16, lw.moeRouterW, seqLen, stream)
 
   # During multi-token prefill/batched-MTP, group tokens by expert so each active expert's weights and LoRA banks load once.
   if seqLen >= 5:
-    gpuMoeTopK(engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
-               engine.ws.scratch1.devPtr, hp.nExperts, hp.nExpertsUsed, seqLen, stream)
+    withStage(psMoeRouter, stream):
+      gpuMoeTopK(engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
+                 engine.ws.scratch1.devPtr, hp.nExperts, hp.nExpertsUsed, seqLen, stream)
     if hasMoeGu:
       ensureGpuBuf(engine.ws.scratch2, seqLen * hp.nExpertsUsed * moeGuBank.outDim * sizeof(uint16))
       ensureGpuBuf(engine.ws.loraTmp, seqLen * hp.nExpertsUsed * moeGuBank.rank * sizeof(float32))
@@ -5962,16 +6012,18 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
       if hasShLora:
         gpuLinear(engine.ws.scratch1.devPtr, xF16, lw.moeShGate, seqLen, stream, xIsFp16 = true, outIsFp16 = true)
         gpuLinear(engine.ws.scratch2.devPtr, xF16, lw.moeShUp, seqLen, stream, xIsFp16 = true, outIsFp16 = true)
-        maybeLoraAddDual(engine, engine.ws.scratch1.devPtr, engine.ws.scratch2.devPtr, xF16,
-                         engine.lora.layers[layerIdx].moeShGate,
-                         engine.lora.layers[layerIdx].moeShUp, seqLen, xIsFp16 = true, yIsFp16 = true)
+        withStageOpaque(psMoeLoraShared, stream):
+          maybeLoraAddDual(engine, engine.ws.scratch1.devPtr, engine.ws.scratch2.devPtr, xF16,
+                           engine.lora.layers[layerIdx].moeShGate,
+                           engine.lora.layers[layerIdx].moeShUp, seqLen, xIsFp16 = true, yIsFp16 = true)
         gpuSiluMul(engine.ws.scratch1.devPtr, engine.ws.scratch1.devPtr,
                    engine.ws.scratch2.devPtr, lw.moeShGate.nRows * seqLen, stream,
                    inIsFp16 = true, outIsFp16 = true)
         gpuLinear(engine.ws.moeDownBuf.devPtr, engine.ws.scratch1.devPtr,
                   lw.moeShDown, seqLen, stream, xIsFp16 = true, outIsFp16 = true)
-        maybeLoraAdd(engine, engine.ws.moeDownBuf.devPtr, engine.ws.scratch1.devPtr,
-                     engine.lora.layers[layerIdx].moeShDown, seqLen, xIsFp16 = true, yIsFp16 = true)
+        withStageOpaque(psMoeLoraShared, stream):
+          maybeLoraAdd(engine, engine.ws.moeDownBuf.devPtr, engine.ws.scratch1.devPtr,
+                       engine.lora.layers[layerIdx].moeShDown, seqLen, xIsFp16 = true, yIsFp16 = true)
       else:
         gpuFusedGateUpSilu(engine.ws.scratch1.devPtr, xF16, engine.ws.scratch2.devPtr,
                            lw.moeShGate, lw.moeShUp, seqLen, stream,
@@ -6025,16 +6077,18 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
         if hasShLora:
           linearMaybeFp16X(engine.ws.scratch1.devPtr, xNorm, xF16, lw.moeShGate, seqLen, stream)
           linearMaybeFp16X(engine.ws.scratch2.devPtr, xNorm, xF16, lw.moeShUp, seqLen, stream)
-          maybeLoraAddDual(engine, engine.ws.scratch1.devPtr, engine.ws.scratch2.devPtr,
-                           (if xF16 != nil: xF16 else: xNorm),
-                           engine.lora.layers[layerIdx].moeShGate,
-                           engine.lora.layers[layerIdx].moeShUp,
-                           seqLen, xIsFp16 = (xF16 != nil))
+          withStageOpaque(psMoeLoraShared, stream):
+            maybeLoraAddDual(engine, engine.ws.scratch1.devPtr, engine.ws.scratch2.devPtr,
+                             (if xF16 != nil: xF16 else: xNorm),
+                             engine.lora.layers[layerIdx].moeShGate,
+                             engine.lora.layers[layerIdx].moeShUp,
+                             seqLen, xIsFp16 = (xF16 != nil))
           gpuSiluMul(engine.ws.scratch1.devPtr, engine.ws.scratch1.devPtr,
                      engine.ws.scratch2.devPtr, lw.moeShGate.nRows * seqLen, stream)
           linearWithTempFp16X(engine, engine.ws.moeDownBuf.devPtr, engine.ws.scratch1.devPtr, lw.moeShDown, seqLen, stream)
-          maybeLoraAdd(engine, engine.ws.moeDownBuf.devPtr, engine.ws.scratch1.devPtr,
-                       engine.lora.layers[layerIdx].moeShDown, seqLen)
+          withStageOpaque(psMoeLoraShared, stream):
+            maybeLoraAdd(engine, engine.ws.moeDownBuf.devPtr, engine.ws.scratch1.devPtr,
+                         engine.lora.layers[layerIdx].moeShDown, seqLen)
         else:
           if xF16 != nil and canFusedGateUpWmmaFp16X(lw.moeShGate, lw.moeShUp, seqLen):
             let shOutF16 = canLinearWmmaFp16X(lw.moeShDown, seqLen)
@@ -6056,9 +6110,10 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
 
   if canFuseShared:
     # Fuse shared expert as slot topK across TopK+ShGate, Gate+Up+SiLU, and Down+Reduce.
-    gpuMoeTopKWithShGate(engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
-                         engine.ws.scratch1.devPtr, xNorm, lw.moeShGateScalar.devPtr,
-                         hp.nExperts, hp.nExpertsUsed, hp.nEmb, seqLen, stream)
+    withStage(psMoeRouter, stream):
+      gpuMoeTopKWithShGate(engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
+                           engine.ws.scratch1.devPtr, xNorm, lw.moeShGateScalar.devPtr,
+                           hp.nExperts, hp.nExpertsUsed, hp.nEmb, seqLen, stream)
     gpuMoeGateUpSiluWithSh(engine.ws.moeInter.devPtr, xNorm, engine.ws.moeIndices.devPtr,
                            lw.moeGateExps, lw.moeUpExps, lw.moeShGate, lw.moeShUp,
                            hp.nExpertsUsed, seqLen, stream)
@@ -6067,8 +6122,9 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                         lw.moeDownExps, lw.moeShDown, hp.nExpertsUsed, seqLen, stream)
     return
 
-  gpuMoeTopK(engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
-             engine.ws.scratch1.devPtr, hp.nExperts, hp.nExpertsUsed, seqLen, stream)
+  withStage(psMoeRouter, stream):
+    gpuMoeTopK(engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
+               engine.ws.scratch1.devPtr, hp.nExperts, hp.nExpertsUsed, seqLen, stream)
 
   var moeGuDeltaPtr: pointer = nil
   if hasMoeLora and engine.lora.layers[layerIdx].moeGu.rank > 0 and
@@ -6078,10 +6134,11 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
     ensureGpuBuf(engine.ws.scratch2, neededDeltaBytes)
     let neededTmpBytes = seqLen * hp.nExpertsUsed * gu.rank * sizeof(float32)
     ensureGpuBuf(engine.ws.loraTmp, neededTmpBytes)
-    gpuMoeLoraGateUpDelta(engine.ws.scratch2.devPtr, engine.ws.loraTmp.devPtr, xNorm,
-                          gu.a.devPtr, gu.bT.devPtr, engine.ws.moeIndices.devPtr,
-                          gu.inDim, gu.outDim, gu.rank, hp.nExpertsUsed, seqLen,
-                          gu.scale, stream)
+    withStage(psMoeLoraRouted, stream):
+      gpuMoeLoraGateUpDelta(engine.ws.scratch2.devPtr, engine.ws.loraTmp.devPtr, xNorm,
+                            gu.a.devPtr, gu.bT.devPtr, engine.ws.moeIndices.devPtr,
+                            gu.inDim, gu.outDim, gu.rank, hp.nExpertsUsed, seqLen,
+                            gu.scale, stream)
     moeGuDeltaPtr = engine.ws.scratch2.devPtr
 
   gpuMoeGateUpSilu(engine.ws.moeInter.devPtr, xNorm, engine.ws.moeIndices.devPtr,
@@ -6095,22 +6152,26 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
     let dn = engine.lora.layers[layerIdx].moeDown
     let neededTmpBytes = seqLen * hp.nExpertsUsed * dn.rank * sizeof(float32)
     ensureGpuBuf(engine.ws.loraTmp, neededTmpBytes)
-    gpuMoeLoraDownAdd(engine.ws.scratch0.devPtr, engine.ws.loraTmp.devPtr, engine.ws.moeInter.devPtr,
-                      dn.a.devPtr, dn.bT.devPtr, engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
-                      dn.inDim, dn.outDim, dn.rank, hp.nExpertsUsed, seqLen,
-                      dn.scale, stream)
+    withStage(psMoeLoraRouted, stream):
+      gpuMoeLoraDownAdd(engine.ws.scratch0.devPtr, engine.ws.loraTmp.devPtr, engine.ws.moeInter.devPtr,
+                        dn.a.devPtr, dn.bT.devPtr, engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
+                        dn.inDim, dn.outDim, dn.rank, hp.nExpertsUsed, seqLen,
+                        dn.scale, stream)
 
   if lw.moeShUp.buf.devPtr != nil:
     if hasShLora:
       gpuLinear(engine.ws.scratch1.devPtr, xNorm, lw.moeShGate, seqLen, stream)
-      maybeLoraAdd(engine, engine.ws.scratch1.devPtr, xNorm, engine.lora.layers[layerIdx].moeShGate, seqLen)
+      withStageOpaque(psMoeLoraShared, stream):
+        maybeLoraAdd(engine, engine.ws.scratch1.devPtr, xNorm, engine.lora.layers[layerIdx].moeShGate, seqLen)
       gpuLinear(engine.ws.scratch2.devPtr, xNorm, lw.moeShUp, seqLen, stream)
-      maybeLoraAdd(engine, engine.ws.scratch2.devPtr, xNorm, engine.lora.layers[layerIdx].moeShUp, seqLen)
+      withStageOpaque(psMoeLoraShared, stream):
+        maybeLoraAdd(engine, engine.ws.scratch2.devPtr, xNorm, engine.lora.layers[layerIdx].moeShUp, seqLen)
       gpuSiluMul(engine.ws.scratch1.devPtr, engine.ws.scratch1.devPtr,
                  engine.ws.scratch2.devPtr, lw.moeShGate.nRows * seqLen, stream)
       gpuLinear(engine.ws.moeDownBuf.devPtr, engine.ws.scratch1.devPtr, lw.moeShDown, seqLen, stream)
-      maybeLoraAdd(engine, engine.ws.moeDownBuf.devPtr, engine.ws.scratch1.devPtr,
-                   engine.lora.layers[layerIdx].moeShDown, seqLen)
+      withStageOpaque(psMoeLoraShared, stream):
+        maybeLoraAdd(engine, engine.ws.moeDownBuf.devPtr, engine.ws.scratch1.devPtr,
+                     engine.lora.layers[layerIdx].moeShDown, seqLen)
     else:
       gpuFusedGateUpSilu(engine.ws.scratch1.devPtr, xNorm, engine.ws.scratch2.devPtr,
                          lw.moeShGate, lw.moeShUp, seqLen, stream)
@@ -6142,11 +6203,12 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
                     greedyArgmaxOut: pointer = nil) =
   ## Run GPU transformer layers from tokenIdBuf (+ pleEmb for qwen4exp), leaving logits in act0.
   let stream = engine.ws.stream
-  gpuEmbedding(engine.ws.act0.devPtr, engine.weights.tokEmb,
-               engine.ws.tokenIdBuf.devPtr, seqLen, stream)
-  if engine.activeChunkHasVision and (not useDevPos) and (not isBatch):
-    gpuSpliceVisionEmbeddings(engine.ws.act0.devPtr, engine.ws.visionEmbsBuf.devPtr,
-                              engine.ws.visionEmbMapBuf.devPtr, seqLen, hp.nEmb, stream)
+  withStage(psOther, stream):
+    gpuEmbedding(engine.ws.act0.devPtr, engine.weights.tokEmb,
+                 engine.ws.tokenIdBuf.devPtr, seqLen, stream)
+    if engine.activeChunkHasVision and (not useDevPos) and (not isBatch):
+      gpuSpliceVisionEmbeddings(engine.ws.act0.devPtr, engine.ws.visionEmbsBuf.devPtr,
+                                engine.ws.visionEmbMapBuf.devPtr, seqLen, hp.nEmb, stream)
 
   if hp.arch == "qwen4exp":
     timeOp(hcMs, stream):
@@ -6745,7 +6807,7 @@ proc forwardDecodeTokenTimed*(engine: var HippoEngine, hp: HParams,
 
   when UseGpuGraph:
     let gMode = qsaGraphMode(hp, startPos + 1)
-    if gMode >= 0 and (engine.slotRopePosOffset.len == 0 or engine.slotRopePosOffset[0] == 0):
+    if (not stageProfActive()) and gMode >= 0 and (engine.slotRopePosOffset.len == 0 or engine.slotRopePosOffset[0] == 0):
       let useSparse = gMode == 1
       if not useSparse:
         if not engine.decodeGraphReady:
@@ -6799,10 +6861,13 @@ proc forwardDecodeTokenTimed*(engine: var HippoEngine, hp: HParams,
       return int32(nextTok)
 
   let toks = [tokVal]
+  let profStarted = stageProfBeginStep(pbDecode, 1)
+  defer: stageProfEndStep(stream, profStarted)
   hippoEventRecord(engine.ws.benchStartEvt, stream)
   forwardTokensGpu(engine, hp, toks, startPos)
-  gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream,
-            scratchBuf = engine.ws.argmaxPartBuf.devPtr)
+  withStage(psLmHead, stream):
+    gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream,
+              scratchBuf = engine.ws.argmaxPartBuf.devPtr)
   hippoEventRecord(engine.ws.benchEndEvt, stream)
   var nextTok: cint
   hippoMemcpyAsync(addr nextTok, engine.ws.argmaxResult.devPtr,
@@ -6826,7 +6891,7 @@ proc forwardDecodeTokenLogitsTimed*(engine: var HippoEngine, hp: HParams,
 
   when UseGpuGraph:
     let gMode = qsaGraphMode(hp, startPos + 1)
-    if gMode >= 0 and (engine.slotRopePosOffset.len == 0 or engine.slotRopePosOffset[0] == 0):
+    if (not stageProfActive()) and gMode >= 0 and (engine.slotRopePosOffset.len == 0 or engine.slotRopePosOffset[0] == 0):
       let useSparse = gMode == 1
       if not useSparse:
         if not engine.decodeGraphReady:
@@ -6893,6 +6958,10 @@ proc runMtpForwardBody(engine: var HippoEngine, hp: HParams, hInPtr: pointer,
                        slotIdx = 0, isBatch = false, multiTokPerSlot = false) =
   ## Run Qwen4 MTP layer (blk.<nLayer>) from tokenIdBuf and hInPtr, leaving h_mtp in hcState.
   let stream = engine.ws.stream
+  let mtpProfTok = if stageProfActive(): stageProfBegin(psMtpDraft, stream, opaque = true) else: -1
+  defer:
+    if mtpProfTok >= 0:
+      stageProfEnd(mtpProfTok, stream)
   let mtp = engine.weights.mtp
   let hc = hp.hcMult
   let hcDim = hc * hp.nEmb
@@ -7292,6 +7361,8 @@ proc forwardPrefillLastLogits*(engine: var HippoEngine, hp: HParams,
         startPos = splitPos
 
   engine.lastPrefillStartPos = startPos
+  let profStarted = stageProfBeginStep(pbPrefill, tokens.len - startPos)
+  defer: stageProfEndStep(engine.ws.stream, profStarted)
   if not forwardPrefillRangeChunked(engine, hp, tokens, startPos, tokens.len,
                                     needMtp = needMtp, computeFinalLogits = true,
                                     isCancelled = isCancelled, vision = vision):
@@ -7555,6 +7626,8 @@ proc forwardMtpStepTimed*(engine: var HippoEngine, hp: HParams,
           engine.curQsaMaxPos = 0
 
   hippoEventRecord(engine.ws.benchStartEvt, stream)
+  let profStarted = stageProfBeginStep(pbDecode, 1)
+  defer: stageProfEndStep(stream, profStarted)
   when defined(profileMtp):
     let evDraftEnd = hippoEventCreate()
     let evVerifyEnd = hippoEventCreate()
@@ -7578,10 +7651,11 @@ proc forwardMtpStepTimed*(engine: var HippoEngine, hp: HParams,
                        HippoMemcpyHostToDevice, stream)
       hippoMemcpyAsync(engine.ws.posBuf.devPtr, addr dPos, sizeof(cint),
                        HippoMemcpyHostToDevice, stream)
-      if useDenseChain:
-        hippoGraphLaunch(engine.mtpDraftChainGraphExec, stream)
-      else:
-        hippoGraphLaunch(engine.sparseMtpDraftChainGraphExec, stream)
+      withStageOpaque(psMtpDraft, stream):
+        if useDenseChain:
+          hippoGraphLaunch(engine.mtpDraftChainGraphExec, stream)
+        else:
+          hippoGraphLaunch(engine.sparseMtpDraftChainGraphExec, stream)
       hippoMemcpyAsync(addr drafts[0], engine.ws.mtpDraftToks.devPtr,
                        kDraft * sizeof(int32), HippoMemcpyDeviceToHost, stream)
       hippoStreamSynchronize(stream)
@@ -7599,10 +7673,11 @@ proc forwardMtpStepTimed*(engine: var HippoEngine, hp: HParams,
                          HippoMemcpyHostToDevice, stream)
         hippoMemcpyAsync(engine.ws.posBuf.devPtr, addr dPos, sizeof(cint),
                          HippoMemcpyHostToDevice, stream)
-        if mtpGraphMode == 0:
-          hippoGraphLaunch(engine.mtpDraftGraphExec, stream)
-        else:
-          hippoGraphLaunch(engine.sparseMtpDraftGraphExec, stream)
+        withStageOpaque(psMtpDraft, stream):
+          if mtpGraphMode == 0:
+            hippoGraphLaunch(engine.mtpDraftGraphExec, stream)
+          else:
+            hippoGraphLaunch(engine.sparseMtpDraftGraphExec, stream)
         var dPair: array[2, uint32]
         hippoMemcpyAsync(addr dPair[0], engine.ws.argmaxResult.devPtr,
                          sizeof(dPair), HippoMemcpyDeviceToHost, stream)
@@ -7674,11 +7749,12 @@ proc forwardMtpStepTimed*(engine: var HippoEngine, hp: HParams,
   hippoMemcpyAsync(engine.ws.tokenIdBuf.devPtr, addr verifyToks[0],
                    verifyLen * sizeof(int32), HippoMemcpyHostToDevice, stream)
   if hp.arch == "qwen4exp":
-    pleLookupAndUpload(engine, hp, verifyToks, startPos, slotIdx = slot)
+    withStage(psPle, stream):
+      pleLookupAndUpload(engine, hp, verifyToks, startPos, slotIdx = slot)
 
   var usedVerifyGraph = false
   when UseGpuGraph:
-    if mtpGraphMode >= 0 and verifyLen >= 1 and verifyLen <= MaxMtpVerifyGraphLen:
+    if (not stageProfActive()) and mtpGraphMode >= 0 and verifyLen >= 1 and verifyLen <= MaxMtpVerifyGraphLen:
       let p = if engine.ssm.recSlotParity.len > 0: int(engine.ssm.recSlotParity[0]) else: 0
       if mtpGraphMode == 0 and engine.mtpVerifyGraphReady[p][verifyLen]:
         var vPos = cint(startPos)
@@ -8022,7 +8098,7 @@ proc forwardDecodeTokenSampledTimed*(engine: var HippoEngine, hp: HParams,
   var ranGraph = false
   when UseGpuGraph:
     let gMode = qsaGraphMode(hp, startPos + 1)
-    if gMode >= 0 and (engine.slotRopePosOffset.len == 0 or engine.slotRopePosOffset[0] == 0):
+    if (not stageProfActive()) and gMode >= 0 and (engine.slotRopePosOffset.len == 0 or engine.slotRopePosOffset[0] == 0):
       let useSparse = gMode == 1
       if not useSparse:
         if not engine.decodeGraphReady:
@@ -8072,11 +8148,17 @@ proc forwardDecodeTokenSampledTimed*(engine: var HippoEngine, hp: HParams,
 
   if not ranGraph:
     let toks = [tokVal]
+    let profStarted = stageProfBeginStep(pbDecode, 1)
+    defer: stageProfEndStep(stream, profStarted)
     hippoEventRecord(engine.ws.benchStartEvt, stream)
     forwardTokensGpu(engine, hp, toks, startPos)
-    gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream,
-              scratchBuf = engine.ws.argmaxPartBuf.devPtr)
+    withStage(psLmHead, stream):
+      gpuArgmax(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr, hp.nVocab, stream,
+                scratchBuf = engine.ws.argmaxPartBuf.devPtr)
     hippoEventRecord(engine.ws.benchEndEvt, stream)
+    let dists = extractBatchDistributionsFromGpu(engine, hp, 1, tracker, sampling)
+    gpuMs = hippoEventElapsedTime(engine.ws.benchStartEvt, engine.ws.benchEndEvt)
+    return sampleFromDistribution(dists[0], rng)
 
   let dists = extractBatchDistributionsFromGpu(engine, hp, 1, tracker, sampling)
   gpuMs = hippoEventElapsedTime(engine.ws.benchStartEvt, engine.ws.benchEndEvt)
@@ -8225,6 +8307,8 @@ proc forwardMtpStepStochasticTimed*(engine: var HippoEngine, hp: HParams,
           engine.curQsaMaxPos = 0
 
   hippoEventRecord(engine.ws.benchStartEvt, stream)
+  let profStarted = stageProfBeginStep(pbDecode, 1)
+  defer: stageProfEndStep(stream, profStarted)
 
   # Phase A: Draft up to kDraft candidate tokens from MTP head distribution q_d.
   var drafts = newSeq[int32](kDraft)
@@ -8257,10 +8341,11 @@ proc forwardMtpStepStochasticTimed*(engine: var HippoEngine, hp: HParams,
                          HippoMemcpyHostToDevice, stream)
         hippoMemcpyAsync(engine.ws.posBuf.devPtr, addr dPos, sizeof(cint),
                          HippoMemcpyHostToDevice, stream)
-        if mtpGraphMode == 0:
-          hippoGraphLaunch(engine.mtpDraftGraphExec, stream)
-        else:
-          hippoGraphLaunch(engine.sparseMtpDraftGraphExec, stream)
+        withStageOpaque(psMtpDraft, stream):
+          if mtpGraphMode == 0:
+            hippoGraphLaunch(engine.mtpDraftGraphExec, stream)
+          else:
+            hippoGraphLaunch(engine.sparseMtpDraftGraphExec, stream)
         ranDraftGraph = true
     if not ranDraftGraph:
       let hSrc = if d == 0: pendingPtr else: engine.ws.mtpDraftH.devPtr
@@ -8318,11 +8403,12 @@ proc forwardMtpStepStochasticTimed*(engine: var HippoEngine, hp: HParams,
   hippoMemcpyAsync(engine.ws.tokenIdBuf.devPtr, addr verifyToks[0],
                    verifyLen * sizeof(int32), HippoMemcpyHostToDevice, stream)
   if hp.arch == "qwen4exp":
-    pleLookupAndUpload(engine, hp, verifyToks, startPos, slotIdx = slot)
+    withStage(psPle, stream):
+      pleLookupAndUpload(engine, hp, verifyToks, startPos, slotIdx = slot)
 
   var usedVerifyGraph = false
   when UseGpuGraph:
-    if mtpGraphMode >= 0 and verifyLen >= 1 and verifyLen <= MaxMtpVerifyGraphLen:
+    if (not stageProfActive()) and mtpGraphMode >= 0 and verifyLen >= 1 and verifyLen <= MaxMtpVerifyGraphLen:
       let p = if engine.ssm.recSlotParity.len > 0: int(engine.ssm.recSlotParity[0]) else: 0
       if mtpGraphMode == 0 and engine.mtpVerifyGraphReady[p][verifyLen]:
         var vPos = cint(startPos)
@@ -8673,6 +8759,8 @@ proc forwardPrefillSlot*(engine: var HippoEngine, hp: HParams, slot: int,
         startPos = splitPos
 
   engine.lastPrefillStartPos = startPos
+  let profStarted = stageProfBeginStep(pbPrefill, tokens.len - startPos)
+  defer: stageProfEndStep(engine.ws.stream, profStarted)
   if not forwardPrefillSlotRangeChunked(engine, hp, slot, tokens, startPos, tokens.len,
                                         needMtp = needMtp, computeFinalLogits = true,
                                         isCancelled = isCancelled, vision = vision):
@@ -8835,6 +8923,8 @@ proc forwardDecodeBatchGreedyTimed*(engine: var HippoEngine, hp: HParams,
                            bucketPos = bucketPos)
 
   hippoEventRecord(engine.ws.benchStartEvt, stream)
+  let profStarted = stageProfBeginStep(pbDecode, batchSize)
+  defer: stageProfEndStep(stream, profStarted)
   hippoMemcpyAsync(engine.ws.tokenIdBuf.devPtr, unsafeAddr tokens[0],
                    batchSize * sizeof(int32), HippoMemcpyHostToDevice, stream)
   hippoMemcpyAsync(engine.ws.batchPosBuf.devPtr, addr batchPos[0],
@@ -8849,12 +8939,13 @@ proc forwardDecodeBatchGreedyTimed*(engine: var HippoEngine, hp: HParams,
 
   var launchedGraph = false
   when UseGpuGraph:
-    if anySparse and engine.sparseBatchDecodeGreedyGraphReady[batchSize]:
-      hippoGraphLaunch(engine.sparseBatchDecodeGreedyGraphExec[batchSize], stream)
-      launchedGraph = true
-    elif not anySparse and engine.batchDecodeGreedyGraphReady[batchSize]:
-      hippoGraphLaunch(engine.batchDecodeGreedyGraphExec[batchSize], stream)
-      launchedGraph = true
+    if not stageProfActive():
+      if anySparse and engine.sparseBatchDecodeGreedyGraphReady[batchSize]:
+        hippoGraphLaunch(engine.sparseBatchDecodeGreedyGraphExec[batchSize], stream)
+        launchedGraph = true
+      elif not anySparse and engine.batchDecodeGreedyGraphReady[batchSize]:
+        hippoGraphLaunch(engine.batchDecodeGreedyGraphExec[batchSize], stream)
+        launchedGraph = true
   if not launchedGraph:
     engine.curQsaMaxPos = if anySparse: maxBatchPos + 1 else: 0
     try:
@@ -8999,6 +9090,8 @@ proc forwardDecodeBatchCandidatesTimed*(engine: var HippoEngine, hp: HParams,
                            bucketPos = bucketPos)
 
   hippoEventRecord(engine.ws.benchStartEvt, stream)
+  let profStarted = stageProfBeginStep(pbDecode, batchSize)
+  defer: stageProfEndStep(stream, profStarted)
   hippoMemcpyAsync(engine.ws.tokenIdBuf.devPtr, unsafeAddr tokens[0],
                    batchSize * sizeof(int32), HippoMemcpyHostToDevice, stream)
   hippoMemcpyAsync(engine.ws.batchPosBuf.devPtr, addr batchPos[0],
@@ -9013,20 +9106,21 @@ proc forwardDecodeBatchCandidatesTimed*(engine: var HippoEngine, hp: HParams,
 
   var launchedGraph = false
   when UseGpuGraph:
-    if greedyOnly:
-      if anySparse and engine.sparseBatchDecodeGreedyGraphReady[batchSize]:
-        hippoGraphLaunch(engine.sparseBatchDecodeGreedyGraphExec[batchSize], stream)
-        launchedGraph = true
-      elif not anySparse and engine.batchDecodeGreedyGraphReady[batchSize]:
-        hippoGraphLaunch(engine.batchDecodeGreedyGraphExec[batchSize], stream)
-        launchedGraph = true
-    else:
-      if anySparse and engine.sparseBatchDecodeGraphReady[batchSize]:
-        hippoGraphLaunch(engine.sparseBatchDecodeGraphExec[batchSize], stream)
-        launchedGraph = true
-      elif not anySparse and engine.batchDecodeGraphReady[batchSize]:
-        hippoGraphLaunch(engine.batchDecodeGraphExec[batchSize], stream)
-        launchedGraph = true
+    if not stageProfActive():
+      if greedyOnly:
+        if anySparse and engine.sparseBatchDecodeGreedyGraphReady[batchSize]:
+          hippoGraphLaunch(engine.sparseBatchDecodeGreedyGraphExec[batchSize], stream)
+          launchedGraph = true
+        elif not anySparse and engine.batchDecodeGreedyGraphReady[batchSize]:
+          hippoGraphLaunch(engine.batchDecodeGreedyGraphExec[batchSize], stream)
+          launchedGraph = true
+      else:
+        if anySparse and engine.sparseBatchDecodeGraphReady[batchSize]:
+          hippoGraphLaunch(engine.sparseBatchDecodeGraphExec[batchSize], stream)
+          launchedGraph = true
+        elif not anySparse and engine.batchDecodeGraphReady[batchSize]:
+          hippoGraphLaunch(engine.batchDecodeGraphExec[batchSize], stream)
+          launchedGraph = true
   if not launchedGraph:
     engine.curQsaMaxPos = if anySparse: maxBatchPos + 1 else: 0
     try:
@@ -9211,6 +9305,8 @@ proc forwardDecodeBatchSampledTimed*(engine: var HippoEngine, hp: HParams,
                            bucketPos = bucketPos)
 
   hippoEventRecord(engine.ws.benchStartEvt, stream)
+  let profStarted = stageProfBeginStep(pbDecode, batchSize)
+  defer: stageProfEndStep(stream, profStarted)
   hippoMemcpyAsync(engine.ws.tokenIdBuf.devPtr, unsafeAddr tokens[0],
                    batchSize * sizeof(int32), HippoMemcpyHostToDevice, stream)
   hippoMemcpyAsync(engine.ws.batchPosBuf.devPtr, addr batchPos[0],
@@ -9225,20 +9321,21 @@ proc forwardDecodeBatchSampledTimed*(engine: var HippoEngine, hp: HParams,
 
   var launchedGraph = false
   when UseGpuGraph:
-    if greedyOnly:
-      if anySparse and engine.sparseBatchDecodeGreedyGraphReady[batchSize]:
-        hippoGraphLaunch(engine.sparseBatchDecodeGreedyGraphExec[batchSize], stream)
-        launchedGraph = true
-      elif not anySparse and engine.batchDecodeGreedyGraphReady[batchSize]:
-        hippoGraphLaunch(engine.batchDecodeGreedyGraphExec[batchSize], stream)
-        launchedGraph = true
-    else:
-      if anySparse and engine.sparseBatchDecodeGraphReady[batchSize]:
-        hippoGraphLaunch(engine.sparseBatchDecodeGraphExec[batchSize], stream)
-        launchedGraph = true
-      elif not anySparse and engine.batchDecodeGraphReady[batchSize]:
-        hippoGraphLaunch(engine.batchDecodeGraphExec[batchSize], stream)
-        launchedGraph = true
+    if not stageProfActive():
+      if greedyOnly:
+        if anySparse and engine.sparseBatchDecodeGreedyGraphReady[batchSize]:
+          hippoGraphLaunch(engine.sparseBatchDecodeGreedyGraphExec[batchSize], stream)
+          launchedGraph = true
+        elif not anySparse and engine.batchDecodeGreedyGraphReady[batchSize]:
+          hippoGraphLaunch(engine.batchDecodeGreedyGraphExec[batchSize], stream)
+          launchedGraph = true
+      else:
+        if anySparse and engine.sparseBatchDecodeGraphReady[batchSize]:
+          hippoGraphLaunch(engine.sparseBatchDecodeGraphExec[batchSize], stream)
+          launchedGraph = true
+        elif not anySparse and engine.batchDecodeGraphReady[batchSize]:
+          hippoGraphLaunch(engine.batchDecodeGraphExec[batchSize], stream)
+          launchedGraph = true
   if not launchedGraph:
     engine.curQsaMaxPos = if anySparse: maxBatchPos + 1 else: 0
     try:
@@ -9910,15 +10007,18 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
       if draftAnySparseEnd:
         ensureBatchMtpDraftGraph(engine, hp, batchSize, useSparse = true, allGreedy = allGreedy,
                                  bucketPos = sparseBucket)
-    if useEarlyStop or useStochEarlyStop:
-      for vLen in 2 .. min(verifyMax, MaxMtpVerifyGraphLen):
-        ensureBatchMtpVerifyGraph(engine, hp, batchSize, vLen, useSparse = verifyAnySparse,
+    if not stageProfActive():
+      if useEarlyStop or useStochEarlyStop:
+        for vLen in 2 .. min(verifyMax, MaxMtpVerifyGraphLen):
+          ensureBatchMtpVerifyGraph(engine, hp, batchSize, vLen, useSparse = verifyAnySparse,
+                                    allGreedy = allGreedy, bucketPos = sparseBucket)
+      elif verifyMax <= MaxMtpVerifyGraphLen:
+        ensureBatchMtpVerifyGraph(engine, hp, batchSize, verifyMax, useSparse = verifyAnySparse,
                                   allGreedy = allGreedy, bucketPos = sparseBucket)
-    elif verifyMax <= MaxMtpVerifyGraphLen:
-      ensureBatchMtpVerifyGraph(engine, hp, batchSize, verifyMax, useSparse = verifyAnySparse,
-                                allGreedy = allGreedy, bucketPos = sparseBucket)
 
   hippoEventRecord(engine.ws.benchStartEvt, stream)
+  let profStarted = stageProfBeginStep(pbDecode, batchSize)
+  defer: stageProfEndStep(stream, profStarted)
   when defined(profileMtp):
     let evBatchDraftEnd = hippoEventCreate()
     let evBatchVerifyEnd = hippoEventCreate()
@@ -9980,10 +10080,11 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
                          batchSize * sizeof(cint), HippoMemcpyHostToDevice, stream)
         hippoMemcpyAsync(engine.ws.batchSlotBuf.devPtr, addr draftSlotsC[0],
                          batchSize * sizeof(cint), HippoMemcpyHostToDevice, stream)
-        if draftChainUniformSparse:
-          hippoGraphLaunch(engine.sparseBatchMtpDraftChainGraphExec[batchSize], stream)
-        else:
-          hippoGraphLaunch(engine.batchMtpDraftChainGraphExec[batchSize], stream)
+        withStageOpaque(psMtpDraft, stream):
+          if draftChainUniformSparse:
+            hippoGraphLaunch(engine.sparseBatchMtpDraftChainGraphExec[batchSize], stream)
+          else:
+            hippoGraphLaunch(engine.batchMtpDraftChainGraphExec[batchSize], stream)
         var flatDrafts = newSeq[int32](batchSize * kDraft)
         hippoMemcpyAsync(addr flatDrafts[0], engine.ws.mtpDraftToks.devPtr,
                          batchSize * kDraft * sizeof(int32), HippoMemcpyDeviceToHost, stream)
@@ -10058,10 +10159,11 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
         hippoMemcpyAsync(engine.ws.stochDraftRandUBuf.devPtr, randUPin,
                          batchSize * kDraft * sizeof(float32),
                          HippoMemcpyHostToDevice, stream)
-        if draftChainUniformSparse:
-          hippoGraphLaunch(engine.sparseBatchMtpStochDraftChainGraphExec[batchSize], stream)
-        else:
-          hippoGraphLaunch(engine.batchMtpStochDraftChainGraphExec[batchSize], stream)
+        withStageOpaque(psMtpDraft, stream):
+          if draftChainUniformSparse:
+            hippoGraphLaunch(engine.sparseBatchMtpStochDraftChainGraphExec[batchSize], stream)
+          else:
+            hippoGraphLaunch(engine.batchMtpStochDraftChainGraphExec[batchSize], stream)
         let totalDraftSlots = batchSize * kDraft
         hippoMemcpyAsync(draftToksPin, engine.ws.mtpDraftToks.devPtr,
                          totalDraftSlots * sizeof(cint), HippoMemcpyDeviceToHost, stream)
@@ -10137,11 +10239,13 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
           if engine.sparseBatchMtpDraftGraphReady[batchSize] and
              engine.sparseBatchMtpDraftGraphGreedy[batchSize] == allGreedy and
              engine.sparseQsaGraphBucketPos >= maxDraftPos + 1:
-            hippoGraphLaunch(engine.sparseBatchMtpDraftGraphExec[batchSize], stream)
+            withStageOpaque(psMtpDraft, stream):
+              hippoGraphLaunch(engine.sparseBatchMtpDraftGraphExec[batchSize], stream)
             launchedDraftGraph = true
         elif engine.batchMtpDraftGraphReady[batchSize] and
              engine.batchMtpDraftGraphGreedy[batchSize] == allGreedy:
-          hippoGraphLaunch(engine.batchMtpDraftGraphExec[batchSize], stream)
+          withStageOpaque(psMtpDraft, stream):
+            hippoGraphLaunch(engine.batchMtpDraftGraphExec[batchSize], stream)
           launchedDraftGraph = true
       when defined(profileMtp):
         if launchedDraftGraph:
@@ -10282,7 +10386,8 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
     hippoMemcpyAsync(engine.ws.batchPendingReplayBuf.devPtr, addr vPendingReplay[0],
                      batchSize * sizeof(cint), HippoMemcpyHostToDevice, stream)
   if hp.arch == "qwen4exp":
-    pleLookupAndUploadBatchMtp(engine, hp, slots, verifyToks, verifyLen)
+    withStage(psPle, stream):
+      pleLookupAndUploadBatchMtp(engine, hp, slots, verifyToks, verifyLen)
 
   var verifyCandBatch: AdaptiveCandBatch
   var rawVerifyRow: seq[float32]
@@ -10301,7 +10406,7 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
 
   var launchedVerifyGraph = false
   when UseGpuGraph:
-    if verifyLen >= 2 and verifyLen <= MaxMtpVerifyGraphLen:
+    if (not stageProfActive()) and verifyLen >= 2 and verifyLen <= MaxMtpVerifyGraphLen:
       if anySparseVerify:
         if engine.sparseBatchMtpVerifyGraphReady[batchSize][verifyLen] and
            engine.sparseBatchMtpVerifyGraphGreedy[batchSize][verifyLen] == allGreedy and
@@ -10327,20 +10432,22 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
         forwardGpuBody(engine, hp, totalToks, startPos = 0, useDevPos = false,
                        allTokenLogits = true, saveSsmSnap = true, useSparse = anySparseVerify,
                        isBatch = true, batchVerifyLen = verifyLen)
-        gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr,
-                       hp.nVocab, totalToks, stream,
-                       scratchBuf = engine.ws.argmaxPartBuf.devPtr)
+        withStage(psLmHead, stream):
+          gpuArgmaxBatch(engine.ws.argmaxResult.devPtr, engine.ws.act0.devPtr,
+                         hp.nVocab, totalToks, stream,
+                         scratchBuf = engine.ws.argmaxPartBuf.devPtr)
     finally:
       engine.curQsaMaxPos = 0
   if (not allGreedy) and (not launchedVerifyGraph or totalToks > GpuCandMaxBatch) and verifyCandBatch.canGpu:
-    gpuExtractAdaptiveCandidatesBatch(
-      engine.ws.candCounts.devPtr, engine.ws.candIds.devPtr, engine.ws.candVals.devPtr,
-      engine.ws.candChosenDelta.devPtr, engine.ws.candTotalZ.devPtr,
-      engine.ws.candHist.devPtr, engine.ws.candBlockZ.devPtr,
-      engine.ws.candWantMin.devPtr, engine.ws.candExtraDelta.devPtr,
-      engine.ws.candMaxDelta.devPtr, engine.ws.candInvTemp.devPtr,
-      engine.ws.act0.devPtr, engine.ws.argmaxResult.devPtr,
-      hp.nVocab, totalToks, GpuCandMaxOut, stream)
+    withStage(psLmHead, stream):
+      gpuExtractAdaptiveCandidatesBatch(
+        engine.ws.candCounts.devPtr, engine.ws.candIds.devPtr, engine.ws.candVals.devPtr,
+        engine.ws.candChosenDelta.devPtr, engine.ws.candTotalZ.devPtr,
+        engine.ws.candHist.devPtr, engine.ws.candBlockZ.devPtr,
+        engine.ws.candWantMin.devPtr, engine.ws.candExtraDelta.devPtr,
+        engine.ws.candMaxDelta.devPtr, engine.ws.candInvTemp.devPtr,
+        engine.ws.act0.devPtr, engine.ws.argmaxResult.devPtr,
+        hp.nVocab, totalToks, GpuCandMaxOut, stream)
 
   when defined(profileMtp):
     hippoEventRecord(evBatchVerifyEnd, stream)
@@ -10485,7 +10592,7 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
                        catchupCount * sizeof(cint), HippoMemcpyHostToDevice, stream)
     var launchedCatchupGraph = false
     when UseGpuGraph:
-      if catchupCount <= MaxMtpCatchupGraphLen:
+      if (not stageProfActive()) and catchupCount <= MaxMtpCatchupGraphLen:
         ensureBatchMtpCatchupGraph(engine, hp, catchupCount)
         if engine.batchMtpCatchupGraphReady[catchupCount]:
           hippoGraphLaunch(engine.batchMtpCatchupGraphExec[catchupCount], stream)
@@ -10493,6 +10600,12 @@ proc forwardMtpStepBatchTimed*(engine: var HippoEngine, hp: HParams,
     if not launchedCatchupGraph:
       runMtpForwardBody(engine, hp, engine.ws.mtpHIn.devPtr, seqLen = catchupCount, startPos = 0,
                         wantLogits = false, useDevPos = false, isBatch = true, multiTokPerSlot = true)
+
+  if stageProfActive():
+    var totEmitted = 0
+    for j in 0 ..< batchSize:
+      totEmitted += emittedOut[j].len
+    stageProfSetStepTokens(totEmitted)
 
   for j in 0 ..< batchSize:
     let sl = int(slots[j])
