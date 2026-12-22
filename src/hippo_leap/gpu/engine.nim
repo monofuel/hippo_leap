@@ -5008,8 +5008,45 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
         gpuLinear(s3, xNorm, lw.wqkvGate, seqLen, stream)
         zPtr = engine.ws.hcScratch.devPtr
         gpuSplitCols(s1, zPtr, s3, convDim, vDim, seqLen, stream)
-        maybeLoraAdd(engine, s1, xNorm, engine.lora.layers[layerIdx].wqkv, seqLen)
-        maybeLoraAdd(engine, zPtr, xNorm, engine.lora.layers[layerIdx].ssmGate, seqLen)
+        if hasSsmBaLora and seqLen >= 2 and seqLen < 32:
+          let p0q = engine.lora.layers[layerIdx].wqkv
+          let p1q = engine.lora.layers[layerIdx].ssmGate
+          let p2q = engine.lora.layers[layerIdx].ssmAlpha
+          let p3q = engine.lora.layers[layerIdx].ssmBeta
+          let maxRq = max(max(p0q.rank, p1q.rank), max(p2q.rank, p3q.rank))
+          let fuseQuadGate = canLoraAddQuadFusedGate(hp.nEmb, p2q.outDim, p3q.outDim,
+                                                     p2q.rank, p3q.rank, maxRq, seqLen) and
+                             p2q.outDim == nVHeads and p2q.a.devPtr != nil and p2q.scale != 0.0'f32 and
+                             p3q.a.devPtr != nil and p3q.scale != 0.0'f32
+          if lw.ssmBetaAlpha.buf.devPtr != nil:
+            gpuLinear(s2, xNorm, lw.ssmBetaAlpha, seqLen, stream)
+            if fuseQuadGate:
+              maybeLoraAddQuad(engine, s1, zPtr, gatePtr, betaPtr, xNorm,
+                               p0q, p1q, p2q, p3q, seqLen,
+                               baRawPacked = s2, dtBias = lw.ssmDtBias.devPtr, ssmA = lw.ssmA.devPtr)
+            else:
+              gpuSplitCols(betaPtr, gatePtr, s2, nVHeads, nVHeads, seqLen, stream)
+              maybeLoraAddQuad(engine, s1, zPtr, gatePtr, betaPtr, xNorm,
+                               p0q, p1q, p2q, p3q, seqLen)
+              gpuDeltaNetGate(gatePtr, betaPtr, gatePtr, lw.ssmDtBias.devPtr,
+                              lw.ssmA.devPtr, betaPtr, nVHeads, seqLen, stream)
+          else:
+            gpuLinear(gatePtr, xNorm, lw.ssmAlpha, seqLen, stream)
+            gpuLinear(betaPtr, xNorm, lw.ssmBeta, seqLen, stream)
+            if fuseQuadGate:
+              maybeLoraAddQuad(engine, s1, zPtr, gatePtr, betaPtr, xNorm,
+                               p0q, p1q, p2q, p3q, seqLen,
+                               dtBias = lw.ssmDtBias.devPtr, ssmA = lw.ssmA.devPtr)
+            else:
+              maybeLoraAddQuad(engine, s1, zPtr, gatePtr, betaPtr, xNorm,
+                               p0q, p1q, p2q, p3q, seqLen)
+              gpuDeltaNetGate(gatePtr, betaPtr, gatePtr, lw.ssmDtBias.devPtr,
+                              lw.ssmA.devPtr, betaPtr, nVHeads, seqLen, stream)
+          fusedBaDone = true
+        else:
+          maybeLoraAddDual(engine, s1, zPtr, xNorm,
+                           engine.lora.layers[layerIdx].wqkv,
+                           engine.lora.layers[layerIdx].ssmGate, seqLen)
         launchBatchConv(nil, s1, convDim)
     else:
       if canDualQkvZ:
@@ -5103,8 +5140,9 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
           gpuLinear(qkvzPtr, xNorm, lw.wqkvGate, 1, stream)
         zPtr = cast[pointer](cast[uint](qkvzPtr) + uint(convDim * sizeof(float32)))
         if hasLora:
-          maybeLoraAdd(engine, qkvzPtr, xNorm, engine.lora.layers[layerIdx].wqkv, 1)
-          maybeLoraAdd(engine, zPtr, xNorm, engine.lora.layers[layerIdx].ssmGate, 1)
+          maybeLoraAddDual(engine, qkvzPtr, zPtr, xNorm,
+                           engine.lora.layers[layerIdx].wqkv,
+                           engine.lora.layers[layerIdx].ssmGate, 1)
         gpuConv1dSiluSplitL2Norm(convStPtr,
                                  qPtr, kPtr, vPtr, nil, qkvzPtr, lw.ssmConv1dW.devPtr,
                                  convDim + vDim, nKHeads, headDim, vDim, hp.ssmConvKernel,
@@ -5133,10 +5171,64 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
         linearMaybeFp16X(s3, xNorm, xF16, lw.wqkvGate, seqLen, stream)
         zPtr = engine.ws.hcScratch.devPtr
         gpuSplitCols(s1, zPtr, s3, convDim, vDim, seqLen, stream)
-        maybeLoraAddDual(engine, s1, zPtr, (if xF16 != nil: xF16 else: xNorm),
-                         engine.lora.layers[layerIdx].wqkv,
-                         engine.lora.layers[layerIdx].ssmGate,
-                         seqLen, xIsFp16 = (xF16 != nil))
+        if hasSsmBaLora and seqLen >= 2 and seqLen < 32:
+          let qkvF16 = xF16 != nil
+          let qkvX = if qkvF16: xF16 else: xNorm
+          let baUseF16 = xF16 != nil and
+            ((lw.ssmBetaAlpha.buf.devPtr != nil and
+              (canLinearF32SmallRowFp16X(lw.ssmBetaAlpha, seqLen) or
+               canLinearBf16SmallRowFp16X(lw.ssmBetaAlpha, seqLen) or
+               canLinearQ8_0SmallRowFp16X(lw.ssmBetaAlpha, seqLen) or
+               canLinearWmmaFp16X(lw.ssmBetaAlpha, seqLen))) or
+             (lw.ssmBetaAlpha.buf.devPtr == nil and
+              (canLinearF32SmallRowFp16X(lw.ssmAlpha, seqLen) or
+               canLinearBf16SmallRowFp16X(lw.ssmAlpha, seqLen) or
+               canLinearQ8_0SmallRowFp16X(lw.ssmAlpha, seqLen) or
+               canLinearWmmaFp16X(lw.ssmAlpha, seqLen)) and
+              (canLinearF32SmallRowFp16X(lw.ssmBeta, seqLen) or
+               canLinearBf16SmallRowFp16X(lw.ssmBeta, seqLen) or
+               canLinearQ8_0SmallRowFp16X(lw.ssmBeta, seqLen) or
+               canLinearWmmaFp16X(lw.ssmBeta, seqLen))))
+          let baX = if baUseF16: xF16 else: xNorm
+          let p0q = engine.lora.layers[layerIdx].wqkv
+          let p1q = engine.lora.layers[layerIdx].ssmGate
+          let p2q = engine.lora.layers[layerIdx].ssmAlpha
+          let p3q = engine.lora.layers[layerIdx].ssmBeta
+          let maxRq = max(max(p0q.rank, p1q.rank), max(p2q.rank, p3q.rank))
+          let fuseQuadGate = canLoraAddQuadFusedGate(hp.nEmb, p2q.outDim, p3q.outDim,
+                                                     p2q.rank, p3q.rank, maxRq, seqLen) and
+                             p2q.outDim == nVHeads and p2q.a.devPtr != nil and p2q.scale != 0.0'f32 and
+                             p3q.a.devPtr != nil and p3q.scale != 0.0'f32
+          if lw.ssmBetaAlpha.buf.devPtr != nil:
+            gpuLinear(s2, baX, lw.ssmBetaAlpha, seqLen, stream, xIsFp16 = baUseF16)
+            if fuseQuadGate:
+              maybeLoraAddQuad(engine, s1, zPtr, gatePtr, betaPtr, qkvX,
+                               p0q, p1q, p2q, p3q, seqLen, xIsFp16 = qkvF16,
+                               baRawPacked = s2, dtBias = lw.ssmDtBias.devPtr, ssmA = lw.ssmA.devPtr)
+            else:
+              gpuSplitCols(betaPtr, gatePtr, s2, nVHeads, nVHeads, seqLen, stream)
+              maybeLoraAddQuad(engine, s1, zPtr, gatePtr, betaPtr, qkvX,
+                               p0q, p1q, p2q, p3q, seqLen, xIsFp16 = qkvF16)
+              gpuDeltaNetGate(gatePtr, betaPtr, gatePtr, lw.ssmDtBias.devPtr,
+                              lw.ssmA.devPtr, betaPtr, nVHeads, seqLen, stream)
+          else:
+            gpuLinear(gatePtr, baX, lw.ssmAlpha, seqLen, stream, xIsFp16 = baUseF16)
+            gpuLinear(betaPtr, baX, lw.ssmBeta, seqLen, stream, xIsFp16 = baUseF16)
+            if fuseQuadGate:
+              maybeLoraAddQuad(engine, s1, zPtr, gatePtr, betaPtr, qkvX,
+                               p0q, p1q, p2q, p3q, seqLen, xIsFp16 = qkvF16,
+                               dtBias = lw.ssmDtBias.devPtr, ssmA = lw.ssmA.devPtr)
+            else:
+              maybeLoraAddQuad(engine, s1, zPtr, gatePtr, betaPtr, qkvX,
+                               p0q, p1q, p2q, p3q, seqLen, xIsFp16 = qkvF16)
+              gpuDeltaNetGate(gatePtr, betaPtr, gatePtr, lw.ssmDtBias.devPtr,
+                              lw.ssmA.devPtr, betaPtr, nVHeads, seqLen, stream)
+          fusedBaDone = true
+        else:
+          maybeLoraAddDual(engine, s1, zPtr, (if xF16 != nil: xF16 else: xNorm),
+                           engine.lora.layers[layerIdx].wqkv,
+                           engine.lora.layers[layerIdx].ssmGate,
+                           seqLen, xIsFp16 = (xF16 != nil))
         gpuConv1dSiluSplitL2Norm(convStPtr,
                                  qPtr, kPtr, vPtr, nil, s1, lw.ssmConv1dW.devPtr,
                                  convDim, nKHeads, headDim, vDim, hp.ssmConvKernel,
@@ -5241,8 +5333,9 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
         gpuLinear(qkvzPtr, xNorm, lw.wqkvGate, 1, stream)
         zPtr = cast[pointer](cast[uint](qkvzPtr) + uint(convDim * sizeof(float32)))
         if hasLora:
-          maybeLoraAdd(engine, qkvzPtr, xNorm, engine.lora.layers[layerIdx].wqkv, 1)
-          maybeLoraAdd(engine, zPtr, xNorm, engine.lora.layers[layerIdx].ssmGate, 1)
+          maybeLoraAddDual(engine, qkvzPtr, zPtr, xNorm,
+                           engine.lora.layers[layerIdx].wqkv,
+                           engine.lora.layers[layerIdx].ssmGate, 1)
         gpuConv1dSilu(convStPtr, s0, qkvzPtr, lw.ssmConv1dW.devPtr,
                       convDim, hp.ssmConvKernel, 1, stream, snapOut = convSnapPtr)
       else:

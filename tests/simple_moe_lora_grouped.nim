@@ -821,7 +821,7 @@ proc testMultiTargetLoraEquivalence() =
           s += tmp[k] * quant.halfToFloat(bTMat[k * outD + o])
         result[t * outD + o] += sc * s
 
-  for seqLenIter in [1, 16, 48, 96]:
+  for seqLenIter in [1, 4, 16, 48, 96]:
     let seqLen = seqLenIter
     let xF32 = randF32(rng, seqLen * InDim, 0.5'f32)
     let xF16 = packF16(xF32)
