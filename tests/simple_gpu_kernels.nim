@@ -17619,6 +17619,54 @@ proc testOpt168BitTrickExactQ6K(stream: HippoStream) =
       doAssert mdDn < 2e-2'f32, "opt168 hcDown Q4K sl=" & $sl & " mismatch: " & $mdDn
   echo "PASS: testOpt168BitTrickExactQ6K"
 
+proc testOpt185F32RouterWmma32x32Pipe(stream: HippoStream) =
+  ## Verify Opt #185 F32 32x32 PipeW+PipeX Swz64 WMMA and fixed 64x64 F16X WMMA across full and tail shapes.
+  when HasWmma16:
+    if not gpuSupportsWmma16():
+      echo "SKIP: testOpt185F32RouterWmma32x32Pipe (WMMA unsupported on this device)"
+      return
+    const NCols = 256
+    for cfg in [(256, 547), (250, 131), (576, 131)]:
+      let nRows = cfg[0]
+      let seqLen = cfg[1]
+      var wH = newSeq[float32](nRows * NCols)
+      var x32H = newSeq[float32](seqLen * NCols)
+      var x16H = newSeq[uint16](seqLen * NCols)
+      for i in 0 ..< wH.len:
+        wH[i] = float32(((i * 13 + 7) mod 29) - 14) * 0.015'f32
+      for i in 0 ..< x32H.len:
+        let h = quant.floatToHalf(float32(((i * 11 + 5) mod 27) - 13) * 0.02'f32)
+        x16H[i] = h
+        x32H[i] = quant.halfToFloat(h)
+      var wB = uploadGpuBuf(addr wH[0], wH.len * 4, stream)
+      var x32B = uploadGpuBuf(addr x32H[0], x32H.len * 4, stream)
+      var x16B = uploadGpuBuf(addr x16H[0], x16H.len * 2, stream)
+      var oRefB = allocGpuBuf(seqLen * nRows * 4)
+      var o32B = allocGpuBuf(seqLen * nRows * 4)
+      var o16B = allocGpuBuf(seqLen * nRows * 2)
+      let wMat = GpuQuantMatrix(buf: wB, qType: GgmlTypeF32, nCols: NCols, nRows: nRows, sliceBytes: wH.len * 4)
+      doAssert canLinearWmmaFp16X(wMat, seqLen)
+      gpuLinear(oRefB.devPtr, x32B.devPtr, wMat, seqLen, stream)
+      gpuLinear(o32B.devPtr, x16B.devPtr, wMat, seqLen, stream, xIsFp16 = true, outIsFp16 = false)
+      gpuLinear(o16B.devPtr, x16B.devPtr, wMat, seqLen, stream, xIsFp16 = true, outIsFp16 = true)
+      hippoStreamSynchronize(stream)
+      var hRef = newSeq[float32](seqLen * nRows)
+      var h32 = newSeq[float32](seqLen * nRows)
+      var h16 = newSeq[uint16](seqLen * nRows)
+      hippoMemcpy(addr hRef[0], oRefB.devPtr, hRef.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr h32[0], o32B.devPtr, h32.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr h16[0], o16B.devPtr, h16.len * 2, HippoMemcpyDeviceToHost)
+      for i in 0 ..< hRef.len:
+        doAssert approxEq(h32[i], hRef[i], max(5e-3'f32, abs(hRef[i]) * 5e-3'f32)),
+          "opt185 F32 WMMA F32out mismatch rows=" & $nRows & " sl=" & $seqLen & " i=" & $i
+        doAssert approxEq(quant.halfToFloat(h16[i]), hRef[i], max(1e-2'f32, abs(hRef[i]) * 1e-2'f32)),
+          "opt185 F32 WMMA F16out mismatch rows=" & $nRows & " sl=" & $seqLen & " i=" & $i
+      freeGpuBuf(wB); freeGpuBuf(x32B); freeGpuBuf(x16B)
+      freeGpuBuf(oRefB); freeGpuBuf(o32B); freeGpuBuf(o16B)
+  else:
+    discard stream
+  echo "PASS: testOpt185F32RouterWmma32x32Pipe"
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -17752,6 +17800,7 @@ proc main() =
   runSubTest(testOpt166DraftLmHeadShortlist)
   runSubTest(testOpt167FlatGridQuadAndTripleLora)
   runSubTest(testOpt168BitTrickExactQ6K)
+  runSubTest(testOpt185F32RouterWmma32x32Pipe)
 
 when isMainModule:
   main()
