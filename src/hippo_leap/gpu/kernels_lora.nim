@@ -4342,8 +4342,12 @@ when HasWmma16:
       for j in 0 ..< 8:
         dstArr[dIdx + int64(j)] = dstArr[dIdx + int64(j)] + acc[j]
     else:
-      for j in 0 ..< 8:
-        dstArr[dIdx + int64(j)] = acc[j]
+      when declared(wmmaStoreF32x4Dev):
+        wmmaStoreF32x4Dev(addr dstArr[dIdx], acc[0], acc[1], acc[2], acc[3])
+        wmmaStoreF32x4Dev(addr dstArr[dIdx + 4'i64], acc[4], acc[5], acc[6], acc[7])
+      else:
+        for j in 0 ..< 8:
+          dstArr[dIdx + int64(j)] = acc[j]
 
   # mode: 0 = F32 GateUp write, 1 = FP16 GateUp write (128-bit coalesced), 2 = BF16 pairOut add, 3 = F32 atomicAdd dstOut.
   template defineMoeLoraGroupedTilesProjectBWmmaF16Kernel(procName: untyped, epMode: static int) =
@@ -4897,11 +4901,241 @@ proc moeLoraDownGroupedTilesFusedPairAddBf16Kernel(
         ltBase = ltBase + 4
     colPass = colPass + 1
 
+proc moeLoraGateUpFusedVec4CsrF16Kernel(outDelta, x, aBank, bTBank, pairsData, indices: pointer,
+                                        inDim, outDim, rank, topK, totalPairs, xIsFp16, outIsFp16: cint,
+                                        scale: cfloat) {.hippoGlobal.} =
+  ## Opt #206: Pair-parallel 1-launch fused A+B CSR Gate+Up routed-MoE LoRA (zero empty tiles, 64B smem, FP16/F32 x & out).
+  var sTmp {.hippoShared.}: array[16, cfloat]
+  when HippoRuntime notin ["HIP", "CUDA"]:
+    var sWarp {.hippoShared.}: array[GpuBlockSize, cfloat]
+  let pos = int(blockIdx.y)
+  if pos >= int(totalPairs):
+    return
+  let tid = int(threadIdx.x)
+  let warpId = tid div GpuWarpSize
+  let lane = tid mod GpuWarpSize
+  let inD = int(inDim)
+  let outD = int(outDim)
+  let r = int(rank)
+  let p = cast[ptr UncheckedArray[int32]](pairsData)[pos]
+  let tok = int(p shr 8'i32)
+  let slot = int(p and 0xFF'i32)
+  let e = int(cast[ptr UncheckedArray[int32]](indices)[tok * int(topK) + slot])
+  let n4 = inD shr 2
+
+  var kPass = 0
+  while kPass < r:
+    let k = kPass + warpId
+    var acc = 0.0'f32
+    if k < r:
+      let aOffBytes = (int64(e) * int64(r) + int64(k)) * int64(inD) * int64(sizeof(uint16))
+      let aRowU8 = cast[ptr UncheckedArray[uint8]](cast[uint](aBank) + uint(aOffBytes))
+      var i = lane
+      if xIsFp16 != 0'i32:
+        let xRowU8 = cast[ptr UncheckedArray[uint8]](cast[uint](x) + uint(int64(tok) * int64(inD) * int64(sizeof(uint16))))
+        while i < n4:
+          let off = i shl 2
+          when declared(hippoLoadU64):
+            let p64 = hippoLoadU64Aligned(addr aRowU8[off * 2])
+            let x64 = hippoLoadU64Aligned(addr xRowU8[off * 2])
+            when HippoRuntime != "CUDA" and HasWmma16 and declared(wmmaFdot2Dev):
+              acc = wmmaFdot2Dev(uint32(p64 and 0xFFFF_FFFF'u64), uint32(x64 and 0xFFFF_FFFF'u64),
+                    wmmaFdot2Dev(uint32(p64 shr 32'u64), uint32(x64 shr 32'u64), acc))
+            elif HippoRuntime == "CUDA" and HasWmma16 and declared(wmmaHalf4DotF32Dev):
+              let a0 = hippoHalfToFloat(uint16(p64 and 0xFFFF'u64))
+              let a1 = hippoHalfToFloat(uint16((p64 shr 16'u64) and 0xFFFF'u64))
+              let a2 = hippoHalfToFloat(uint16((p64 shr 32'u64) and 0xFFFF'u64))
+              let a3 = hippoHalfToFloat(uint16(p64 shr 48'u64))
+              acc = wmmaHalf4DotF32Dev(x64, a0, a1, a2, a3, acc)
+            else:
+              acc = hippoFmaf(hippoHalfToFloat(uint16(x64 and 0xFFFF'u64)), hippoHalfToFloat(uint16(p64 and 0xFFFF'u64)),
+                    hippoFmaf(hippoHalfToFloat(uint16((x64 shr 16'u64) and 0xFFFF'u64)), hippoHalfToFloat(uint16((p64 shr 16'u64) and 0xFFFF'u64)),
+                    hippoFmaf(hippoHalfToFloat(uint16((x64 shr 32'u64) and 0xFFFF'u64)), hippoHalfToFloat(uint16((p64 shr 32'u64) and 0xFFFF'u64)),
+                    hippoFmaf(hippoHalfToFloat(uint16(x64 shr 48'u64)), hippoHalfToFloat(uint16(p64 shr 48'u64)), acc))))
+          else:
+            let x16 = cast[ptr UncheckedArray[uint16]](xRowU8)
+            let a16 = cast[ptr UncheckedArray[uint16]](aRowU8)
+            acc = hippoFmaf(hippoHalfToFloat(x16[off]), hippoHalfToFloat(a16[off]),
+                  hippoFmaf(hippoHalfToFloat(x16[off + 1]), hippoHalfToFloat(a16[off + 1]),
+                  hippoFmaf(hippoHalfToFloat(x16[off + 2]), hippoHalfToFloat(a16[off + 2]),
+                  hippoFmaf(hippoHalfToFloat(x16[off + 3]), hippoHalfToFloat(a16[off + 3]), acc))))
+          i = i + GpuWarpSize
+      else:
+        let xRow = cast[ptr UncheckedArray[cfloat]](cast[uint](x) + uint(int64(tok) * int64(inD) * int64(sizeof(cfloat))))
+        while i < n4:
+          let off = i shl 2
+          var x0, x1, x2, x3: cfloat
+          when declared(hippoLoadF32x4):
+            hippoLoadF32x4Aligned(addr xRow[off], x0, x1, x2, x3)
+          else:
+            x0 = xRow[off]; x1 = xRow[off + 1]; x2 = xRow[off + 2]; x3 = xRow[off + 3]
+          when declared(hippoLoadU64):
+            let p64 = hippoLoadU64Aligned(addr aRowU8[off * 2])
+            let a0 = hippoHalfToFloat(uint16(p64 and 0xFFFF'u64))
+            let a1 = hippoHalfToFloat(uint16((p64 shr 16'u64) and 0xFFFF'u64))
+            let a2 = hippoHalfToFloat(uint16((p64 shr 32'u64) and 0xFFFF'u64))
+            let a3 = hippoHalfToFloat(uint16(p64 shr 48'u64))
+          else:
+            let a16 = cast[ptr UncheckedArray[uint16]](aRowU8)
+            let a0 = hippoHalfToFloat(a16[off]); let a1 = hippoHalfToFloat(a16[off + 1])
+            let a2 = hippoHalfToFloat(a16[off + 2]); let a3 = hippoHalfToFloat(a16[off + 3])
+          acc = hippoFmaf(x0, a0, hippoFmaf(x1, a1, hippoFmaf(x2, a2, hippoFmaf(x3, a3, acc))))
+          i = i + GpuWarpSize
+    when HippoRuntime in ["HIP", "CUDA"]:
+      if k < r:
+        acc = warpReduceSum(acc)
+        if lane == 0:
+          sTmp[k] = acc
+    else:
+      sWarp[tid] = acc
+      hippoSyncthreads()
+      var stride = GpuWarpSize shr 1
+      while stride > 0:
+        if lane < stride:
+          sWarp[tid] = sWarp[tid] + sWarp[tid + stride]
+        hippoSyncthreads()
+        stride = stride shr 1
+      if lane == 0 and k < r:
+        sTmp[k] = sWarp[tid]
+      hippoSyncthreads()
+    kPass = kPass + GpuWarpsPerBlock
+  hippoSyncthreads()
+
+  let o4 = tid * 4
+  if o4 + 3 >= outD:
+    return
+  let bOffBytes = int64(e) * int64(r) * int64(outD) * int64(sizeof(uint16))
+  let bTU8 = cast[ptr UncheckedArray[uint8]](cast[uint](bTBank) + uint(bOffBytes))
+  var a0 = 0.0'f32; var a1 = 0.0'f32; var a2 = 0.0'f32; var a3 = 0.0'f32
+  for k in 0 ..< r:
+    let tv = sTmp[k]
+    when declared(hippoLoadU64):
+      let pk = hippoLoadU64Aligned(addr bTU8[(int64(k) * int64(outD) + int64(o4)) * 2'i64])
+      a0 = hippoFmaf(tv, hippoHalfToFloat(uint16(pk and 0xFFFF'u64)), a0)
+      a1 = hippoFmaf(tv, hippoHalfToFloat(uint16((pk shr 16'u64) and 0xFFFF'u64)), a1)
+      a2 = hippoFmaf(tv, hippoHalfToFloat(uint16((pk shr 32'u64) and 0xFFFF'u64)), a2)
+      a3 = hippoFmaf(tv, hippoHalfToFloat(uint16(pk shr 48'u64)), a3)
+    else:
+      let bT = cast[ptr UncheckedArray[uint16]](bTU8)
+      let bo = k * outD + o4
+      a0 = hippoFmaf(tv, hippoHalfToFloat(bT[bo]), a0)
+      a1 = hippoFmaf(tv, hippoHalfToFloat(bT[bo + 1]), a1)
+      a2 = hippoFmaf(tv, hippoHalfToFloat(bT[bo + 2]), a2)
+      a3 = hippoFmaf(tv, hippoHalfToFloat(bT[bo + 3]), a3)
+  let dstOff = int64(pos) * int64(outD) + int64(o4)
+  if outIsFp16 != 0'i32:
+    let outArr16 = cast[ptr UncheckedArray[uint16]](outDelta)
+    when HasWmma16 and declared(wmmaPackHalf4Dev):
+      cast[ptr uint64](addr outArr16[dstOff])[] = wmmaPackHalf4Dev(scale * a0, scale * a1, scale * a2, scale * a3)
+    else:
+      outArr16[dstOff] = hippoFloatToHalf(scale * a0)
+      outArr16[dstOff + 1'i64] = hippoFloatToHalf(scale * a1)
+      outArr16[dstOff + 2'i64] = hippoFloatToHalf(scale * a2)
+      outArr16[dstOff + 3'i64] = hippoFloatToHalf(scale * a3)
+  else:
+    let outArr = cast[ptr UncheckedArray[cfloat]](outDelta)
+    when declared(wmmaStoreF32x4Dev):
+      wmmaStoreF32x4Dev(addr outArr[dstOff], scale * a0, scale * a1, scale * a2, scale * a3)
+    else:
+      outArr[dstOff] = scale * a0; outArr[dstOff + 1'i64] = scale * a1
+      outArr[dstOff + 2'i64] = scale * a2; outArr[dstOff + 3'i64] = scale * a3
+
+proc moeLoraProjectACsrToPairF16Kernel(tmpPair, interBuf, aBank, pairsData, indices: pointer,
+                                       inDim, rank, topK, totalPairs, xIsFp16: cint) {.hippoGlobal.} =
+  ## Opt #206: Pair-parallel CSR-inter -> pair-ordered tmp Stage-A for sparse MoE Down LoRA (zero empty tiles).
+  when HippoRuntime notin ["HIP", "CUDA"]:
+    var sWarp {.hippoShared.}: array[GpuBlockSize, cfloat]
+  let pos = int(blockIdx.y)
+  if pos >= int(totalPairs):
+    return
+  let tid = int(threadIdx.x)
+  let warpId = tid div GpuWarpSize
+  let lane = tid mod GpuWarpSize
+  let k = int(blockIdx.x) * GpuWarpsPerBlock + warpId
+  let r = int(rank)
+  let inD = int(inDim)
+  let p = cast[ptr UncheckedArray[int32]](pairsData)[pos]
+  let fp = int(p shr 8'i32) * int(topK) + int(p and 0xFF'i32)
+  let e = int(cast[ptr UncheckedArray[int32]](indices)[fp])
+  var acc = 0.0'f32
+  if k < r:
+    let aOffBytes = (int64(e) * int64(r) + int64(k)) * int64(inD) * int64(sizeof(uint16))
+    let aRowU8 = cast[ptr UncheckedArray[uint8]](cast[uint](aBank) + uint(aOffBytes))
+    let n4 = inD shr 2
+    var i = lane
+    if xIsFp16 != 0'i32:
+      let xRowU8 = cast[ptr UncheckedArray[uint8]](cast[uint](interBuf) + uint(int64(pos) * int64(inD) * int64(sizeof(uint16))))
+      while i < n4:
+        let off = i shl 2
+        when declared(hippoLoadU64):
+          let p64 = hippoLoadU64Aligned(addr aRowU8[off * 2])
+          let x64 = hippoLoadU64Aligned(addr xRowU8[off * 2])
+          when HippoRuntime != "CUDA" and HasWmma16 and declared(wmmaFdot2Dev):
+            acc = wmmaFdot2Dev(uint32(p64 and 0xFFFF_FFFF'u64), uint32(x64 and 0xFFFF_FFFF'u64),
+                  wmmaFdot2Dev(uint32(p64 shr 32'u64), uint32(x64 shr 32'u64), acc))
+          elif HippoRuntime == "CUDA" and HasWmma16 and declared(wmmaHalf4DotF32Dev):
+            let a0 = hippoHalfToFloat(uint16(p64 and 0xFFFF'u64))
+            let a1 = hippoHalfToFloat(uint16((p64 shr 16'u64) and 0xFFFF'u64))
+            let a2 = hippoHalfToFloat(uint16((p64 shr 32'u64) and 0xFFFF'u64))
+            let a3 = hippoHalfToFloat(uint16(p64 shr 48'u64))
+            acc = wmmaHalf4DotF32Dev(x64, a0, a1, a2, a3, acc)
+          else:
+            acc = hippoFmaf(hippoHalfToFloat(uint16(x64 and 0xFFFF'u64)), hippoHalfToFloat(uint16(p64 and 0xFFFF'u64)),
+                  hippoFmaf(hippoHalfToFloat(uint16((x64 shr 16'u64) and 0xFFFF'u64)), hippoHalfToFloat(uint16((p64 shr 16'u64) and 0xFFFF'u64)),
+                  hippoFmaf(hippoHalfToFloat(uint16((x64 shr 32'u64) and 0xFFFF'u64)), hippoHalfToFloat(uint16((p64 shr 32'u64) and 0xFFFF'u64)),
+                  hippoFmaf(hippoHalfToFloat(uint16(x64 shr 48'u64)), hippoHalfToFloat(uint16(p64 shr 48'u64)), acc))))
+        else:
+          let x16 = cast[ptr UncheckedArray[uint16]](xRowU8)
+          let a16 = cast[ptr UncheckedArray[uint16]](aRowU8)
+          acc = hippoFmaf(hippoHalfToFloat(x16[off]), hippoHalfToFloat(a16[off]),
+                hippoFmaf(hippoHalfToFloat(x16[off + 1]), hippoHalfToFloat(a16[off + 1]),
+                hippoFmaf(hippoHalfToFloat(x16[off + 2]), hippoHalfToFloat(a16[off + 2]),
+                hippoFmaf(hippoHalfToFloat(x16[off + 3]), hippoHalfToFloat(a16[off + 3]), acc))))
+        i = i + GpuWarpSize
+    else:
+      let xRow = cast[ptr UncheckedArray[cfloat]](cast[uint](interBuf) + uint(int64(pos) * int64(inD) * int64(sizeof(cfloat))))
+      while i < n4:
+        let off = i shl 2
+        var x0, x1, x2, x3: cfloat
+        when declared(hippoLoadF32x4):
+          hippoLoadF32x4Aligned(addr xRow[off], x0, x1, x2, x3)
+        else:
+          x0 = xRow[off]; x1 = xRow[off + 1]; x2 = xRow[off + 2]; x3 = xRow[off + 3]
+        when declared(hippoLoadU64):
+          let p64 = hippoLoadU64Aligned(addr aRowU8[off * 2])
+          let a0 = hippoHalfToFloat(uint16(p64 and 0xFFFF'u64))
+          let a1 = hippoHalfToFloat(uint16((p64 shr 16'u64) and 0xFFFF'u64))
+          let a2 = hippoHalfToFloat(uint16((p64 shr 32'u64) and 0xFFFF'u64))
+          let a3 = hippoHalfToFloat(uint16(p64 shr 48'u64))
+        else:
+          let a16 = cast[ptr UncheckedArray[uint16]](aRowU8)
+          let a0 = hippoHalfToFloat(a16[off]); let a1 = hippoHalfToFloat(a16[off + 1])
+          let a2 = hippoHalfToFloat(a16[off + 2]); let a3 = hippoHalfToFloat(a16[off + 3])
+        acc = hippoFmaf(x0, a0, hippoFmaf(x1, a1, hippoFmaf(x2, a2, hippoFmaf(x3, a3, acc))))
+        i = i + GpuWarpSize
+  when HippoRuntime in ["HIP", "CUDA"]:
+    if k < r:
+      acc = warpReduceSum(acc)
+      if lane == 0:
+        cast[ptr UncheckedArray[cfloat]](tmpPair)[int64(fp) * int64(r) + int64(k)] = acc
+  else:
+    sWarp[tid] = acc
+    hippoSyncthreads()
+    var stride = GpuWarpSize shr 1
+    while stride > 0:
+      if lane < stride:
+        sWarp[tid] = sWarp[tid] + sWarp[tid + stride]
+      hippoSyncthreads()
+      stride = stride shr 1
+    if lane == 0 and k < r:
+      cast[ptr UncheckedArray[cfloat]](tmpPair)[int64(fp) * int64(r) + int64(k)] = sWarp[tid]
+
 proc gpuMoeLoraGateUpDeltaGroupedTiles*(outDelta, tmp, x, aBank, bTBank,
                                         counts, offsets, tiles, pairs: pointer,
                                         inDim, outDim, rank, tileBn, maxTiles: int,
                                         scale: float32, xIsFp16 = false,
                                         outIsFp16 = false, totalPairs = 0,
+                                        indices: pointer = nil, topK = 0,
                                         stream: HippoStream = nil) =
   ## Compute CSR-ordered routed-MoE Gate+Up LoRA deltas outDelta[pos, outDim] (F32 or FP16) using expert-grouped tiles.
   if rank <= 0 or maxTiles <= 0 or tileBn <= 0 or scale == 0.0'f32:
@@ -4921,6 +5155,14 @@ proc gpuMoeLoraGateUpDeltaGroupedTiles*(outDelta, tmp, x, aBank, bTBank,
     if gpuSupportsWmma16() and tileBn <= 64:
       let useSparseProjA = totalPairs > 0 and totalPairs < 4 * maxTiles
       if useSparseProjA:
+        if indices != nil and topK > 0 and rank <= 16 and (inDim and 3) == 0 and (outDim and 3) == 0 and outDim <= GpuBlockSize * 4:
+          var idxP = indices; var tkC = cint(topK); var tpC = cint(totalPairs)
+          hippoLaunchKernel(moeLoraGateUpFusedVec4CsrF16Kernel,
+                            gridDim = newDim3(1'u32, totalPairs.uint32),
+                            blockDim = blk,
+                            stream = stream,
+                            args = hippoArgs(outP, xP, aP, bTP, pP, idxP, inC, outC, rC, tkC, tpC, f16C, outF16C, scC))
+          return
         if rank <= 16 and tileBn <= 32 and (inDim and 3) == 0 and (outDim and 3) == 0 and outDim <= 1024:
           hippoLaunchKernel(moeLoraGateUpGroupedTilesFusedF16Kernel,
                             gridDim = newDim3(1'u32, maxTiles.uint32),
@@ -5032,6 +5274,7 @@ proc gpuMoeLoraDownAddGroupedTiles*(dstOut, tmp, interBuf, aBank, bTBank,
                                     inDim, outDim, rank, topK, tileBn, maxTiles: int,
                                     scale: float32, interIsFp16 = true,
                                     indices: pointer = nil, seqLen = 0, overwriteDst = false,
+                                    totalPairs = 0,
                                     stream: HippoStream = nil) =
   ## Add (or overwrite) weighted routed-MoE Down LoRA deltas into FP32 dstOut[seqLen, outDim] using CSR-ordered expert tiles.
   if rank <= 0 or maxTiles <= 0 or tileBn <= 0 or topK <= 0 or scale == 0.0'f32:
@@ -5049,6 +5292,21 @@ proc gpuMoeLoraDownAddGroupedTiles*(dstOut, tmp, interBuf, aBank, bTBank,
   when HasWmma16:
     if gpuSupportsWmma16() and tileBn <= 64:
       let useTokOrder = indices != nil and seqLen >= PrefillWmmaMinSeq and (outDim and 7) == 0
+      let useSparsePairA = totalPairs > 0 and totalPairs < 4 * maxTiles and useTokOrder and (inDim and 3) == 0
+      if useSparsePairA:
+        var idxP = indices; var tpC = cint(totalPairs); var slC = cint(seqLen)
+        var addC = cint(if overwriteDst: 0 else: 1)
+        hippoLaunchKernel(moeLoraProjectACsrToPairF16Kernel,
+                          gridDim = newDim3(gridAX, totalPairs.uint32),
+                          blockDim = blk,
+                          stream = stream,
+                          args = hippoArgs(tmpP, xP, aP, pP, idxP, inC, rC, tkC, tpC, f16C))
+        hippoLaunchKernel(moeLoraDownBTokenOrder256Kernel,
+                          gridDim = newDim3(uint32((seqLen + 3) div 4), uint32((outDim + 255) div 256)),
+                          blockDim = newDim3(128'u32),
+                          stream = stream,
+                          args = hippoArgs(dstP, tmpP, bTP, idxP, wP, outC, rC, tkC, slC, addC, scC))
+        return
       var pairOrdC = cint(if useTokOrder: 1 else: 0)
       hippoLaunchKernel(moeLoraGroupedTilesProjectAWmmaF16Kernel,
                         gridDim = newDim3(uint32((rank + 15) div 16), maxTiles.uint32),

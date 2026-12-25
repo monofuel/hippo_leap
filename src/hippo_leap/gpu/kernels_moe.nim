@@ -5715,7 +5715,7 @@ when HasWmma16:
           if xInRange:
             wmmaLoad16BOutDev(addr xv0, addr x16[myXTok * nCols + xColOff], ok0)
 
-        const usePipeW = xIsFp16 and declared(hippoLoadU64)
+        const usePipeW = (tileBn == WmmaBn64) and xIsFp16 and declared(hippoLoadU64)
         var ha = 0'u64; var hb = 0'u64; var q64a = 0'u64; var q64b = 0'u64
         when usePipeW:
           if rowOk:
@@ -9082,6 +9082,7 @@ proc gpuMoePrefillGrouped*(dstOut, interBuf, x, indices, weights: pointer,
                                               tileBn, maxTilesF, moeGu.scale,
                                               xIsFp16 = (xFp16 != nil),
                                               outIsFp16 = true, totalPairs = totalPairs,
+                                              indices = iPtr, topK = topK,
                                               stream = stream)
           dGuPtr = loraGuDelta
         let guGridF = newDim3(((gateExps.nRows + WmmaBm - 1) div WmmaBm).uint32, maxTilesF.uint32)
@@ -9315,7 +9316,7 @@ proc gpuMoePrefillGrouped*(dstOut, interBuf, x, indices, weights: pointer,
         var loraDownPtr: pointer = nil
         if hasMoeDown:
           withStage(psMoeLoraRouted, stream):
-            if loraGuDelta != nil and totalPairs >= 4 * maxTilesF:
+            if loraGuDelta != nil:
               loraDownPtr = loraGuDelta
               gpuMoeLoraDownAddGroupedTiles(loraDownPtr, loraTmp, interPtr,
                                             moeDown.a.devPtr, moeDown.bT.devPtr,
@@ -9324,6 +9325,7 @@ proc gpuMoePrefillGrouped*(dstOut, interBuf, x, indices, weights: pointer,
                                             topK, tileBn, maxTilesF, moeDown.scale,
                                             interIsFp16 = true, indices = iPtr,
                                             seqLen = seqLen, overwriteDst = true,
+                                            totalPairs = totalPairs,
                                             stream = stream)
             else:
               gpuMoeLoraDownAddPairsGroupedTiles(pairPtr, loraTmp, interPtr,

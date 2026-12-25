@@ -4,6 +4,20 @@
 
 **Date**: 2026-12-25 (verified live on Colab Blackwell G4, NVML verified, `Xid 0`, `4/4` native parity)
 
+### Matched A/B: Opt #205 (`46b170c`) vs Opt #204 (`1d0f6f1`)
+
+| Case | Metric | `1d0f6f1` (Opt #204) | `46b170c` (Opt #205) | Delta |
+|:-----|:-------|---------------------:|---------------------:|------:|
+| `pp55_base` | `pp_tok_s` | `1,569.17` | **`1,993.93`** | **+27.07%** (`35.78 -> 28.14 ms/step`, `hc 9.780 / 162 -> 2.817 ms / 124`, `-6.96 ms`, `3.47x`!) |
+| `pp512_base` | `pp_tok_s` | `11,272.19` | **`11,506.42`** | **+2.08%** (new record! `48.63 -> 47.52 ms/step`, `deltanet 11.49 -> 10.71 ms`, `moe_exp 24.59 -> 24.36 ms`) |
+| `pp2048_base` | `pp_tok_s` | `20,519.43` | **`21,291.75`** | **+3.76%** (`101.94 -> 101.38 ms/step`, `deltanet 28.14 -> 27.47 ms`, `moe_exp 41.86 -> 41.78 ms`) |
+| `b1_mtp3_lora_greedy` | `wall_tok_s` | `201.55` | **`219.17`** | **+8.74%** (55-tok prefill `56.28 -> 50.59 ms`) |
+| `b1_mtp3_lora_stoch` | `wall_tok_s` | `188.61` | **`203.15`** | **+7.71%** (55-tok prefill `56.18 -> 50.40 ms`) |
+| `b4_mtp3_lora_stoch` | `wall_tok_s` | `374.82` | **`392.72`** | **+4.78%** (55-tok prefill `55.70 -> 49.66 ms`, decode `26.44 -> 25.64 ms/step`) |
+
+- **6/6 all-green smash** via `hcDownInj4MBlk128{Q4K,Q6K}` 188-SM launch fix + `seqLen=33..63` 124-call `hc` WMMA unlock (`-6.96 ms` on `pp55`!), `linearQ{4,6}KWmma64x128F16XKernel` `2 blocks/SM` revert (`moe_exp` + `deltanet` win), and `deltaNet` prefill overlap improvements.
+- Remaining `46b170c` prefill hotspots targeted in Opt #206: (1) `seqLen=55` LoRA `moe_lora_routed` jumped `3.47 -> 5.94 ms` vs `1.20 ms` on `a60ee7c` (`~4.8 ms` free reclaim on `b1`/`b4`); (2) `pp55_base` (`28.14 ms`) `moe_exp 10.41 ms` + `deltanet 8.60 ms` + `qsa 4.41 ms` (low-grid `64x128` WMMA leaves >66% of 188 SMs idle at `seqLen=55`); (3) `pp2048_base` (`101.38 ms`) / `pp512_base` (`47.52 ms`) `moe_exp 41.78 / 24.36 ms`, `deltanet 27.47 / 10.71 ms`, `hc 13.65 / 5.00 ms`, `qsa 12.29 / 4.48 ms`.
+
 ### Matched A/B: Opt #204 (`1d0f6f1`) vs Opt #202 (`a60ee7c`)
 
 | Case | Metric | `a60ee7c` (Opt #202) | `1d0f6f1` (Opt #204) | Delta |

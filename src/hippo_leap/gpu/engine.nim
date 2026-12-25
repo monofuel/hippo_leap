@@ -6110,11 +6110,11 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                     ((not hasShLora) or
                      (canLinearWmmaFp16X(lw.moeShGate, seqLen) and
                       canLinearWmmaFp16X(lw.moeShUp, seqLen) and
-                      engine.ws.scratch1.sizeBytes >= seqLen * lw.moeShGate.nRows * (if seqLen >= 64: sizeof(uint16) else: sizeof(float32)) and
-                      engine.ws.scratch2.sizeBytes >= seqLen * lw.moeShGate.nRows * (if seqLen >= 64: sizeof(uint16) else: sizeof(float32))))
+                      engine.ws.scratch1.sizeBytes >= seqLen * lw.moeShGate.nRows * (if seqLen >= PrefillWmmaMinSeq: sizeof(uint16) else: sizeof(float32)) and
+                      engine.ws.scratch2.sizeBytes >= seqLen * lw.moeShGate.nRows * (if seqLen >= PrefillWmmaMinSeq: sizeof(uint16) else: sizeof(float32))))
     if canFuseSh:
       if hasShLora:
-        if seqLen >= 64:
+        if seqLen >= PrefillWmmaMinSeq:
           gpuLinear(engine.ws.scratch1.devPtr, xF16, lw.moeShGate, seqLen, stream, xIsFp16 = true, outIsFp16 = true)
           gpuLinear(engine.ws.scratch2.devPtr, xF16, lw.moeShUp, seqLen, stream, xIsFp16 = true, outIsFp16 = true)
           withStageOpaque(psMoeLoraShared, stream):
@@ -6196,7 +6196,7 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                             loraGuDelta = engine.ws.scratch2.devPtr):
       if lw.moeShUp.buf.devPtr != nil:
         if hasShLora:
-          let shX16 = if seqLen >= 64: xF16 else: nil
+          let shX16 = if seqLen >= PrefillWmmaMinSeq: xF16 else: nil
           linearMaybeFp16X(engine.ws.scratch1.devPtr, xNorm, shX16, lw.moeShGate, seqLen, stream)
           linearMaybeFp16X(engine.ws.scratch2.devPtr, xNorm, shX16, lw.moeShUp, seqLen, stream)
           withStageOpaque(psMoeLoraShared, stream):
