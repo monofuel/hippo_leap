@@ -4,6 +4,20 @@
 
 **Date**: 2026-12-25 (verified live on Colab Blackwell G4, NVML verified, `Xid 0`, `4/4` native parity)
 
+### Matched A/B: Opt #201 (`e54ce7d`) vs Opt #197 (`eb0637c`)
+
+| Case | Metric | `eb0637c` (Opt #197) | `e54ce7d` (Opt #201) | Delta |
+|:-----|:-------|---------------------:|---------------------:|------:|
+| `pp55_base` | `pp_tok_s` | `843.48` | **`1,035.05`** | **+22.71%** (first **>1k**! `64.05 -> 52.95 ms/step`, `deltanet 19.21 -> 8.68 ms`) |
+| `pp512_base` | `pp_tok_s` | `11,177.09` | **`11,294.49`** | **+1.05%** (`48.68 -> 48.14 ms/step`, `moe_exp 24.55 -> 24.38 ms`, `deltanet 11.79 -> 11.56 ms`) |
+| `pp2048_base` | `pp_tok_s` | `19,935.51` | **`20,821.24`** | **+4.44%** (new record! `20.6x` vs WMMA OFF `1,013`, `deltanet 30.52 -> 29.97 ms`) |
+| `b1_mtp3_lora_stoch` | `wall_tok_s` | `185.30` | **`227.82`** | **+22.95%** (55-tok prefill `66.74 -> 56.76 ms/step`) |
+| `b4_mtp3_lora_stoch` | `wall_tok_s` | `389.14` | **`395.27`** | **+1.58%** (55-tok prefill `64.94 -> 55.25 ms`, decode `26.25 -> 25.95 ms`) |
+| `b1_mtp3_lora_greedy` | `wall_tok_s` | `206.50` | `193.94` | `-6.08%` (prefill `66.57 -> 56.65 ms`, decode faster `13.315 -> 13.303 ms`, `156 -> 171` MTP steps) |
+
+- Reverted `linearQ8_0Wmma128x128Bk64F16XKernel` while keeping Opt #199 (`0`-spill `moeDownFlat128x64PairQ4K`, SWAR-FP16 `Q5_K`/`Q8_0`, coalesced `STG.128` DeltaNet Stage 1, `C32 V16 DeltaNet`) + Opt #200 (`not xIsFp16 >= 64` fix, `hcUp PipeW`).
+- Remaining `e54ce7d` prefill hotspots (`pp2048_base` `103.65 ms` / `pp512_base` `48.14 ms` / `pp55_base` `52.95 ms`): `#1` `moe_exp` (`41.52 ms` / `24.38 ms` / `28.67 ms`), `#2` `deltanet` (`29.97 ms` / `11.56 ms` / `8.68 ms`), `#3` `hc` (`13.77 ms` / `5.03 ms` / `9.27 ms`), `#4` `qsa` (`12.49 ms` / `4.23 ms` / `4.38 ms`).
+
 ### Matched A/B: Opt #200 (`4fde422`) vs Opt #197 (`eb0637c`) (Diagnostic)
 
 | Case | Metric | `eb0637c` (Opt #197) | `4fde422` (Opt #200) | Delta |

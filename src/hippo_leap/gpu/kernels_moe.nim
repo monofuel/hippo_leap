@@ -5823,7 +5823,7 @@ when HasWmma16:
                 hippoSyncthreads()
 
               if activeWarp:
-                template stepGU(kOff: static int) =
+                template stepGU0(kOff: static int) =
                   var fragB {.noinit.}: HippoWmmaTileFrag
                   var fragAg {.noinit.}: HippoWmmaTileFrag
                   wmmaLoadTile16Swz64(fragB, addr sX[0], bRowOff, kOff)
@@ -5832,13 +5832,26 @@ when HasWmma16:
                   var fragAu {.noinit.}: HippoWmmaTileFrag
                   wmmaLoadTile16Swz64(fragAu, addr sWu[0], aRowOff, kOff)
                   cu = wmmaMmaNative(fragB, fragAu, cu)
-                  when tileBn == WmmaBn64:
-                    if activeWarp1:
+                when tileBn == WmmaBn64:
+                  if activeWarp1:
+                    template stepGU2(kOff: static int) =
+                      var fragB {.noinit.}: HippoWmmaTileFrag
+                      var fragAg {.noinit.}: HippoWmmaTileFrag
+                      wmmaLoadTile16Swz64(fragB, addr sX[0], bRowOff, kOff)
+                      wmmaLoadTile16Swz64(fragAg, addr sWg[0], aRowOff, kOff)
+                      cg = wmmaMmaNative(fragB, fragAg, cg)
+                      var fragAu {.noinit.}: HippoWmmaTileFrag
+                      wmmaLoadTile16Swz64(fragAu, addr sWu[0], aRowOff, kOff)
+                      cu = wmmaMmaNative(fragB, fragAu, cu)
                       var fragB1 {.noinit.}: HippoWmmaTileFrag
                       wmmaLoadTile16Swz64(fragB1, addr sX[0], bRowOff1, kOff)
                       cg1 = wmmaMmaNative(fragB1, fragAg, cg1)
                       cu1 = wmmaMmaNative(fragB1, fragAu, cu1)
-                stepGU(0); stepGU(16); stepGU(32); stepGU(48)
+                    stepGU2(0); stepGU2(16); stepGU2(32); stepGU2(48)
+                  else:
+                    stepGU0(0); stepGU0(16); stepGU0(32); stepGU0(48)
+                else:
+                  stepGU0(0); stepGU0(16); stepGU0(32); stepGU0(48)
               hippoSyncthreads()
 
           runSp128(0); runSp128(1); runSp128(2); runSp128(3)
@@ -6090,7 +6103,7 @@ when HasWmma16:
                       q64b = hippoLoadU64Aligned(addr wMat[nqb + 8'i64])
 
               if activeWarp:
-                template stepGU(kOff: static int) =
+                template stepGU0(kOff: static int) =
                   var fragB {.noinit.}: HippoWmmaTileFrag
                   var fragAg {.noinit.}: HippoWmmaTileFrag
                   wmmaLoadTile16Swz64(fragB, addr sX[0], bRowOff, kOff)
@@ -6099,13 +6112,26 @@ when HasWmma16:
                   var fragAu {.noinit.}: HippoWmmaTileFrag
                   wmmaLoadTile16Swz64(fragAu, addr sWu[0], aRowOff, kOff)
                   cu = wmmaMmaNative(fragB, fragAu, cu)
-                  when tileBn == WmmaBn64:
-                    if activeWarp1:
+                when tileBn == WmmaBn64:
+                  if activeWarp1:
+                    template stepGU2(kOff: static int) =
+                      var fragB {.noinit.}: HippoWmmaTileFrag
+                      var fragAg {.noinit.}: HippoWmmaTileFrag
+                      wmmaLoadTile16Swz64(fragB, addr sX[0], bRowOff, kOff)
+                      wmmaLoadTile16Swz64(fragAg, addr sWg[0], aRowOff, kOff)
+                      cg = wmmaMmaNative(fragB, fragAg, cg)
+                      var fragAu {.noinit.}: HippoWmmaTileFrag
+                      wmmaLoadTile16Swz64(fragAu, addr sWu[0], aRowOff, kOff)
+                      cu = wmmaMmaNative(fragB, fragAu, cu)
                       var fragB1 {.noinit.}: HippoWmmaTileFrag
                       wmmaLoadTile16Swz64(fragB1, addr sX[0], bRowOff1, kOff)
                       cg1 = wmmaMmaNative(fragB1, fragAg, cg1)
                       cu1 = wmmaMmaNative(fragB1, fragAu, cu1)
-                stepGU(0); stepGU(16); stepGU(32); stepGU(48)
+                    stepGU2(0); stepGU2(16); stepGU2(32); stepGU2(48)
+                  else:
+                    stepGU0(0); stepGU0(16); stepGU0(32); stepGU0(48)
+                else:
+                  stepGU0(0); stepGU0(16); stepGU0(32); stepGU0(48)
               hippoSyncthreads()
 
           runSp128Q5(0); runSp128Q5(1); runSp128Q5(2); runSp128Q5(3)
@@ -8795,8 +8821,8 @@ when HasWmma16:
   proc moeReduceShGateHcCombineNorm2048Bf16Kernel(
       xnOut, resHcOut, resHcIn, pairOut, shOutFp16, inpFp16, gateW, inject, normW, loraDown: ptr cfloat,
       hc, topK: cint, eps: cfloat) {.hippoGlobal.} =
-    ## Opt #103: Coalesced 128-bit NT fused TopK BF16 pair reduction + Shared Expert sigmoid gate (+ optional FP32 loraDown) + BF16 HC combine + grouped RMSNorm2048.
-    var sWarp {.hippoShared.}: array[8, cfloat]
+    ## Opt #103/#202: Coalesced 128-bit NT fused TopK BF16 pair reduction (2x prefetched) + fast-sigmoid Shared Expert gate (+ optional FP32 loraDown) + BF16 HC combine + 5-barrier RMSNorm2048.
+    var sWarp {.hippoShared.}: array[40, cfloat]
     let tok = cint(blockIdx.x)
     let tid = cint(threadIdx.x)
     let warpId = tid shr 5'i32
@@ -8829,7 +8855,7 @@ when HasWmma16:
     hippoSyncthreads()
     let tot = (sWarp[0] + sWarp[1] + sWarp[2] + sWarp[3]) +
               (sWarp[4] + sWarp[5] + sWarp[6] + sWarp[7])
-    let scale = 1.0'f32 / (1.0'f32 + hippoExpf(-tot))
+    let scale = wmmaFastSigmoidDev(tot)
 
     let sh16 = cast[ptr UncheckedArray[uint16]](shOutFp16)
     var st {.noinit.}: WmmaX16Dev
@@ -8846,7 +8872,23 @@ when HasWmma16:
 
     let p16 = cast[ptr UncheckedArray[uint16]](pairOut)
     var k = 0'i32
-    while k < topK:
+    while k + 1'i32 < topK:
+      var pt0 {.noinit.}: WmmaX16Dev
+      var pt1 {.noinit.}: WmmaX16Dev
+      wmmaLoad16BNtDev(addr pt0, addr p16[(tok * topK + k) * 2048'i32 + i0])
+      wmmaLoad16BNtDev(addr pt1, addr p16[(tok * topK + k + 1'i32) * 2048'i32 + i0])
+      let pp0 = cast[ptr UncheckedArray[uint16]](addr pt0)
+      let pp1 = cast[ptr UncheckedArray[uint16]](addr pt1)
+      s0 = s0 + wmmaBf16ToF32Dev(pp0[0]) + wmmaBf16ToF32Dev(pp1[0])
+      s1 = s1 + wmmaBf16ToF32Dev(pp0[1]) + wmmaBf16ToF32Dev(pp1[1])
+      s2 = s2 + wmmaBf16ToF32Dev(pp0[2]) + wmmaBf16ToF32Dev(pp1[2])
+      s3 = s3 + wmmaBf16ToF32Dev(pp0[3]) + wmmaBf16ToF32Dev(pp1[3])
+      s4 = s4 + wmmaBf16ToF32Dev(pp0[4]) + wmmaBf16ToF32Dev(pp1[4])
+      s5 = s5 + wmmaBf16ToF32Dev(pp0[5]) + wmmaBf16ToF32Dev(pp1[5])
+      s6 = s6 + wmmaBf16ToF32Dev(pp0[6]) + wmmaBf16ToF32Dev(pp1[6])
+      s7 = s7 + wmmaBf16ToF32Dev(pp0[7]) + wmmaBf16ToF32Dev(pp1[7])
+      k = k + 2'i32
+    if k < topK:
       var pt {.noinit.}: WmmaX16Dev
       wmmaLoad16BNtDev(addr pt, addr p16[(tok * topK + k) * 2048'i32 + i0])
       let pp = cast[ptr UncheckedArray[uint16]](addr pt)
@@ -8854,7 +8896,6 @@ when HasWmma16:
       s2 = s2 + wmmaBf16ToF32Dev(pp[2]); s3 = s3 + wmmaBf16ToF32Dev(pp[3])
       s4 = s4 + wmmaBf16ToF32Dev(pp[4]); s5 = s5 + wmmaBf16ToF32Dev(pp[5])
       s6 = s6 + wmmaBf16ToF32Dev(pp[6]); s7 = s7 + wmmaBf16ToF32Dev(pp[7])
-      k = k + 1'i32
 
     if loraDown != nil:
       let ld = cast[ptr UncheckedArray[cfloat]](loraDown)
@@ -8876,7 +8917,7 @@ when HasWmma16:
 
     var c = 0'i32
     while c < hc:
-      let wInj = 2.0'f32 / (1.0'f32 + hippoExpf(-injArr[tok * hc + c]))
+      let wInj = 2.0'f32 * wmmaFastSigmoidDev(injArr[tok * hc + c])
       let hcBase = (tok * hc + c) * 2048'i32 + i0
       let wBase = c * 2048'i32 + i0
       var rt {.noinit.}: WmmaX16Dev
@@ -8896,12 +8937,14 @@ when HasWmma16:
       let sq = hippoFmaf(v0, v0, hippoFmaf(v1, v1, hippoFmaf(v2, v2, hippoFmaf(v3, v3,
                hippoFmaf(v4, v4, hippoFmaf(v5, v5, hippoFmaf(v6, v6, v7 * v7)))))))
       let ws = wmmaWarpAllReduceSumSwizzleDev(sq)
-      hippoSyncthreads()
+      let swOff = (1'i32 + (c and 3'i32)) * 8'i32
+      if c >= 4'i32:
+        hippoSyncthreads()
       if lane == 0'i32:
-        sWarp[warpId] = ws
+        sWarp[swOff + warpId] = ws
       hippoSyncthreads()
-      let sqTot = (sWarp[0] + sWarp[1] + sWarp[2] + sWarp[3]) +
-                  (sWarp[4] + sWarp[5] + sWarp[6] + sWarp[7])
+      let sqTot = (sWarp[swOff + 0] + sWarp[swOff + 1] + sWarp[swOff + 2] + sWarp[swOff + 3]) +
+                  (sWarp[swOff + 4] + sWarp[swOff + 5] + sWarp[swOff + 6] + sWarp[swOff + 7])
       let invRms = hippoRsqrtf(sqTot * (1.0'f32 / 2048.0'f32) + eps)
       var nw0, nw1, nw2, nw3, nw4, nw5, nw6, nw7: cfloat
       when declared(hippoLoadF32x4):
@@ -9019,7 +9062,8 @@ proc gpuMoePrefillGrouped*(dstOut, interBuf, x, indices, weights: pointer,
       let useFlat64 = totalPairs >= flat64MinAvg * nExperts
       let tileBn = if useFlat64: WmmaBn64 else: WmmaBn32
       let maxTilesF = totalPairs div tileBn + nExperts
-      if (gpuSupportsSmallWmma16() or (gpuSupportsWmma16() and seqLen >= 64)) and
+      let minFlatSeq = if (not hasMoeGu) and (not hasMoeDown): PrefillWmmaMinSeq else: 64
+      if (gpuSupportsSmallWmma16() or (gpuSupportsWmma16() and seqLen >= minFlatSeq)) and
          totalPairs >= minWmmaAvg * nExperts and totalPairs < 65536 and
          (gateExps.nCols and 255) == 0 and (downExps.nCols and 255) == 0 and
          pairOutBuf != nil and pairOutBytes >= totalPairs * downExps.nRows * sizeof(uint16) and

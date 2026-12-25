@@ -6073,15 +6073,16 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
     return
 
   var xF16: pointer = nil
+  let allowSmallBaseFlat = (not hasMoeLora) and (not hasShLora) and seqLen >= PrefillWmmaMinSeq
   when HasWmma16:
-    if gpuSupportsWmma16() and seqLen >= 64 and engine.ws.xFp16.devPtr != nil and
+    if gpuSupportsWmma16() and (seqLen >= 64 or allowSmallBaseFlat) and engine.ws.xFp16.devPtr != nil and
        engine.ws.xFp16.sizeBytes >= seqLen * hp.nEmb * sizeof(uint16):
       xF16 = engine.ws.xFp16.devPtr
       if not xFp16Precomputed:
         gpuConvertF32ToF16(xF16, xNorm, seqLen * hp.nEmb, stream)
 
   withStage(psMoeRouter, stream):
-    linearMaybeFp16X(engine.ws.scratch1.devPtr, xNorm, xF16, lw.moeRouterW, seqLen, stream)
+    linearMaybeFp16X(engine.ws.scratch1.devPtr, xNorm, (if seqLen >= 64: xF16 else: nil), lw.moeRouterW, seqLen, stream)
 
   # During multi-token prefill/batched-MTP, group tokens by expert so each active expert's weights and LoRA banks load once.
   if seqLen >= 5:
