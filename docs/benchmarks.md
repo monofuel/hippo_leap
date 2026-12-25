@@ -4,6 +4,19 @@
 
 **Date**: 2026-12-25 (verified live on Colab Blackwell G4, NVML verified, `Xid 0`, `4/4` native parity)
 
+### Matched A/B: Opt #188 (`c291c6b`) vs Opt #187 (`1d45d12`)
+
+| Case | Metric | `1d45d12` (Opt #187) | `c291c6b` (Opt #188) | Delta |
+|:-----|:-------|---------------------:|---------------------:|------:|
+| `pp2048_base` | `pp_tok_s` | `14,322.26` | `14,984.43` | **+4.62%** (`14.8x` vs WMMA OFF `1,013`) |
+| `pp512_base` | `pp_tok_s` | `8,302.39` | `8,376.14` | **+0.89%** |
+| `b4_mtp3_lora_stoch` | `wall_tok_s` | `406.95` | `412.13` | **+1.27%** |
+| `b1_mtp3_lora_greedy` | `wall_tok_s` | `209.42` | `210.72` | **+0.62%** |
+| `b1_mtp3_lora_stoch` | `wall_tok_s` | `183.19` | `184.27` | **+0.59%** |
+
+- `pp2048_base` `deltanet`: `37.157 -> 36.776 ms/step` (256T `64x32` `PipeX + Swz64` + 4B-aligned `Q8_0` `deltaNetBaWmma`, `0 LDG.E.U8`, `0 SHFL`, `0` spills, single launch for `tBlks >= 16`).
+- Remaining `pp2048_base` hotspots (`c291c6b`): `moe_exp` `47.600 ms` (`33.1%`), `deltanet` `36.776 ms` (`25.6%`), `hc` `31.733 ms` (`22.1%`), `qsa` `21.826 ms` (`15.2%`).
+
 ### Matched A/B: Opt #187 (`1d45d12`) vs Opt #185 (`52452ab`)
 
 | Case | Metric | `52452ab` (Opt #185) | `1d45d12` (Opt #187) | Delta |
