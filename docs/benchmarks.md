@@ -4,6 +4,19 @@
 
 **Date**: 2026-12-25 (verified live on Colab Blackwell G4, NVML verified, `Xid 0`, `4/4` native parity)
 
+### Matched A/B: Opt #190 (`306bb77`) vs Opt #189 (`b9ecc6b`)
+
+| Case | Metric | `b9ecc6b` (Opt #189) | `306bb77` (Opt #190) | Delta |
+|:-----|:-------|---------------------:|---------------------:|------:|
+| `pp2048_base` | `pp_tok_s` | `15,122.11` | `16,547.18` | **+9.42%** (`16.3x` vs WMMA OFF `1,013`) |
+| `pp512_base` | `pp_tok_s` | `8,732.31` | `9,440.94` | **+8.12%** |
+| `b4_mtp3_lora_stoch` | `wall_tok_s` | `405.60` | `412.24` | **+1.64%** |
+| `b1_mtp3_lora_greedy` | `wall_tok_s` | `209.46` | `210.34` | **+0.42%** |
+| `b1_mtp3_lora_stoch` | `wall_tok_s` | `183.22` | `184.73` | **+0.82%** |
+
+- `pp2048_base`: `deltanet 36.613 -> 31.701 ms/step (-4.912 ms)`, `qsa 21.788 -> 20.110 ms/step (-1.678 ms)`; `pp512_base`: `deltanet 14.242 -> 11.879 ms/step (-2.363 ms)`, `qsa 5.900 -> 4.657 ms/step (-1.243 ms)` via pipelined 4B-aligned `PipeW+PipeX` `Swz64` 0-shuffle `linearQ8_0Wmma64x128Bk64F16XKernel` (0 spills, 94 regs, 24,576 B smem).
+- Remaining #1 compute hotspot (`306bb77`): `moe_exp` (`47.438 ms/step` on `pp2048_base`, `29.362 ms/step` on `pp512_base`).
+
 ### Matched A/B: Opt #189 (`b9ecc6b`) vs Opt #188 (`c291c6b`)
 
 | Case | Metric | `c291c6b` (Opt #188) | `b9ecc6b` (Opt #189) | Delta |
