@@ -3499,8 +3499,8 @@ when HippoWarpSize >= 32:
                 wmmaPackHalf4Dev(outVal16(0), outVal16(1), outVal16(2), outVal16(3))
             else:
               wmmaStoreF32x4Dev(addr o[oIdx], outVal16(0), outVal16(1), outVal16(2), outVal16(3))
-          if cIdx + 1'i32 < nChunks:
-            hippoSyncthreads()
+          # Opt #205: Barrier 5 eliminated (4 barriers/chunk): sW/sKd, sQ, sLq, sU are dead before Barrier 4;
+          # sV[svOff..svOff+3] is intra-thread; sPart write in cIdx+1 occurs after Barrier 1 of cIdx+1.
           cIdx = cIdx + 1'i32
 
         template storeS8V16(kOff: cint, r0, r1, r2, r3, r4, r5, r6, r7: cfloat) =

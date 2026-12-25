@@ -4,6 +4,20 @@
 
 **Date**: 2026-12-25 (verified live on Colab Blackwell G4, NVML verified, `Xid 0`, `4/4` native parity)
 
+### Matched A/B: Opt #204 (`1d0f6f1`) vs Opt #202 (`a60ee7c`)
+
+| Case | Metric | `a60ee7c` (Opt #202) | `1d0f6f1` (Opt #204) | Delta |
+|:-----|:-------|---------------------:|---------------------:|------:|
+| `pp2048_base` | `pp_tok_s` | `20,534.20` | **`21,278.32`** | **+3.62%** (`deltanet 28.50 -> 27.95 ms`, `-0.55 ms`!; `moe_exp 41.30 -> 41.67 ms`) |
+| `pp512_base` | `pp_tok_s` | `11,268.33` | **`11,369.75`** | **+0.90%** (new record! `deltanet 11.46 -> 11.37 ms`, `hc 4.98 -> 4.98 ms`) |
+| `pp55_base` | `pp_tok_s` | `1,585.05` | `1,570.44` | -0.92% (`hc 9.40 -> 9.72 ms` still 162 calls/step; `deltanet 8.74 -> 8.67 ms`) |
+| `b1_mtp3_lora_greedy` | `wall_tok_s` | `193.96` | **`201.74`** | **+4.01%** (decode `13.31 -> 13.10 ms/step`; 55-tok `moe_exp 24.46 -> 21.75 ms`) |
+| `b4_mtp3_lora_stoch` | `wall_tok_s` | `391.58` | `383.51` | -2.06% (55-tok `moe_lora_routed 1.20 -> 3.39 ms`, `hc 9.00 -> 9.61 ms`) |
+| `b1_mtp3_lora_stoch` | `wall_tok_s` | `227.49` | `188.63` | -17.08% (MTP acceptance draw `2.82 -> 2.31 tok/step`; 55-tok prefill `56.23 -> 56.16 ms`) |
+
+- Confirmed keeper: 5-barrier overlapped `deltaNet128WyStage2V16C32CudaKernel` (`pp2048` `deltanet -0.55 ms`, `pp512` `-0.09 ms`, `pp55` `-0.07 ms`) and `a60ee7c` 2-blk/SM `moeDownFlat128x64Pair` revert.
+- Three high-leverage findings targeted in Opt #205: (1) `hcDownInj4MBlk128{Q4K,Q6K}` never launched on 188-SM Blackwell (`mBlocks4*nBlocks128 = 85 < 188`, falling back to `1MBlk32` with `4x` weight traffic), AND `pp55` `hc` stayed on 162 calls / 32-block `hcUp`; (2) `seqLen=55` `moe_lora_routed` ran 4 un-fused sparse CSR-tile launches (`3.45 ms` vs `1.20 ms`); (3) Opt #203's `3-blk/SM` non-PipeX `linearQ{4,6}KWmma64x128F16XKernel` accounted for the remaining `+0.37 ms` on `pp2048` `moe_exp`.
+
 ### Matched A/B: Opt #203 (`e32c916`) vs Opt #202 (`a60ee7c`)
 
 | Case | Metric | `a60ee7c` (Opt #202) | `e32c916` (Opt #203) | Delta |

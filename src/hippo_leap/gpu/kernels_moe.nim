@@ -8976,7 +8976,7 @@ proc canMoePrefillFlatWithShGate*(gateExps, upExps, downExps: GpuQuantMatrix,
                                   pairOutBytes, activeBufBytes: int): bool =
   ## Return true when gpuMoePrefillGrouped will dispatch the flat-tile WMMA path supporting fused nEmb=2048 shared-gate reduction.
   when HippoWarpSize >= 32 and HasWmma16:
-    if not (gpuSupportsSmallWmma16() or (gpuSupportsWmma16() and seqLen >= 64)):
+    if not (gpuSupportsSmallWmma16() or (gpuSupportsWmma16() and seqLen >= PrefillWmmaMinSeq)):
       return false
     let guOk = gateExps.qType == upExps.qType and
                (gateExps.qType in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeIQ4XS]) and
