@@ -4,6 +4,19 @@
 
 **Date**: 2026-12-25 (verified live on Colab Blackwell G4, NVML verified, `Xid 0`, `4/4` native parity)
 
+### Matched A/B: Opt #194 (`17b9029`) vs Opt #193 (`6044d58`)
+
+| Case | Metric | `6044d58` (Opt #193) | `17b9029` (Opt #194) | Delta |
+|:-----|:-------|---------------------:|---------------------:|------:|
+| `pp2048_base` | `pp_tok_s` | `17,670.53` | `18,810.60` | **+6.45%** (`18.6x` vs WMMA OFF `1,013`) |
+| `pp512_base` | `pp_tok_s` | `10,244.73` | `10,307.02` | **+0.61%** |
+| `b4_mtp3_lora_stoch` | `wall_tok_s` | `405.22` | `412.20` | **+1.72%** |
+| `b1_mtp3_lora_greedy` | `wall_tok_s` | `209.50` | `210.66` | **+0.55%** |
+| `b1_mtp3_lora_stoch` | `wall_tok_s` | `183.22` | `184.90` | **+0.92%** |
+
+- `pp2048_base`: `moe_exp 44.645 -> 41.795 ms/step (-2.850 ms)` via `moeGateUpFlat128x{32,64}ParSkipQ5KF16XKernel` and `moeDownFlat128x{32,64}PairQ5KKernel` (`128x{32,64}` SWAR-Q5_K `Swz64` 0-shuffle MoE Gate+Up & Down across the 16 Q5_K MoE layers).
+- Remaining `17b9029` hotspots (`pp2048_base` `114.408 ms/step` / `pp512_base` `52.338 ms/step` / `b4_mtp3_lora_stoch` decode `25.962 ms/step`): `#1` `moe_exp` (`41.795 ms` / `27.505 ms` / `6.655 ms`), `#2` `deltanet` (`31.711 ms` / `11.890 ms` / `6.028 ms`), `#3` `qsa` (`20.102 ms` / `4.663 ms` / `2.126 ms`), `#4` `hc` (`14.520 ms` / `5.383 ms` / `3.569 ms`).
+
 ### Matched A/B: Opt #193 (`6044d58`) vs Opt #192 (`8f2239a`)
 
 | Case | Metric | `8f2239a` (Opt #192) | `6044d58` (Opt #193) | Delta |

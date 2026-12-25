@@ -18405,6 +18405,168 @@ proc testOpt194MoeQ5kFlat128PipeSwz(stream: HippoStream) =
     discard stream
   echo "PASS: testOpt194MoeQ5kFlat128PipeSwz"
 
+proc testOpt195NativeFlashAttnAndQsaScore(stream: HippoStream) =
+  ## Verify Opt #195 native CUDA 0-shuffle Swz256 ldmatrix.trans GQA-4 Bc32 FlashAttn & QSA + full-batch scoreMaxRows parity.
+  doAssert qsaScoreMaxRows(2560, 1024) == 2560
+  doAssert qsaScoreMaxRows(2560, 32768) == QsaScoreMaxSeq
+  when HasWmma16:
+    if not gpuSupportsWmma16():
+      echo "SKIP: testOpt195NativeFlashAttnAndQsaScore (no WMMA16)"
+      return
+    const
+      NHead = 16
+      NHeadKv = 2
+      HeadDim = 256
+      QDim = NHead * HeadDim
+      KvDim = NHeadKv * HeadDim
+      KvGroup = NHead div NHeadKv
+      Scale = 1.0'f64 / math.sqrt(float64(HeadDim))
+
+    # 1. Dense FlashAttention GQA-4 Bc=32 (SeqLen=70, non-multiple of 16, StartPos=67 so TotalLen=137 >= 128): FP16 & FP32 Q/gate/out.
+    block:
+      const
+        StartPos = 67
+        SeqLen = 70
+        TotalLen = StartPos + SeqLen
+      var q32H = newSeq[float32](SeqLen * QDim)
+      var q16H = newSeq[uint16](SeqLen * QDim)
+      var g32H = newSeq[float32](SeqLen * QDim)
+      var g16H = newSeq[uint16](SeqLen * QDim)
+      var kH = newSeq[uint16](TotalLen * KvDim)
+      var vH = newSeq[uint16](TotalLen * KvDim)
+      for i in 0 ..< q32H.len:
+        let qv = quant.floatToHalf(float32(((i * 7 + 5) mod 19) - 9) * 0.045'f32)
+        let gv = quant.floatToHalf(float32(((i * 11 + 3) mod 17) - 8) * 0.125'f32)
+        q16H[i] = qv; q32H[i] = quant.halfToFloat(qv)
+        g16H[i] = gv; g32H[i] = quant.halfToFloat(gv)
+      for i in 0 ..< kH.len:
+        kH[i] = quant.floatToHalf(float32(((i * 13 + 7) mod 15) - 7) * 0.05'f32)
+        vH[i] = quant.floatToHalf(float32(((i * 5 + 9) mod 13) - 6) * 0.05'f32)
+
+      var q32B = uploadGpuBuf(addr q32H[0], q32H.len * 4, stream)
+      var q16B = uploadGpuBuf(addr q16H[0], q16H.len * 2, stream)
+      var g32B = uploadGpuBuf(addr g32H[0], g32H.len * 4, stream)
+      var g16B = uploadGpuBuf(addr g16H[0], g16H.len * 2, stream)
+      var kB = uploadGpuBuf(addr kH[0], kH.len * 2, stream)
+      var vB = uploadGpuBuf(addr vH[0], vH.len * 2, stream)
+      var out32B = allocGpuBuf(SeqLen * QDim * 4)
+      var out16B = allocGpuBuf(SeqLen * QDim * 2)
+      defer:
+        freeGpuBuf(q32B); freeGpuBuf(q16B); freeGpuBuf(g32B); freeGpuBuf(g16B)
+        freeGpuBuf(kB); freeGpuBuf(vB); freeGpuBuf(out32B); freeGpuBuf(out16B)
+
+      gpuAttention(out32B.devPtr, q32B.devPtr, kB.devPtr, vB.devPtr,
+                   NHead, NHeadKv, HeadDim, StartPos, SeqLen, stream,
+                   gate = g32B.devPtr)
+      gpuAttention(out16B.devPtr, q16B.devPtr, kB.devPtr, vB.devPtr,
+                   NHead, NHeadKv, HeadDim, StartPos, SeqLen, stream,
+                   gate = g16B.devPtr, outIsFp16 = true, qIsFp16 = true, gateIsFp16 = true)
+      hippoStreamSynchronize(stream)
+
+      var got32 = newSeq[float32](SeqLen * QDim)
+      var got16 = newSeq[uint16](SeqLen * QDim)
+      hippoMemcpy(addr got32[0], out32B.devPtr, got32.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr got16[0], out16B.devPtr, got16.len * 2, HippoMemcpyDeviceToHost)
+
+      for t in [0, 7, 8, 15, 16, 31, 63, 69]:
+        let qPos = StartPos + t
+        for h in [0, 1, 3, 4, 7, 8, 11, 15]:
+          let kvh = h div KvGroup
+          let qOff = t * QDim + h * HeadDim
+          var scores = newSeq[float64](qPos + 1)
+          var mx = -1e30'f64
+          for kp in 0 .. qPos:
+            let kOff = kp * KvDim + kvh * HeadDim
+            var dot = 0.0'f64
+            for d in 0 ..< HeadDim:
+              dot += float64(q32H[qOff + d]) * float64(quant.halfToFloat(kH[kOff + d]))
+            let s = dot * Scale
+            scores[kp] = s
+            if s > mx: mx = s
+          var sumE = 0.0'f64
+          for kp in 0 .. qPos:
+            scores[kp] = math.exp(scores[kp] - mx)
+            sumE += scores[kp]
+          for d in [0, 1, 7, 8, 15, 16, 127, 128, 135, 254, 255]:
+            var acc = 0.0'f64
+            for kp in 0 .. qPos:
+              acc += scores[kp] * float64(quant.halfToFloat(vH[kp * KvDim + kvh * HeadDim + d]))
+            let sig = 1.0'f64 / (1.0'f64 + math.exp(-float64(g32H[qOff + d])))
+            let expV = float32((acc / sumE) * sig)
+            doAssert approxEq(got32[qOff + d], expV, 3e-3'f32),
+              "opt195 dense FP32 mismatch t=" & $t & " h=" & $h & " d=" & $d &
+              " got=" & $got32[qOff + d] & " exp=" & $expV
+            doAssert approxEq(quant.halfToFloat(got16[qOff + d]), expV, 4e-3'f32),
+              "opt195 dense FP16 mismatch t=" & $t & " h=" & $h & " d=" & $d &
+              " got=" & $quant.halfToFloat(got16[qOff + d]) & " exp=" & $expV
+
+    # 2. Sparse QSA Masked FlashAttn + single-launch scoreMaxRows=256 vs chunked scoreMaxRows=128 (SeqLen=140 > 128).
+    block:
+      const
+        SeqLen = 140
+        Kpool = 4
+        NPools = SeqLen div Kpool
+        NTopPools = 16
+        NIdxHead = 4
+        IdxDim = 128
+      var q16H = newSeq[uint16](SeqLen * QDim)
+      var g16H = newSeq[uint16](SeqLen * QDim)
+      var kH = newSeq[uint16](SeqLen * KvDim)
+      var vH = newSeq[uint16](SeqLen * KvDim)
+      var iqH = newSeq[float32](SeqLen * NIdxHead * IdxDim)
+      var pkH = newSeq[uint16](NPools * IdxDim)
+      for i in 0 ..< q16H.len:
+        q16H[i] = quant.floatToHalf(float32(((i * 9 + 1) mod 17) - 8) * 0.04'f32)
+        g16H[i] = quant.floatToHalf(float32(((i * 3 + 7) mod 15) - 7) * 0.1'f32)
+      for i in 0 ..< kH.len:
+        kH[i] = quant.floatToHalf(float32(((i * 11 + 3) mod 13) - 6) * 0.05'f32)
+        vH[i] = quant.floatToHalf(float32(((i * 7 + 5) mod 11) - 5) * 0.05'f32)
+      for i in 0 ..< iqH.len:
+        iqH[i] = float32(((i * 13 + 7) mod 19) - 9) * 0.08'f32
+      for i in 0 ..< pkH.len:
+        pkH[i] = quant.floatToHalf(float32(((i * 5 + 3) mod 17) - 8) * 0.08'f32)
+
+      var q16B = uploadGpuBuf(addr q16H[0], q16H.len * 2, stream)
+      var g16B = uploadGpuBuf(addr g16H[0], g16H.len * 2, stream)
+      var kB = uploadGpuBuf(addr kH[0], kH.len * 2, stream)
+      var vB = uploadGpuBuf(addr vH[0], vH.len * 2, stream)
+      var iqB = uploadGpuBuf(addr iqH[0], iqH.len * 4, stream)
+      var pkB = uploadGpuBuf(addr pkH[0], pkH.len * 2, stream)
+      var scB = allocGpuBuf(256 * NPools * 4)
+      var selB = allocGpuBuf(SeqLen * NTopPools * 4)
+      var outChunkB = allocGpuBuf(SeqLen * QDim * 2)
+      var outFullB = allocGpuBuf(SeqLen * QDim * 2)
+      defer:
+        freeGpuBuf(q16B); freeGpuBuf(g16B); freeGpuBuf(kB); freeGpuBuf(vB)
+        freeGpuBuf(iqB); freeGpuBuf(pkB); freeGpuBuf(scB); freeGpuBuf(selB)
+        freeGpuBuf(outChunkB); freeGpuBuf(outFullB)
+
+      gpuQsaSparseAttention(outChunkB.devPtr, q16B.devPtr, kB.devPtr, vB.devPtr,
+                            iqB.devPtr, pkB.devPtr, scB.devPtr, selB.devPtr,
+                            NHead, NHeadKv, HeadDim, NIdxHead, IdxDim,
+                            0, SeqLen, Kpool, NPools, NTopPools, stream,
+                            gate = g16B.devPtr, outIsFp16 = true, qIsFp16 = true, gateIsFp16 = true,
+                            scoreMaxRows = QsaScoreMaxSeq)
+      gpuQsaSparseAttention(outFullB.devPtr, q16B.devPtr, kB.devPtr, vB.devPtr,
+                            iqB.devPtr, pkB.devPtr, scB.devPtr, selB.devPtr,
+                            NHead, NHeadKv, HeadDim, NIdxHead, IdxDim,
+                            0, SeqLen, Kpool, NPools, NTopPools, stream,
+                            gate = g16B.devPtr, outIsFp16 = true, qIsFp16 = true, gateIsFp16 = true,
+                            scoreMaxRows = 256)
+      hippoStreamSynchronize(stream)
+
+      var gotC = newSeq[uint16](SeqLen * QDim)
+      var gotF = newSeq[uint16](SeqLen * QDim)
+      hippoMemcpy(addr gotC[0], outChunkB.devPtr, gotC.len * 2, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr gotF[0], outFullB.devPtr, gotF.len * 2, HippoMemcpyDeviceToHost)
+      for i in 0 ..< gotC.len:
+        doAssert approxEq(quant.halfToFloat(gotF[i]), quant.halfToFloat(gotC[i]), 1e-4'f32),
+          "opt195 QSA full-batch vs chunked mismatch i=" & $i &
+          " full=" & $quant.halfToFloat(gotF[i]) & " chunk=" & $quant.halfToFloat(gotC[i])
+  else:
+    discard stream
+  echo "PASS: testOpt195NativeFlashAttnAndQsaScore"
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -18547,6 +18709,7 @@ proc main() =
   runSubTest(testOpt192HcDownInj4MBlk128Q8_0)
   runSubTest(testOpt193FusedGateUpQ8_0PipeSwz)
   runSubTest(testOpt194MoeQ5kFlat128PipeSwz)
+  runSubTest(testOpt195NativeFlashAttnAndQsaScore)
 
 when isMainModule:
   main()

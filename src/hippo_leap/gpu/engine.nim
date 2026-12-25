@@ -813,7 +813,7 @@ proc estimateGpuVramBytes*(m: Model, maxContextLen: int, loadMtp: bool, nSlots: 
     let maxTopPools = max(hp.indexerTopK div minCompress, 1)
     if hp.indexerHeadSize > 256:
       wsBytes += int64(slots) * int64(maxPools) * int64(hp.indexerHeadSize) * int64(sizeof(uint16))
-    let scoreRows = min(max(peakSeq, slots), QsaScoreMaxSeq)
+    let scoreRows = qsaScoreMaxRows(max(peakSeq, slots), maxPools)
     wsBytes += int64(scoreRows) * int64(maxPools) * int64(sizeof(float32))
     wsBytes += int64(max(peakSeq, slots)) * int64(maxTopPools) * int64(sizeof(int32))
   result.workspaceBytes = wsBytes
@@ -1004,7 +1004,7 @@ proc initWorkspace(ws: var GpuWorkspace, hp: HParams, maxSeqLen, maxContextLen: 
     let poolSlots = clamp(nSlots, 1, GpuMaxBatchSlots)
     if hp.indexerHeadSize > 256:
       ensureGpuBuf(ws.qsaPoolK, poolSlots * maxPools * hp.indexerHeadSize * sizeof(uint16))
-    let scoreRows = min(max(maxSeqLen, poolSlots), QsaScoreMaxSeq)
+    let scoreRows = qsaScoreMaxRows(max(maxSeqLen, poolSlots), maxPools)
     ensureGpuBuf(ws.qsaScores, scoreRows * maxPools * sizeof(float32))
     ensureGpuBuf(ws.qsaSelPools, max(maxSeqLen, poolSlots) * maxTopPools * sizeof(int32))
 
@@ -4617,6 +4617,8 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                            canQsaDirectFp16Out(hp.nHead, hp.nHeadKv, hp.headDim, seqLen,
                                                lw.compressRatio, nPools, nTopPools)
         let qsaDst = if qsaDirectF16: engine.ws.xFp16.devPtr else: s1
+        let qsaScoreRows = if nPools > 0: max(QsaScoreMaxSeq, engine.ws.qsaScores.sizeBytes div (nPools * sizeof(float32)))
+                           else: QsaScoreMaxSeq
         gpuQsaSparseAttention(qsaDst, s0, attnKPtr, attnVPtr,
                               s3, pooledPtr, engine.ws.qsaScores.devPtr,
                               engine.ws.qsaSelPools.devPtr,
@@ -4627,7 +4629,8 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                               engine.ws.attnSplitSum.devPtr, gate = gatePtr,
                               outIsFp16 = qsaDirectF16,
                               qIsFp16 = qGateOutFp16, gateIsFp16 = qGateOutFp16,
-                              kvScaleOffBytes = kvScaleOff)
+                              kvScaleOffBytes = kvScaleOff,
+                              scoreMaxRows = qsaScoreRows)
         usedSparse = true
         if qsaDirectF16:
           let outF16 = wantOutFp16

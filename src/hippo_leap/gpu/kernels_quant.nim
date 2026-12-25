@@ -5154,6 +5154,7 @@ when HasWmma16:
   proc wmmaStore16BNtDev*(dst: ptr uint16, lo, hi: uint64) {.importc: "wmmaStore16BNtDev", header: WmmaDevHelpersHeader.}
   proc wmmaFdot2Dev*(a, b: uint32, acc: cfloat): cfloat {.importc: "wmmaFdot2Dev", header: WmmaDevHelpersHeader.}
   proc wmmaHalf4DotF32Dev*(x4: uint64, a0, a1, a2, a3, acc: cfloat): cfloat {.importc: "wmmaHalf4DotF32Dev", header: WmmaDevHelpersHeader.}
+  proc wmmaUnpackHalf2F32Dev*(a2: uint32, a0, a1: ptr cfloat) {.importc: "wmmaUnpackHalf2F32Dev", header: WmmaDevHelpersHeader.}
   proc wmmaUnpackHalf4F32Dev*(a4: uint64, a0, a1, a2, a3: ptr cfloat) {.importc: "wmmaUnpackHalf4F32Dev", header: WmmaDevHelpersHeader.}
   proc wmmaHalf4DotHalf4F32Dev*(a4, x4: uint64, acc: cfloat): cfloat {.importc: "wmmaHalf4DotHalf4F32Dev", header: WmmaDevHelpersHeader.}
   proc wmmaHalf4FmaBroadcastDev*(b4: uint64, t: cfloat, a0, a1, a2, a3: ptr cfloat) {.importc: "wmmaHalf4FmaBroadcastDev", header: WmmaDevHelpersHeader.}
@@ -5193,6 +5194,21 @@ when HasWmma16:
     template wmmaLoadTile16Swz256*(frag: var HippoWmmaTileFrag, sBase: ptr uint16, rowOff, colOff: int) =
       ## Load 16x16 FP16 tile from XOR-swizzled 256-stride shared sK with zero bank conflicts.
       frag = cCudaLdmatrix16x16Swz256(sBase, rowOff.cint, colOff.cint)
+
+    template wmmaLoadTile16TransSwz256*(frag: var HippoWmmaTileFrag, sBase: ptr uint16, kOff, dOff: int) =
+      ## Load transposed 16x16 FP16 tile from XOR-swizzled 256-stride row-major shared sV with zero bank conflicts.
+      frag = cCudaLdmatrix16x16TransSwz256(sBase, kOff.cint, dOff.cint)
+
+    template wmmaRescaleNativeRowPair*(c: var HippoWmmaFloat8, sRow0, sRow1: cfloat) =
+      ## Rescale a native CUDA m16n8k16 accumulator by per-row scales (row0 in f[0,1,4,5], row1 in f[2,3,6,7], 0 shuffles).
+      hippoWmmaSetF32(c, 0, hippoWmmaGetF32(c, 0) * sRow0)
+      hippoWmmaSetF32(c, 1, hippoWmmaGetF32(c, 1) * sRow0)
+      hippoWmmaSetF32(c, 2, hippoWmmaGetF32(c, 2) * sRow1)
+      hippoWmmaSetF32(c, 3, hippoWmmaGetF32(c, 3) * sRow1)
+      hippoWmmaSetF32(c, 4, hippoWmmaGetF32(c, 4) * sRow0)
+      hippoWmmaSetF32(c, 5, hippoWmmaGetF32(c, 5) * sRow0)
+      hippoWmmaSetF32(c, 6, hippoWmmaGetF32(c, 6) * sRow1)
+      hippoWmmaSetF32(c, 7, hippoWmmaGetF32(c, 7) * sRow1)
 
     template wmmaLoadTile16Swz32*(frag: var HippoWmmaTileFrag, sBase: ptr uint16, rowOff, colOff: int) =
       ## Load 16x16 FP16 tile from XOR-swizzled 32-stride shared sVT with zero bank conflicts.

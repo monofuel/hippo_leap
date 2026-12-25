@@ -190,7 +190,11 @@ static __device__ __forceinline__ void wmmaLoadFrag16VecDev(void* dst, const voi
 }
 
 static __device__ __forceinline__ float wmmaFastExp2fDev(float x) {
-#ifdef __CUDACC__
+#if defined(__CUDACC__) && defined(__CUDA_ARCH__)
+  float r;
+  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+  return r;
+#elif defined(__CUDACC__)
   return exp2f(x);
 #else
   return __builtin_amdgcn_exp2f(x);
@@ -198,11 +202,25 @@ static __device__ __forceinline__ float wmmaFastExp2fDev(float x) {
 }
 
 static __device__ __forceinline__ float wmmaFastSigmoidDev(float x) {
+#if defined(__CUDACC__) && defined(__CUDA_ARCH__)
+  float r;
+  float denom = 1.0f + __expf(-x);
+  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(denom));
+  return r;
+#else
   return 1.0f / (1.0f + __expf(-x));
+#endif
 }
 
 static __device__ __forceinline__ float wmmaFastSiluDev(float x) {
+#if defined(__CUDACC__) && defined(__CUDA_ARCH__)
+  float r;
+  float denom = 1.0f + __expf(-x);
+  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(denom));
+  return x * r;
+#else
   return x / (1.0f + __expf(-x));
+#endif
 }
 
 static __device__ __forceinline__ int wmmaWarpAnyDev(int pred) {
@@ -274,6 +292,13 @@ static __device__ __forceinline__ float wmmaHalf4DotF32Dev(
 #else
   return fmaf(f1.y, a3, fmaf(f1.x, a2, fmaf(f0.y, a1, fmaf(f0.x, a0, acc))));
 #endif
+}
+
+static __device__ __forceinline__ void wmmaUnpackHalf2F32Dev(
+    unsigned int a2, float* a0, float* a1) {
+  float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&a2));
+  *a0 = f0.x;
+  *a1 = f0.y;
 }
 
 static __device__ __forceinline__ void wmmaUnpackHalf4F32Dev(

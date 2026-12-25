@@ -135,6 +135,49 @@ static __device__ __forceinline__ HippoCudaMmaFrag4 hippoCudaLdmatrix16x16Swz256
   return f;
 }
 
+// Opt #195: Zero-bank-conflict transposed XOR-swizzled ldmatrix for 256-uint16-stride row-major sV:
+// loads V[kOff..kOff+15, dOff..dOff+15]^T directly into native m16n8k16 B fragment layout
+// (eliminates 32 scalar STS.U16 transpose stores per K-block on sm_80+/sm_120).
+static __device__ __forceinline__ HippoCudaMmaFrag4 hippoCudaLdmatrix16x16TransSwz256(
+    const unsigned short* sBase, int kOff, int dOff) {
+  unsigned int lane;
+  asm("mov.u32 %0, %%laneid;" : "=r"(lane));
+  HippoCudaMmaFrag4 f;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  const int r = kOff + static_cast<int>(lane & 7u) + static_cast<int>((lane >> 4) << 3);
+  const int c = dOff + static_cast<int>(((lane >> 3) & 1u) << 3);
+  const int cSwz = c ^ ((r & 7) << 3);
+  const unsigned short* rowPtr = sBase + r * 256 + cSwz;
+  unsigned int smemAddr = static_cast<unsigned int>(__cvta_generic_to_shared(rowPtr));
+  asm volatile(
+    "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+    : "=r"(f.r[0]), "=r"(f.r[1]), "=r"(f.r[2]), "=r"(f.r[3])
+    : "r"(smemAddr));
+#else
+  const unsigned int g = lane >> 2;
+  const unsigned int t = lane & 3u;
+  const int r0 = kOff + static_cast<int>(t << 1);
+  const int r1 = r0 + 1;
+  const int r2 = r0 + 8;
+  const int r3 = r2 + 1;
+  const int d0 = dOff + static_cast<int>(g);
+  const int d1 = d0 + 8;
+  const int sw0 = (r0 & 7) << 3;
+  const int sw1 = (r1 & 7) << 3;
+  const int sw2 = (r2 & 7) << 3;
+  const int sw3 = (r3 & 7) << 3;
+  f.r[0] = static_cast<unsigned int>(sBase[r0 * 256 + (d0 ^ sw0)]) |
+           (static_cast<unsigned int>(sBase[r1 * 256 + (d0 ^ sw1)]) << 16);
+  f.r[1] = static_cast<unsigned int>(sBase[r0 * 256 + (d1 ^ sw0)]) |
+           (static_cast<unsigned int>(sBase[r1 * 256 + (d1 ^ sw1)]) << 16);
+  f.r[2] = static_cast<unsigned int>(sBase[r2 * 256 + (d0 ^ sw2)]) |
+           (static_cast<unsigned int>(sBase[r3 * 256 + (d0 ^ sw3)]) << 16);
+  f.r[3] = static_cast<unsigned int>(sBase[r2 * 256 + (d1 ^ sw2)]) |
+           (static_cast<unsigned int>(sBase[r3 * 256 + (d1 ^ sw3)]) << 16);
+#endif
+  return f;
+}
+
 // Opt #179: Zero-bank-conflict XOR-swizzled ldmatrix for 32-uint16-stride sVT:
 // physical col = logical_col ^ (((row >> 1) & 3) << 3). Preserves 16B alignment and 0 extra smem bytes.
 static __device__ __forceinline__ HippoCudaMmaFrag4 hippoCudaLdmatrix16x16Swz32(
