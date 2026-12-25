@@ -19306,6 +19306,82 @@ proc testOpt199SwarQ5Q8AndStage1Coal(stream: HippoStream) =
     discard stream
   echo "PASS: testOpt199SwarQ5Q8AndStage1Coal"
 
+proc testOpt200LinearQ8_0_128x128AndSeq55Fp32Guard(stream: HippoStream) =
+  ## Opt #200: Verify 256T 128x128 SWAR-FP16 Q8_0 F16-X GEMM (both FP16 and FP32 outputs, full [-128..127] range) and seqLen=55 FP32-x Q8_0/F32 parity.
+  when HasWmma16:
+    if not gpuSupportsWmma16():
+      echo "PASS: testOpt200LinearQ8_0_128x128AndSeq55Fp32Guard (WMMA disabled)"
+      return
+    const
+      Rows128 = 4096
+      Cols128 = 128
+      Sl128 = 900  # (4096/128) * ((900+127)/128) = 32 * 8 = 256 -> hits 128x128 kernel on CUDA
+      Sl55 = 55
+    let nBlk = Cols128 div 32
+    let sliceBytes = Rows128 * nBlk * 34
+    var raw = newSeq[uint8](sliceBytes)
+    for r in 0 ..< Rows128:
+      for b in 0 ..< nBlk:
+        let off = (r * nBlk + b) * 34
+        let d = quant.floatToHalf(0.0025'f32 + float32((r + b * 3) mod 5) * 0.0004'f32)
+        raw[off] = uint8(d and 0xFF'u16); raw[off + 1] = uint8(d shr 8)
+        for j in 0 ..< 32:
+          raw[off + 2 + j] = cast[uint8](int8(((r * 41 + b * 59 + j * 19 + 7) mod 256) - 128))
+    var wMat = GpuQuantMatrix(buf: uploadGpuBuf(addr raw[0], raw.len, stream),
+                              nRows: Rows128, nCols: Cols128, qType: GgmlTypeQ8_0, sliceBytes: sliceBytes)
+    var x32 = newSeq[float32](Sl128 * Cols128)
+    var x16 = newSeq[uint16](Sl128 * Cols128)
+    for i in 0 ..< x32.len:
+      let h = quant.floatToHalf(float32(((i * 13 + 5) mod 23) - 11) * 0.03'f32)
+      x16[i] = h; x32[i] = quant.halfToFloat(h)
+    var x32B = uploadGpuBuf(addr x32[0], x32.len * 4, stream)
+    var x16B = uploadGpuBuf(addr x16[0], x16.len * 2, stream)
+    var out16B = allocGpuBuf(Sl128 * Rows128 * 2)
+    var out32B = allocGpuBuf(Sl128 * Rows128 * 4)
+    var refRowB = allocGpuBuf(Rows128 * 4)
+
+    gpuLinear(out16B.devPtr, x16B.devPtr, wMat, Sl128, stream, xIsFp16 = true, outIsFp16 = true)
+    gpuLinear(out32B.devPtr, x16B.devPtr, wMat, Sl128, stream, xIsFp16 = true, outIsFp16 = false)
+    # Check 6 representative tokens spanning first, middle, and tail partial 128-token tiles.
+    let checkToks = [0, 17, 127, 128, 511, Sl128 - 1]
+    var got16 = newSeq[uint16](Rows128)
+    var got32 = newSeq[float32](Rows128)
+    var exp32 = newSeq[float32](Rows128)
+    for t in checkToks:
+      let xOff = cast[pointer](cast[uint](x32B.devPtr) + uint(t * Cols128 * 4))
+      gpuLinear(refRowB.devPtr, xOff, wMat, 1, stream)
+      hippoStreamSynchronize(stream)
+      let o16Off = cast[pointer](cast[uint](out16B.devPtr) + uint(t * Rows128 * 2))
+      let o32Off = cast[pointer](cast[uint](out32B.devPtr) + uint(t * Rows128 * 4))
+      hippoMemcpy(addr got16[0], o16Off, Rows128 * 2, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr got32[0], o32Off, Rows128 * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr exp32[0], refRowB.devPtr, Rows128 * 4, HippoMemcpyDeviceToHost)
+      for r in 0 ..< Rows128:
+        let tol32 = max(3e-3'f32, abs(exp32[r]) * 1e-2'f32)
+        doAssert abs(got32[r] - exp32[r]) <= tol32,
+          "opt200 128x128 Q8_0 F32 mismatch t=" & $t & " r=" & $r & " got=" & $got32[r] & " exp=" & $exp32[r]
+        let g16 = quant.halfToFloat(got16[r])
+        let tol16 = max(5e-3'f32, abs(exp32[r]) * 1.5e-2'f32)
+        doAssert abs(g16 - exp32[r]) <= tol16,
+          "opt200 128x128 Q8_0 F16 mismatch t=" & $t & " r=" & $r & " got=" & $g16 & " exp=" & $exp32[r]
+
+    # Also verify seqLen=55 FP32-x Q8_0 and F32 gpuLinear parity (non-WMMA fast path).
+    var out55B = allocGpuBuf(Sl55 * Rows128 * 4)
+    gpuLinear(out55B.devPtr, x32B.devPtr, wMat, Sl55, stream)
+    gpuLinear(refRowB.devPtr, cast[pointer](cast[uint](x32B.devPtr) + uint((Sl55 - 1) * Cols128 * 4)), wMat, 1, stream)
+    hippoStreamSynchronize(stream)
+    hippoMemcpy(addr got32[0], cast[pointer](cast[uint](out55B.devPtr) + uint((Sl55 - 1) * Rows128 * 4)), Rows128 * 4, HippoMemcpyDeviceToHost)
+    hippoMemcpy(addr exp32[0], refRowB.devPtr, Rows128 * 4, HippoMemcpyDeviceToHost)
+    for r in 0 ..< Rows128:
+      doAssert abs(got32[r] - exp32[r]) <= max(1e-3'f32, abs(exp32[r]) * 5e-3'f32),
+        "opt200 seq55 FP32-x Q8_0 mismatch r=" & $r
+
+    freeGpuBuf(wMat.buf); freeGpuBuf(x32B); freeGpuBuf(x16B)
+    freeGpuBuf(out16B); freeGpuBuf(out32B); freeGpuBuf(refRowB); freeGpuBuf(out55B)
+  else:
+    discard stream
+  echo "PASS: testOpt200LinearQ8_0_128x128AndSeq55Fp32Guard"
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -19453,6 +19529,7 @@ proc main() =
   runSubTest(testOpt197MoeFlat128x128)
   runSubTest(testOpt198Seq55WmmaUnlockAndV16)
   runSubTest(testOpt199SwarQ5Q8AndStage1Coal)
+  runSubTest(testOpt200LinearQ8_0_128x128AndSeq55Fp32Guard)
 
 when isMainModule:
   main()

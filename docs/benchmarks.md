@@ -4,6 +4,19 @@
 
 **Date**: 2026-12-25 (verified live on Colab Blackwell G4, NVML verified, `Xid 0`, `4/4` native parity)
 
+### Matched A/B: Opt #199 (`60d4a33`) vs Opt #197 (`eb0637c`)
+
+| Case | Metric | `eb0637c` (Opt #197) | `60d4a33` (Opt #199) | Delta |
+|:-----|:-------|---------------------:|---------------------:|------:|
+| `pp2048_base` | `pp_tok_s` | `19,949.51` | **`20,821.25`** | **+4.37%** (new record! `20.6x` vs WMMA OFF) |
+| `pp512_base` | `pp_tok_s` | `11,180.05` | **`11,445.64`** | **+2.38%** (new record!) |
+| `b1_mtp3_lora_stoch` | `wall_tok_s` | `185.26` | **`194.46`** | **+4.97%** |
+| `b4_mtp3_lora_stoch` | `wall_tok_s` | `395.97` | `386.83` | -2.31% (decode faster `26.26 -> 25.67 ms`, 55-tok prefill FP32-x WMMA bug) |
+| `b1_mtp3_lora_greedy` | `wall_tok_s` | `207.29` | `180.60` | -12.88% (decode faster `13.20 -> 13.02 ms`, 55-tok prefill FP32-x WMMA bug) |
+
+- `pp2048_base` (`102.783 ms/step`): `moe_exp 41.68 -> 41.22 ms (-0.46 ms)`, `deltanet 30.11 -> 29.67 ms (-0.43 ms, first <30 ms!)`, `hc 13.80 -> 13.73 ms`, `qsa 12.52 -> 12.38 ms` via 0-spill `moeDownFlat128x64PairQ4K`, SWAR-FP16 `Q5_K`/`Q8_0`, and coalesced `STG.128` DeltaNet Stage 1.
+- 55-tok prefill regression isolated to `not xIsFp16` `gpuLinear` branches triggering low-grid FP32-`x` WMMA (`hc 9.04 -> 68.33 ms`, `moe_exp 24.19 -> 40.49 ms`, `moe_router 1.18 -> 4.24 ms`); fixed in Opt #200.
+
 ### Matched A/B: Opt #198 (`bd32713`) vs Opt #197 (`eb0637c`) (Diagnostic)
 
 | Case | Metric | `eb0637c` (Opt #197) | `bd32713` (Opt #198) | Delta |

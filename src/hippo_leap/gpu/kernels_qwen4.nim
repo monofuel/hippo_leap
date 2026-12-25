@@ -6109,6 +6109,22 @@ when HasWmma16:
       let okT0 = if gt0 < seqLen: 1'i32 else: 0'i32
       let okT1 = if gt1 < seqLen: 1'i32 else: 0'i32
       let rowBs = int64(c * nEmb + dBase + wLr) * 272'i64
+      var pD01 = 0'u32
+      var pQ0a = 0'u32; var pQ0b = 0'u32; var pQ1a = 0'u32; var pQ1b = 0'u32
+      template prefetchHcUpQ8(bs0: int64) =
+        let d0 = uint32(cast[ptr uint16](addr w[bs0])[])
+        let d1 = uint32(cast[ptr uint16](addr w[bs0 + 34'i64])[])
+        pD01 = d0 or (d1 shl 16'u32)
+        let p0 = bs0 + int64(wSub * 8'i32)
+        let a0 = hippoLoadU32Aligned(addr w[p0])
+        let a1 = hippoLoadU32Aligned(addr w[p0 + 4'i64])
+        let a2 = hippoLoadU32Aligned(addr w[p0 + 8'i64])
+        pQ0a = (a0 shr 16'u32) or (a1 shl 16'u32)
+        pQ0b = (a1 shr 16'u32) or (a2 shl 16'u32)
+        let p1 = bs0 + 36'i64 + int64(wSub * 8'i32)
+        pQ1a = hippoLoadU32Aligned(addr w[p1])
+        pQ1b = hippoLoadU32Aligned(addr w[p1 + 4'i64])
+      prefetchHcUpQ8(rowBs)
 
       var sp = 0'i32
       while sp < 4'i32:
@@ -6118,24 +6134,14 @@ when HasWmma16:
         wmmaLoad32BOutDev(addr xv0, addr lo16[gt0 * 256'i32 + kCol + xQ], okT0)
         wmmaLoad32BOutDev(addr xv1, addr lo16[gt1 * 256'i32 + kCol + xQ], okT1)
 
-        let bs0 = rowBs + int64(sp) * 68'i64
-        let d0U = cast[ptr uint16](addr w[bs0])[]
-        let d1U = cast[ptr uint16](addr w[bs0 + 34'i64])[]
-        let d0H2 = uint32(d0U) or (uint32(d0U) shl 16'u32)
-        let d1H2 = uint32(d1U) or (uint32(d1U) shl 16'u32)
-        let p0 = bs0 + int64(wSub * 8'i32)
-        let a0 = hippoLoadU32Aligned(addr w[p0])
-        let a1 = hippoLoadU32Aligned(addr w[p0 + 4'i64])
-        let a2 = hippoLoadU32Aligned(addr w[p0 + 8'i64])
-        let q0a = (a0 shr 16'u32) or (a1 shl 16'u32)
-        let q0b = (a1 shr 16'u32) or (a2 shl 16'u32)
-        let p1 = bs0 + 36'i64 + int64(wSub * 8'i32)
-        let q1a = hippoLoadU32Aligned(addr w[p1])
-        let q1b = hippoLoadU32Aligned(addr w[p1 + 4'i64])
-        cast[ptr uint64](addr sW[oLo])[] = wmmaUnpackQ8Half4U64Dev(q0a, d0H2)
-        cast[ptr uint64](addr sW[oLo + 4])[] = wmmaUnpackQ8Half4U64Dev(q0b, d0H2)
-        cast[ptr uint64](addr sW[oHi])[] = wmmaUnpackQ8Half4U64Dev(q1a, d1H2)
-        cast[ptr uint64](addr sW[oHi + 4])[] = wmmaUnpackQ8Half4U64Dev(q1b, d1H2)
+        let d0 = pD01 and 0xFFFF'u32
+        let d1 = pD01 shr 16'u32
+        let d0H2 = d0 or (d0 shl 16'u32)
+        let d1H2 = d1 or (d1 shl 16'u32)
+        cast[ptr uint64](addr sW[oLo])[] = wmmaUnpackQ8Half4U64Dev(pQ0a, d0H2)
+        cast[ptr uint64](addr sW[oLo + 4])[] = wmmaUnpackQ8Half4U64Dev(pQ0b, d0H2)
+        cast[ptr uint64](addr sW[oHi])[] = wmmaUnpackQ8Half4U64Dev(pQ1a, d1H2)
+        cast[ptr uint64](addr sW[oHi + 4])[] = wmmaUnpackQ8Half4U64Dev(pQ1b, d1H2)
 
         when HippoRuntime == "CUDA":
           wmmaStore32BToLdsPairDev(addr sX[dBaseX0a], addr sX[dBaseX0b], addr xv0)
@@ -6144,6 +6150,10 @@ when HasWmma16:
           wmmaStore32BToLdsDev(addr sX[dBaseX0a], addr xv0)
           wmmaStore32BToLdsDev(addr sX[dBaseX0a + 64 * Stride64], addr xv1)
         hippoSyncthreads()
+
+        let nxtSp = sp + 1'i32
+        if nxtSp < 4'i32:
+          prefetchHcUpQ8(rowBs + int64(nxtSp) * 68'i64)
 
         let a0RowOff = int(warpM * 32'i32)
         let b0RowOff = int(warpN * 32'i32)
@@ -6173,7 +6183,7 @@ when HasWmma16:
             c11 = wmmaMmaNative(fragB1, fragA, c11)
         stepK(0); stepK(16); stepK(32); stepK(48)
         hippoSyncthreads()
-        sp = sp + 1'i32
+        sp = nxtSp
 
       when HippoRuntime == "CUDA":
         let cg = lane shr 2'i32
