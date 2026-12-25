@@ -8,7 +8,7 @@ when not defined(cpp):
 import
   std/[math, os, strformat, strutils, tables, times],
   hippo,
-  ../[config, gguf_loader, model, vision_image],
+  ../[config, gguf_loader, model, quant, vision_image],
   ./[types, kernels_norm, kernels_quant, kernels_vision]
 
 const
@@ -103,6 +103,10 @@ proc readF32TensorHost(g: GgufFile, info: GgufTensorInfo): seq[float32] =
   case info.elemType
   of GgmlTypeF32:
     copyMem(addr result[0], addr rawPtr[0], count * sizeof(float32))
+  of GgmlTypeF16:
+    let srcU16 = cast[ptr UncheckedArray[uint16]](rawPtr)
+    for i in 0 ..< count:
+      result[i] = quant.halfToFloat(srcU16[i])
   of GgmlTypeBF16:
     let srcU16 = cast[ptr UncheckedArray[uint16]](rawPtr)
     for i in 0 ..< count:
