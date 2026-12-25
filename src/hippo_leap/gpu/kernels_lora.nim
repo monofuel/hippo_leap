@@ -4669,7 +4669,7 @@ proc gpuMoeLoraDownAddGroupedTiles*(dstOut, tmp, interBuf, aBank, bTBank,
   var scC = cfloat(scale)
   when HasWmma16:
     if gpuSupportsWmma16() and tileBn <= 64:
-      let useTokOrder = indices != nil and seqLen >= 64 and (outDim and 7) == 0
+      let useTokOrder = indices != nil and seqLen >= PrefillWmmaMinSeq and (outDim and 7) == 0
       var pairOrdC = cint(if useTokOrder: 1 else: 0)
       hippoLaunchKernel(moeLoraGroupedTilesProjectAWmmaF16Kernel,
                         gridDim = newDim3(uint32((rank + 15) div 16), maxTiles.uint32),

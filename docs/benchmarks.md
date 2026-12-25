@@ -4,6 +4,20 @@
 
 **Date**: 2026-12-25 (verified live on Colab Blackwell G4, NVML verified, `Xid 0`, `4/4` native parity)
 
+### Matched A/B: Opt #202 (`a60ee7c`) vs Opt #201 (`e54ce7d`)
+
+| Case | Metric | `e54ce7d` (Opt #201) | `a60ee7c` (Opt #202) | Delta |
+|:-----|:-------|---------------------:|---------------------:|------:|
+| `pp55_base` | `pp_tok_s` | `1,033.90` | **`1,586.38`** | **+53.44%** (`53.20 -> 35.01 ms/step`, `moe_exp 28.82 -> 10.79 ms`, `-18.04 ms`!) |
+| `pp2048_base` | `pp_tok_s` | `20,114.86` | **`21,312.98`** | **+5.96%** (first **>21k**! `103.76 -> 101.20 ms/step`, `deltanet 29.88 -> 28.35 ms`) |
+| `pp512_base` | `pp_tok_s` | `11,271.67` | **`11,298.39`** | **+0.24%** (profiled `48.58 -> 47.83 ms`, `deltanet 11.73 -> 11.25 ms`, `hc 5.13 -> 4.90 ms`) |
+| `b4_mtp3_lora_stoch` | `wall_tok_s` | `382.28` | **`397.28`** | **+3.92%** |
+| `b1_mtp3_lora_stoch` | `wall_tok_s` | `227.62` | **`227.78`** | **+0.07%** |
+| `b1_mtp3_lora_greedy` | `wall_tok_s` | `194.02` | **`194.06`** | **+0.02%** |
+
+- **6/6 all-green win** via `3 blocks/SM` (`80` regs, `0` spills, `0 SHFL`) on `linearQ8_0Wmma64x128Bk64F16XKernel` and `hcDownInj4MBlk128{,SplitK}Q8_0F16Kernel`, `seqLen=55` base `Flat128x32` MoE unlock (`-18.04 ms`), and 5-barrier `moeReduceShGateHcCombineNorm2048Bf16Kernel`.
+- Remaining `a60ee7c` prefill hotspots (`pp2048_base` `101.20 ms` / `pp512_base` `47.83 ms` / `pp55_base` `35.01 ms` / `b1` 55-tok LoRA `56.45 ms`): `#1` `moe_exp` (`41.14 ms` / `24.35 ms` / `10.79 ms` / `24.43 ms` LoRA), `#2` `deltanet` (`28.35 ms` / `11.25 ms` / `8.64 ms`), `#3` `hc` (`13.62 ms` / `4.90 ms` / `9.28 ms`), `#4` `qsa` (`12.22 ms` / `4.41 ms` / `4.35 ms`).
+
 ### Matched A/B: Opt #201 (`e54ce7d`) vs Opt #197 (`eb0637c`)
 
 | Case | Metric | `eb0637c` (Opt #197) | `e54ce7d` (Opt #201) | Delta |

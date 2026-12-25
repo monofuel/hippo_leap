@@ -6190,9 +6190,108 @@ when HasWmma16:
                                rowBase, tokBase, warpM, warpN, lane16, laneHi, nRows, seqLen,
                                c00, c01, c10, c11)
 
+  when HippoRuntime == "CUDA":
+    {.pragma: hippoGlobalLb256x3, exportc, codegenDecl: "__global__ __launch_bounds__(256, 3) $# $#$#".}
+  elif HippoRuntime == "HIP":
+    {.pragma: hippoGlobalLb256x3, exportc, codegenDecl: "__global__ $# $#$#".}
+  else:
+    {.pragma: hippoGlobalLb256x3.}
+
+  template wmmaStoreTile2x2Cuda0ShflEpilogue(dstData: ptr cfloat, outFp16Flag: cint, sX: untyped,
+                                             tid, lane, warpM, warpN, rowBase, tokBase, nRows, seqLen: cint,
+                                             c00, c01, c10, c11: var HippoWmmaFloat8,
+                                             sStride: static int = 64) =
+    ## Opt #202/#203: Zero-shuffle CUDA FP32/FP16 epilogue (coalesced STG.128 NT when aligned, direct paired stores on tail; 0 SHFL).
+    let cg = lane shr 2'i32
+    let ct2 = (lane and 3'i32) shl 1'i32
+    if outFp16Flag == 0'i32:
+      let dstF = cast[ptr UncheckedArray[cfloat]](dstData)
+      let evenRows = (nRows and 1'i32) == 0'i32
+      template stF32Pair(t, r: cint, v0, v1: cfloat) =
+        if t < seqLen:
+          if evenRows and r + 1'i32 < nRows:
+            let idx = int64(t) * int64(nRows) + int64(r)
+            let p = uint64(cast[uint32](v0)) or (uint64(cast[uint32](v1)) shl 32'u64)
+            cast[ptr uint64](addr dstF[idx])[] = p
+          else:
+            if r < nRows:
+              dstF[int64(t) * int64(nRows) + int64(r)] = v0
+            if r + 1'i32 < nRows:
+              dstF[int64(t) * int64(nRows) + int64(r + 1'i32)] = v1
+      template stF32Tile(cv: untyped, tBase, rBase: cint) =
+        block:
+          let t0 = tBase + cg
+          let t1 = t0 + 8'i32
+          let rLo = rBase + ct2
+          let rHi = rLo + 8'i32
+          stF32Pair(t0, rLo, hippoWmmaGetF32(cv, 0), hippoWmmaGetF32(cv, 1))
+          stF32Pair(t1, rLo, hippoWmmaGetF32(cv, 2), hippoWmmaGetF32(cv, 3))
+          stF32Pair(t0, rHi, hippoWmmaGetF32(cv, 4), hippoWmmaGetF32(cv, 5))
+          stF32Pair(t1, rHi, hippoWmmaGetF32(cv, 6), hippoWmmaGetF32(cv, 7))
+      stF32Tile(c00, tokBase + warpN * 32'i32, rowBase + warpM * 32'i32)
+      stF32Tile(c01, tokBase + warpN * 32'i32 + 16'i32, rowBase + warpM * 32'i32)
+      stF32Tile(c10, tokBase + warpN * 32'i32, rowBase + warpM * 32'i32 + 16'i32)
+      stF32Tile(c11, tokBase + warpN * 32'i32 + 16'i32, rowBase + warpM * 32'i32 + 16'i32)
+    elif (nRows and 63'i32) == 0'i32 and rowBase + 64'i32 <= nRows:
+      let dst16 = cast[ptr UncheckedArray[uint16]](dstData)
+      let cBase0 = warpM * 32'i32 + ct2
+      let cBase1 = cBase0 + 16'i32
+      let t0a = warpN * 32'i32 + cg
+      let t0b = t0a + 8'i32
+      let t1a = t0a + 16'i32
+      let t1b = t0a + 24'i32
+      template stNat(cv: HippoWmmaFloat8, rLo, rHi, colB: cint) =
+        cast[ptr uint32](addr sX[int(rLo) * sStride + int(colB)])[] = wmmaPackHalf2Dev(hippoWmmaGetF32(cv, 0), hippoWmmaGetF32(cv, 1))
+        cast[ptr uint32](addr sX[int(rHi) * sStride + int(colB)])[] = wmmaPackHalf2Dev(hippoWmmaGetF32(cv, 2), hippoWmmaGetF32(cv, 3))
+        cast[ptr uint32](addr sX[int(rLo) * sStride + int(colB + 8'i32)])[] = wmmaPackHalf2Dev(hippoWmmaGetF32(cv, 4), hippoWmmaGetF32(cv, 5))
+        cast[ptr uint32](addr sX[int(rHi) * sStride + int(colB + 8'i32)])[] = wmmaPackHalf2Dev(hippoWmmaGetF32(cv, 6), hippoWmmaGetF32(cv, 7))
+      stNat(c00, t0a, t0b, cBase0)
+      stNat(c10, t0a, t0b, cBase1)
+      stNat(c01, t1a, t1b, cBase0)
+      stNat(c11, t1a, t1b, cBase1)
+      hippoSyncthreads()
+      let cOff = (tid and 7'i32) * 8'i32
+      let tOff = tid shr 3'i32
+      var pass = 0'i32
+      while pass < 4'i32:
+        let lt = pass * 32'i32 + tOff
+        let gt = tokBase + lt
+        if gt < seqLen:
+          let lo = cast[ptr uint64](addr sX[int(lt) * sStride + int(cOff)])[]
+          let hi = cast[ptr uint64](addr sX[int(lt) * sStride + int(cOff) + 4])[]
+          wmmaStore16BNtDev(addr dst16[int64(gt) * int64(nRows) + int64(rowBase + cOff)], lo, hi)
+        pass = pass + 1'i32
+    else:
+      let dst16 = cast[ptr UncheckedArray[uint16]](dstData)
+      let evenRows = (nRows and 1'i32) == 0'i32
+      template stF16Pair(t, r: cint, v0, v1: cfloat) =
+        if t < seqLen:
+          if evenRows and r + 1'i32 < nRows:
+            cast[ptr uint32](addr dst16[int64(t) * int64(nRows) + int64(r)])[] = wmmaPackHalf2Dev(v0, v1)
+          else:
+            if r < nRows:
+              dst16[int64(t) * int64(nRows) + int64(r)] = hippoFloatToHalf(v0)
+            if r + 1'i32 < nRows:
+              dst16[int64(t) * int64(nRows) + int64(r + 1'i32)] = hippoFloatToHalf(v1)
+      template stF16Tile(cv: untyped, tBase, rBase: cint) =
+        block:
+          let t0 = tBase + cg
+          let t1 = t0 + 8'i32
+          let rLo = rBase + ct2
+          let rHi = rLo + 8'i32
+          stF16Pair(t0, rLo, hippoWmmaGetF32(cv, 0), hippoWmmaGetF32(cv, 1))
+          stF16Pair(t1, rLo, hippoWmmaGetF32(cv, 2), hippoWmmaGetF32(cv, 3))
+          stF16Pair(t0, rHi, hippoWmmaGetF32(cv, 4), hippoWmmaGetF32(cv, 5))
+          stF16Pair(t1, rHi, hippoWmmaGetF32(cv, 6), hippoWmmaGetF32(cv, 7))
+      stF16Tile(c00, tokBase + warpN * 32'i32, rowBase + warpM * 32'i32)
+      stF16Tile(c01, tokBase + warpN * 32'i32 + 16'i32, rowBase + warpM * 32'i32)
+      stF16Tile(c10, tokBase + warpN * 32'i32, rowBase + warpM * 32'i32 + 16'i32)
+      stF16Tile(c11, tokBase + warpN * 32'i32 + 16'i32, rowBase + warpM * 32'i32 + 16'i32)
+
+  {.push stackTrace: off, checks: off.}
   proc linearQ4KWmma64x128F16XKernel(dstData, xData: ptr cfloat, wData: ptr uint8,
-                                     nCols, nRows, seqLen, outFp16Flag, mBlocks, nBlocks, groupN: cint) {.hippoGlobal.} =
-    ## Opt #98/#170/#180: 256T WMMA 64x128 Q4_K F16-X prefill GEMM with XOR-swizzled Swz64 ldmatrix & 0-shuffle CUDA epilogue.
+                                     nCols, nRows, seqLen, outFp16Flag, mBlocks, nBlocks, groupN: cint) {.hippoGlobalLb256x3.} =
+    ## Opt #98/#170/#180/#203: 256T 3-block/SM WMMA 64x128 Q4_K F16-X prefill GEMM with Swz64 ldmatrix & 0-shuffle CUDA epilogue.
     const Stride64 = when HippoRuntime == "CUDA": 64 else: WmmaStride64
     var sW {.hippoShared16.}: array[WmmaBm * Stride64, uint16]
     var sX {.hippoShared16.}: array[128 * Stride64, uint16]
@@ -6201,8 +6300,9 @@ when HasWmma16:
     let lane = tid and 31'i32
     let warpM = warpId shr 2'i32
     let warpN = warpId and 3'i32
-    let lane16 = lane and 15'i32
-    let laneHi = lane shr 4'i32
+    when HippoRuntime != "CUDA":
+      let lane16 = lane and 15'i32
+      let laneHi = lane shr 4'i32
 
     let linId = cint(blockIdx.x)
     var mb, nb: cint
@@ -6227,9 +6327,9 @@ when HasWmma16:
     let gTok0 = tokBase + lr
     let okT0 = if gTok0 < seqLen: 1'i32 else: 0'i32
     let okT1 = if gTok0 + 64'i32 < seqLen: 1'i32 else: 0'i32
-    let swzL = when HippoRuntime == "CUDA": (int(lr) and 7) shl 3 else: 0
-    let dBaseX0a = int(lr) * Stride64 + (int(xQ) xor swzL)
-    let dBaseX0b = int(lr) * Stride64 + ((int(xQ) + 8) xor swzL)
+    let swzL = when HippoRuntime == "CUDA": (lr and 7'i32) shl 3'i32 else: 0'i32
+    let dBaseX0a = lr * Stride64.cint + (xQ xor swzL)
+    let oLo0 = lr * Stride64.cint + ((q4 * 8'i32) xor swzL)
     let w = cast[ptr UncheckedArray[uint8]](wData)
     let x16 = cast[ptr UncheckedArray[uint16]](xData)
 
@@ -6239,17 +6339,12 @@ when HasWmma16:
     var c11 = hippoWmmaZeroF32()
     let b0RowOff = int(warpN * 32'i32)
     let a0RowOff = int(warpM * 32'i32)
-    let b0TileBase = b0RowOff * Stride64
-    let a0TileBase = a0RowOff * Stride64
+    when HippoRuntime != "CUDA":
+      let b0TileBase = b0RowOff * Stride64
+      let a0TileBase = a0RowOff * Stride64
 
-    let oLo0 = int(lr) * Stride64 + ((int(q4) * 8) xor swzL)
-    let oLo1 = int(lr) * Stride64 + ((int(q4) * 8 + 32) xor swzL)
     var bsCur = int64(gRow) * int64(nCols shr 8'i32) * 144'i64
-
-    var xv0 {.noinit.}: WmmaX32Dev
-    var xv1 {.noinit.}: WmmaX32Dev
-    wmmaLoad32BOutDev(addr xv0, addr x16[gTok0 * nCols + xQ], okT0)
-    wmmaLoad32BOutDev(addr xv1, addr x16[(gTok0 + 64'i32) * nCols + xQ], okT1)
+    var xRow0 = int64(gTok0) * int64(nCols) + int64(xQ)
 
     var h0 = 0'u32; var h1 = 0'u32; var h2 = 0'u32; var h3 = 0'u32
     var qb0 = 0'u64; var qb1 = 0'u64; var qb2 = 0'u64; var qb3 = 0'u64
@@ -6276,8 +6371,11 @@ when HasWmma16:
 
     var kCol = 0'i32
     while kCol < nCols:
+      var xv {.noinit.}: WmmaX32Dev
+      wmmaLoad32BOutDev(addr xv, addr x16[xRow0], okT0)
       let sp = (kCol shr 6'i32) and 3'i32
       let q64 = if sp == 0'i32: qb0 elif sp == 1'i32: qb1 elif sp == 2'i32: qb2 else: qb3
+      let oLo1 = when HippoRuntime == "CUDA": oLo0 xor 32'i32 else: oLo0 + 32'i32
       if okRow:
         let dAll = hippoHalfToFloat(uint16(h0 and 0xFFFF'u32))
         let dMin = hippoHalfToFloat(uint16(h0 shr 16'u32))
@@ -6287,28 +6385,37 @@ when HasWmma16:
         let md0H2 = wmmaPackSameHalf2Dev(-(dMin * cfloat(mn0)))
         let ds1H2 = wmmaPackSameHalf2Dev(dAll * cfloat(sc1))
         let md1H2 = wmmaPackSameHalf2Dev(-(dMin * cfloat(mn1)))
-        template u4(q4w: uint32, qOff: static int) =
-          wmmaUnpackQ4LoHi4U64Dev(q4w, ds0H2, md0H2, ds1H2, md1H2,
-                                  cast[ptr uint64](addr sW[oLo0 + qOff]),
-                                  cast[ptr uint64](addr sW[oLo1 + qOff]))
-        u4(uint32(q64 and 0xFFFFFFFF'u64), 0)
-        u4(uint32(q64 shr 32'u64), 4)
+        wmmaUnpackQ4LoHi4U64Dev(uint32(q64 and 0xFFFFFFFF'u64), ds0H2, md0H2, ds1H2, md1H2,
+                                cast[ptr uint64](addr sW[oLo0]),
+                                cast[ptr uint64](addr sW[oLo1]))
+        when HippoRuntime == "CUDA":
+          wmmaStore32BToLdsPairDev(addr sX[dBaseX0a], addr sX[dBaseX0a xor 8'i32], addr xv)
+        else:
+          wmmaStore32BToLdsDev(addr sX[dBaseX0a], addr xv)
+        wmmaLoad32BOutDev(addr xv, addr x16[xRow0 + (int64(nCols) shl 6'i64)], okT1)
+        wmmaUnpackQ4LoHi4U64Dev(uint32(q64 shr 32'u64), ds0H2, md0H2, ds1H2, md1H2,
+                                cast[ptr uint64](addr sW[oLo0 + 4'i32]),
+                                cast[ptr uint64](addr sW[oLo1 + 4'i32]))
+        when HippoRuntime == "CUDA":
+          wmmaStore32BToLdsPairDev(addr sX[dBaseX0a + 64'i32 * Stride64.cint], addr sX[(dBaseX0a xor 8'i32) + 64'i32 * Stride64.cint], addr xv)
+        else:
+          wmmaStore32BToLdsDev(addr sX[dBaseX0a + 64'i32 * Stride64.cint], addr xv)
       else:
-        cast[ptr uint64](addr sW[oLo0])[] = 0'u64; cast[ptr uint64](addr sW[oLo0 + 4])[] = 0'u64
-        cast[ptr uint64](addr sW[oLo1])[] = 0'u64; cast[ptr uint64](addr sW[oLo1 + 4])[] = 0'u64
-
-      when HippoRuntime == "CUDA":
-        wmmaStore32BToLdsPairDev(addr sX[dBaseX0a], addr sX[dBaseX0b], addr xv0)
-        wmmaStore32BToLdsPairDev(addr sX[dBaseX0a + 64 * Stride64], addr sX[dBaseX0b + 64 * Stride64], addr xv1)
-      else:
-        wmmaStore32BToLdsDev(addr sX[dBaseX0a], addr xv0)
-        wmmaStore32BToLdsDev(addr sX[dBaseX0a + 64 * Stride64], addr xv1)
+        cast[ptr uint64](addr sW[oLo0])[] = 0'u64; cast[ptr uint64](addr sW[oLo0 + 4'i32])[] = 0'u64
+        cast[ptr uint64](addr sW[oLo1])[] = 0'u64; cast[ptr uint64](addr sW[oLo1 + 4'i32])[] = 0'u64
+        when HippoRuntime == "CUDA":
+          wmmaStore32BToLdsPairDev(addr sX[dBaseX0a], addr sX[dBaseX0a xor 8'i32], addr xv)
+          wmmaLoad32BOutDev(addr xv, addr x16[xRow0 + (int64(nCols) shl 6'i64)], okT1)
+          wmmaStore32BToLdsPairDev(addr sX[dBaseX0a + 64'i32 * Stride64.cint], addr sX[(dBaseX0a xor 8'i32) + 64'i32 * Stride64.cint], addr xv)
+        else:
+          wmmaStore32BToLdsDev(addr sX[dBaseX0a], addr xv)
+          wmmaLoad32BOutDev(addr xv, addr x16[xRow0 + (int64(nCols) shl 6'i64)], okT1)
+          wmmaStore32BToLdsDev(addr sX[dBaseX0a + 64'i32 * Stride64.cint], addr xv)
       hippoSyncthreads()
 
       let nxtCol = kCol + 64'i32
       if nxtCol < nCols:
-        wmmaLoad32BOutDev(addr xv0, addr x16[gTok0 * nCols + nxtCol + xQ], okT0)
-        wmmaLoad32BOutDev(addr xv1, addr x16[(gTok0 + 64'i32) * nCols + nxtCol + xQ], okT1)
+        xRow0 = xRow0 + 64'i64
         if sp == 3'i32:
           bsCur = bsCur + 144'i64
           prefetchQ4Blk(bsCur)
@@ -6340,16 +6447,20 @@ when HasWmma16:
       hippoSyncthreads()
       kCol = nxtCol
 
-    when HippoRuntime != "CUDA":
+    when HippoRuntime == "CUDA":
+      wmmaStoreTile2x2Cuda0ShflEpilogue(dstData, outFp16Flag, sX,
+                                        tid, lane, warpM, warpN, rowBase, tokBase, nRows, seqLen,
+                                        c00, c01, c10, c11, sStride = Stride64)
+    else:
       wmmaFinalizeAcc(c00); wmmaFinalizeAcc(c01)
       wmmaFinalizeAcc(c10); wmmaFinalizeAcc(c11)
-    wmmaStoreTile2x2EpilogueCoalNt(dstData, outFp16Flag, sX,
-                                   rowBase, tokBase, warpM, warpN, lane16, laneHi, nRows, seqLen,
-                                   c00, c01, c10, c11, sStride = Stride64, nativeCuda = true)
+      wmmaStoreTile2x2EpilogueCoalNt(dstData, outFp16Flag, sX,
+                                     rowBase, tokBase, warpM, warpN, lane16, laneHi, nRows, seqLen,
+                                     c00, c01, c10, c11, sStride = Stride64, nativeCuda = true)
 
   proc linearQ6KWmma64x128F16XKernel(dstData, xData: ptr cfloat, wData: ptr uint8,
-                                     nCols, nRows, seqLen, outFp16Flag, mBlocks, nBlocks, groupN: cint) {.hippoGlobal.} =
-    ## Opt #98/#170/#180: 256T WMMA 64x128 Q6_K F16-X prefill GEMM with XOR-swizzled Swz64 ldmatrix & 0-shuffle CUDA epilogue.
+                                     nCols, nRows, seqLen, outFp16Flag, mBlocks, nBlocks, groupN: cint) {.hippoGlobalLb256x3.} =
+    ## Opt #98/#170/#180/#203: 256T 3-block/SM WMMA 64x128 Q6_K F16-X prefill GEMM with Swz64 ldmatrix & 0-shuffle CUDA epilogue.
     const Stride64 = when HippoRuntime == "CUDA": 64 else: WmmaStride64
     var sW {.hippoShared16.}: array[WmmaBm * Stride64, uint16]
     var sX {.hippoShared16.}: array[128 * Stride64, uint16]
@@ -6358,8 +6469,9 @@ when HasWmma16:
     let lane = tid and 31'i32
     let warpM = warpId shr 2'i32
     let warpN = warpId and 3'i32
-    let lane16 = lane and 15'i32
-    let laneHi = lane shr 4'i32
+    when HippoRuntime != "CUDA":
+      let lane16 = lane and 15'i32
+      let laneHi = lane shr 4'i32
 
     let linId = cint(blockIdx.x)
     var mb, nb: cint
@@ -6384,9 +6496,9 @@ when HasWmma16:
     let gTok0 = tokBase + lr
     let okT0 = if gTok0 < seqLen: 1'i32 else: 0'i32
     let okT1 = if gTok0 + 64'i32 < seqLen: 1'i32 else: 0'i32
-    let swzL = when HippoRuntime == "CUDA": (int(lr) and 7) shl 3 else: 0
-    let dBaseX0a = int(lr) * Stride64 + (int(xQ) xor swzL)
-    let dBaseX0b = int(lr) * Stride64 + ((int(xQ) + 8) xor swzL)
+    let swzL = when HippoRuntime == "CUDA": (lr and 7'i32) shl 3'i32 else: 0'i32
+    let dBaseX0a = lr * Stride64.cint + (xQ xor swzL)
+    let oLo0 = lr * Stride64.cint + ((q4 * 8'i32) xor swzL)
     let w = cast[ptr UncheckedArray[uint8]](wData)
     let x16 = cast[ptr UncheckedArray[uint16]](xData)
 
@@ -6396,18 +6508,13 @@ when HasWmma16:
     var c11 = hippoWmmaZeroF32()
     let b0RowOff = int(warpN * 32'i32)
     let a0RowOff = int(warpM * 32'i32)
-    let b0TileBase = b0RowOff * Stride64
-    let a0TileBase = a0RowOff * Stride64
+    when HippoRuntime != "CUDA":
+      let b0TileBase = b0RowOff * Stride64
+      let a0TileBase = a0RowOff * Stride64
 
-    let oLo0 = int(lr) * Stride64 + ((int(q4) * 8) xor swzL)
-    let oLo1 = int(lr) * Stride64 + ((int(q4) * 8 + 32) xor swzL)
     let sh0 = uint32((q4 shr 1'i32) * 8'i32)
     var bsCur = int64(gRow) * int64(nCols shr 8'i32) * 210'i64
-
-    var xv0 {.noinit.}: WmmaX32Dev
-    var xv1 {.noinit.}: WmmaX32Dev
-    wmmaLoad32BOutDev(addr xv0, addr x16[gTok0 * nCols + xQ], okT0)
-    wmmaLoad32BOutDev(addr xv1, addr x16[(gTok0 + 64'i32) * nCols + xQ], okT1)
+    var xRow0 = int64(gTok0) * int64(nCols) + int64(xQ)
 
     var dVal = 0.0'f32
     var sc64 = 0'u64; var ql0_64 = 0'u64; var ql1_64 = 0'u64; var qh_64 = 0'u64
@@ -6432,8 +6539,11 @@ when HasWmma16:
 
     var kCol = 0'i32
     while kCol < nCols:
+      var xv {.noinit.}: WmmaX16Dev
+      wmmaLoad16BOutDev(addr xv, addr x16[xRow0], okT0)
       let spRel = (kCol shr 6'i32) and 1'i32
       let hIdx = (kCol shr 7'i32) and 1'i32
+      let oLo1 = when HippoRuntime == "CUDA": oLo0 xor 32'i32 else: oLo0 + 32'i32
       if okRow:
         let scSh = sh0 + uint32(spRel * 32'i32)
         let dAH2 = wmmaPackSameHalf2Dev(dVal * cfloat(cast[int8](uint8((sc64 shr scSh) and 0xFF'u64))))
@@ -6441,27 +6551,46 @@ when HasWmma16:
         let qlSh = uint32(spRel * 4'i32)
         let qhSh0 = uint32(spRel * 4'i32)
         let qhSh1 = qhSh0 + 2'u32
-        template u4(qlw0, qlw1, qhw: uint32, off: static int) =
-          cast[ptr uint64](addr sW[oLo0 + off])[] = wmmaUnpackQ6Half4U64Dev(qlw0, qhw, qlSh, qhSh0, dAH2)
-          cast[ptr uint64](addr sW[oLo1 + off])[] = wmmaUnpackQ6Half4U64Dev(qlw1, qhw, qlSh, qhSh1, dBH2)
-        u4(uint32(ql0_64 and 0xFFFFFFFF'u64), uint32(ql1_64 and 0xFFFFFFFF'u64), uint32(qh_64 and 0xFFFFFFFF'u64), 0)
-        u4(uint32(ql0_64 shr 32'u64), uint32(ql1_64 shr 32'u64), uint32(qh_64 shr 32'u64), 4)
+        cast[ptr uint64](addr sW[oLo0])[] = wmmaUnpackQ6Half4U64Dev(uint32(ql0_64 and 0xFFFFFFFF'u64), uint32(qh_64 and 0xFFFFFFFF'u64), qlSh, qhSh0, dAH2)
+        wmmaStore16BToLdsDev(addr sX[dBaseX0a], addr xv)
+        wmmaLoad16BOutDev(addr xv, addr x16[xRow0 + 8'i64], okT0)
+        cast[ptr uint64](addr sW[oLo1])[] = wmmaUnpackQ6Half4U64Dev(uint32(ql1_64 and 0xFFFFFFFF'u64), uint32(qh_64 and 0xFFFFFFFF'u64), qlSh, qhSh1, dBH2)
+        when HippoRuntime == "CUDA":
+          wmmaStore16BToLdsDev(addr sX[dBaseX0a xor 8'i32], addr xv)
+        else:
+          wmmaStore16BToLdsDev(addr sX[dBaseX0a + 8'i32], addr xv)
+        let xRow1 = xRow0 + (int64(nCols) shl 6'i64)
+        wmmaLoad16BOutDev(addr xv, addr x16[xRow1], okT1)
+        cast[ptr uint64](addr sW[oLo0 + 4'i32])[] = wmmaUnpackQ6Half4U64Dev(uint32(ql0_64 shr 32'u64), uint32(qh_64 shr 32'u64), qlSh, qhSh0, dAH2)
+        wmmaStore16BToLdsDev(addr sX[dBaseX0a + 64'i32 * Stride64.cint], addr xv)
+        wmmaLoad16BOutDev(addr xv, addr x16[xRow1 + 8'i64], okT1)
+        cast[ptr uint64](addr sW[oLo1 + 4'i32])[] = wmmaUnpackQ6Half4U64Dev(uint32(ql1_64 shr 32'u64), uint32(qh_64 shr 32'u64), qlSh, qhSh1, dBH2)
+        when HippoRuntime == "CUDA":
+          wmmaStore16BToLdsDev(addr sX[(dBaseX0a xor 8'i32) + 64'i32 * Stride64.cint], addr xv)
+        else:
+          wmmaStore16BToLdsDev(addr sX[dBaseX0a + 8'i32 + 64'i32 * Stride64.cint], addr xv)
       else:
-        cast[ptr uint64](addr sW[oLo0])[] = 0'u64; cast[ptr uint64](addr sW[oLo0 + 4])[] = 0'u64
-        cast[ptr uint64](addr sW[oLo1])[] = 0'u64; cast[ptr uint64](addr sW[oLo1 + 4])[] = 0'u64
-
-      when HippoRuntime == "CUDA":
-        wmmaStore32BToLdsPairDev(addr sX[dBaseX0a], addr sX[dBaseX0b], addr xv0)
-        wmmaStore32BToLdsPairDev(addr sX[dBaseX0a + 64 * Stride64], addr sX[dBaseX0b + 64 * Stride64], addr xv1)
-      else:
-        wmmaStore32BToLdsDev(addr sX[dBaseX0a], addr xv0)
-        wmmaStore32BToLdsDev(addr sX[dBaseX0a + 64 * Stride64], addr xv1)
+        cast[ptr uint64](addr sW[oLo0])[] = 0'u64; cast[ptr uint64](addr sW[oLo0 + 4'i32])[] = 0'u64
+        cast[ptr uint64](addr sW[oLo1])[] = 0'u64; cast[ptr uint64](addr sW[oLo1 + 4'i32])[] = 0'u64
+        wmmaStore16BToLdsDev(addr sX[dBaseX0a], addr xv)
+        wmmaLoad16BOutDev(addr xv, addr x16[xRow0 + 8'i64], okT0)
+        when HippoRuntime == "CUDA":
+          wmmaStore16BToLdsDev(addr sX[dBaseX0a xor 8'i32], addr xv)
+        else:
+          wmmaStore16BToLdsDev(addr sX[dBaseX0a + 8'i32], addr xv)
+        let xRow1 = xRow0 + (int64(nCols) shl 6'i64)
+        wmmaLoad16BOutDev(addr xv, addr x16[xRow1], okT1)
+        wmmaStore16BToLdsDev(addr sX[dBaseX0a + 64'i32 * Stride64.cint], addr xv)
+        wmmaLoad16BOutDev(addr xv, addr x16[xRow1 + 8'i64], okT1)
+        when HippoRuntime == "CUDA":
+          wmmaStore16BToLdsDev(addr sX[(dBaseX0a xor 8'i32) + 64'i32 * Stride64.cint], addr xv)
+        else:
+          wmmaStore16BToLdsDev(addr sX[dBaseX0a + 8'i32 + 64'i32 * Stride64.cint], addr xv)
       hippoSyncthreads()
 
       let nxtCol = kCol + 64'i32
       if nxtCol < nCols:
-        wmmaLoad32BOutDev(addr xv0, addr x16[gTok0 * nCols + nxtCol + xQ], okT0)
-        wmmaLoad32BOutDev(addr xv1, addr x16[(gTok0 + 64'i32) * nCols + nxtCol + xQ], okT1)
+        xRow0 = xRow0 + 64'i64
         if spRel == 1'i32:
           if hIdx == 0'i32:
             prefetchQ6Half(bsCur, 1'i32)
@@ -6498,21 +6627,17 @@ when HasWmma16:
       hippoSyncthreads()
       kCol = nxtCol
 
-    when HippoRuntime != "CUDA":
+    when HippoRuntime == "CUDA":
+      wmmaStoreTile2x2Cuda0ShflEpilogue(dstData, outFp16Flag, sX,
+                                        tid, lane, warpM, warpN, rowBase, tokBase, nRows, seqLen,
+                                        c00, c01, c10, c11, sStride = Stride64)
+    else:
       wmmaFinalizeAcc(c00); wmmaFinalizeAcc(c01)
       wmmaFinalizeAcc(c10); wmmaFinalizeAcc(c11)
-    wmmaStoreTile2x2EpilogueCoalNt(dstData, outFp16Flag, sX,
-                                   rowBase, tokBase, warpM, warpN, lane16, laneHi, nRows, seqLen,
-                                   c00, c01, c10, c11, sStride = Stride64, nativeCuda = true)
+      wmmaStoreTile2x2EpilogueCoalNt(dstData, outFp16Flag, sX,
+                                     rowBase, tokBase, warpM, warpN, lane16, laneHi, nRows, seqLen,
+                                     c00, c01, c10, c11, sStride = Stride64, nativeCuda = true)
 
-  when HippoRuntime == "CUDA":
-    {.pragma: hippoGlobalLb256x3, exportc, codegenDecl: "__global__ __launch_bounds__(256, 3) $# $#$#".}
-  elif HippoRuntime == "HIP":
-    {.pragma: hippoGlobalLb256x3, exportc, codegenDecl: "__global__ $# $#$#".}
-  else:
-    {.pragma: hippoGlobalLb256x3.}
-
-  {.push stackTrace: off, checks: off.}
   proc linearQ8_0Wmma64x128Bk64F16XKernel(dstData, xData: ptr cfloat, wData: ptr uint8,
                                           nCols, nRows, seqLen, outFp16Flag, mBlocks, nBlocks, groupN: cint) {.hippoGlobalLb256x3.} =
     ## Opt #190/#202: 256T 3-block/SM WMMA 64x128 Q8_0 F16-X prefill GEMM with 4B-aligned PipeW+PipeX, SWAR-FP16 unpack, Swz64 ldmatrix, and 0-shuffle CUDA epilogue.
@@ -8686,10 +8811,11 @@ when HasWmma16:
           if outIsFp16 != 0'i32: dst16[outTok1 * nRows + r] = hippoFloatToHalf(v1)
           else: dst[outTok1 * nRows + r] = v1
 
+  {.push stackTrace: off, checks: off.}
   template defineWmmaFusedGateUpQ8_0Bk64F16XFastKernel(procName: untyped, tileBn: static int) =
     proc procName(dstData, xData: ptr cfloat, gateW, upW: ptr uint8,
-                  nCols, nRows, seqLen, outIsFp16: cint) {.hippoGlobal.} =
-      ## Opt #193: 256T 64x{32,64} Q8_0 F16-X Fused Gate+Up+SiLU with 4B-aligned PipeW+PipeX, Swz64 ldmatrix, and 0-shuffle coalesced CUDA epilogue.
+                  nCols, nRows, seqLen, outIsFp16: cint) {.hippoGlobalLb256x3.} =
+      ## Opt #193/#203: 256T 3-block/SM 64x{32,64} Q8_0 F16-X Fused Gate+Up+SiLU with 4B-aligned PipeW, SWAR-FP16 unpack, Swz64 ldmatrix, and 0-shuffle coalesced CUDA epilogue.
       const Stride64 = when HippoRuntime == "CUDA": 64 else: WmmaStride64
       var sWg {.hippoShared16.}: array[WmmaBm * Stride64, uint16]
       var sWu {.hippoShared16.}: array[WmmaBm * Stride64, uint16]
@@ -8699,8 +8825,9 @@ when HasWmma16:
       let lane = tid and 31'i32
       let warpM = warpId shr 1'i32
       let warpN = warpId and 1'i32
-      let lane16 = lane and 15'i32
-      let laneHi = lane shr 4'i32
+      when HippoRuntime != "CUDA":
+        let lane16 = lane and 15'i32
+        let laneHi = lane shr 4'i32
 
       let rowBase = cint(blockIdx.x) * WmmaBm.cint
       let tokBase = cint(blockIdx.y) * tileBn.cint
@@ -8719,17 +8846,10 @@ when HasWmma16:
       let gTok = tokBase + xLr
       let okT = if gTok < seqLen: 1'i32 else: 0'i32
 
-      let swzW = when HippoRuntime == "CUDA": (int(wLr) and 7) shl 3 else: 0
-      let swzX = when HippoRuntime == "CUDA": (int(xLr) and 7) shl 3 else: 0
-      let oLoA = int(wLr) * Stride64 + ((int(wHalf) * 16) xor swzW)
-      let oLoB = int(wLr) * Stride64 + ((int(wHalf) * 16 + 8) xor swzW)
-      let oHiA = int(wLr) * Stride64 + ((int(wHalf) * 16 + 32) xor swzW)
-      let oHiB = int(wLr) * Stride64 + ((int(wHalf) * 16 + 40) xor swzW)
-      when tileBn == WmmaBn64:
-        let dBaseXa = int(xLr) * Stride64 + (int(xQ) xor swzX)
-        let dBaseXb = int(xLr) * Stride64 + ((int(xQ) + 8) xor swzX)
-      else:
-        let dBaseX = int(xLr) * Stride64 + (int(xQ) xor swzX)
+      let swzW = when HippoRuntime == "CUDA": (wLr and 7'i32) shl 3'i32 else: 0'i32
+      let swzX = when HippoRuntime == "CUDA": (xLr and 7'i32) shl 3'i32 else: 0'i32
+      let oLoA = wLr * Stride64.cint + ((wHalf * 16'i32) xor swzW)
+      let dBaseXa = xLr * Stride64.cint + (xQ xor swzX)
 
       let wMat = if wIsUp == 0'i32: cast[ptr UncheckedArray[uint8]](gateW)
                  else: cast[ptr UncheckedArray[uint8]](upW)
@@ -8747,22 +8867,17 @@ when HasWmma16:
         let aTileBase = aRowOff * Stride64
         let b0TileBase = bRowOff * Stride64
 
-      let xRowBase = int64(gTok) * int64(nCols) + int64(xQ)
+      var xRowBase = int64(gTok) * int64(nCols) + int64(xQ)
       var bsCur = int64(gRow) * int64(nCols shr 6'i32) * 68'i64
-      when tileBn == WmmaBn64:
-        var xv {.noinit.}: WmmaX32Dev
-        wmmaLoad32BOutDev(addr xv, addr x16[xRowBase], okT)
-      else:
-        var xv {.noinit.}: WmmaX16Dev
-        wmmaLoad16BOutDev(addr xv, addr x16[xRowBase], okT)
 
-      var pD0 = 0'u16; var pD1 = 0'u16
+      var pD01 = 0'u32
       var pQ0a = 0'u32; var pQ0b = 0'u32; var pQ0c = 0'u32; var pQ0d = 0'u32
       var pQ1a = 0'u32; var pQ1b = 0'u32; var pQ1c = 0'u32; var pQ1d = 0'u32
       template prefetchQ8Half(bs: int64) =
         if okRow:
-          pD0 = cast[ptr uint16](addr wMat[bs])[]
-          pD1 = cast[ptr uint16](addr wMat[bs + 34'i64])[]
+          let d0 = uint32(cast[ptr uint16](addr wMat[bs])[])
+          let d1 = uint32(cast[ptr uint16](addr wMat[bs + 34'i64])[])
+          pD01 = d0 or (d1 shl 16'u32)
           let p0 = bs + int64(wHalf * 16'i32)
           let a0 = hippoLoadU32Aligned(addr wMat[p0])
           let a1 = hippoLoadU32Aligned(addr wMat[p0 + 4'i64])
@@ -8782,54 +8897,67 @@ when HasWmma16:
 
       var kCol = 0'i32
       while kCol < nCols:
+        var xv {.noinit.}: WmmaX16Dev
+        wmmaLoad16BOutDev(addr xv, addr x16[xRowBase], okT)
+        let oLoB = when HippoRuntime == "CUDA": oLoA xor 8'i32 else: oLoA + 8'i32
+        let oHiA = when HippoRuntime == "CUDA": oLoA xor 32'i32 else: oLoA + 32'i32
+        let oHiB = when HippoRuntime == "CUDA": oLoA xor 40'i32 else: oLoA + 40'i32
         if okRow:
-          let d0H2 = uint32(pD0) or (uint32(pD0) shl 16'u32)
-          let d1H2 = uint32(pD1) or (uint32(pD1) shl 16'u32)
+          let d0 = pD01 and 0xFFFF'u32
+          let d0H2 = d0 or (d0 shl 16'u32)
           if wIsUp == 0'i32:
             cast[ptr uint64](addr sWg[oLoA])[] = wmmaUnpackQ8Half4U64Dev(pQ0a, d0H2)
-            cast[ptr uint64](addr sWg[oLoA + 4])[] = wmmaUnpackQ8Half4U64Dev(pQ0b, d0H2)
+            cast[ptr uint64](addr sWg[oLoA + 4'i32])[] = wmmaUnpackQ8Half4U64Dev(pQ0b, d0H2)
             cast[ptr uint64](addr sWg[oLoB])[] = wmmaUnpackQ8Half4U64Dev(pQ0c, d0H2)
-            cast[ptr uint64](addr sWg[oLoB + 4])[] = wmmaUnpackQ8Half4U64Dev(pQ0d, d0H2)
-            cast[ptr uint64](addr sWg[oHiA])[] = wmmaUnpackQ8Half4U64Dev(pQ1a, d1H2)
-            cast[ptr uint64](addr sWg[oHiA + 4])[] = wmmaUnpackQ8Half4U64Dev(pQ1b, d1H2)
-            cast[ptr uint64](addr sWg[oHiB])[] = wmmaUnpackQ8Half4U64Dev(pQ1c, d1H2)
-            cast[ptr uint64](addr sWg[oHiB + 4])[] = wmmaUnpackQ8Half4U64Dev(pQ1d, d1H2)
+            cast[ptr uint64](addr sWg[oLoB + 4'i32])[] = wmmaUnpackQ8Half4U64Dev(pQ0d, d0H2)
           else:
             cast[ptr uint64](addr sWu[oLoA])[] = wmmaUnpackQ8Half4U64Dev(pQ0a, d0H2)
-            cast[ptr uint64](addr sWu[oLoA + 4])[] = wmmaUnpackQ8Half4U64Dev(pQ0b, d0H2)
+            cast[ptr uint64](addr sWu[oLoA + 4'i32])[] = wmmaUnpackQ8Half4U64Dev(pQ0b, d0H2)
             cast[ptr uint64](addr sWu[oLoB])[] = wmmaUnpackQ8Half4U64Dev(pQ0c, d0H2)
-            cast[ptr uint64](addr sWu[oLoB + 4])[] = wmmaUnpackQ8Half4U64Dev(pQ0d, d0H2)
+            cast[ptr uint64](addr sWu[oLoB + 4'i32])[] = wmmaUnpackQ8Half4U64Dev(pQ0d, d0H2)
+          wmmaStore16BToLdsDev(addr sX[dBaseXa], addr xv)
+          when tileBn == WmmaBn64:
+            wmmaLoad16BOutDev(addr xv, addr x16[xRowBase + 8'i64], okT)
+          let d1 = pD01 shr 16'u32
+          let d1H2 = d1 or (d1 shl 16'u32)
+          if wIsUp == 0'i32:
+            cast[ptr uint64](addr sWg[oHiA])[] = wmmaUnpackQ8Half4U64Dev(pQ1a, d1H2)
+            cast[ptr uint64](addr sWg[oHiA + 4'i32])[] = wmmaUnpackQ8Half4U64Dev(pQ1b, d1H2)
+            cast[ptr uint64](addr sWg[oHiB])[] = wmmaUnpackQ8Half4U64Dev(pQ1c, d1H2)
+            cast[ptr uint64](addr sWg[oHiB + 4'i32])[] = wmmaUnpackQ8Half4U64Dev(pQ1d, d1H2)
+          else:
             cast[ptr uint64](addr sWu[oHiA])[] = wmmaUnpackQ8Half4U64Dev(pQ1a, d1H2)
-            cast[ptr uint64](addr sWu[oHiA + 4])[] = wmmaUnpackQ8Half4U64Dev(pQ1b, d1H2)
+            cast[ptr uint64](addr sWu[oHiA + 4'i32])[] = wmmaUnpackQ8Half4U64Dev(pQ1b, d1H2)
             cast[ptr uint64](addr sWu[oHiB])[] = wmmaUnpackQ8Half4U64Dev(pQ1c, d1H2)
-            cast[ptr uint64](addr sWu[oHiB + 4])[] = wmmaUnpackQ8Half4U64Dev(pQ1d, d1H2)
+            cast[ptr uint64](addr sWu[oHiB + 4'i32])[] = wmmaUnpackQ8Half4U64Dev(pQ1d, d1H2)
+          when tileBn == WmmaBn64:
+            when HippoRuntime == "CUDA":
+              wmmaStore16BToLdsDev(addr sX[dBaseXa xor 8'i32], addr xv)
+            else:
+              wmmaStore16BToLdsDev(addr sX[dBaseXa + 8'i32], addr xv)
         else:
           if wIsUp == 0'i32:
-            cast[ptr uint64](addr sWg[oLoA])[] = 0'u64; cast[ptr uint64](addr sWg[oLoA + 4])[] = 0'u64
-            cast[ptr uint64](addr sWg[oLoB])[] = 0'u64; cast[ptr uint64](addr sWg[oLoB + 4])[] = 0'u64
-            cast[ptr uint64](addr sWg[oHiA])[] = 0'u64; cast[ptr uint64](addr sWg[oHiA + 4])[] = 0'u64
-            cast[ptr uint64](addr sWg[oHiB])[] = 0'u64; cast[ptr uint64](addr sWg[oHiB + 4])[] = 0'u64
+            cast[ptr uint64](addr sWg[oLoA])[] = 0'u64; cast[ptr uint64](addr sWg[oLoA + 4'i32])[] = 0'u64
+            cast[ptr uint64](addr sWg[oLoB])[] = 0'u64; cast[ptr uint64](addr sWg[oLoB + 4'i32])[] = 0'u64
+            cast[ptr uint64](addr sWg[oHiA])[] = 0'u64; cast[ptr uint64](addr sWg[oHiA + 4'i32])[] = 0'u64
+            cast[ptr uint64](addr sWg[oHiB])[] = 0'u64; cast[ptr uint64](addr sWg[oHiB + 4'i32])[] = 0'u64
           else:
-            cast[ptr uint64](addr sWu[oLoA])[] = 0'u64; cast[ptr uint64](addr sWu[oLoA + 4])[] = 0'u64
-            cast[ptr uint64](addr sWu[oLoB])[] = 0'u64; cast[ptr uint64](addr sWu[oLoB + 4])[] = 0'u64
-            cast[ptr uint64](addr sWu[oHiA])[] = 0'u64; cast[ptr uint64](addr sWu[oHiA + 4])[] = 0'u64
-            cast[ptr uint64](addr sWu[oHiB])[] = 0'u64; cast[ptr uint64](addr sWu[oHiB + 4])[] = 0'u64
-
-        when tileBn == WmmaBn64:
-          when HippoRuntime == "CUDA":
-            wmmaStore32BToLdsPairDev(addr sX[dBaseXa], addr sX[dBaseXb], addr xv)
-          else:
-            wmmaStore32BToLdsDev(addr sX[dBaseXa], addr xv)
-        else:
-          wmmaStore16BToLdsDev(addr sX[dBaseX], addr xv)
+            cast[ptr uint64](addr sWu[oLoA])[] = 0'u64; cast[ptr uint64](addr sWu[oLoA + 4'i32])[] = 0'u64
+            cast[ptr uint64](addr sWu[oLoB])[] = 0'u64; cast[ptr uint64](addr sWu[oLoB + 4'i32])[] = 0'u64
+            cast[ptr uint64](addr sWu[oHiA])[] = 0'u64; cast[ptr uint64](addr sWu[oHiA + 4'i32])[] = 0'u64
+            cast[ptr uint64](addr sWu[oHiB])[] = 0'u64; cast[ptr uint64](addr sWu[oHiB + 4'i32])[] = 0'u64
+          wmmaStore16BToLdsDev(addr sX[dBaseXa], addr xv)
+          when tileBn == WmmaBn64:
+            wmmaLoad16BOutDev(addr xv, addr x16[xRowBase + 8'i64], okT)
+            when HippoRuntime == "CUDA":
+              wmmaStore16BToLdsDev(addr sX[dBaseXa xor 8'i32], addr xv)
+            else:
+              wmmaStore16BToLdsDev(addr sX[dBaseXa + 8'i32], addr xv)
         hippoSyncthreads()
 
         let nxtCol = kCol + 64'i32
         if nxtCol < nCols:
-          when tileBn == WmmaBn64:
-            wmmaLoad32BOutDev(addr xv, addr x16[xRowBase + int64(nxtCol)], okT)
-          else:
-            wmmaLoad16BOutDev(addr xv, addr x16[xRowBase + int64(nxtCol)], okT)
+          xRowBase = xRowBase + 64'i64
           bsCur = bsCur + 68'i64
           prefetchQ8Half(bsCur)
 
@@ -8964,6 +9092,7 @@ when HasWmma16:
   defineWmmaFusedGateUp64Bk64Kernel(fusedGateUpQ6KWmma64Bk64F16XKernel, wmmaLoadTile64Q6K, true)
   defineWmmaFusedGateUpQ8_0Bk64F16XFastKernel(fusedGateUpQ8_0Wmma64Bk64F16XKernel, WmmaBn64)
   defineWmmaFusedGateUpQ8_0Bk64F16XFastKernel(fusedGateUpQ8_0Wmma64x32Bk64F16XKernel, WmmaBn32)
+  {.pop.}
   defineWmmaFusedGateUp64Bk64Kernel(fusedGateUpIQ4XSWmma64Bk64Kernel, wmmaLoadTile64IQ4XS)
   defineWmmaFusedGateUp64Bk64Kernel(fusedGateUpIQ4XSWmma64Bk64F16XKernel, wmmaLoadTile64IQ4XS, true)
 

@@ -6073,9 +6073,8 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
     return
 
   var xF16: pointer = nil
-  let allowSmallBaseFlat = (not hasMoeLora) and (not hasShLora) and seqLen >= PrefillWmmaMinSeq
   when HasWmma16:
-    if gpuSupportsWmma16() and (seqLen >= 64 or allowSmallBaseFlat) and engine.ws.xFp16.devPtr != nil and
+    if gpuSupportsWmma16() and seqLen >= PrefillWmmaMinSeq and engine.ws.xFp16.devPtr != nil and
        engine.ws.xFp16.sizeBytes >= seqLen * hp.nEmb * sizeof(uint16):
       xF16 = engine.ws.xFp16.devPtr
       if not xFp16Precomputed:
@@ -6176,14 +6175,15 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                             loraGuDelta = engine.ws.scratch2.devPtr):
       if lw.moeShUp.buf.devPtr != nil:
         if hasShLora:
-          linearMaybeFp16X(engine.ws.scratch1.devPtr, xNorm, xF16, lw.moeShGate, seqLen, stream)
-          linearMaybeFp16X(engine.ws.scratch2.devPtr, xNorm, xF16, lw.moeShUp, seqLen, stream)
+          let shX16 = if seqLen >= 64: xF16 else: nil
+          linearMaybeFp16X(engine.ws.scratch1.devPtr, xNorm, shX16, lw.moeShGate, seqLen, stream)
+          linearMaybeFp16X(engine.ws.scratch2.devPtr, xNorm, shX16, lw.moeShUp, seqLen, stream)
           withStageOpaque(psMoeLoraShared, stream):
             maybeLoraAddDual(engine, engine.ws.scratch1.devPtr, engine.ws.scratch2.devPtr,
-                             (if xF16 != nil: xF16 else: xNorm),
+                             (if shX16 != nil: shX16 else: xNorm),
                              engine.lora.layers[layerIdx].moeShGate,
                              engine.lora.layers[layerIdx].moeShUp,
-                             seqLen, xIsFp16 = (xF16 != nil))
+                             seqLen, xIsFp16 = (shX16 != nil))
           gpuSiluMul(engine.ws.scratch1.devPtr, engine.ws.scratch1.devPtr,
                      engine.ws.scratch2.devPtr, lw.moeShGate.nRows * seqLen, stream)
           linearWithTempFp16X(engine, engine.ws.moeDownBuf.devPtr, engine.ws.scratch1.devPtr, lw.moeShDown, seqLen, stream)
