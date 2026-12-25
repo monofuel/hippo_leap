@@ -4,6 +4,19 @@
 
 **Date**: 2026-12-25 (verified live on Colab Blackwell G4, NVML verified, `Xid 0`, `4/4` native parity)
 
+### Matched A/B: Opt #192 (`8f2239a`) vs Opt #191 (`70c3c8e`)
+
+| Case | Metric | `70c3c8e` (Opt #191) | `8f2239a` (Opt #192) | Delta |
+|:-----|:-------|---------------------:|---------------------:|------:|
+| `pp2048_base` | `pp_tok_s` | `16,126.89` | `18,040.13` | **+11.86%** (`17.8x` vs WMMA OFF `1,013`) |
+| `pp512_base` | `pp_tok_s` | `9,436.49` | `9,962.67` | **+5.58%** |
+| `b4_mtp3_lora_stoch` | `wall_tok_s` | `398.51` | `412.17` | **+3.43%** |
+| `b1_mtp3_lora_greedy` | `wall_tok_s` | `209.42` | `209.88` | **+0.22%** |
+| `b1_mtp3_lora_stoch` | `wall_tok_s` | `183.18` | `183.62` | **+0.24%** |
+
+- `pp2048_base`: `hc 25.002 -> 14.641 ms/step (-10.361 ms, -41.4%)`; `pp512_base`: `hc 8.781 -> 5.537 ms/step (-3.244 ms, -36.9%)` via `defineHcDownInj4MBlk128Q8_0F16FastKernel` (direct + Split-K `64x128` 4B-aligned `PipeW+PipeX`, `Swz64`, 75% `isInjBlk` MMA skip, 0-shuffle CUDA epilogue; `0` spills, `94` regs, `1,216` vs `3,400` SASS insns `-64.2%`, `0 LDG.E.U8`/`SHFL`, `2` vs `4 BAR.SYNC`).
+- Remaining #1 compute hotspot (`8f2239a`): `moe_exp` (`46.045 ms/step` `38.6%` on `pp2048_base`, `29.005 ms/step` `53.8%` on `pp512_base`).
+
 ### Matched A/B: Opt #191 (`70c3c8e`) vs Opt #190 (`306bb77`)
 
 | Case | Metric | `306bb77` (Opt #190) | `70c3c8e` (Opt #191) | Delta |

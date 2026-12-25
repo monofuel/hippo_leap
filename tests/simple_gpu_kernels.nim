@@ -18238,6 +18238,85 @@ proc testOpt192HcDownInj4MBlk128Q8_0(stream: HippoStream) =
     discard stream
   echo "PASS: testOpt192HcDownInj4MBlk128Q8_0"
 
+proc testOpt193FusedGateUpQ8_0PipeSwz(stream: HippoStream) =
+  ## Verify Opt #193 Q8_0 64x{32,64} 4B-aligned PipeW+PipeX Swz64 Fused Gate+Up+SiLU (FP16/FP32 out, aligned & tail rows).
+  when HasWmma16:
+    if not gpuSupportsWmma16():
+      echo "SKIP: testOpt193FusedGateUpQ8_0PipeSwz (no WMMA16)"
+      return
+    const NCols = 512
+    proc makeQ8Mat(nRows, nCols, seed: int): GpuQuantMatrix =
+      let nBlk = nCols div 32
+      var raw = newSeq[uint8](nRows * nBlk * 34)
+      for r in 0 ..< nRows:
+        for b in 0 ..< nBlk:
+          let off = (r * nBlk + b) * 34
+          let d = quant.floatToHalf(0.014'f32 + float32((r * 5 + b * 3 + seed) mod 9) * 0.0025'f32)
+          raw[off] = uint8(d and 0xFF'u16)
+          raw[off + 1] = uint8(d shr 8)
+          for j in 0 ..< 32:
+            raw[off + 2 + j] = cast[uint8](int8(((r * 11 + b * 7 + j * 13 + seed) mod 25) - 12))
+      GpuQuantMatrix(buf: uploadGpuBuf(addr raw[0], raw.len, stream),
+                     nRows: nRows, nCols: nCols, qType: GgmlTypeQ8_0)
+
+    type Case193 = tuple[nRows, sl: int, outFp16: bool]
+    let cases: seq[Case193] = @[
+      (1024, 128, true),   # hits 64x32 coalesced STG.128 on all GPUs
+      (1024, 128, false),  # hits 64x32 FP32 STG.64
+      (512, 547, true),    # Qwen4 pp512 shape (64x32 on sm_120, 64x64 on sm_61)
+      (512, 547, false),   # FP32 out
+      (515, 260, true),    # odd tail nRows + non-multiple-of-64 seqLen FP16 out
+      (515, 260, false),   # odd tail nRows FP32 out
+    ]
+    for tc in cases:
+      let nRows = tc.nRows
+      let sl = tc.sl
+      var wG = makeQ8Mat(nRows, NCols, 1931)
+      var wU = makeQ8Mat(nRows, NCols, 1932)
+      var x32H = newSeq[float32](sl * NCols)
+      var x16H = newSeq[uint16](sl * NCols)
+      for i in 0 ..< x32H.len:
+        let h = quant.floatToHalf(float32(((i * 19 + 7) mod 23) - 11) * 0.03'f32)
+        x16H[i] = h
+        x32H[i] = quant.halfToFloat(h)
+      var x32B = uploadGpuBuf(addr x32H[0], x32H.len * 4, stream)
+      var x16B = uploadGpuBuf(addr x16H[0], x16H.len * 2, stream)
+      var refGB = allocGpuBuf(sl * nRows * 4)
+      var refUB = allocGpuBuf(sl * nRows * 4)
+      var outB = allocGpuBuf(sl * nRows * (if tc.outFp16: 2 else: 4))
+      var tmpB = allocGpuBuf(sl * nRows * 4)
+
+      gpuLinear(refGB.devPtr, x32B.devPtr, wG, sl, stream)
+      gpuLinear(refUB.devPtr, x32B.devPtr, wU, sl, stream)
+      gpuSiluMul(refGB.devPtr, refGB.devPtr, refUB.devPtr, sl * nRows, stream)
+      gpuFusedGateUpSilu(outB.devPtr, x16B.devPtr, tmpB.devPtr, wG, wU, sl, stream,
+                         xIsFp16 = true, outIsFp16 = tc.outFp16)
+      hippoStreamSynchronize(stream)
+
+      var hRef = newSeq[float32](sl * nRows)
+      hippoMemcpy(addr hRef[0], refGB.devPtr, hRef.len * 4, HippoMemcpyDeviceToHost)
+      if tc.outFp16:
+        var hOut16 = newSeq[uint16](sl * nRows)
+        hippoMemcpy(addr hOut16[0], outB.devPtr, hOut16.len * 2, HippoMemcpyDeviceToHost)
+        for i in 0 ..< hRef.len:
+          let g = quant.halfToFloat(hOut16[i])
+          let tol = max(1e-2'f32, abs(hRef[i]) * 2e-2'f32)
+          doAssert approxEq(g, hRef[i], tol),
+            "opt193 Q8_0 fusedGateUp f16 mismatch tc=" & $tc & " i=" & $i & " got=" & $g & " ref=" & $hRef[i]
+      else:
+        var hOut = newSeq[float32](sl * nRows)
+        hippoMemcpy(addr hOut[0], outB.devPtr, hOut.len * 4, HippoMemcpyDeviceToHost)
+        for i in 0 ..< hRef.len:
+          let tol = max(8e-3'f32, abs(hRef[i]) * 1.5e-2'f32)
+          doAssert approxEq(hOut[i], hRef[i], tol),
+            "opt193 Q8_0 fusedGateUp f32 mismatch tc=" & $tc & " i=" & $i & " got=" & $hOut[i] & " ref=" & $hRef[i]
+
+      freeGpuBuf(wG.buf); freeGpuBuf(wU.buf)
+      freeGpuBuf(x32B); freeGpuBuf(x16B); freeGpuBuf(refGB); freeGpuBuf(refUB); freeGpuBuf(outB); freeGpuBuf(tmpB)
+  else:
+    discard stream
+  echo "PASS: testOpt193FusedGateUpQ8_0PipeSwz"
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -18378,6 +18457,7 @@ proc main() =
   runSubTest(testOpt190LinearQ8_0Wmma64x128PipeSwz)
   runSubTest(testOpt191MoeDownFlat128Q6kAlignedSwz)
   runSubTest(testOpt192HcDownInj4MBlk128Q8_0)
+  runSubTest(testOpt193FusedGateUpQ8_0PipeSwz)
 
 when isMainModule:
   main()
