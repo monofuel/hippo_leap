@@ -17759,6 +17759,114 @@ proc testOpt187Q5kMoePrefillPipeSwz(stream: HippoStream) =
     discard stream
   echo "PASS: testOpt187Q5kMoePrefillPipeSwz"
 
+proc testOpt188DeltaNetBaWmma64x32Q8_0(stream: HippoStream) =
+  ## Verify Opt #188 256T 64x32 PipeX+Swz64 0-LDG.U8 Q8_0 DeltaNet BA+Gate WMMA (single-launch & Split-K, split & packed, F32X & F16X).
+  when HasWmma16:
+    if not gpuSupportsWmma16():
+      echo "SKIP: testOpt188DeltaNetBaWmma64x32Q8_0 (WMMA unsupported on this device)"
+      return
+    const NCols = 2048
+    proc makeQ8Mat(nRows, nCols, seed: int): GpuQuantMatrix =
+      let nBlocks = nCols div 32
+      let rb = nBlocks * 34
+      var data = newSeq[uint8](nRows * rb)
+      for b in 0 ..< (data.len div 34):
+        let o = b * 34
+        let dH = quant.floatToHalf(0.002'f32 * float32(1 + ((b + seed) mod 7)))
+        data[o] = uint8(dH and 0xFF'u16)
+        data[o + 1] = uint8((dH shr 8) and 0xFF'u16)
+        for i in 0 ..< 32:
+          let v = (((b * 7 + i * 13 + seed) mod 41) - 20)
+          data[o + 2 + i] = cast[uint8](int8(v))
+      GpuQuantMatrix(buf: uploadGpuBuf(addr data[0], data.len, stream),
+                     qType: int32(GgmlTypeQ8_0), nCols: nCols, nRows: nRows, sliceBytes: data.len)
+
+    for cfg in [(32, 35, true), (32, 547, true), (12, 55, false)]:
+      let nV = cfg[0]
+      let sl = cfg[1]
+      let isSplit = cfg[2]
+      var mB = makeQ8Mat(if isSplit: nV else: 2 * nV, NCols, 301 + nV)
+      var mA = makeQ8Mat(nV, NCols, 401 + nV)
+      var x32H = newSeq[float32](sl * NCols)
+      var x16H = newSeq[uint16](sl * NCols)
+      for i in 0 ..< x32H.len:
+        let h = quant.floatToHalf(float32(((i * 11 + 5) mod 29) - 14) * 0.02'f32)
+        x16H[i] = h
+        x32H[i] = quant.halfToFloat(h)
+      var dtbH = newSeq[float32](nV)
+      var aH = newSeq[float32](nV)
+      for h in 0 ..< nV:
+        dtbH[h] = -0.3'f32 + float32(h mod 7) * 0.1'f32
+        aH[h] = -0.5'f32 - float32(h mod 5) * 0.15'f32
+      var x32B = uploadGpuBuf(addr x32H[0], x32H.len * 4, stream)
+      var x16B = uploadGpuBuf(addr x16H[0], x16H.len * 2, stream)
+      var dtbB = uploadGpuBuf(addr dtbH[0], dtbH.len * 4, stream)
+      var aB = uploadGpuBuf(addr aH[0], aH.len * 4, stream)
+      var partB = allocGpuBuf(8 * sl * 2 * nV * 4)
+      var gRefB = allocGpuBuf(sl * nV * 4); var bRefB = allocGpuBuf(sl * nV * 4)
+      var aRawB = allocGpuBuf(sl * nV * 4); var bRawB = allocGpuBuf(sl * nV * 4)
+      var baPackB = allocGpuBuf(sl * 2 * nV * 4)
+      var gF32B = allocGpuBuf(sl * nV * 4); var bF32B = allocGpuBuf(sl * nV * 4)
+      var gF16B = allocGpuBuf(sl * nV * 4); var bF16B = allocGpuBuf(sl * nV * 4)
+      var gSpB = allocGpuBuf(sl * nV * 4); var bSpB = allocGpuBuf(sl * nV * 4)
+
+      if isSplit:
+        gpuLinear(bRawB.devPtr, x32B.devPtr, mB, sl, stream)
+        gpuLinear(aRawB.devPtr, x32B.devPtr, mA, sl, stream)
+      else:
+        gpuLinear(baPackB.devPtr, x32B.devPtr, mB, sl, stream)
+        gpuSplitCols(bRawB.devPtr, aRawB.devPtr, baPackB.devPtr, nV, nV, sl, stream)
+      gpuDeltaNetGate(gRefB.devPtr, bRefB.devPtr, aRawB.devPtr, dtbB.devPtr, aB.devPtr, bRawB.devPtr, nV, sl, stream)
+
+      let wAlPtr = if isSplit: mA.buf.devPtr else: nil
+      # Single-launch F32X (partBuf = nil)
+      doAssert gpuDeltaNetBetaAlphaGateQuant(gF32B.devPtr, bF32B.devPtr, x32B.devPtr, mB.buf.devPtr, wAlPtr,
+                                             dtbB.devPtr, aB.devPtr, int32(GgmlTypeQ8_0), NCols, nV, sl,
+                                             isSplit, stream, partBuf = nil, partBufBytes = 0, xIsFp16 = false)
+      # Single-launch F16X (partBuf = nil)
+      doAssert gpuDeltaNetBetaAlphaGateQuant(gF16B.devPtr, bF16B.devPtr, x16B.devPtr, mB.buf.devPtr, wAlPtr,
+                                             dtbB.devPtr, aB.devPtr, int32(GgmlTypeQ8_0), NCols, nV, sl,
+                                             isSplit, stream, partBuf = nil, partBufBytes = 0, xIsFp16 = true)
+      # Split-K or auto-dispatch with partBuf
+      doAssert gpuDeltaNetBetaAlphaGateQuant(gSpB.devPtr, bSpB.devPtr, x16B.devPtr, mB.buf.devPtr, wAlPtr,
+                                             dtbB.devPtr, aB.devPtr, int32(GgmlTypeQ8_0), NCols, nV, sl,
+                                             isSplit, stream, partBuf = partB.devPtr, partBufBytes = partB.sizeBytes, xIsFp16 = true)
+      hippoStreamSynchronize(stream)
+      var hGR = newSeq[float32](sl * nV); var hBR = newSeq[float32](sl * nV)
+      var hGF32 = newSeq[float32](sl * nV); var hBF32 = newSeq[float32](sl * nV)
+      var hGF16 = newSeq[float32](sl * nV); var hBF16 = newSeq[float32](sl * nV)
+      var hGSp = newSeq[float32](sl * nV); var hBSp = newSeq[float32](sl * nV)
+      hippoMemcpy(addr hGR[0], gRefB.devPtr, hGR.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hBR[0], bRefB.devPtr, hBR.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hGF32[0], gF32B.devPtr, hGF32.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hBF32[0], bF32B.devPtr, hBF32.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hGF16[0], gF16B.devPtr, hGF16.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hBF16[0], bF16B.devPtr, hBF16.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hGSp[0], gSpB.devPtr, hGSp.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hBSp[0], bSpB.devPtr, hBSp.len * 4, HippoMemcpyDeviceToHost)
+      for i in 0 ..< hGR.len:
+        let tolG = max(3e-3'f32, abs(hGR[i]) * 3e-3'f32)
+        let tolB = max(3e-3'f32, abs(hBR[i]) * 3e-3'f32)
+        doAssert approxEq(hGF32[i], hGR[i], tolG),
+          "opt188 BA F32X gate mismatch nV=" & $nV & " sl=" & $sl & " i=" & $i & " got=" & $hGF32[i] & " ref=" & $hGR[i]
+        doAssert approxEq(hBF32[i], hBR[i], tolB),
+          "opt188 BA F32X beta mismatch nV=" & $nV & " sl=" & $sl & " i=" & $i & " got=" & $hBF32[i] & " ref=" & $hBR[i]
+        doAssert approxEq(hGF16[i], hGF32[i], 1e-4'f32),
+          "opt188 BA F16X vs F32X gate mismatch nV=" & $nV & " sl=" & $sl & " i=" & $i
+        doAssert approxEq(hBF16[i], hBF32[i], 1e-4'f32),
+          "opt188 BA F16X vs F32X beta mismatch nV=" & $nV & " sl=" & $sl & " i=" & $i
+        doAssert approxEq(hGSp[i], hGF16[i], 5e-4'f32),
+          "opt188 BA SplitK vs Single gate mismatch nV=" & $nV & " sl=" & $sl & " i=" & $i
+        doAssert approxEq(hBSp[i], hBF16[i], 5e-4'f32),
+          "opt188 BA SplitK vs Single beta mismatch nV=" & $nV & " sl=" & $sl & " i=" & $i
+      freeGpuBuf(mB.buf); freeGpuBuf(mA.buf)
+      freeGpuBuf(x32B); freeGpuBuf(x16B); freeGpuBuf(dtbB); freeGpuBuf(aB); freeGpuBuf(partB)
+      freeGpuBuf(gRefB); freeGpuBuf(bRefB); freeGpuBuf(aRawB); freeGpuBuf(bRawB); freeGpuBuf(baPackB)
+      freeGpuBuf(gF32B); freeGpuBuf(bF32B); freeGpuBuf(gF16B); freeGpuBuf(bF16B); freeGpuBuf(gSpB); freeGpuBuf(bSpB)
+  else:
+    discard stream
+  echo "PASS: testOpt188DeltaNetBaWmma64x32Q8_0"
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -17894,6 +18002,7 @@ proc main() =
   runSubTest(testOpt168BitTrickExactQ6K)
   runSubTest(testOpt185F32RouterWmma32x32Pipe)
   runSubTest(testOpt187Q5kMoePrefillPipeSwz)
+  runSubTest(testOpt188DeltaNetBaWmma64x32Q8_0)
 
 when isMainModule:
   main()

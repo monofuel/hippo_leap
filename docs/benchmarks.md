@@ -1,5 +1,24 @@
 # Benchmarks — hippo_leap vs llama.cpp
 
+## Qwen4-35B-A3B-UD-Q4_K_XL on NVIDIA RTX PRO 6000 Blackwell (sm_120, 96 GiB)
+
+**Date**: 2026-12-25 (verified live on Colab Blackwell G4, NVML verified, `Xid 0`, `4/4` native parity)
+
+### Matched A/B: Opt #187 (`1d45d12`) vs Opt #185 (`52452ab`)
+
+| Case | Metric | `52452ab` (Opt #185) | `1d45d12` (Opt #187) | Delta |
+|:-----|:-------|---------------------:|---------------------:|------:|
+| `pp2048_base` | `pp_tok_s` | `13,918.52` | `14,829.10` | **+6.54%** (`14.6x` vs WMMA OFF `1,013`) |
+| `pp512_base` | `pp_tok_s` | `8,247.50` | `8,323.33` | **+0.92%** |
+| `b4_mtp3_lora_stoch` | `wall_tok_s` | `397.73` | `412.22` | **+3.64%** |
+| `b1_mtp3_lora_greedy` | `wall_tok_s` | `209.48` | `209.52` | `+0.02%` |
+| `b1_mtp3_lora_stoch` | `wall_tok_s` | `183.21` | `183.39` | `+0.10%` |
+
+- `pp2048_base` `moe_exp`: `51.652 -> 47.788 ms/step` (`-3.864 ms/step`, 17/40 `Q5_K` MoE layers `PipeX + Swz64 + aligned U64 + STS.64`, `0 LDG.E.U8`, `0` spills).
+- Next compute hotspot in `1d45d12` stage profile: **`deltanet`** (`37.426 ms/step` on `pp2048`, `14.279 ms/step` on `pp512`).
+
+---
+
 ## Llama 3.2 1B Instruct (Q4_K_M)
 
 **Date**: 2026-04-28

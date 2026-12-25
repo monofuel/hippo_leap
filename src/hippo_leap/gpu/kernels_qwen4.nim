@@ -1065,7 +1065,9 @@ when HasWmma16:
         if gTok < seqLen:
           let xSrc = gTok * nCols + kBase + xColOff
           if xFp16Flag != 0'i32:
-            wmmaDevMemcpy(addr sX[xDst], addr x16[xSrc], 16.csize_t)
+            var xv {.noinit.}: WmmaX16Dev
+            wmmaLoad16BOutDev(addr xv, addr x16[xSrc], 1'i32)
+            wmmaStore16BToLdsDev(addr sX[xDst], addr xv)
           else:
             var v0, v1, v2, v3, v4, v5, v6, v7: cfloat
             when declared(hippoLoadF32x4):
@@ -1171,7 +1173,9 @@ when HasWmma16:
         if gTok < seqLen:
           let xSrc = gTok * nCols + kBase + xColOff
           if xFp16Flag != 0'i32:
-            wmmaDevMemcpy(addr sX[xDst], addr x16[xSrc], 16.csize_t)
+            var xv {.noinit.}: WmmaX16Dev
+            wmmaLoad16BOutDev(addr xv, addr x16[xSrc], 1'i32)
+            wmmaStore16BToLdsDev(addr sX[xDst], addr xv)
           else:
             var v0, v1, v2, v3, v4, v5, v6, v7: cfloat
             when declared(hippoLoadF32x4):
@@ -1234,11 +1238,243 @@ when HasWmma16:
       let sp = if xGate > 20.0'f32: xGate else: hippoLog(1.0'f32 + hippoExpf(xGate))
       cast[ptr UncheckedArray[cfloat]](gateOut)[tok * nVHeads + h] = cast[ptr UncheckedArray[cfloat]](aData)[h] * sp
 
-  defineDeltaNetBaWmma64x16Kernel(deltaNetBaWmma64x16Q8_0Kernel, wmmaLoadTile64Q8_0)
+  template defineDeltaNetBaWmma64x32Q8_0Body(isSplitK: static bool) =
+    ## Opt #188: 256T (8-warp 4x2) 64x32 Bk64 PipeX+Swz64 Q8_0 DeltaNet BA+Gate WMMA (0 LDG.U8, 0 SHFL CUDA epilogue).
+    when HippoRuntime == "CUDA":
+      const Stride64 = 64
+    else:
+      const Stride64 = WmmaStride64
+    var sW {.hippoShared16.}: array[64 * Stride64, uint16]
+    var sX {.hippoShared16.}: array[32 * Stride64, uint16]
+    let tid = cint(threadIdx.x)
+    let warpId = tid shr 5'i32
+    let lane = tid and 31'i32
+    let warpM = warpId shr 1'i32
+    let warpN = warpId and 1'i32
+    let lane16 = lane and 15'i32
+    let laneHi = lane shr 4'i32
+    let tokBase = cint(blockIdx.x) * 32'i32
+    let wLr = tid shr 2'i32
+    let wQ4 = tid and 3'i32
+    let xLocalTok = tid shr 3'i32
+    let xColOff = (tid and 7'i32) * 8'i32
+    let gTok = tokBase + xLocalTok
+
+    let wb = cast[ptr UncheckedArray[uint8]](wBetaData)
+    let wa = if isSplit != 0'i32: cast[ptr UncheckedArray[uint8]](wAlphaData) else: wb
+    let x = cast[ptr UncheckedArray[cfloat]](xNorm)
+    let x16 = cast[ptr UncheckedArray[uint16]](xNorm)
+    let isAlphaRow = wLr >= nVHeads
+    let gRow = if isSplit != 0'i32 and isAlphaRow: wLr - nVHeads else: wLr
+    let wSrc = if isSplit != 0'i32 and isAlphaRow: wa else: wb
+    let rowValid = wLr < 2'i32 * nVHeads
+
+    when HippoRuntime == "CUDA":
+      let swzW = (int(wLr) and 7) shl 3
+      let swzX = (int(xLocalTok) and 7) shl 3
+    else:
+      let swzW = 0
+      let swzX = 0
+    let oLo = int(wLr) * Stride64 + ((int(wQ4) * 8) xor swzW)
+    let oHi = int(wLr) * Stride64 + ((int(wQ4) * 8 + 32) xor swzW)
+    let xDst = int(xLocalTok) * Stride64 + (int(xColOff) xor swzX)
+    let aRowOff = int(warpM * 16'i32)
+    let bRowOff = int(warpN * 16'i32)
+    let aTile = aRowOff * Stride64
+    let bTile = bRowOff * Stride64
+
+    when isSplitK:
+      let ks = cint(blockIdx.y)
+      let kTiles = nCols div 64'i32
+      let baseT = kTiles div kSplits
+      let remT = kTiles - baseT * kSplits
+      let tStart = ks * baseT + (if ks < remT: ks else: remT)
+      let tCnt = baseT + (if ks < remT: 1'i32 else: 0'i32)
+      let kStart = tStart * 64'i32
+      let kEnd = (tStart + tCnt) * 64'i32
+    else:
+      let kStart = 0'i32
+      let kEnd = nCols
+
+    let rowBytes = int64(nCols shr 5'i32) * 34'i64
+    let rowBaseBytes = int64(gRow) * rowBytes
+    let okX = if gTok < seqLen: 1'i32 else: 0'i32
+    let xRowOff = int64(if okX != 0'i32: gTok else: 0'i32) * int64(nCols) + int64(xColOff)
+    var xv {.noinit.}: WmmaX16Dev
+    if xFp16Flag != 0'i32 and kStart < kEnd:
+      wmmaLoad16BOutDev(addr xv, addr x16[xRowOff + int64(kStart)], okX)
+
+    var acc = hippoWmmaZeroF32()
+    var kBase = kStart
+    while kBase < kEnd:
+      if rowValid:
+        let blk0 = kBase shr 5'i32
+        let bs0 = rowBaseBytes + int64(blk0) * 34'i64
+        let d0 = hippoHalfToFloat(cast[ptr uint16](addr wSrc[bs0])[])
+        let d1 = hippoHalfToFloat(cast[ptr uint16](addr wSrc[bs0 + 34'i64])[])
+        let p0 = bs0 + int64(wQ4 * 8'i32)
+        let a0 = hippoLoadU32Aligned(addr wSrc[p0])
+        let a1 = hippoLoadU32Aligned(addr wSrc[p0 + 4'i64])
+        let a2 = hippoLoadU32Aligned(addr wSrc[p0 + 8'i64])
+        let q0a = (a0 shr 16'u32) or (a1 shl 16'u32)
+        let q0b = (a1 shr 16'u32) or (a2 shl 16'u32)
+        let p1 = bs0 + 36'i64 + int64(wQ4 * 8'i32)
+        let q1a = hippoLoadU32Aligned(addr wSrc[p1])
+        let q1b = hippoLoadU32Aligned(addr wSrc[p1 + 4'i64])
+        wmmaStoreHalf4U64(sW, oLo,
+          d0 * cfloat(cast[int8](q0a and 0xFF'u32)),
+          d0 * cfloat(cast[int8]((q0a shr 8'u32) and 0xFF'u32)),
+          d0 * cfloat(cast[int8]((q0a shr 16'u32) and 0xFF'u32)),
+          d0 * cfloat(cast[int8](q0a shr 24'u32)))
+        wmmaStoreHalf4U64(sW, oLo + 4,
+          d0 * cfloat(cast[int8](q0b and 0xFF'u32)),
+          d0 * cfloat(cast[int8]((q0b shr 8'u32) and 0xFF'u32)),
+          d0 * cfloat(cast[int8]((q0b shr 16'u32) and 0xFF'u32)),
+          d0 * cfloat(cast[int8](q0b shr 24'u32)))
+        wmmaStoreHalf4U64(sW, oHi,
+          d1 * cfloat(cast[int8](q1a and 0xFF'u32)),
+          d1 * cfloat(cast[int8]((q1a shr 8'u32) and 0xFF'u32)),
+          d1 * cfloat(cast[int8]((q1a shr 16'u32) and 0xFF'u32)),
+          d1 * cfloat(cast[int8](q1a shr 24'u32)))
+        wmmaStoreHalf4U64(sW, oHi + 4,
+          d1 * cfloat(cast[int8](q1b and 0xFF'u32)),
+          d1 * cfloat(cast[int8]((q1b shr 8'u32) and 0xFF'u32)),
+          d1 * cfloat(cast[int8]((q1b shr 16'u32) and 0xFF'u32)),
+          d1 * cfloat(cast[int8](q1b shr 24'u32)))
+      else:
+        cast[ptr uint64](addr sW[oLo])[] = 0'u64
+        cast[ptr uint64](addr sW[oLo + 4])[] = 0'u64
+        cast[ptr uint64](addr sW[oHi])[] = 0'u64
+        cast[ptr uint64](addr sW[oHi + 4])[] = 0'u64
+
+      if xFp16Flag != 0'i32:
+        wmmaStore16BToLdsDev(addr sX[xDst], addr xv)
+      elif okX != 0'i32:
+        let xSrc = gTok * nCols + kBase + xColOff
+        var v0, v1, v2, v3, v4, v5, v6, v7: cfloat
+        when declared(hippoLoadF32x4):
+          hippoLoadF32x4(addr x[xSrc], v0, v1, v2, v3)
+          hippoLoadF32x4(addr x[xSrc + 4'i32], v4, v5, v6, v7)
+        else:
+          v0 = x[xSrc]; v1 = x[xSrc + 1'i32]; v2 = x[xSrc + 2'i32]; v3 = x[xSrc + 3'i32]
+          v4 = x[xSrc + 4'i32]; v5 = x[xSrc + 5'i32]; v6 = x[xSrc + 6'i32]; v7 = x[xSrc + 7'i32]
+        wmmaStoreHalf4U64(sX, xDst, v0, v1, v2, v3)
+        wmmaStoreHalf4U64(sX, xDst + 4, v4, v5, v6, v7)
+      else:
+        cast[ptr uint64](addr sX[xDst])[] = 0'u64
+        cast[ptr uint64](addr sX[xDst + 4])[] = 0'u64
+      hippoSyncthreads()
+
+      let nxtK = kBase + 64'i32
+      if xFp16Flag != 0'i32 and nxtK < kEnd:
+        wmmaLoad16BOutDev(addr xv, addr x16[xRowOff + int64(nxtK)], okX)
+
+      template stepK(ko: static int) =
+        var fragA {.noinit.}: HippoWmmaTileFrag
+        var fragB {.noinit.}: HippoWmmaTileFrag
+        when HippoRuntime == "CUDA":
+          wmmaLoadTile16Swz64(fragA, addr sW[0], aRowOff, ko)
+          wmmaLoadTile16Swz64(fragB, addr sX[0], bRowOff, ko)
+        else:
+          wmmaLoadTile16(fragA, addr sW[aTile + ko], Stride64, lane16)
+          wmmaLoadTile16(fragB, addr sX[bTile + ko], Stride64, lane16)
+        acc = wmmaMmaNative(fragB, fragA, acc)
+      stepK(0); stepK(16); stepK(32); stepK(48)
+      hippoSyncthreads()
+      kBase = nxtK
+
+    let outCols = 2'i32 * nVHeads
+    when HippoRuntime == "CUDA":
+      let cg = lane shr 2'i32
+      let ct2 = (lane and 3'i32) shl 1'i32
+      let tok0 = tokBase + warpN * 16'i32 + cg
+      let tok1 = tok0 + 8'i32
+      let rLo0 = warpM * 16'i32 + ct2
+      let rHi0 = rLo0 + 8'i32
+      when isSplitK:
+        let dst = cast[ptr UncheckedArray[cfloat]](partOut)
+        let sliceBase = int64(ks) * int64(seqLen) * int64(outCols)
+        template stSplit(tok, r: cint, v: cfloat) =
+          if tok < seqLen and r < outCols:
+            dst[sliceBase + int64(tok) * int64(outCols) + int64(r)] = v
+        stSplit(tok0, rLo0, hippoWmmaGetF32(acc, 0))
+        stSplit(tok0, rLo0 + 1'i32, hippoWmmaGetF32(acc, 1))
+        stSplit(tok1, rLo0, hippoWmmaGetF32(acc, 2))
+        stSplit(tok1, rLo0 + 1'i32, hippoWmmaGetF32(acc, 3))
+        stSplit(tok0, rHi0, hippoWmmaGetF32(acc, 4))
+        stSplit(tok0, rHi0 + 1'i32, hippoWmmaGetF32(acc, 5))
+        stSplit(tok1, rHi0, hippoWmmaGetF32(acc, 6))
+        stSplit(tok1, rHi0 + 1'i32, hippoWmmaGetF32(acc, 7))
+      else:
+        let gOut = cast[ptr UncheckedArray[cfloat]](gateOut)
+        let bOut = cast[ptr UncheckedArray[cfloat]](betaOut)
+        let dtb = cast[ptr UncheckedArray[cfloat]](dtBias)
+        let ad = cast[ptr UncheckedArray[cfloat]](aData)
+        template stFused(tok, r: cint, v: cfloat) =
+          if tok < seqLen and r < outCols:
+            if r < nVHeads:
+              bOut[tok * nVHeads + r] = 1.0'f32 / (1.0'f32 + hippoExpf(-v))
+            else:
+              let h = r - nVHeads
+              let xGate = v + dtb[h]
+              let sp = if xGate > 20.0'f32: xGate else: hippoLog(1.0'f32 + hippoExpf(xGate))
+              gOut[tok * nVHeads + h] = ad[h] * sp
+        stFused(tok0, rLo0, hippoWmmaGetF32(acc, 0))
+        stFused(tok0, rLo0 + 1'i32, hippoWmmaGetF32(acc, 1))
+        stFused(tok1, rLo0, hippoWmmaGetF32(acc, 2))
+        stFused(tok1, rLo0 + 1'i32, hippoWmmaGetF32(acc, 3))
+        stFused(tok0, rHi0, hippoWmmaGetF32(acc, 4))
+        stFused(tok0, rHi0 + 1'i32, hippoWmmaGetF32(acc, 5))
+        stFused(tok1, rHi0, hippoWmmaGetF32(acc, 6))
+        stFused(tok1, rHi0 + 1'i32, hippoWmmaGetF32(acc, 7))
+    else:
+      wmmaFinalizeAcc(acc)
+      let r = warpM * 16'i32 + lane16
+      if r < outCols:
+        let tBase = tokBase + warpN * 16'i32 + laneHi
+        when isSplitK:
+          let dst = cast[ptr UncheckedArray[cfloat]](partOut)
+          let sliceBase = int64(ks) * int64(seqLen) * int64(outCols)
+          for i in 0 ..< 8:
+            let tok = tBase + cint(i * 2)
+            if tok < seqLen:
+              dst[sliceBase + int64(tok) * int64(outCols) + int64(r)] = hippoWmmaGetF32(acc, i)
+        else:
+          let gOut = cast[ptr UncheckedArray[cfloat]](gateOut)
+          let bOut = cast[ptr UncheckedArray[cfloat]](betaOut)
+          let dtb = cast[ptr UncheckedArray[cfloat]](dtBias)
+          let ad = cast[ptr UncheckedArray[cfloat]](aData)
+          if r < nVHeads:
+            for i in 0 ..< 8:
+              let tok = tBase + cint(i * 2)
+              if tok < seqLen:
+                let v = hippoWmmaGetF32(acc, i)
+                bOut[tok * nVHeads + r] = 1.0'f32 / (1.0'f32 + hippoExpf(-v))
+          else:
+            let h = r - nVHeads
+            let dtVal = dtb[h]
+            let aVal = ad[h]
+            for i in 0 ..< 8:
+              let tok = tBase + cint(i * 2)
+              if tok < seqLen:
+                let v = hippoWmmaGetF32(acc, i)
+                let xGate = v + dtVal
+                let sp = if xGate > 20.0'f32: xGate else: hippoLog(1.0'f32 + hippoExpf(xGate))
+                gOut[tok * nVHeads + h] = aVal * sp
+
+  proc deltaNetBaWmma64x32Q8_0Kernel(gateOut, betaOut, xNorm: ptr cfloat, wBetaData, wAlphaData: ptr uint8,
+                                     dtBias, aData: ptr cfloat, nCols, nVHeads, seqLen, isSplit, xFp16Flag: cint) {.hippoGlobal.} =
+    ## Opt #188: 256T 64x32 Bk64 PipeX+Swz64 single-launch Q8_0 DeltaNet Beta+Alpha+Gate WMMA prefill.
+    defineDeltaNetBaWmma64x32Q8_0Body(false)
+
+  proc deltaNetBaWmma64x32SplitQ8_0Kernel(partOut, xNorm: ptr cfloat, wBetaData, wAlphaData: ptr uint8,
+                                          nCols, nVHeads, seqLen, kSplits, isSplit, xFp16Flag: cint) {.hippoGlobal.} =
+    ## Opt #188: 256T 64x32 Bk64 PipeX+Swz64 Split-K Q8_0 DeltaNet Beta+Alpha WMMA prefill phase 1.
+    defineDeltaNetBaWmma64x32Q8_0Body(true)
+
   defineDeltaNetBaWmma64x16Kernel(deltaNetBaWmma64x16Q6KKernel, wmmaLoadTile64Q6K)
   defineDeltaNetBaWmma64x16Kernel(deltaNetBaWmma64x16Q4KKernel, wmmaLoadTile64Q4K)
   defineDeltaNetBaWmma64x16Kernel(deltaNetBaWmma64x16Q5KKernel, wmmaLoadTile64Q5K)
-  defineDeltaNetBaWmma64x16SplitKernel(deltaNetBaWmma64x16SplitQ8_0Kernel, wmmaLoadTile64Q8_0)
   defineDeltaNetBaWmma64x16SplitKernel(deltaNetBaWmma64x16SplitQ6KKernel, wmmaLoadTile64Q6K)
   defineDeltaNetBaWmma64x16SplitKernel(deltaNetBaWmma64x16SplitQ4KKernel, wmmaLoadTile64Q4K)
   defineDeltaNetBaWmma64x16SplitKernel(deltaNetBaWmma64x16SplitQ5KKernel, wmmaLoadTile64Q5K)
@@ -1282,10 +1518,35 @@ proc gpuDeltaNetBetaAlphaGateQuant*(gateOut, betaOut, xNorm, wBeta, wAlpha, dtBi
         var nc = nCols.cint; var nv = nVHeads.cint; var sl = seqLen.cint
         var sp = (if isSplit: 1'i32 else: 0'i32)
         var x16F = (if xIsFp16: 1'i32 else: 0'i32)
-        let tBlksInt = (seqLen + 15) div 16
-        let tBlks = uint32(tBlksInt)
         let kTiles = nCols div 64
         let cu = getCachedGpuCuCount()
+        if qType == GgmlTypeQ8_0:
+          let tBlksInt = (seqLen + 31) div 32
+          let tBlks = uint32(tBlksInt)
+          let targetBlocks = min(64, max(32, cu * 2))
+          var kSplits = if partBuf == nil or tBlksInt >= 16: 1
+                        else: min(8, max(1, (targetBlocks + tBlksInt - 1) div tBlksInt))
+          let sliceBytes = seqLen * 2 * nVHeads * sizeof(float32)
+          if kSplits > kTiles:
+            kSplits = kTiles
+          if sliceBytes > 0 and kSplits * sliceBytes > partBufBytes:
+            kSplits = partBufBytes div sliceBytes
+          let blkW = newDim3(256'u32)
+          if kSplits > 1:
+            var pp = partBuf; var ksp = kSplits.cint
+            hippoLaunchKernel(deltaNetBaWmma64x32SplitQ8_0Kernel,
+                              gridDim = newDim3(tBlks, kSplits.uint32), blockDim = blkW,
+                              stream = stream, args = hippoArgs(pp, xp, wb, wa, nc, nv, sl, ksp, sp, x16F))
+            let redBlks = uint32((seqLen * 2 * nVHeads + 255) div 256)
+            hippoLaunchKernel(deltaNetBaSplitReduceKernel, gridDim = newDim3(redBlks),
+                              blockDim = newDim3(256'u32), stream = stream,
+                              args = hippoArgs(go, bo, pp, dt, ad, nv, sl, ksp))
+          else:
+            hippoLaunchKernel(deltaNetBaWmma64x32Q8_0Kernel, gridDim = newDim3(tBlks), blockDim = blkW,
+                              stream = stream, args = hippoArgs(go, bo, xp, wb, wa, dt, ad, nc, nv, sl, sp, x16F))
+          return true
+        let tBlksInt = (seqLen + 15) div 16
+        let tBlks = uint32(tBlksInt)
         let targetBlocks = if cu >= 64: cu * 2 elif cu >= 16: cu * 4 else: max(1, cu * 2)
         var kSplits = if partBuf == nil: 1 else: min(8, max(1, (targetBlocks + tBlksInt - 1) div tBlksInt))
         let sliceBytes = seqLen * 2 * nVHeads * sizeof(float32)
@@ -1298,9 +1559,6 @@ proc gpuDeltaNetBetaAlphaGateQuant*(gateOut, betaOut, xNorm, wBeta, wAlpha, dtBi
           let gridS = newDim3(tBlks, kSplits.uint32)
           let blkW = newDim3(128'u32)
           case qType
-          of GgmlTypeQ8_0:
-            hippoLaunchKernel(deltaNetBaWmma64x16SplitQ8_0Kernel, gridDim = gridS, blockDim = blkW,
-                              stream = stream, args = hippoArgs(pp, xp, wb, wa, nc, nv, sl, ksp, sp, x16F))
           of GgmlTypeQ6K:
             hippoLaunchKernel(deltaNetBaWmma64x16SplitQ6KKernel, gridDim = gridS, blockDim = blkW,
                               stream = stream, args = hippoArgs(pp, xp, wb, wa, nc, nv, sl, ksp, sp, x16F))
@@ -1318,9 +1576,6 @@ proc gpuDeltaNetBetaAlphaGateQuant*(gateOut, betaOut, xNorm, wBeta, wAlpha, dtBi
         let grid1 = newDim3(tBlks)
         let blkW = newDim3(128'u32)
         case qType
-        of GgmlTypeQ8_0:
-          hippoLaunchKernel(deltaNetBaWmma64x16Q8_0Kernel, gridDim = grid1, blockDim = blkW,
-                            stream = stream, args = hippoArgs(go, bo, xp, wb, wa, dt, ad, nc, nv, sl, sp, x16F))
         of GgmlTypeQ6K:
           hippoLaunchKernel(deltaNetBaWmma64x16Q6KKernel, gridDim = grid1, blockDim = blkW,
                             stream = stream, args = hippoArgs(go, bo, xp, wb, wa, dt, ad, nc, nv, sl, sp, x16F))
