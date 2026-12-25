@@ -4,6 +4,19 @@
 
 **Date**: 2026-12-25 (verified live on Colab Blackwell G4, NVML verified, `Xid 0`, `4/4` native parity)
 
+### Matched A/B: Opt #193 (`6044d58`) vs Opt #192 (`8f2239a`)
+
+| Case | Metric | `8f2239a` (Opt #192) | `6044d58` (Opt #193) | Delta |
+|:-----|:-------|---------------------:|---------------------:|------:|
+| `pp2048_base` | `pp_tok_s` | `17,479.97` | `18,332.86` | **+4.88%** (`18.1x` vs WMMA OFF `1,013`) |
+| `pp512_base` | `pp_tok_s` | `9,932.79` | `10,361.33` | **+4.31%** (first >10k!) |
+| `b4_mtp3_lora_stoch` | `wall_tok_s` | `402.95` | `412.07` | **+2.26%** |
+| `b1_mtp3_lora_greedy` | `wall_tok_s` | `209.42` | `210.54` | **+0.53%** |
+| `b1_mtp3_lora_stoch` | `wall_tok_s` | `183.17` | `184.59` | **+0.78%** |
+
+- `pp2048_base`: `moe_exp 45.859 -> 44.601 ms/step (-1.258 ms)`; `pp512_base`: `moe_exp 28.911 -> 27.286 ms/step (-1.625 ms)` via `defineWmmaFusedGateUpQ8_0Bk64F16XFastKernel` (`64x64` + `64x32` adaptive dispatch, 4B-aligned `PipeW+PipeX`, `Swz64`, 0-shuffle coalesced `STG.128` NT; `0` spills, `114`/`72` regs, `-39.8%`/`-63.0%` SASS insns, `0 LDG.E.U8`/`SHFL`).
+- Remaining #1 compute hotspot (`6044d58`): `moe_exp` (`44.601 ms/step` `38.3%` on `pp2048_base`, `27.286 ms/step` `52.5%` on `pp512_base`), `#2`: `deltanet` (`31.713 ms` / `11.905 ms`), `#3`: `qsa` (`20.138 ms` / `4.666 ms`), `#4`: `hc` (`14.434 ms` / `5.550 ms`).
+
 ### Matched A/B: Opt #192 (`8f2239a`) vs Opt #191 (`70c3c8e`)
 
 | Case | Metric | `70c3c8e` (Opt #191) | `8f2239a` (Opt #192) | Delta |
