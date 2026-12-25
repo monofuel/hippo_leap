@@ -19307,7 +19307,7 @@ proc testOpt199SwarQ5Q8AndStage1Coal(stream: HippoStream) =
   echo "PASS: testOpt199SwarQ5Q8AndStage1Coal"
 
 proc testOpt200LinearQ8_0_128x128AndSeq55Fp32Guard(stream: HippoStream) =
-  ## Opt #200: Verify 256T 128x128 SWAR-FP16 Q8_0 F16-X GEMM (both FP16 and FP32 outputs, full [-128..127] range) and seqLen=55 FP32-x Q8_0/F32 parity.
+  ## Opt #200/#201: Verify SWAR-FP16 Q8_0 F16-X GEMM at large grid (FP16 and FP32 outputs, full [-128..127] range) and seqLen=55 FP32-x Q8_0 parity.
   when HasWmma16:
     if not gpuSupportsWmma16():
       echo "PASS: testOpt200LinearQ8_0_128x128AndSeq55Fp32Guard (WMMA disabled)"
@@ -19315,7 +19315,7 @@ proc testOpt200LinearQ8_0_128x128AndSeq55Fp32Guard(stream: HippoStream) =
     const
       Rows128 = 4096
       Cols128 = 128
-      Sl128 = 900  # (4096/128) * ((900+127)/128) = 32 * 8 = 256 -> hits 128x128 kernel on CUDA
+      Sl128 = 900
       Sl55 = 55
     let nBlk = Cols128 div 32
     let sliceBytes = Rows128 * nBlk * 34

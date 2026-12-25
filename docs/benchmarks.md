@@ -4,6 +4,18 @@
 
 **Date**: 2026-12-25 (verified live on Colab Blackwell G4, NVML verified, `Xid 0`, `4/4` native parity)
 
+### Matched A/B: Opt #200 (`4fde422`) vs Opt #197 (`eb0637c`) (Diagnostic)
+
+| Case | Metric | `eb0637c` (Opt #197) | `4fde422` (Opt #200) | Delta |
+|:-----|:-------|---------------------:|---------------------:|------:|
+| `b1_mtp3_lora_stoch` | `wall_tok_s` | `185.37` | **`227.90`** | **+22.94%** (55-tok prefill `-14.7%`!) |
+| `b4_mtp3_lora_stoch` | `wall_tok_s` | `386.00` | **`397.35`** | **+2.94%** (prefill `-9.66 ms`, decode `26.25 -> 25.94 ms`) |
+| `pp512_base` | `pp_tok_s` | `11,163.28` | `11,019.95` | -1.28% (`128x128 Q8_0` regressed `deltanet +0.52 ms`) |
+| `pp2048_base` | `pp_tok_s` | `19,915.46` | `19,687.76` | -1.14% (`128x128 Q8_0` regressed `deltanet/qsa +5.18 ms`) |
+| `b1_mtp3_lora_greedy` | `wall_tok_s` | `206.56` | `194.01` | -6.08% (prefill `-10.07 ms`, decode faster `13.33 -> 13.31 ms`, `156 -> 171` MTP steps) |
+
+- Confirmed keepers: `not xIsFp16 >= 64` fix (`b1` 55-tok prefill `66.55 -> 56.49 ms/step`, `-15.1%`), `hcUp PipeW` (`hc 13.84 -> 13.74 ms` / `5.12 -> 5.01 ms`), and Opt #199 `moe_exp` (`41.83 -> 41.51 ms` / `24.57 -> 24.28 ms`). Reverted `linearQ8_0Wmma128x128Bk64F16XKernel` (`+5.18 ms` on `pp2048`) in Opt #201.
+
 ### Matched A/B: Opt #199 (`60d4a33`) vs Opt #197 (`eb0637c`)
 
 | Case | Metric | `eb0637c` (Opt #197) | `60d4a33` (Opt #199) | Delta |
