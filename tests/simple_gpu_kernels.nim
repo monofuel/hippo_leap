@@ -18130,6 +18130,114 @@ proc testOpt191MoeDownFlat128Q6kAlignedSwz(stream: HippoStream) =
     discard stream
   echo "PASS: testOpt191MoeDownFlat128Q6kAlignedSwz"
 
+proc testOpt192HcDownInj4MBlk128Q8_0(stream: HippoStream) =
+  ## Verify Opt #192 Q8_0 64x128 4B-aligned PipeW+PipeX Swz64 HC Down+Inject (direct & Split-K, FP16/FP32 out, fused/separate, odd/even hc).
+  when HasWmma16:
+    if not gpuSupportsWmma16():
+      echo "SKIP: testOpt192HcDownInj4MBlk128Q8_0 (no WMMA16)"
+      return
+    const
+      HcDim = 512
+      HcLr = 256
+    proc makeQ8Bytes(nRows, nCols, seed: int): seq[uint8] =
+      let nBlk = nCols div 32
+      result = newSeq[uint8](nRows * nBlk * 34)
+      for r in 0 ..< nRows:
+        for b in 0 ..< nBlk:
+          let off = (r * nBlk + b) * 34
+          let d = quant.floatToHalf(0.015'f32 + float32((r * 7 + b * 3 + seed) mod 9) * 0.003'f32)
+          result[off] = uint8(d and 0xFF'u16)
+          result[off + 1] = uint8(d shr 8)
+          for j in 0 ..< 32:
+            let q = int8(((r * 13 + b * 5 + j * 11 + seed) mod 25) - 12)
+            result[off + 2 + j] = cast[uint8](q)
+
+    type Case192 = tuple[sl, hc: int, wantInj, sepInj, loFp16, forceDirect: bool]
+    let cases: seq[Case192] = @[
+      (192, 4, true, false, true, false),
+      (192, 4, true, false, true, true),
+      (135, 4, true, true, false, false),
+      (135, 4, true, true, false, true),
+      (135, 3, true, false, true, false),
+      (135, 3, true, false, true, true),
+      (135, 4, false, false, false, false),
+      (135, 4, false, false, true, true),
+    ]
+    for tc in cases:
+      let sl = tc.sl
+      let hc = tc.hc
+      let outCols = if tc.wantInj: HcLr + hc else: HcLr
+      var x32H = newSeq[float32](sl * HcDim)
+      var x16H = newSeq[uint16](sl * HcDim)
+      for i in 0 ..< x32H.len:
+        let h = quant.floatToHalf(float32(((i * 17 + 3) mod 23) - 11) * 0.03'f32)
+        x16H[i] = h
+        x32H[i] = quant.halfToFloat(h)
+      var wFusedH = makeQ8Bytes(HcLr + hc, HcDim, 1921)
+      var wDownH = makeQ8Bytes(HcLr, HcDim, 1922)
+      var wInjH = makeQ8Bytes(hc, HcDim, 1923)
+      var x32B = uploadGpuBuf(addr x32H[0], x32H.len * 4, stream)
+      var x16B = uploadGpuBuf(addr x16H[0], x16H.len * 2, stream)
+      var wFusedB = uploadGpuBuf(addr wFusedH[0], wFusedH.len, stream)
+      var wDownB = uploadGpuBuf(addr wDownH[0], wDownH.len, stream)
+      var wInjB = uploadGpuBuf(addr wInjH[0], wInjH.len, stream)
+      let sliceBytes = sl * outCols * sizeof(float32)
+      let partBytes = if tc.forceDirect: sliceBytes else: sliceBytes * 16
+      var partB = allocGpuBuf(partBytes)
+      var loRefB = allocGpuBuf(sl * HcLr * 4)
+      var injRefB = allocGpuBuf(sl * hc * 4)
+      var loOutB = allocGpuBuf(sl * HcLr * (if tc.loFp16: 2 else: 4))
+      var injOutB = allocGpuBuf(sl * hc * 4)
+
+      let wdPtr = if tc.sepInj: wDownB.devPtr else: wFusedB.devPtr
+      let wiPtr = if tc.sepInj: wInjB.devPtr else: nil
+      for t in 0 ..< sl:
+        let xOff = cast[pointer](cast[uint](x32B.devPtr) + uint(t * HcDim * 4))
+        let loOff = cast[pointer](cast[uint](loRefB.devPtr) + uint(t * HcLr * 4))
+        let injOff = cast[pointer](cast[uint](injRefB.devPtr) + uint(t * hc * 4))
+        doAssert gpuHcDownInjectSiluQuant(loOff, (if tc.wantInj: injOff else: nil), xOff, wdPtr, wiPtr,
+                                          GgmlTypeQ8_0, GgmlTypeQ8_0, HcDim, HcLr, hc, 1,
+                                          tc.wantInj, tc.sepInj, stream, xnIsFp16 = false)
+      doAssert gpuHcDownInjectSiluPrefillWmma(loOutB.devPtr, (if tc.wantInj: injOutB.devPtr else: nil),
+                                              partB.devPtr, x16B.devPtr, wdPtr, wiPtr,
+                                              GgmlTypeQ8_0, GgmlTypeQ8_0, HcDim, HcLr, hc, sl, partBytes,
+                                              tc.wantInj, tc.sepInj, stream,
+                                              xnIsFp16 = true, loOutFp16 = tc.loFp16)
+      hippoStreamSynchronize(stream)
+
+      var loRef = newSeq[float32](sl * HcLr)
+      hippoMemcpy(addr loRef[0], loRefB.devPtr, loRef.len * 4, HippoMemcpyDeviceToHost)
+      if tc.loFp16:
+        var loGot16 = newSeq[uint16](sl * HcLr)
+        hippoMemcpy(addr loGot16[0], loOutB.devPtr, loGot16.len * 2, HippoMemcpyDeviceToHost)
+        for i in 0 ..< loRef.len:
+          let g = quant.halfToFloat(loGot16[i])
+          let tol = max(8e-3'f32, abs(loRef[i]) * 1.5e-2'f32)
+          doAssert approxEq(g, loRef[i], tol),
+            "opt192 Q8_0 hcDown lo16 mismatch tc=" & $tc & " i=" & $i & " got=" & $g & " ref=" & $loRef[i]
+      else:
+        var loGot = newSeq[float32](sl * HcLr)
+        hippoMemcpy(addr loGot[0], loOutB.devPtr, loGot.len * 4, HippoMemcpyDeviceToHost)
+        for i in 0 ..< loRef.len:
+          let tol = max(5e-3'f32, abs(loRef[i]) * 1e-2'f32)
+          doAssert approxEq(loGot[i], loRef[i], tol),
+            "opt192 Q8_0 hcDown lo32 mismatch tc=" & $tc & " i=" & $i & " got=" & $loGot[i] & " ref=" & $loRef[i]
+      if tc.wantInj:
+        var injRef = newSeq[float32](sl * hc)
+        var injGot = newSeq[float32](sl * hc)
+        hippoMemcpy(addr injRef[0], injRefB.devPtr, injRef.len * 4, HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr injGot[0], injOutB.devPtr, injGot.len * 4, HippoMemcpyDeviceToHost)
+        for i in 0 ..< injRef.len:
+          let tol = max(5e-3'f32, abs(injRef[i]) * 1e-2'f32)
+          doAssert approxEq(injGot[i], injRef[i], tol),
+            "opt192 Q8_0 hcDown inj mismatch tc=" & $tc & " i=" & $i & " got=" & $injGot[i] & " ref=" & $injRef[i]
+
+      freeGpuBuf(x32B); freeGpuBuf(x16B); freeGpuBuf(wFusedB); freeGpuBuf(wDownB); freeGpuBuf(wInjB)
+      freeGpuBuf(partB); freeGpuBuf(loRefB); freeGpuBuf(injRefB); freeGpuBuf(loOutB); freeGpuBuf(injOutB)
+  else:
+    discard stream
+  echo "PASS: testOpt192HcDownInj4MBlk128Q8_0"
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -18269,6 +18377,7 @@ proc main() =
   runSubTest(testOpt189HcUpQ8_0Fast256)
   runSubTest(testOpt190LinearQ8_0Wmma64x128PipeSwz)
   runSubTest(testOpt191MoeDownFlat128Q6kAlignedSwz)
+  runSubTest(testOpt192HcDownInj4MBlk128Q8_0)
 
 when isMainModule:
   main()

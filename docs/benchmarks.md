@@ -4,6 +4,19 @@
 
 **Date**: 2026-12-25 (verified live on Colab Blackwell G4, NVML verified, `Xid 0`, `4/4` native parity)
 
+### Matched A/B: Opt #191 (`70c3c8e`) vs Opt #190 (`306bb77`)
+
+| Case | Metric | `306bb77` (Opt #190) | `70c3c8e` (Opt #191) | Delta |
+|:-----|:-------|---------------------:|---------------------:|------:|
+| `pp2048_base` | `pp_tok_s` | `15,920.32` | `16,781.45` | **+5.41%** (`16.6x` vs WMMA OFF `1,013`) |
+| `pp512_base` | `pp_tok_s` | `9,325.36` | `9,497.58` | **+1.85%** |
+| `b4_mtp3_lora_stoch` | `wall_tok_s` | `399.59` | `412.14` | **+3.14%** |
+| `b1_mtp3_lora_greedy` | `wall_tok_s` | `209.41` | `210.00` | **+0.28%** |
+| `b1_mtp3_lora_stoch` | `wall_tok_s` | `183.24` | `183.67` | **+0.23%** |
+
+- `pp2048_base`: `moe_exp 47.551 -> 45.886 ms/step (-1.665 ms)`; `pp512_base`: `moe_exp 29.603 -> 28.725 ms/step (-0.878 ms)` via uniform 4B-aligned `Q6_K` loader + `Swz64` conflict-free `ldmatrix` + 0-shuffle BF16 `STG.128` epilogue in `moeDownFlat128x64PairQ6KKernel` / `moeDownFlat128x32PairQ6KKernel` (`0` spills, `64` regs `4` blocks/SM on `Flat128x32`, `-55%` to `-56.5%` SASS insns, `0 LDG.U8`/`STS.U16`/`SHFL`).
+- Remaining #1 compute hotspot (`70c3c8e`): `moe_exp` (`45.886 ms/step` `35.6%` on `pp2048_base`, `28.725 ms/step` `50.5%` on `pp512_base`); next: `deltanet` (`31.984 ms/step`), `hc` (`24.823 ms/step`), `qsa` (`20.230 ms/step`).
+
 ### Matched A/B: Opt #190 (`306bb77`) vs Opt #189 (`b9ecc6b`)
 
 | Case | Metric | `b9ecc6b` (Opt #189) | `306bb77` (Opt #190) | Delta |
