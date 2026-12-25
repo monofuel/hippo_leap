@@ -4,6 +4,19 @@
 
 **Date**: 2026-12-25 (verified live on Colab Blackwell G4, NVML verified, `Xid 0`, `4/4` native parity)
 
+### Matched A/B: Opt #196 (`d81ef74`) vs Opt #195 (`bc57275`)
+
+| Case | Metric | `bc57275` (Opt #195) | `d81ef74` (Opt #196) | Delta |
+|:-----|:-------|---------------------:|---------------------:|------:|
+| `pp2048_base` | `pp_tok_s` | `19,650.40` | **`20,703.72`** | **+5.36%** (`20.4x` vs WMMA OFF `1,013`) |
+| `pp512_base` | `pp_tok_s` | `10,406.95` | **`10,625.62`** | **+2.10%** (new record!) |
+| `b4_mtp3_lora_stoch` | `wall_tok_s` | `387.70` | `399.24` | **+2.98%** |
+| `b1_mtp3_lora_greedy` | `wall_tok_s` | `206.59` | `206.87` | **+0.14%** |
+| `b1_mtp3_lora_stoch` | `wall_tok_s` | `185.30` | `185.65` | **+0.19%** |
+
+- `pp2048_base`: `deltanet 32.079 -> 30.255 ms/step (-1.824 ms)`, wall `106.278 -> 104.188 ms/step`; `pp512_base`: `deltanet 12.102 -> 11.681 ms/step (-0.421 ms)` via native CUDA `C=32` blockwise-inverse WY Stage 1 (`92` regs, `0` spills) + `C=32` `V32` Stage 2 (`128` blocks = `1.0` wave on 188 Blackwell SMs, `0` SHFL/STS.U16/spills, `168` regs, `32 KB` smem) + zero-barrier Vec4 `conv1d`-with-Z (`568` insns, `0` barriers/`CALL`/`LDG.U8/16`), plus `seqLen >= 32` WY/FP16-X prefill unlock.
+- Remaining `d81ef74` hotspots (`pp2048_base` `104.188 ms/step` / `pp512_base` `51.569 ms/step` / `b4_mtp3_lora_stoch` decode `26.263 ms/step`): `#1` `moe_exp` (`41.695 ms` / `27.556 ms` / `6.685 ms`), `#2` `deltanet` (`30.255 ms` / `11.681 ms` / `6.133 ms`), `#3` `hc` (`13.842 ms` / `5.069 ms` / `3.601 ms`), `#4` `qsa` (`12.462 ms` / `4.214 ms` / `2.151 ms`).
+
 ### Matched A/B: Opt #195 (`bc57275`) vs Opt #194 (`17b9029`)
 
 | Case | Metric | `17b9029` (Opt #194) | `bc57275` (Opt #195) | Delta |
