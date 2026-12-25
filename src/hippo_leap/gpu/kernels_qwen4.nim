@@ -6119,8 +6119,10 @@ when HasWmma16:
         wmmaLoad32BOutDev(addr xv1, addr lo16[gt1 * 256'i32 + kCol + xQ], okT1)
 
         let bs0 = rowBs + int64(sp) * 68'i64
-        let d0 = hippoHalfToFloat(cast[ptr uint16](addr w[bs0])[])
-        let d1 = hippoHalfToFloat(cast[ptr uint16](addr w[bs0 + 34'i64])[])
+        let d0U = cast[ptr uint16](addr w[bs0])[]
+        let d1U = cast[ptr uint16](addr w[bs0 + 34'i64])[]
+        let d0H2 = uint32(d0U) or (uint32(d0U) shl 16'u32)
+        let d1H2 = uint32(d1U) or (uint32(d1U) shl 16'u32)
         let p0 = bs0 + int64(wSub * 8'i32)
         let a0 = hippoLoadU32Aligned(addr w[p0])
         let a1 = hippoLoadU32Aligned(addr w[p0 + 4'i64])
@@ -6130,26 +6132,10 @@ when HasWmma16:
         let p1 = bs0 + 36'i64 + int64(wSub * 8'i32)
         let q1a = hippoLoadU32Aligned(addr w[p1])
         let q1b = hippoLoadU32Aligned(addr w[p1 + 4'i64])
-        wmmaStoreHalf4U64(sW, oLo,
-          d0 * cfloat(cast[int8](q0a and 0xFF'u32)),
-          d0 * cfloat(cast[int8]((q0a shr 8'u32) and 0xFF'u32)),
-          d0 * cfloat(cast[int8]((q0a shr 16'u32) and 0xFF'u32)),
-          d0 * cfloat(cast[int8](q0a shr 24'u32)))
-        wmmaStoreHalf4U64(sW, oLo + 4,
-          d0 * cfloat(cast[int8](q0b and 0xFF'u32)),
-          d0 * cfloat(cast[int8]((q0b shr 8'u32) and 0xFF'u32)),
-          d0 * cfloat(cast[int8]((q0b shr 16'u32) and 0xFF'u32)),
-          d0 * cfloat(cast[int8](q0b shr 24'u32)))
-        wmmaStoreHalf4U64(sW, oHi,
-          d1 * cfloat(cast[int8](q1a and 0xFF'u32)),
-          d1 * cfloat(cast[int8]((q1a shr 8'u32) and 0xFF'u32)),
-          d1 * cfloat(cast[int8]((q1a shr 16'u32) and 0xFF'u32)),
-          d1 * cfloat(cast[int8](q1a shr 24'u32)))
-        wmmaStoreHalf4U64(sW, oHi + 4,
-          d1 * cfloat(cast[int8](q1b and 0xFF'u32)),
-          d1 * cfloat(cast[int8]((q1b shr 8'u32) and 0xFF'u32)),
-          d1 * cfloat(cast[int8]((q1b shr 16'u32) and 0xFF'u32)),
-          d1 * cfloat(cast[int8](q1b shr 24'u32)))
+        cast[ptr uint64](addr sW[oLo])[] = wmmaUnpackQ8Half4U64Dev(q0a, d0H2)
+        cast[ptr uint64](addr sW[oLo + 4])[] = wmmaUnpackQ8Half4U64Dev(q0b, d0H2)
+        cast[ptr uint64](addr sW[oHi])[] = wmmaUnpackQ8Half4U64Dev(q1a, d1H2)
+        cast[ptr uint64](addr sW[oHi + 4])[] = wmmaUnpackQ8Half4U64Dev(q1b, d1H2)
 
         when HippoRuntime == "CUDA":
           wmmaStore32BToLdsPairDev(addr sX[dBaseX0a], addr sX[dBaseX0b], addr xv0)
@@ -6783,7 +6769,7 @@ proc gpuHcUpGatedMeanQuant*(mixedOut, xn, lo, wUpData: pointer,
           gpuConvertF32ToF16(xFp16Out, mixedOut, seqLen * nEmb, stream)
         return true
     if ((gpuSupportsWmma16() and
-         (seqLen >= PrefillWmmaMinSeq or (seqLen >= 9 and seqLen <= 32 and hcLowRank == 256 and qType == GgmlTypeQ4K))) or
+         (seqLen >= 64 or (seqLen >= 9 and seqLen <= 32 and hcLowRank == 256 and qType == GgmlTypeQ4K))) or
         (gpuSupportsSmallWmma16() and ((seqLen >= 5) or (seqLen == 4 and hcLowRank == 256 and qType == GgmlTypeQ4K)))) and
        hcLowRank >= 256 and (hcLowRank and 255) == 0 and
        qType in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeQ8_0]:
@@ -15134,28 +15120,12 @@ when HasWmma16:
       var kCol = kStart
       while kCol < kEnd:
         if okRow:
-          let d0 = hippoHalfToFloat(pD0)
-          let d1 = hippoHalfToFloat(pD1)
-          wmmaStoreHalf4U64(sW, oLo,
-            d0 * cfloat(cast[int8](pQ0a and 0xFF'u32)),
-            d0 * cfloat(cast[int8]((pQ0a shr 8'u32) and 0xFF'u32)),
-            d0 * cfloat(cast[int8]((pQ0a shr 16'u32) and 0xFF'u32)),
-            d0 * cfloat(cast[int8](pQ0a shr 24'u32)))
-          wmmaStoreHalf4U64(sW, oLo + 4,
-            d0 * cfloat(cast[int8](pQ0b and 0xFF'u32)),
-            d0 * cfloat(cast[int8]((pQ0b shr 8'u32) and 0xFF'u32)),
-            d0 * cfloat(cast[int8]((pQ0b shr 16'u32) and 0xFF'u32)),
-            d0 * cfloat(cast[int8](pQ0b shr 24'u32)))
-          wmmaStoreHalf4U64(sW, oHi,
-            d1 * cfloat(cast[int8](pQ1a and 0xFF'u32)),
-            d1 * cfloat(cast[int8]((pQ1a shr 8'u32) and 0xFF'u32)),
-            d1 * cfloat(cast[int8]((pQ1a shr 16'u32) and 0xFF'u32)),
-            d1 * cfloat(cast[int8](pQ1a shr 24'u32)))
-          wmmaStoreHalf4U64(sW, oHi + 4,
-            d1 * cfloat(cast[int8](pQ1b and 0xFF'u32)),
-            d1 * cfloat(cast[int8]((pQ1b shr 8'u32) and 0xFF'u32)),
-            d1 * cfloat(cast[int8]((pQ1b shr 16'u32) and 0xFF'u32)),
-            d1 * cfloat(cast[int8](pQ1b shr 24'u32)))
+          let d0H2 = uint32(pD0) or (uint32(pD0) shl 16'u32)
+          let d1H2 = uint32(pD1) or (uint32(pD1) shl 16'u32)
+          cast[ptr uint64](addr sW[oLo])[] = wmmaUnpackQ8Half4U64Dev(pQ0a, d0H2)
+          cast[ptr uint64](addr sW[oLo + 4])[] = wmmaUnpackQ8Half4U64Dev(pQ0b, d0H2)
+          cast[ptr uint64](addr sW[oHi])[] = wmmaUnpackQ8Half4U64Dev(pQ1a, d1H2)
+          cast[ptr uint64](addr sW[oHi + 4])[] = wmmaUnpackQ8Half4U64Dev(pQ1b, d1H2)
         else:
           cast[ptr uint64](addr sW[oLo])[] = 0'u64; cast[ptr uint64](addr sW[oLo + 4])[] = 0'u64
           cast[ptr uint64](addr sW[oHi])[] = 0'u64; cast[ptr uint64](addr sW[oHi + 4])[] = 0'u64
@@ -15463,7 +15433,7 @@ proc gpuHcDownInjectSiluPrefillWmma*(loOut, injectOut, partBuf, xn, wDownData, w
     let mBlocksLo = (hcLowRank + WmmaBm - 1) div WmmaBm
     let canSmallPipe4M = seqLen >= 9 and seqLen <= 32 and ((not wantInject) or mBlocksLo >= hc) and
                          effInjType == GgmlTypeQ4K and qDownType in [GgmlTypeQ4K, GgmlTypeQ6K]
-    if not (gpuSupportsSmallWmma16() or (gpuSupportsWmma16() and (seqLen >= PrefillWmmaMinSeq or canSmallPipe4M))):
+    if not (gpuSupportsSmallWmma16() or (gpuSupportsWmma16() and (seqLen >= 64 or canSmallPipe4M))):
       return false
     let supported =
       (qDownType == GgmlTypeQ4K and effInjType == GgmlTypeQ4K) or

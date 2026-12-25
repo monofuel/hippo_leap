@@ -4,6 +4,18 @@
 
 **Date**: 2026-12-25 (verified live on Colab Blackwell G4, NVML verified, `Xid 0`, `4/4` native parity)
 
+### Matched A/B: Opt #198 (`bd32713`) vs Opt #197 (`eb0637c`) (Diagnostic)
+
+| Case | Metric | `eb0637c` (Opt #197) | `bd32713` (Opt #198) | Delta |
+|:-----|:-------|---------------------:|---------------------:|------:|
+| `pp2048_base` | `pp_tok_s` | `19,963.73` | `20,441.77` | **+2.39%** (profiled `moe_exp +2.058 ms`) |
+| `pp512_base` | `pp_tok_s` | `11,168.61` | `11,277.60` | **+0.98%** (`deltanet -0.149 ms`) |
+| `b4_mtp3_lora_stoch` | `wall_tok_s` | `383.83` | **`407.43`** | **+6.15%** |
+| `b1_mtp3_lora_greedy` | `wall_tok_s` | `206.46` | `204.11` | -1.14% (`156 -> 162` MTP steps) |
+| `b1_mtp3_lora_stoch` | `wall_tok_s` | `185.39` | **`190.11`** | **+2.55%** |
+
+- Stage profile isolated two clear winners (`C32 V16 DeltaNet` `-0.344 ms` on `pp2048` / `-0.149 ms` on `pp512`, and `PrefillWmmaMinSeq=33` on base trunk `deltanet -8.597 ms`, `qsa -0.768 ms`, `ple -0.282 ms` on 55-tok prefill) and two regressions reverted in Opt #199 (`128x128` MoE `+2.058 ms` on `pp2048`, and `seqLen=55` LoRA/HC/MoE `+16.49 ms`).
+
 ### Matched A/B: Opt #197 (`eb0637c`) vs Opt #196 (`d81ef74`)
 
 | Case | Metric | `d81ef74` (Opt #196) | `eb0637c` (Opt #197) | Delta |

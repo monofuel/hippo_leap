@@ -4322,7 +4322,7 @@ proc runGatedAttention(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                           kvScaleOffBytes = kvScaleOff)
   elif (not useMrope) and hp.headDim <= GpuBlockSize:
     var faTmpQ, faTmpK, faTmpV: pointer = nil
-    if hasLora and xF16 != nil and (not useDevPos) and seqLen >= PrefillWmmaMinSeq:
+    if hasLora and xF16 != nil and (not useDevPos) and seqLen >= 64:
       let pQ = engine.lora.layers[layerIdx].wq
       let pK = engine.lora.layers[layerIdx].wk
       let pV = engine.lora.layers[layerIdx].wv
@@ -4949,7 +4949,7 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
     xF16 = engine.ws.xFp16.devPtr
   var dnTmpWqkv, dnTmpZ, dnTmpAlpha, dnTmpBeta: pointer = nil
   if (not isBatch) and canFuseConv and (not hasFusedZ) and (not canDualQkvZ) and
-     hasLora and xF16 != nil and seqLen >= PrefillWmmaMinSeq:
+     hasLora and xF16 != nil and seqLen >= 64:
     let pQkv = engine.lora.layers[layerIdx].wqkv
     let pZ = engine.lora.layers[layerIdx].ssmGate
     let pAl = engine.lora.layers[layerIdx].ssmAlpha
@@ -5536,7 +5536,7 @@ proc runDenseFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, seqLen: i
   let hasLora = engine.lora.active and layerIdx >= 0 and layerIdx < engine.lora.layers.len
   if hasLora and (engine.lora.layers[layerIdx].wGate.rank > 0 or engine.lora.layers[layerIdx].wUp.rank > 0):
     var xF16: pointer = nil
-    if seqLen >= PrefillWmmaMinSeq and engine.ws.xFp16.devPtr != nil and
+    if seqLen >= 64 and engine.ws.xFp16.devPtr != nil and
        engine.ws.xFp16.sizeBytes >= seqLen * lw.wGate.nCols * sizeof(uint16) and
        (canLinearWmmaFp16X(lw.wGate, seqLen) or canLinearWmmaFp16X(lw.wUp, seqLen)):
       xF16 = engine.ws.xFp16.devPtr
@@ -6074,7 +6074,7 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
 
   var xF16: pointer = nil
   when HasWmma16:
-    if gpuSupportsWmma16() and seqLen >= PrefillWmmaMinSeq and engine.ws.xFp16.devPtr != nil and
+    if gpuSupportsWmma16() and seqLen >= 64 and engine.ws.xFp16.devPtr != nil and
        engine.ws.xFp16.sizeBytes >= seqLen * hp.nEmb * sizeof(uint16):
       xF16 = engine.ws.xFp16.devPtr
       if not xFp16Precomputed:
@@ -6316,7 +6316,7 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
 
     let useBf16Hc = (not useDevPos) and
                     ((if gpuSupportsSmallWmma16(): seqLen >= 5 else: seqLen >= 17) or
-                     ((not isBatch) and (not allTokenLogits) and seqLen >= PrefillWmmaMinSeq)) and
+                     ((not isBatch) and (not allTokenLogits) and seqLen >= 64)) and
                     hp.nEmb == 2048 and hp.nLayer >= 2 and
                     engine.ws.hcStateBf16.devPtr != nil and
                     engine.ws.hcStateBf16.sizeBytes >= seqLen * hp.hcMult * hp.nEmb * sizeof(uint16)
@@ -6337,7 +6337,7 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
         attnXnPrecomputed = false
         attnXnIsFp16 = false
 
-      let hcX16Ptr = if (not isBatch) and (not useDevPos) and seqLen >= PrefillWmmaMinSeq and
+      let hcX16Ptr = if (not isBatch) and (not useDevPos) and seqLen >= 64 and
                         engine.ws.xFp16.devPtr != nil and
                         engine.ws.xFp16.sizeBytes >= seqLen * hp.nEmb * sizeof(uint16):
                        engine.ws.xFp16.devPtr
@@ -6350,7 +6350,7 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
                              seqLen <= 32 and hp.hcLowRank == 256 and
                              engine.ws.xFp16.devPtr != nil and
                              engine.ws.xFp16.sizeBytes >= seqLen * hp.nEmb * sizeof(uint16)
-      let wantBlockOutF16 = (not isBatch) and (not useDevPos) and seqLen >= PrefillWmmaMinSeq and hp.nEmb == 2048
+      let wantBlockOutF16 = (not isBatch) and (not useDevPos) and seqLen >= 64 and hp.nEmb == 2048
       let hasLayerLora = engine.lora.active and l >= 0 and l < engine.lora.layers.len
       let hasShLora = hasLayerLora and engine.lora.layers[l].hasSharedLora
       let hasSsmBaLora = hasLayerLora and engine.lora.layers[l].hasSsmBaLora
@@ -6521,7 +6521,7 @@ proc forwardGpuBody(engine: var HippoEngine, hp: HParams,
       var fusedMoeHcIsFinal = false
       var fusedMoeHcTile4F16 = false
       if lw.moeRouterW.buf.devPtr != nil:
-        let nextCanFuseHc = useBf16Hc and hcInBf16 and seqLen >= PrefillWmmaMinSeq and hp.nEmb == 2048 and
+        let nextCanFuseHc = useBf16Hc and hcInBf16 and seqLen >= 64 and hp.nEmb == 2048 and
                             l < hp.nLayer - 1 and not engine.weights.layers[l + 1].hasPle
         var fuseNextXnF16 = false
         if nextCanFuseHc:
@@ -7084,7 +7084,7 @@ proc runMtpForwardBody(engine: var HippoEngine, hp: HParams, hInPtr: pointer,
   if not wantLogits:
     # KV-only path for prefill initMtpChunk and MTP Phase D catchup.
     # Downstream callers only read the MTP attention K/V and QSA indexer K caches.
-    let kvWantX16 = (not isBatch) and (not useDevPos) and seqLen >= PrefillWmmaMinSeq and engine.ws.xFp16.devPtr != nil and
+    let kvWantX16 = (not isBatch) and (not useDevPos) and seqLen >= 64 and engine.ws.xFp16.devPtr != nil and
                     engine.ws.xFp16.sizeBytes >= seqLen * hp.nEmb * sizeof(uint16) and
                     (canLinearWmmaFp16X(lw.wk, seqLen) or canLinearWmmaFp16X(lw.wv, seqLen))
     let hcX16Ptr = if kvWantX16: engine.ws.xFp16.devPtr else: nil

@@ -3010,7 +3010,7 @@ when HippoWarpSize >= 32:
           cast[ptr uint32](addr sT[mr1 * 32 + (mc2 xor msw1)])[] = 0'u32
         hippoSyncthreads()
 
-        # Step 4: W_wy = T * sK and U0 = T * sV (each warp owns 32 columns, 0 shuffles, ldmatrix.trans).
+        # Step 4: W_wy = T * sK and U0 = T * sV (each warp owns 32 columns, 0 shuffles, swizzled smem stage -> coalesced STG.128 NT).
         let wWyDst = cast[ptr UncheckedArray[uint16]](wWyOut)
         let u0Dst = cast[ptr UncheckedArray[uint16]](u0Out)
         var fT00 {.noinit.}: HippoWmmaTileFrag
@@ -3020,6 +3020,8 @@ when HippoWarpSize >= 32:
         wmmaLoadTile16Swz32(fT10, addr sT[0], 16, 0)
         wmmaLoadTile16Swz32(fT11, addr sT[0], 16, 16)
         let colBase = int(warpId) * 32
+        let flRow0 = tid shr 4'i32
+        let flCol = (tid and 15'i32) * 8'i32
 
         template emitMatMulT(srcS: untyped, dstArr: ptr UncheckedArray[uint16]) =
           block:
@@ -3033,19 +3035,35 @@ when HippoWarpSize >= 32:
             let c01 = wmmaMmaNative(fT00, fB01, hippoWmmaZeroF32())
             let c10 = wmmaMmaNative(fT11, fB10, wmmaMmaNative(fT10, fB00, hippoWmmaZeroF32()))
             let c11 = wmmaMmaNative(fT11, fB11, wmmaMmaNative(fT10, fB01, hippoWmmaZeroF32()))
-            template stHalf(rowBase: static int, a0, a1: HippoWmmaFloat8) =
-              let r0B = chunkElemBase + int64(rowBase + int(cg)) * 128'i64 + int64(colBase + int(ct2))
-              let r1B = r0B + 8'i64 * 128'i64
-              cast[ptr uint32](addr dstArr[r0B])[] = wmmaPackHalf2Dev(hippoWmmaGetF32(a0, 0), hippoWmmaGetF32(a0, 1))
-              cast[ptr uint32](addr dstArr[r0B + 8'i64])[] = wmmaPackHalf2Dev(hippoWmmaGetF32(a0, 4), hippoWmmaGetF32(a0, 5))
-              cast[ptr uint32](addr dstArr[r0B + 16'i64])[] = wmmaPackHalf2Dev(hippoWmmaGetF32(a1, 0), hippoWmmaGetF32(a1, 1))
-              cast[ptr uint32](addr dstArr[r0B + 24'i64])[] = wmmaPackHalf2Dev(hippoWmmaGetF32(a1, 4), hippoWmmaGetF32(a1, 5))
-              cast[ptr uint32](addr dstArr[r1B])[] = wmmaPackHalf2Dev(hippoWmmaGetF32(a0, 2), hippoWmmaGetF32(a0, 3))
-              cast[ptr uint32](addr dstArr[r1B + 8'i64])[] = wmmaPackHalf2Dev(hippoWmmaGetF32(a0, 6), hippoWmmaGetF32(a0, 7))
-              cast[ptr uint32](addr dstArr[r1B + 16'i64])[] = wmmaPackHalf2Dev(hippoWmmaGetF32(a1, 2), hippoWmmaGetF32(a1, 3))
-              cast[ptr uint32](addr dstArr[r1B + 24'i64])[] = wmmaPackHalf2Dev(hippoWmmaGetF32(a1, 6), hippoWmmaGetF32(a1, 7))
-            stHalf(0, c00, c01)
-            stHalf(16, c10, c11)
+            hippoSyncthreads()
+            template stHalfSmem(rowBase: static int, a0, a1: HippoWmmaFloat8) =
+              let r0 = rowBase + int(cg)
+              let swzR = (r0 and 7) shl 3
+              let r0Off = r0 * 128
+              let r1Off = (r0 + 8) * 128
+              let c0 = (colBase + int(ct2)) xor swzR
+              let c1 = (colBase + int(ct2) + 8) xor swzR
+              let c2 = (colBase + int(ct2) + 16) xor swzR
+              let c3 = (colBase + int(ct2) + 24) xor swzR
+              cast[ptr uint32](addr srcS[r0Off + c0])[] = wmmaPackHalf2Dev(hippoWmmaGetF32(a0, 0), hippoWmmaGetF32(a0, 1))
+              cast[ptr uint32](addr srcS[r0Off + c1])[] = wmmaPackHalf2Dev(hippoWmmaGetF32(a0, 4), hippoWmmaGetF32(a0, 5))
+              cast[ptr uint32](addr srcS[r0Off + c2])[] = wmmaPackHalf2Dev(hippoWmmaGetF32(a1, 0), hippoWmmaGetF32(a1, 1))
+              cast[ptr uint32](addr srcS[r0Off + c3])[] = wmmaPackHalf2Dev(hippoWmmaGetF32(a1, 4), hippoWmmaGetF32(a1, 5))
+              cast[ptr uint32](addr srcS[r1Off + c0])[] = wmmaPackHalf2Dev(hippoWmmaGetF32(a0, 2), hippoWmmaGetF32(a0, 3))
+              cast[ptr uint32](addr srcS[r1Off + c1])[] = wmmaPackHalf2Dev(hippoWmmaGetF32(a0, 6), hippoWmmaGetF32(a0, 7))
+              cast[ptr uint32](addr srcS[r1Off + c2])[] = wmmaPackHalf2Dev(hippoWmmaGetF32(a1, 2), hippoWmmaGetF32(a1, 3))
+              cast[ptr uint32](addr srcS[r1Off + c3])[] = wmmaPackHalf2Dev(hippoWmmaGetF32(a1, 6), hippoWmmaGetF32(a1, 7))
+            stHalfSmem(0, c00, c01)
+            stHalfSmem(16, c10, c11)
+            hippoSyncthreads()
+            template flushRow(rOff: static int) =
+              block:
+                let ti = flRow0 + cint(rOff)
+                let sOff = int(ti) * 128 + (int(flCol) xor ((int(ti) and 7) shl 3))
+                wmmaStore16BNtDev(addr dstArr[chunkElemBase + int64(ti) * 128'i64 + int64(flCol)],
+                                  cast[ptr uint64](addr srcS[sOff])[],
+                                  cast[ptr uint64](addr srcS[sOff + 4])[])
+            flushRow(0); flushRow(8); flushRow(16); flushRow(24)
 
         emitMatMulT(sK, wWyDst)
         emitMatMulT(sV, u0Dst)

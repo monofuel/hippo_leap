@@ -5164,7 +5164,9 @@ when HasWmma16:
   proc wmmaUnpackQ4Half2Dev*(bits02, dsH2, mdH2: uint32): uint32 {.importc: "wmmaUnpackQ4Half2Dev", header: WmmaDevHelpersHeader.}
   proc wmmaUnpackQ6Sub32Half2Dev*(bits02: uint32): uint32 {.importc: "wmmaUnpackQ6Sub32Half2Dev", header: WmmaDevHelpersHeader.}
   proc wmmaUnpackQ4LoHi4U64Dev*(q4w, ds0H2, md0H2, ds1H2, md1H2: uint32, outLo, outHi: ptr uint64) {.importc: "wmmaUnpackQ4LoHi4U64Dev", header: WmmaDevHelpersHeader.}
+  proc wmmaUnpackQ5LoHi4U64Dev*(q4w, qh4w, hShLo, hShHi, ds0H2, md0H2, ds1H2, md1H2: uint32, outLo, outHi: ptr uint64) {.importc: "wmmaUnpackQ5LoHi4U64Dev", header: WmmaDevHelpersHeader.}
   proc wmmaUnpackQ6Half4U64Dev*(qlw, qhw, qlSh, qhSh, scH2: uint32): uint64 {.importc: "wmmaUnpackQ6Half4U64Dev", header: WmmaDevHelpersHeader.}
+  proc wmmaUnpackQ8Half4U64Dev*(q4w, dH2: uint32): uint64 {.importc: "wmmaUnpackQ8Half4U64Dev", header: WmmaDevHelpersHeader.}
   proc wmmaDsSwizzleXor16F32Dev*(v: cfloat): cfloat {.importc: "wmmaDsSwizzleXor16F32Dev", header: WmmaDevHelpersHeader.}
   proc wmmaWarpAllReduceSumSwizzleDev*(v: cfloat): cfloat {.importc: "wmmaWarpAllReduceSumSwizzleDev", header: WmmaDevHelpersHeader.}
   proc wmmaAtomicAddF32Dev*(p: ptr cfloat, v: cfloat) {.importc: "wmmaAtomicAddF32Dev", header: WmmaDevHelpersHeader.}
@@ -6584,28 +6586,12 @@ when HasWmma16:
     var kCol = 0'i32
     while kCol < nCols:
       if okRow:
-        let d0 = hippoHalfToFloat(pD0)
-        let d1 = hippoHalfToFloat(pD1)
-        wmmaStoreHalf4U64(sW, oLo,
-          d0 * cfloat(cast[int8](pQ0a and 0xFF'u32)),
-          d0 * cfloat(cast[int8]((pQ0a shr 8'u32) and 0xFF'u32)),
-          d0 * cfloat(cast[int8]((pQ0a shr 16'u32) and 0xFF'u32)),
-          d0 * cfloat(cast[int8](pQ0a shr 24'u32)))
-        wmmaStoreHalf4U64(sW, oLo + 4,
-          d0 * cfloat(cast[int8](pQ0b and 0xFF'u32)),
-          d0 * cfloat(cast[int8]((pQ0b shr 8'u32) and 0xFF'u32)),
-          d0 * cfloat(cast[int8]((pQ0b shr 16'u32) and 0xFF'u32)),
-          d0 * cfloat(cast[int8](pQ0b shr 24'u32)))
-        wmmaStoreHalf4U64(sW, oHi,
-          d1 * cfloat(cast[int8](pQ1a and 0xFF'u32)),
-          d1 * cfloat(cast[int8]((pQ1a shr 8'u32) and 0xFF'u32)),
-          d1 * cfloat(cast[int8]((pQ1a shr 16'u32) and 0xFF'u32)),
-          d1 * cfloat(cast[int8](pQ1a shr 24'u32)))
-        wmmaStoreHalf4U64(sW, oHi + 4,
-          d1 * cfloat(cast[int8](pQ1b and 0xFF'u32)),
-          d1 * cfloat(cast[int8]((pQ1b shr 8'u32) and 0xFF'u32)),
-          d1 * cfloat(cast[int8]((pQ1b shr 16'u32) and 0xFF'u32)),
-          d1 * cfloat(cast[int8](pQ1b shr 24'u32)))
+        let d0H2 = uint32(pD0) or (uint32(pD0) shl 16'u32)
+        let d1H2 = uint32(pD1) or (uint32(pD1) shl 16'u32)
+        cast[ptr uint64](addr sW[oLo])[] = wmmaUnpackQ8Half4U64Dev(pQ0a, d0H2)
+        cast[ptr uint64](addr sW[oLo + 4])[] = wmmaUnpackQ8Half4U64Dev(pQ0b, d0H2)
+        cast[ptr uint64](addr sW[oHi])[] = wmmaUnpackQ8Half4U64Dev(pQ1a, d1H2)
+        cast[ptr uint64](addr sW[oHi + 4])[] = wmmaUnpackQ8Half4U64Dev(pQ1b, d1H2)
       else:
         cast[ptr uint64](addr sW[oLo])[] = 0'u64; cast[ptr uint64](addr sW[oLo + 4])[] = 0'u64
         cast[ptr uint64](addr sW[oHi])[] = 0'u64; cast[ptr uint64](addr sW[oHi + 4])[] = 0'u64
@@ -8727,24 +8713,26 @@ when HasWmma16:
       var kCol = 0'i32
       while kCol < nCols:
         if okRow:
-          let d0 = hippoHalfToFloat(pD0)
-          let d1 = hippoHalfToFloat(pD1)
-          template st4(dstArr: untyped, off: int, dv: cfloat, qw: uint32) =
-            wmmaStoreHalf4U64(dstArr, off,
-              dv * cfloat(cast[int8](qw and 0xFF'u32)),
-              dv * cfloat(cast[int8]((qw shr 8'u32) and 0xFF'u32)),
-              dv * cfloat(cast[int8]((qw shr 16'u32) and 0xFF'u32)),
-              dv * cfloat(cast[int8](qw shr 24'u32)))
+          let d0H2 = uint32(pD0) or (uint32(pD0) shl 16'u32)
+          let d1H2 = uint32(pD1) or (uint32(pD1) shl 16'u32)
           if wIsUp == 0'i32:
-            st4(sWg, oLoA, d0, pQ0a); st4(sWg, oLoA + 4, d0, pQ0b)
-            st4(sWg, oLoB, d0, pQ0c); st4(sWg, oLoB + 4, d0, pQ0d)
-            st4(sWg, oHiA, d1, pQ1a); st4(sWg, oHiA + 4, d1, pQ1b)
-            st4(sWg, oHiB, d1, pQ1c); st4(sWg, oHiB + 4, d1, pQ1d)
+            cast[ptr uint64](addr sWg[oLoA])[] = wmmaUnpackQ8Half4U64Dev(pQ0a, d0H2)
+            cast[ptr uint64](addr sWg[oLoA + 4])[] = wmmaUnpackQ8Half4U64Dev(pQ0b, d0H2)
+            cast[ptr uint64](addr sWg[oLoB])[] = wmmaUnpackQ8Half4U64Dev(pQ0c, d0H2)
+            cast[ptr uint64](addr sWg[oLoB + 4])[] = wmmaUnpackQ8Half4U64Dev(pQ0d, d0H2)
+            cast[ptr uint64](addr sWg[oHiA])[] = wmmaUnpackQ8Half4U64Dev(pQ1a, d1H2)
+            cast[ptr uint64](addr sWg[oHiA + 4])[] = wmmaUnpackQ8Half4U64Dev(pQ1b, d1H2)
+            cast[ptr uint64](addr sWg[oHiB])[] = wmmaUnpackQ8Half4U64Dev(pQ1c, d1H2)
+            cast[ptr uint64](addr sWg[oHiB + 4])[] = wmmaUnpackQ8Half4U64Dev(pQ1d, d1H2)
           else:
-            st4(sWu, oLoA, d0, pQ0a); st4(sWu, oLoA + 4, d0, pQ0b)
-            st4(sWu, oLoB, d0, pQ0c); st4(sWu, oLoB + 4, d0, pQ0d)
-            st4(sWu, oHiA, d1, pQ1a); st4(sWu, oHiA + 4, d1, pQ1b)
-            st4(sWu, oHiB, d1, pQ1c); st4(sWu, oHiB + 4, d1, pQ1d)
+            cast[ptr uint64](addr sWu[oLoA])[] = wmmaUnpackQ8Half4U64Dev(pQ0a, d0H2)
+            cast[ptr uint64](addr sWu[oLoA + 4])[] = wmmaUnpackQ8Half4U64Dev(pQ0b, d0H2)
+            cast[ptr uint64](addr sWu[oLoB])[] = wmmaUnpackQ8Half4U64Dev(pQ0c, d0H2)
+            cast[ptr uint64](addr sWu[oLoB + 4])[] = wmmaUnpackQ8Half4U64Dev(pQ0d, d0H2)
+            cast[ptr uint64](addr sWu[oHiA])[] = wmmaUnpackQ8Half4U64Dev(pQ1a, d1H2)
+            cast[ptr uint64](addr sWu[oHiA + 4])[] = wmmaUnpackQ8Half4U64Dev(pQ1b, d1H2)
+            cast[ptr uint64](addr sWu[oHiB])[] = wmmaUnpackQ8Half4U64Dev(pQ1c, d1H2)
+            cast[ptr uint64](addr sWu[oHiB + 4])[] = wmmaUnpackQ8Half4U64Dev(pQ1d, d1H2)
         else:
           if wIsUp == 0'i32:
             cast[ptr uint64](addr sWg[oLoA])[] = 0'u64; cast[ptr uint64](addr sWg[oLoA + 4])[] = 0'u64
@@ -8962,12 +8950,11 @@ proc canLinearWmmaFp16X*(w: GpuQuantMatrix, seqLen: int): bool =
 proc canFusedGateUpWmmaFp16X*(wGate, wUp: GpuQuantMatrix, seqLen: int): bool =
   ## Return true when gpuFusedGateUpSilu supports pre-converted FP16 input activations via 256T Bk64 WMMA.
   when HasWmma16:
-    if not gpuSupportsWmma16() or seqLen < PrefillWmmaMinSeq or wGate.qType != wUp.qType:
+    if not gpuSupportsWmma16() or seqLen < 64 or wGate.qType != wUp.qType:
       return false
     let mBlocks = (wGate.nRows + WmmaBm - 1) div WmmaBm
     let nBlocks64 = (seqLen + WmmaBn64 - 1) div WmmaBn64
-    let minBlocks = if wGate.qType == GgmlTypeQ8_0 and seqLen >= PrefillWmmaMinSeq: 8 else: 32
-    if mBlocks * nBlocks64 < minBlocks:
+    if mBlocks * nBlocks64 < 32:
       return false
     case wGate.qType
     of GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeIQ4XS:
@@ -9904,7 +9891,7 @@ proc gpuFusedGateUpSilu*(dst, x, tmpUp: pointer, wGate, wUp: GpuQuantMatrix,
         return
       else:
         discard
-    if ((gpuSupportsWmma16() and seqLen >= PrefillWmmaMinSeq) or (gpuSupportsSmallWmma16() and seqLen >= 16)) and
+    if ((gpuSupportsWmma16() and seqLen >= 64) or (gpuSupportsSmallWmma16() and seqLen >= 16)) and
        wGate.qType == wUp.qType:
       case wGate.qType
       of GgmlTypeQ4K:
