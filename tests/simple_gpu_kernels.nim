@@ -17964,6 +17964,81 @@ proc testOpt189HcUpQ8_0Fast256(stream: HippoStream) =
     discard stream
   echo "PASS: testOpt189HcUpQ8_0Fast256"
 
+proc testOpt190LinearQ8_0Wmma64x128PipeSwz(stream: HippoStream) =
+  ## Verify Opt #190 4B-aligned PipeW+PipeX Swz64 0-shuffle Q8_0 64x128 F16-X linear kernel (FP32 + FP16 out, aligned + unaligned/odd nRows).
+  when HasWmma16:
+    if not gpuSupportsWmma16():
+      echo "SKIP: testOpt190LinearQ8_0Wmma64x128PipeSwz (no WMMA16)"
+      return
+    var rng = 0x190B7E41'u32
+    proc nextU32(): uint32 =
+      rng = rng xor (rng shl 13)
+      rng = rng xor (rng shr 17)
+      rng = rng xor (rng shl 5)
+      rng
+
+    for cfg in [(nCols: 512, nRows: 2048, sl: 260),
+                (nCols: 2048, nRows: 2048, sl: 260),
+                (nCols: 2048, nRows: 1032, sl: 388),
+                (nCols: 2048, nRows: 1027, sl: 388)]:
+      let nCols = cfg.nCols
+      let nRows = cfg.nRows
+      let sl = cfg.sl
+      let rowBytes = (nCols div 32) * 34
+      var wQ8 = newSeq[uint8](nRows * rowBytes)
+      for r in 0 ..< nRows:
+        for b in 0 ..< (nCols div 32):
+          let o = r * rowBytes + b * 34
+          let scaleBits = uint16(0x1800'u32 + (nextU32() and 0x07FF'u32))
+          wQ8[o] = uint8(scaleBits and 0xFF'u16)
+          wQ8[o + 1] = uint8(scaleBits shr 8)
+          for i in 2 ..< 34:
+            wQ8[o + i] = uint8(nextU32() and 0xFF'u32)
+
+      var hX = newSeq[float32](sl * nCols)
+      for i in 0 ..< hX.len:
+        hX[i] = (float32(nextU32() and 1023'u32) / 512.0'f32) - 1.0'f32
+
+      var dW = uploadGpuBuf(addr wQ8[0], wQ8.len, stream)
+      var dX = uploadGpuBuf(addr hX[0], hX.len * 4, stream)
+      var dX16 = allocGpuBuf(sl * nCols * 2)
+      var dRef = allocGpuBuf(sl * nRows * 4)
+      var dOutF32 = allocGpuBuf(sl * nRows * 4)
+      var dOutF16 = allocGpuBuf(sl * nRows * 2)
+
+      gpuConvertF32ToF16(dX16.devPtr, dX.devPtr, sl * nCols, stream)
+      let wMat = GpuQuantMatrix(buf: dW, qType: GgmlTypeQ8_0, nRows: nRows, nCols: nCols)
+      gpuLinear(dRef.devPtr, dX.devPtr, wMat, sl, stream)
+      gpuLinear(dOutF32.devPtr, dX16.devPtr, wMat, sl, stream, xIsFp16 = true, outIsFp16 = false)
+      gpuLinear(dOutF16.devPtr, dX16.devPtr, wMat, sl, stream, xIsFp16 = true, outIsFp16 = true)
+      hippoStreamSynchronize(stream)
+
+      var hRef = newSeq[float32](sl * nRows)
+      var hOutF32 = newSeq[float32](sl * nRows)
+      var hOutF16 = newSeq[uint16](sl * nRows)
+      hippoMemcpy(addr hRef[0], dRef.devPtr, hRef.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hOutF32[0], dOutF32.devPtr, hOutF32.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr hOutF16[0], dOutF16.devPtr, hOutF16.len * 2, HippoMemcpyDeviceToHost)
+
+      var maxDF32 = 0.0'f32
+      var maxDF16 = 0.0'f32
+      for i in 0 ..< hRef.len:
+        let rf = hRef[i]
+        let v32 = hOutF32[i]
+        let v16 = quant.halfToFloat(hOutF16[i])
+        maxDF32 = max(maxDF32, abs(rf - v32))
+        maxDF16 = max(maxDF16, abs(rf - v16))
+      doAssert maxDF32 < 2e-2'f32,
+        "opt190 F32 mismatch nCols=" & $nCols & " nRows=" & $nRows & " sl=" & $sl & ": " & $maxDF32
+      doAssert maxDF16 < 3e-2'f32,
+        "opt190 F16 mismatch nCols=" & $nCols & " nRows=" & $nRows & " sl=" & $sl & ": " & $maxDF16
+
+      freeGpuBuf(dW); freeGpuBuf(dX); freeGpuBuf(dX16)
+      freeGpuBuf(dRef); freeGpuBuf(dOutF32); freeGpuBuf(dOutF16)
+  else:
+    discard stream
+  echo "PASS: testOpt190LinearQ8_0Wmma64x128PipeSwz"
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -18101,6 +18176,7 @@ proc main() =
   runSubTest(testOpt187Q5kMoePrefillPipeSwz)
   runSubTest(testOpt188DeltaNetBaWmma64x32Q8_0)
   runSubTest(testOpt189HcUpQ8_0Fast256)
+  runSubTest(testOpt190LinearQ8_0Wmma64x128PipeSwz)
 
 when isMainModule:
   main()

@@ -4,6 +4,19 @@
 
 **Date**: 2026-12-25 (verified live on Colab Blackwell G4, NVML verified, `Xid 0`, `4/4` native parity)
 
+### Matched A/B: Opt #189 (`b9ecc6b`) vs Opt #188 (`c291c6b`)
+
+| Case | Metric | `c291c6b` (Opt #188) | `b9ecc6b` (Opt #189) | Delta |
+|:-----|:-------|---------------------:|---------------------:|------:|
+| `pp2048_base` | `pp_tok_s` | `14,364.09` | `15,757.84` | **+9.70%** (`15.6x` vs WMMA OFF `1,013`) |
+| `pp512_base` | `pp_tok_s` | `8,231.04` | `8,862.17` | **+7.67%** |
+| `b4_mtp3_lora_stoch` | `wall_tok_s` | `408.82` | `412.05` | **+0.79%** |
+| `b1_mtp3_lora_greedy` | `wall_tok_s` | `209.37` | `211.50` | **+1.02%** |
+| `b1_mtp3_lora_stoch` | `wall_tok_s` | `183.18` | `186.11` | **+1.60%** |
+
+- `pp2048_base` `hc`: `31.628 -> 24.594 ms/step` (`-7.034 ms/step`, `-22.2%`); `pp512_base` `hc`: `11.967 -> 8.351 ms/step` (`-3.616 ms/step`, `-30.2%`) via `hcUpGatedMeanWmma64x128Q8_0F16Fast256Kernel` (4B-aligned `Q8_0`, `Swz64`, 0-shuffle CUDA `sEp`, coalesced 128-bit `xn16`/`dst16` NT, 0 spills, 127 regs).
+- Remaining `pp2048_base` hotspots (`b9ecc6b`, `136.435 ms/step` wall): `moe_exp` `47.556 ms` (`34.9%`), `deltanet` `36.563 ms` (`26.8%`), `hc` `24.594 ms` (`18.0%`), `qsa` `21.778 ms` (`16.0%`).
+
 ### Matched A/B: Opt #188 (`c291c6b`) vs Opt #187 (`1d45d12`)
 
 | Case | Metric | `1d45d12` (Opt #187) | `c291c6b` (Opt #188) | Delta |
