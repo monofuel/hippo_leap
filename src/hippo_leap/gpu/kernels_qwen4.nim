@@ -6783,7 +6783,7 @@ proc gpuHcUpGatedMeanQuant*(mixedOut, xn, lo, wUpData: pointer,
           gpuConvertF32ToF16(xFp16Out, mixedOut, seqLen * nEmb, stream)
         return true
     if ((gpuSupportsWmma16() and
-         (seqLen >= 64 or (seqLen >= 9 and seqLen <= 32 and hcLowRank == 256 and qType == GgmlTypeQ4K))) or
+         (seqLen >= PrefillWmmaMinSeq or (seqLen >= 9 and seqLen <= 32 and hcLowRank == 256 and qType == GgmlTypeQ4K))) or
         (gpuSupportsSmallWmma16() and ((seqLen >= 5) or (seqLen == 4 and hcLowRank == 256 and qType == GgmlTypeQ4K)))) and
        hcLowRank >= 256 and (hcLowRank and 255) == 0 and
        qType in [GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeQ8_0]:
@@ -10257,7 +10257,7 @@ proc gpuQsaTopKPools*(selPoolsOut, scoresIn: pointer, seqLen, nPools, nTopPools:
 proc canQsaDirectFp16Out*(nHead, nHeadKv, headDim, seqLen, kpool, nPools, nTopPools: int): bool =
   ## Return true when gpuQsaSparseAttention dispatches the GQA-4 Bc32 kernel supporting direct FP16 output.
   when HippoWarpSize >= 32 and HasWmma16 and declared(hippoLoadU64):
-    ((gpuSupportsWmma16() and seqLen >= 64) or (gpuSupportsSmallWmma16() and seqLen >= 32)) and
+    ((gpuSupportsWmma16() and seqLen >= PrefillWmmaMinSeq) or (gpuSupportsSmallWmma16() and seqLen >= 32)) and
       headDim == 256 and kpool == 4 and seqLen > AttnSplitMaxSeq and
       nPools > 0 and nPools <= 4 * nTopPools and
       nHeadKv > 0 and (nHead and 3) == 0 and (nHead div nHeadKv) >= 4 and ((nHead div nHeadKv) and 3) == 0
@@ -10303,7 +10303,7 @@ proc gpuQsaSparseAttention*(dst, q, kCache, vCache, idxQ, pooledK, scoresBuf, se
     when HippoWarpSize >= 32:
       var usedWmmaScore = false
       when HasWmma16:
-        if ((gpuSupportsWmma16() and qChunk >= 64) or (gpuSupportsSmallWmma16() and qChunk >= 16)) and
+        if ((gpuSupportsWmma16() and qChunk >= PrefillWmmaMinSeq) or (gpuSupportsSmallWmma16() and qChunk >= 16)) and
            idxDim == 128 and nPools >= 32:
           var sl = qChunk.cint
           let wmmaGrid = newDim3(((nPools + 63) div 64).uint32, ((qChunk + 63) div 64).uint32)
@@ -10383,7 +10383,7 @@ proc gpuQsaSparseAttention*(dst, q, kCache, vCache, idxQ, pooledK, scoresBuf, se
                           args = hippoArgs(dPtr, pa, pm, ps, gp, nh, hd, nsp))
         return
       when HasWmma16 and declared(hippoLoadU64):
-        if ((gpuSupportsWmma16() and seqLen >= 64) or (gpuSupportsSmallWmma16() and seqLen >= 32)) and
+        if ((gpuSupportsWmma16() and seqLen >= PrefillWmmaMinSeq) or (gpuSupportsSmallWmma16() and seqLen >= 32)) and
            headDim == 256 and kpool == 4 and seqLen > AttnSplitMaxSeq:
           var gp = gate
           if seqLen >= 32 and nPools > 0 and nPools <= 4 * nTopPools and
@@ -15463,7 +15463,7 @@ proc gpuHcDownInjectSiluPrefillWmma*(loOut, injectOut, partBuf, xn, wDownData, w
     let mBlocksLo = (hcLowRank + WmmaBm - 1) div WmmaBm
     let canSmallPipe4M = seqLen >= 9 and seqLen <= 32 and ((not wantInject) or mBlocksLo >= hc) and
                          effInjType == GgmlTypeQ4K and qDownType in [GgmlTypeQ4K, GgmlTypeQ6K]
-    if not (gpuSupportsSmallWmma16() or (gpuSupportsWmma16() and (seqLen >= 64 or canSmallPipe4M))):
+    if not (gpuSupportsSmallWmma16() or (gpuSupportsWmma16() and (seqLen >= PrefillWmmaMinSeq or canSmallPipe4M))):
       return false
     let supported =
       (qDownType == GgmlTypeQ4K and effInjType == GgmlTypeQ4K) or

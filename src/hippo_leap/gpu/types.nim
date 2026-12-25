@@ -277,6 +277,9 @@ proc gpuSupportsWmma16*(): bool {.inline.} =
   else:
     false
 
+const
+  PrefillWmmaMinSeq* = when HippoRuntime == "CUDA": 33 else: 64
+
 proc gpuSupportsSmallWmma16*(): bool {.inline.} =
   ## Return true when small-M (seqLen < 64) WMMA & Reg128 Draft LM Head kernels should dispatch
   ## (true on RDNA3/3.5 HIP; false on CUDA by default so small-M stays on fast scalar/BitTrick paths

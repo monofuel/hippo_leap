@@ -8946,7 +8946,7 @@ proc linearBlockDim(): Dim3 =
 proc canLinearWmmaFp16X*(w: GpuQuantMatrix, seqLen: int): bool =
   ## Return true when gpuLinear supports pre-converted FP16 input activations via WMMA.
   when HasWmma16:
-    if not gpuSupportsWmma16() or seqLen < 64:
+    if not gpuSupportsWmma16() or seqLen < PrefillWmmaMinSeq:
       return false
     case w.qType
     of GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeIQ4XS:
@@ -8962,11 +8962,12 @@ proc canLinearWmmaFp16X*(w: GpuQuantMatrix, seqLen: int): bool =
 proc canFusedGateUpWmmaFp16X*(wGate, wUp: GpuQuantMatrix, seqLen: int): bool =
   ## Return true when gpuFusedGateUpSilu supports pre-converted FP16 input activations via 256T Bk64 WMMA.
   when HasWmma16:
-    if not gpuSupportsWmma16() or seqLen < 64 or wGate.qType != wUp.qType:
+    if not gpuSupportsWmma16() or seqLen < PrefillWmmaMinSeq or wGate.qType != wUp.qType:
       return false
     let mBlocks = (wGate.nRows + WmmaBm - 1) div WmmaBm
     let nBlocks64 = (seqLen + WmmaBn64 - 1) div WmmaBn64
-    if mBlocks * nBlocks64 < 32:
+    let minBlocks = if wGate.qType == GgmlTypeQ8_0 and seqLen >= PrefillWmmaMinSeq: 8 else: 32
+    if mBlocks * nBlocks64 < minBlocks:
       return false
     case wGate.qType
     of GgmlTypeQ4K, GgmlTypeQ5K, GgmlTypeQ6K, GgmlTypeIQ4XS:
@@ -9350,7 +9351,7 @@ proc gpuLinear*(dst, x: pointer, w: GpuQuantMatrix, seqLen: int,
                             blockDim = newDim3(256'u32), stream = stream,
                             args = hippoArgs(dPtr, xPtr, wPtr, nc, nr, sl))
         return
-      if gpuSupportsWmma16() and seqLen >= 64 and not accum and (w.nCols and 63) == 0:
+      if gpuSupportsWmma16() and seqLen >= PrefillWmmaMinSeq and not accum and (w.nCols and 63) == 0:
         var sl = seqLen.cint
         if xIsFp16:
           if (not outIsFp16) and seqLen >= 256 and w.nRows <= 512 and getCachedQuantCuCount() < 32:
@@ -9426,7 +9427,7 @@ proc gpuLinear*(dst, x: pointer, w: GpuQuantMatrix, seqLen: int,
                       stream = stream, args = hippoArgs(dPtr, xPtr, wPtr, nc, nr, accFlag))
   of GgmlTypeBF16:
     when HasWmma16:
-      if gpuSupportsWmma16() and xIsFp16 and seqLen >= 64 and not accum and (w.nCols and 63) == 0:
+      if gpuSupportsWmma16() and xIsFp16 and seqLen >= PrefillWmmaMinSeq and not accum and (w.nCols and 63) == 0:
         var sl = seqLen.cint
         var out16 = if outIsFp16: 1'i32 else: 0'i32
         let grid128 = newDim3(((w.nRows + 63) div 64).uint32, ((seqLen + 127) div 128).uint32)
@@ -9442,7 +9443,7 @@ proc gpuLinear*(dst, x: pointer, w: GpuQuantMatrix, seqLen: int,
                           blockDim = newDim3(GpuBlockSize.uint32), stream = stream,
                           args = hippoArgs(dPtr, xPtr, wPtr, nc, nr, sl))
         return
-      if ((gpuSupportsWmma16() and seqLen >= 64) or (gpuSupportsSmallWmma16() and seqLen >= 32)) and
+      if ((gpuSupportsWmma16() and seqLen >= PrefillWmmaMinSeq) or (gpuSupportsSmallWmma16() and seqLen >= 32)) and
          (not xIsFp16) and not accum and (w.nCols and 63) == 0 and w.nRows <= 1024:
         var sl = seqLen.cint
         let grid32 = newDim3(((w.nRows + 31) div 32).uint32, ((seqLen + 31) div 32).uint32)
@@ -9450,7 +9451,7 @@ proc gpuLinear*(dst, x: pointer, w: GpuQuantMatrix, seqLen: int,
                           blockDim = newDim3(128'u32), stream = stream,
                           args = hippoArgs(dPtr, xPtr, wPtr, nc, nr, sl))
         return
-      if ((gpuSupportsWmma16() and seqLen >= 64) or (gpuSupportsSmallWmma16() and seqLen >= 16)) and
+      if ((gpuSupportsWmma16() and seqLen >= PrefillWmmaMinSeq) or (gpuSupportsSmallWmma16() and seqLen >= 16)) and
          (not xIsFp16) and not accum and (w.nCols and 31) == 0 and
          not (seqLen <= 16 and w.nRows <= 512 and w.nCols >= 1024 and (w.nCols and 3) == 0):
         launchWmmaPrefill(linearBF16Wmma32Kernel, linearBF16Wmma64Kernel,
@@ -9514,7 +9515,7 @@ proc gpuLinear*(dst, x: pointer, w: GpuQuantMatrix, seqLen: int,
               hippoLaunchKernel(linearQ4K2Row4WF16XKernel, gridDim = g4, blockDim = newDim3(128'u32),
                                 stream = stream, args = hippoArgs(dPtr, xPtr, wPtr, nc, nr, sl))
               return
-          if xIsFp16 and seqLen >= 64 and (w.nCols and 255) == 0:
+          if xIsFp16 and seqLen >= PrefillWmmaMinSeq and (w.nCols and 255) == 0:
             launchWmmaPrefill128F16X(linearQ4KWmma64F16XKernel, linearQ4KWmma64x128F16XKernel,
                                      dPtr, xPtr, wPtr, w.nCols, w.nRows, seqLen, stream, outIsFp16 = outIsFp16)
             return
@@ -9542,7 +9543,7 @@ proc gpuLinear*(dst, x: pointer, w: GpuQuantMatrix, seqLen: int,
                                 blockDim = newDim3(256'u32), stream = stream,
                                 args = hippoArgs(dPtr, xPtr, wPtr, nc, nr, sl))
             return
-          if ((gpuSupportsSmallWmma16() and seqLen >= 16) or seqLen >= 64) and (w.nCols and 255) == 0:
+          if ((gpuSupportsSmallWmma16() and seqLen >= 16) or seqLen >= PrefillWmmaMinSeq) and (w.nCols and 255) == 0:
             launchWmmaPrefill128(linearQ4KWmma32Kernel, linearQ4KWmma64Kernel, linearQ4KWmma64x128Kernel,
                                  dPtr, xPtr, wPtr, w.nCols, w.nRows, seqLen, stream)
             return
@@ -9586,11 +9587,11 @@ proc gpuLinear*(dst, x: pointer, w: GpuQuantMatrix, seqLen: int,
     else:
       when HasWmma16:
         if gpuSupportsWmma16():
-          if xIsFp16 and seqLen >= 64 and (w.nCols and 255) == 0:
+          if xIsFp16 and seqLen >= PrefillWmmaMinSeq and (w.nCols and 255) == 0:
             launchWmmaPrefill128F16X(linearQ5KWmma64F16XKernel, linearQ5KWmma64x128F16XKernel,
                                      dPtr, xPtr, wPtr, w.nCols, w.nRows, seqLen, stream, outIsFp16 = outIsFp16)
             return
-          if ((gpuSupportsSmallWmma16() and seqLen >= 16) or seqLen >= 64) and (w.nCols and 255) == 0:
+          if ((gpuSupportsSmallWmma16() and seqLen >= 16) or seqLen >= PrefillWmmaMinSeq) and (w.nCols and 255) == 0:
             launchWmmaPrefill128(linearQ5KWmma32Kernel, linearQ5KWmma64Kernel, linearQ5KWmma64x128Kernel,
                                  dPtr, xPtr, wPtr, w.nCols, w.nRows, seqLen, stream)
             return
@@ -9638,7 +9639,7 @@ proc gpuLinear*(dst, x: pointer, w: GpuQuantMatrix, seqLen: int,
               hippoLaunchKernel(linearQ6K2Row4WF16XKernel, gridDim = g4, blockDim = newDim3(128'u32),
                                 stream = stream, args = hippoArgs(dPtr, xPtr, wPtr, nc, nr, sl))
               return
-          if xIsFp16 and seqLen >= 64 and (w.nCols and 255) == 0:
+          if xIsFp16 and seqLen >= PrefillWmmaMinSeq and (w.nCols and 255) == 0:
             launchWmmaPrefill128F16X(linearQ6KWmma64F16XKernel, linearQ6KWmma64x128F16XKernel,
                                      dPtr, xPtr, wPtr, w.nCols, w.nRows, seqLen, stream, outIsFp16 = outIsFp16)
             return
@@ -9668,7 +9669,7 @@ proc gpuLinear*(dst, x: pointer, w: GpuQuantMatrix, seqLen: int,
                                 blockDim = newDim3(256'u32), stream = stream,
                                 args = hippoArgs(dPtr, xPtr, wPtr, nc, nr, sl))
             return
-          if ((gpuSupportsSmallWmma16() and seqLen >= 16) or seqLen >= 64) and (w.nCols and 255) == 0:
+          if ((gpuSupportsSmallWmma16() and seqLen >= 16) or seqLen >= PrefillWmmaMinSeq) and (w.nCols and 255) == 0:
             launchWmmaPrefill128(linearQ6KWmma32Kernel, linearQ6KWmma64Kernel, linearQ6KWmma64x128Kernel,
                                  dPtr, xPtr, wPtr, w.nCols, w.nRows, seqLen, stream)
             return
@@ -9735,15 +9736,15 @@ proc gpuLinear*(dst, x: pointer, w: GpuQuantMatrix, seqLen: int,
     else:
       when HasWmma16:
         if gpuSupportsWmma16():
-          if xIsFp16 and seqLen >= 64 and (w.nCols and 63) == 0:
+          if xIsFp16 and seqLen >= PrefillWmmaMinSeq and (w.nCols and 63) == 0:
             launchWmmaPrefill128F16X(linearQ8_0Wmma64Bk64F16XKernel, linearQ8_0Wmma64x128Bk64F16XKernel,
                                      dPtr, xPtr, wPtr, w.nCols, w.nRows, seqLen, stream, outIsFp16 = outIsFp16)
             return
-          if (not xIsFp16) and ((gpuSupportsSmallWmma16() and seqLen >= 16) or seqLen >= 64) and (w.nCols and 63) == 0:
+          if (not xIsFp16) and ((gpuSupportsSmallWmma16() and seqLen >= 16) or seqLen >= PrefillWmmaMinSeq) and (w.nCols and 63) == 0:
             launchWmmaPrefill128(linearQ8_0Wmma32Bk64Kernel, linearQ8_0Wmma64Bk64Kernel, linearQ8_0Wmma64x128Bk64Kernel,
                                  dPtr, xPtr, wPtr, w.nCols, w.nRows, seqLen, stream)
             return
-          if (not xIsFp16) and ((gpuSupportsSmallWmma16() and seqLen >= 16) or seqLen >= 64) and (w.nCols and 31) == 0:
+          if (not xIsFp16) and ((gpuSupportsSmallWmma16() and seqLen >= 16) or seqLen >= PrefillWmmaMinSeq) and (w.nCols and 31) == 0:
             launchWmmaPrefill(linearQ8_0Wmma32Kernel, linearQ8_0Wmma64Kernel,
                               dPtr, xPtr, wPtr, w.nCols, w.nRows, seqLen, stream)
             return
@@ -9813,11 +9814,11 @@ proc gpuLinear*(dst, x: pointer, w: GpuQuantMatrix, seqLen: int,
     else:
       when HasWmma16:
         if gpuSupportsWmma16():
-          if xIsFp16 and seqLen >= 64 and (w.nCols and 255) == 0:
+          if xIsFp16 and seqLen >= PrefillWmmaMinSeq and (w.nCols and 255) == 0:
             launchWmmaPrefill128F16X(linearIQ4XSWmma64F16XKernel, linearIQ4XSWmma64x128F16XKernel,
                                      dPtr, xPtr, wPtr, w.nCols, w.nRows, seqLen, stream, outIsFp16 = outIsFp16)
             return
-          if ((gpuSupportsSmallWmma16() and seqLen >= 16) or seqLen >= 64) and (w.nCols and 255) == 0:
+          if ((gpuSupportsSmallWmma16() and seqLen >= 16) or seqLen >= PrefillWmmaMinSeq) and (w.nCols and 255) == 0:
             launchWmmaPrefill128(linearIQ4XSWmma32Kernel, linearIQ4XSWmma64Kernel, linearIQ4XSWmma64x128Kernel,
                                  dPtr, xPtr, wPtr, w.nCols, w.nRows, seqLen, stream)
             return
@@ -9903,7 +9904,7 @@ proc gpuFusedGateUpSilu*(dst, x, tmpUp: pointer, wGate, wUp: GpuQuantMatrix,
         return
       else:
         discard
-    if ((gpuSupportsWmma16() and seqLen >= 64) or (gpuSupportsSmallWmma16() and seqLen >= 16)) and
+    if ((gpuSupportsWmma16() and seqLen >= PrefillWmmaMinSeq) or (gpuSupportsSmallWmma16() and seqLen >= 16)) and
        wGate.qType == wUp.qType:
       case wGate.qType
       of GgmlTypeQ4K:

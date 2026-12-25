@@ -4,6 +4,19 @@
 
 **Date**: 2026-12-25 (verified live on Colab Blackwell G4, NVML verified, `Xid 0`, `4/4` native parity)
 
+### Matched A/B: Opt #197 (`eb0637c`) vs Opt #196 (`d81ef74`)
+
+| Case | Metric | `d81ef74` (Opt #196) | `eb0637c` (Opt #197) | Delta |
+|:-----|:-------|---------------------:|---------------------:|------:|
+| `pp2048_base` | `pp_tok_s` | `19,972.12` | **`20,684.74`** | **+3.57%** (`20.4x` vs WMMA OFF `1,013`) |
+| `pp512_base` | `pp_tok_s` | `10,501.61` | **`11,337.36`** | **+7.96%** (first **>11k**!) |
+| `b4_mtp3_lora_stoch` | `wall_tok_s` | `395.66` | `399.38` | **+0.94%** |
+| `b1_mtp3_lora_greedy` | `wall_tok_s` | `206.64` | `207.94` | **+0.63%** |
+| `b1_mtp3_lora_stoch` | `wall_tok_s` | `185.34` | `186.93` | **+0.86%** |
+
+- `pp512_base`: `moe_exp 27.364 -> 24.259 ms/step (-3.105 ms, -11.3%)`, wall `50.902 -> 47.727 ms/step` via lowering CUDA `flat64MinAvg` from `24` to `16` when `nExperts >= 128`, moving `pp512_base` (`avg=17.1`) off spilling `Flat128x32` onto `Flat128x64`. `pp2048_base` `moe_exp` stayed flat (`41.534 -> 41.637 ms`) on `64x128` Gate+Up (`BM=64` doubled `X` HBM traffic, cancelling `BN=128` weight savings) + `512T 1-block/SM` Down.
+- Remaining `eb0637c` hotspots (`pp2048_base` `103.546 ms/step` / `pp512_base` `47.727 ms/step` / `b4_mtp3_lora_stoch` decode `26.250 ms/step`): `#1` `moe_exp` (`41.637 ms` / `24.259 ms` / `6.698 ms`), `#2` `deltanet` (`30.047 ms` / `11.505 ms` / `6.138 ms`), `#3` `hc` (`13.716 ms` / `4.905 ms` / `3.587 ms`), `#4` `qsa` (`12.387 ms` / `4.148 ms` / `2.148 ms`).
+
 ### Matched A/B: Opt #196 (`d81ef74`) vs Opt #195 (`bc57275`)
 
 | Case | Metric | `bc57275` (Opt #195) | `d81ef74` (Opt #196) | Delta |
