@@ -3580,7 +3580,7 @@ proc canUseFp16HcXn(hp: HParams, wDownInject, wDown, wInject, wUp: GpuQuantMatri
       else:
         false
     let isSmallBatch = ((gpuSupportsSmallWmma16() and seqLen >= 5) or (gpuSupportsWmma16() and seqLen >= 9)) and seqLen <= 32
-    let isPrefill = seqLen >= 128
+    let isPrefill = seqLen >= PrefillWmmaMinSeq
     if not isTinyFdot2 and not isSmallBatch and not isPrefill:
       return false
     let hasFused = wDownInject.buf.devPtr != nil

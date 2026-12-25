@@ -4563,7 +4563,14 @@ proc gpuMoeLoraGateUpDeltaGroupedTiles*(outDelta, tmp, x, aBank, bTBank,
   var scC = cfloat(scale)
   when HasWmma16:
     if gpuSupportsWmma16() and tileBn <= 64:
-      if xIsFp16 and rank <= 16 and totalPairs >= 1024 and inDim >= 1024 and (inDim and 63) == 0:
+      let useSparseProjA = totalPairs > 0 and totalPairs < 4 * maxTiles
+      if useSparseProjA:
+        hippoLaunchKernel(moeLoraGroupedTilesProjectAF16Kernel,
+                          gridDim = newDim3(gridAX, maxTiles.uint32),
+                          blockDim = blk,
+                          stream = stream,
+                          args = hippoArgs(tmpP, xP, aP, cP, oP, tP, pP, inC, rC, bnC, f16C, csrC))
+      elif xIsFp16 and rank <= 16 and totalPairs >= 1024 and inDim >= 1024 and (inDim and 63) == 0:
         let kSplits = if inDim >= 2048: 4 else: 2
         var kChunkC = cint(((inDim div kSplits + 63) div 64) * 64)
         let effSplits = (inDim + int(kChunkC) - 1) div int(kChunkC)
@@ -4610,6 +4617,7 @@ proc gpuMoeLoraDownAddPairsGroupedTiles*(pairOut, tmp, interBuf, aBank, bTBank,
                                          counts, offsets, tiles, pairs, weights: pointer,
                                          inDim, outDim, rank, topK, tileBn, maxTiles: int,
                                          scale: float32, interIsFp16 = true,
+                                         totalPairs = 0,
                                          stream: HippoStream = nil) =
   ## Zero-atomic add of weighted routed-MoE Down LoRA deltas into BF16 pairOut[tok*topK+slot, outDim] using CSR tiles.
   if rank <= 0 or maxTiles <= 0 or tileBn <= 0 or topK <= 0 or scale == 0.0'f32:
@@ -4625,7 +4633,8 @@ proc gpuMoeLoraDownAddPairsGroupedTiles*(pairOut, tmp, interBuf, aBank, bTBank,
   var f16C = cint(if interIsFp16: 1 else: 0); var csrC = 1'i32; var pairOrdZero = 0'i32
   var scC = cfloat(scale)
   when HasWmma16:
-    if gpuSupportsWmma16() and tileBn <= 64:
+    let useSparse = totalPairs > 0 and totalPairs < 4 * maxTiles
+    if gpuSupportsWmma16() and tileBn <= 64 and not useSparse:
       hippoLaunchKernel(moeLoraGroupedTilesProjectAWmmaF16Kernel,
                         gridDim = newDim3(uint32((rank + 15) div 16), maxTiles.uint32),
                         blockDim = newDim3(128'u32),

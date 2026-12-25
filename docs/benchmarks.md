@@ -4,6 +4,19 @@
 
 **Date**: 2026-12-25 (verified live on Colab Blackwell G4, NVML verified, `Xid 0`, `4/4` native parity)
 
+### Matched A/B: Opt #203 (`e32c916`) vs Opt #202 (`a60ee7c`)
+
+| Case | Metric | `a60ee7c` (Opt #202) | `e32c916` (Opt #203) | Delta |
+|:-----|:-------|---------------------:|---------------------:|------:|
+| `pp2048_base` | `pp_tok_s` | `20,484.58` | **`21,155.57`** | **+3.28%** (profiled `moe_exp` `41.28 -> 42.02 ms` from 3-blk `moeDown`, reverted in #204) |
+| `pp55_base` | `pp_tok_s` | `1,587.95` | **`1,591.23`** | **+0.21%** (`moe_exp 10.88 -> 10.78 ms`; `hc` still `9.40 ms` / 162 calls) |
+| `pp512_base` | `pp_tok_s` | `11,282.15` | `11,196.44` | -0.76% (`moe_exp 24.52 -> 24.73 ms`, `deltanet 11.51 -> 11.49 ms`, `hc 5.01 -> 4.98 ms`) |
+| `b1_mtp3_lora_greedy` | `wall_tok_s` | `193.90` | **`210.05`** | **+8.33%** (55-tok prefill `moe_exp 24.79 -> 21.26 ms`, `moe_lora_routed 1.20 -> 4.29 ms`) |
+| `b4_mtp3_lora_stoch` | `wall_tok_s` | `382.42` | `380.02` | -0.63% (decode faster `25.96 -> 25.19 ms/step`; 55-tok `moe_lora_routed +3.04 ms`) |
+| `b1_mtp3_lora_stoch` | `wall_tok_s` | `227.40` | `195.12` | -14.20% (MTP acceptance draw `2.82 -> 2.40 tok/step`; 55-tok prefill `57.57 -> 56.29 ms`) |
+
+- Confirmed keepers: `3 blocks/SM` (`80` regs, `0` spills) on `linearQ{4,6}KWmma64x128F16XKernel` & `fusedGateUpQ8_0Wmma64{,x32}`, and `seqLen=55` LoRA `Flat128x32` (`moe_exp -3.53 ms`, `moe_lora_shared -0.56 ms`). Diagnostic catches fixed in Opt #204: revert `moeDownFlat128x64Pair{Q4K,Q6K}` to `2 blocks/SM` (`-0.74 ms` `pp2048`) and fix sparse `seqLen=55` `moe_lora_routed` (`+3.09 ms`) + `hc` `seqLen=33..63` WMMA hole (`9.40 ms`).
+
 ### Matched A/B: Opt #202 (`a60ee7c`) vs Opt #201 (`e54ce7d`)
 
 | Case | Metric | `e54ce7d` (Opt #201) | `a60ee7c` (Opt #202) | Delta |

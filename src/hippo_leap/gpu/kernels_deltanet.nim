@@ -3313,15 +3313,15 @@ when HippoWarpSize >= 32:
           gDecIn: ptr cfloat,
           nVHeads, seqLen, nChunks: cint, qScale: cfloat, outRawFp16Flag: cint)
           {.exportc, codegenDecl: "__global__ __launch_bounds__(128, 2) $# $#$#".} =
-        ## Opt #198: Native CUDA C=32 V16 (grid=(8, nVHeads)=256 blocks -> saturates all 188 Blackwell SMs at 2 blocks/SM, 30KB smem, 0 SHFL/STS.U16).
+        ## Opt #198/#204: Native CUDA C=32 V16 (256 blocks, 30KB smem, 5 barriers/chunk, overlapped LDG.128, 0 SHFL/STS.U16).
         var sBuf {.hippoShared16.}: array[64 * 128, uint16]
-        var sKd {.hippoShared16.}: array[32 * 128, uint16]
+        var sPart {.hippoShared.}: array[4 * 32 * 16, cfloat]
         var sLq {.hippoShared16.}: array[32 * 32, uint16]
         var sU {.hippoShared16.}: array[32 * 32, uint16]
         var sV {.hippoShared.}: array[32 * 16, cfloat]
         let sW = cast[ptr UncheckedArray[uint16]](addr sBuf[0])
+        let sKd = cast[ptr UncheckedArray[uint16]](addr sBuf[0])
         let sQ = cast[ptr UncheckedArray[uint16]](addr sBuf[32 * 128])
-        let sPart = cast[ptr UncheckedArray[cfloat]](addr sBuf[0])
 
         let vBlk = cint(blockIdx.x)
         let h = cint(blockIdx.y)
@@ -3390,22 +3390,21 @@ when HippoWarpSize >= 32:
           let chunkBase = (int64(h) * int64(nChunks) + int64(cIdx)) * 4096'i64
           let lqBase = (int64(h) * int64(nChunks) + int64(cIdx)) * 1024'i64
 
-          var xTmp {.noinit.}: WmmaX16Dev
-          template ld32x128(rOff: static int) =
+          var xTmp0 {.noinit.}: WmmaX16Dev
+          var xTmp1 {.noinit.}: WmmaX16Dev
+          template ldWQ32x128(rOff: static int) =
             block:
               let ti = ldRow0 + cint(rOff)
               let dstOff = int(ti) * 128 + swz128
               let srcOff = chunkBase + int64(ti) * 128'i64 + int64(ldCol)
-              wmmaLoad16BOutDev(addr xTmp, addr wWy[srcOff], 1'i32)
-              wmmaStore16BToLdsDev(addr sW[dstOff], addr xTmp)
-              wmmaLoad16BOutDev(addr xTmp, addr qDec[srcOff], 1'i32)
-              wmmaStore16BToLdsDev(addr sQ[dstOff], addr xTmp)
-              wmmaLoad16BOutDev(addr xTmp, addr kDec[srcOff], 1'i32)
-              wmmaStore16BToLdsDev(addr sKd[dstOff], addr xTmp)
-          ld32x128(0); ld32x128(8); ld32x128(16); ld32x128(24)
+              wmmaLoad16BOutDev(addr xTmp0, addr wWy[srcOff], 1'i32)
+              wmmaLoad16BOutDev(addr xTmp1, addr qDec[srcOff], 1'i32)
+              wmmaStore16BToLdsDev(addr sW[dstOff], addr xTmp0)
+              wmmaStore16BToLdsDev(addr sQ[dstOff], addr xTmp1)
+          ldWQ32x128(0); ldWQ32x128(8); ldWQ32x128(16); ldWQ32x128(24)
 
-          wmmaLoad16BOutDev(addr xTmp, addr lqk[lqBase + int64(lqRow) * 32'i64 + int64(lqCol)], 1'i32)
-          wmmaStore16BToLdsDev(addr sLq[int(lqRow) * 32 + swzLq32], addr xTmp)
+          wmmaLoad16BOutDev(addr xTmp0, addr lqk[lqBase + int64(lqRow) * 32'i64 + int64(lqCol)], 1'i32)
+          wmmaStore16BToLdsDev(addr sLq[int(lqRow) * 32 + swzLq32], addr xTmp0)
 
           let uSrcOff = chunkBase + int64(uRow) * 128'i64 + int64(vBase + uCol)
           let pu0 = cast[ptr uint64](addr u0A[uSrcOff])[]
@@ -3433,11 +3432,19 @@ when HippoWarpSize >= 32:
           wmmaLoadTile16Swz128(fA0, addr sQ[0], 16, int(kWarpBase))
           wmmaLoadTile16Swz128(fA1, addr sQ[0], 16, int(kWarpBase) + 16)
           let qs1 = wmmaMmaNative(fA1, fBS0H, wmmaMmaNative(fA0, fBS0L, hippoWmmaZeroF32()))
-          hippoSyncthreads()
 
           storeNative16(sPart, wPartBase, 0, ws0)
           storeNative16(sPart, wPartBase, 16, ws1)
           hippoSyncthreads()
+
+          template ldKd32x128(rOff: static int) =
+            block:
+              let ti = ldRow0 + cint(rOff)
+              let dstOff = int(ti) * 128 + swz128
+              let srcOff = chunkBase + int64(ti) * 128'i64 + int64(ldCol)
+              wmmaLoad16BOutDev(addr xTmp0, addr kDec[srcOff], 1'i32)
+              wmmaStore16BToLdsDev(addr sKd[dstOff], addr xTmp0)
+          ldKd32x128(0); ldKd32x128(8); ldKd32x128(16); ldKd32x128(24)
 
           block:
             template uNewVal(k: static int): cfloat =
