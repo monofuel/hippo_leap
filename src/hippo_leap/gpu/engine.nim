@@ -4932,7 +4932,10 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
                         canLinearPlusBetaAlpha(lw.wqkvGate, baQType, nVHeads, seqLen)
   var zPtr: pointer
   var xF16: pointer = nil
-  if (not isBatch) and seqLen >= 64 and engine.ws.xFp16.devPtr != nil and
+  let dnF16MinSeq = when HasWmma16 and HippoRuntime == "CUDA":
+    (if gpuSupportsSmallWmma16(): 32 else: 64)
+  else: 64
+  if (not isBatch) and seqLen >= dnF16MinSeq and engine.ws.xFp16.devPtr != nil and
      engine.ws.xFp16.sizeBytes >= seqLen * hp.nEmb * sizeof(uint16):
     let qkvCanF16 = (hasFusedZ and canLinearWmmaFp16X(lw.wqkvGate, seqLen)) or
                     ((not hasFusedZ) and (canLinearWmmaFp16X(lw.wqkv, seqLen) or canLinearWmmaFp16X(lw.ssmGate, seqLen)))
@@ -5235,7 +5238,8 @@ proc runDeltaNet(engine: var HippoEngine, lw: GpuLayer, layerIdx: int,
         gpuConv1dSiluSplitL2Norm(convStPtr,
                                  qPtr, kPtr, vPtr, nil, s1, lw.ssmConv1dW.devPtr,
                                  convDim, nKHeads, headDim, vDim, hp.ssmConvKernel,
-                                 seqLen, hp.rmsEps, stream, snapOut = convSnapPtr)
+                                 seqLen, hp.rmsEps, stream, snapOut = convSnapPtr,
+                                 outIsFp16 = useWyFp16)
     else:
       var wqkvF16 = false
       if canDualQkvZ:

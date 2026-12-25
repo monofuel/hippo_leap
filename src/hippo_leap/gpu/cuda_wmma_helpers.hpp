@@ -214,6 +214,130 @@ static __device__ __forceinline__ HippoCudaMmaFrag4 hippoCudaLdmatrix16x16Swz32(
   return f;
 }
 
+// Opt #196: Zero-bank-conflict XOR-swizzled ldmatrix for 128-uint16-stride row-major sK/sQ/sV/sW:
+// physical col = logical_col ^ ((row & 7) << 3). Preserves 16B alignment and 0 extra smem bytes.
+static __device__ __forceinline__ HippoCudaMmaFrag4 hippoCudaLdmatrix16x16Swz128(
+    const unsigned short* sBase, int rowOff, int colOff) {
+  unsigned int lane;
+  asm("mov.u32 %0, %%laneid;" : "=r"(lane));
+  HippoCudaMmaFrag4 f;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  const int r = rowOff + static_cast<int>(lane & 15u);
+  const int c = colOff + static_cast<int>((lane >> 4) << 3);
+  const int cSwz = c ^ ((r & 7) << 3);
+  const unsigned short* rowPtr = sBase + r * 128 + cSwz;
+  unsigned int smemAddr = static_cast<unsigned int>(__cvta_generic_to_shared(rowPtr));
+  asm volatile(
+    "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+    : "=r"(f.r[0]), "=r"(f.r[1]), "=r"(f.r[2]), "=r"(f.r[3])
+    : "r"(smemAddr));
+#else
+  const unsigned int g = lane >> 2;
+  const unsigned int t = lane & 3u;
+  const int r0 = rowOff + static_cast<int>(g);
+  const int r1 = rowOff + static_cast<int>(g + 8u);
+  const int sw0 = (r0 & 7) << 3;
+  const int sw1 = (r1 & 7) << 3;
+  const unsigned int* p00 = reinterpret_cast<const unsigned int*>(sBase + r0 * 128 + (colOff ^ sw0));
+  const unsigned int* p01 = reinterpret_cast<const unsigned int*>(sBase + r0 * 128 + ((colOff + 8) ^ sw0));
+  const unsigned int* p10 = reinterpret_cast<const unsigned int*>(sBase + r1 * 128 + (colOff ^ sw1));
+  const unsigned int* p11 = reinterpret_cast<const unsigned int*>(sBase + r1 * 128 + ((colOff + 8) ^ sw1));
+  f.r[0] = p00[t];
+  f.r[1] = p10[t];
+  f.r[2] = p01[t];
+  f.r[3] = p11[t];
+#endif
+  return f;
+}
+
+// Opt #196: Zero-bank-conflict transposed XOR-swizzled ldmatrix for 128-uint16-stride row-major tiles:
+// loads M[kOff..kOff+15, dOff..dOff+15]^T directly into native m16n8k16 A or B fragment layout.
+static __device__ __forceinline__ HippoCudaMmaFrag4 hippoCudaLdmatrix16x16TransSwz128(
+    const unsigned short* sBase, int kOff, int dOff) {
+  unsigned int lane;
+  asm("mov.u32 %0, %%laneid;" : "=r"(lane));
+  HippoCudaMmaFrag4 f;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  const int r = kOff + static_cast<int>(lane & 7u) + static_cast<int>((lane >> 4) << 3);
+  const int c = dOff + static_cast<int>(((lane >> 3) & 1u) << 3);
+  const int cSwz = c ^ ((r & 7) << 3);
+  const unsigned short* rowPtr = sBase + r * 128 + cSwz;
+  unsigned int smemAddr = static_cast<unsigned int>(__cvta_generic_to_shared(rowPtr));
+  asm volatile(
+    "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+    : "=r"(f.r[0]), "=r"(f.r[1]), "=r"(f.r[2]), "=r"(f.r[3])
+    : "r"(smemAddr));
+#else
+  const unsigned int g = lane >> 2;
+  const unsigned int t = lane & 3u;
+  const int r0 = kOff + static_cast<int>(t << 1);
+  const int r1 = r0 + 1;
+  const int r2 = r0 + 8;
+  const int r3 = r2 + 1;
+  const int d0 = dOff + static_cast<int>(g);
+  const int d1 = d0 + 8;
+  const int sw0 = (r0 & 7) << 3;
+  const int sw1 = (r1 & 7) << 3;
+  const int sw2 = (r2 & 7) << 3;
+  const int sw3 = (r3 & 7) << 3;
+  f.r[0] = static_cast<unsigned int>(sBase[r0 * 128 + (d0 ^ sw0)]) |
+           (static_cast<unsigned int>(sBase[r1 * 128 + (d0 ^ sw1)]) << 16);
+  f.r[1] = static_cast<unsigned int>(sBase[r0 * 128 + (d1 ^ sw0)]) |
+           (static_cast<unsigned int>(sBase[r1 * 128 + (d1 ^ sw1)]) << 16);
+  f.r[2] = static_cast<unsigned int>(sBase[r2 * 128 + (d0 ^ sw2)]) |
+           (static_cast<unsigned int>(sBase[r3 * 128 + (d0 ^ sw3)]) << 16);
+  f.r[3] = static_cast<unsigned int>(sBase[r2 * 128 + (d1 ^ sw2)]) |
+           (static_cast<unsigned int>(sBase[r3 * 128 + (d1 ^ sw3)]) << 16);
+#endif
+  return f;
+}
+
+// Opt #196: Zero-bank-conflict transposed XOR-swizzled ldmatrix for 32-uint16-stride row-major tiles:
+// physical col = logical_col ^ (((row >> 1) & 3) << 3); loads M[kOff..+15, dOff..+15]^T into native A/B layout.
+static __device__ __forceinline__ HippoCudaMmaFrag4 hippoCudaLdmatrix16x16TransSwz32(
+    const unsigned short* sBase, int kOff, int dOff) {
+  unsigned int lane;
+  asm("mov.u32 %0, %%laneid;" : "=r"(lane));
+  HippoCudaMmaFrag4 f;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  const int r = kOff + static_cast<int>(lane & 7u) + static_cast<int>((lane >> 4) << 3);
+  const int c = dOff + static_cast<int>(((lane >> 3) & 1u) << 3);
+  const int cSwz = c ^ (((r >> 1) & 3) << 3);
+  const unsigned short* rowPtr = sBase + r * 32 + cSwz;
+  unsigned int smemAddr = static_cast<unsigned int>(__cvta_generic_to_shared(rowPtr));
+  asm volatile(
+    "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+    : "=r"(f.r[0]), "=r"(f.r[1]), "=r"(f.r[2]), "=r"(f.r[3])
+    : "r"(smemAddr));
+#else
+  const unsigned int g = lane >> 2;
+  const unsigned int t = lane & 3u;
+  const int r0 = kOff + static_cast<int>(t << 1);
+  const int r1 = r0 + 1;
+  const int r2 = r0 + 8;
+  const int r3 = r2 + 1;
+  const int d0 = dOff + static_cast<int>(g);
+  const int d1 = d0 + 8;
+  const int sw0 = ((r0 >> 1) & 3) << 3;
+  const int sw1 = ((r1 >> 1) & 3) << 3;
+  const int sw2 = ((r2 >> 1) & 3) << 3;
+  const int sw3 = ((r3 >> 1) & 3) << 3;
+  f.r[0] = static_cast<unsigned int>(sBase[r0 * 32 + (d0 ^ sw0)]) |
+           (static_cast<unsigned int>(sBase[r1 * 32 + (d0 ^ sw1)]) << 16);
+  f.r[1] = static_cast<unsigned int>(sBase[r0 * 32 + (d1 ^ sw0)]) |
+           (static_cast<unsigned int>(sBase[r1 * 32 + (d1 ^ sw1)]) << 16);
+  f.r[2] = static_cast<unsigned int>(sBase[r2 * 32 + (d0 ^ sw2)]) |
+           (static_cast<unsigned int>(sBase[r3 * 32 + (d0 ^ sw3)]) << 16);
+  f.r[3] = static_cast<unsigned int>(sBase[r2 * 32 + (d1 ^ sw2)]) |
+           (static_cast<unsigned int>(sBase[r3 * 32 + (d1 ^ sw3)]) << 16);
+#endif
+  return f;
+}
+
+static __device__ __forceinline__ void hippoCudaSyncwarp() {
+  __syncwarp();
+}
+
 // Opt #179: Direct 12-shuffle, 4-half2 pack of softmax P[q=lane&15, k=(lane>>4)+2*i]
 // straight into native m16n8k16 HippoCudaMmaFrag4 (eliminates intermediate HippoWmmaHalf16,
 // saving 4 warp shuffles + 4 __floats2half2_rn per 16-key half).

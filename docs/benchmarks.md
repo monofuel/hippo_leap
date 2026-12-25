@@ -4,6 +4,19 @@
 
 **Date**: 2026-12-25 (verified live on Colab Blackwell G4, NVML verified, `Xid 0`, `4/4` native parity)
 
+### Matched A/B: Opt #195 (`bc57275`) vs Opt #194 (`17b9029`)
+
+| Case | Metric | `17b9029` (Opt #194) | `bc57275` (Opt #195) | Delta |
+|:-----|:-------|---------------------:|---------------------:|------:|
+| `pp2048_base` | `pp_tok_s` | `18,061.36` | **`20,399.32`** | **+12.94%** (first **>20k**! `20.1x` vs WMMA OFF `1,013`) |
+| `pp512_base` | `pp_tok_s` | `10,180.64` | `10,446.94` | **+2.62%** |
+| `b4_mtp3_lora_stoch` | `wall_tok_s` | `398.70` | `399.28` | **+0.15%** |
+| `b1_mtp3_lora_greedy` | `wall_tok_s` | `209.36` | `207.02` | `-1.12%` (decode `13.358 -> 13.300 ms/step`, `153 -> 156` MTP steps) |
+| `b1_mtp3_lora_stoch` | `wall_tok_s` | `183.21` | `186.01` | **+1.53%** |
+
+- `pp2048_base`: `qsa 20.215 -> 12.390 ms/step (-7.825 ms, -38.7%)`; `pp512_base`: `qsa 4.751 -> 4.200 ms/step (-0.551 ms)` via 256T native CUDA `m16n8k16` 0-shuffle `Swz256` + `ldmatrix.x4.trans` `PipeV` GQA-4 `Bc=32` dense & QSA-masked FlashAttention (`-67.4%` to `-68.5%` SASS insns, `0` spills, `SHFL 174 -> 8`, `0 LDG.U8/16`, `0 STS.U16`, `CALL 130 -> 2`), `ex2.approx`/`rcp.approx`, and single-launch full-batch `qsaScoreMaxRows` (16 MiB cap).
+- Remaining `bc57275` hotspots (`pp2048_base` `105.578 ms/step` / `pp512_base` `51.908 ms/step` / `b4_mtp3_lora_stoch` decode `26.250 ms/step`): `#1` `moe_exp` (`41.582 ms` / `27.660 ms` / `6.696 ms`), `#2` `deltanet` (`31.707 ms` / `12.025 ms` / `6.136 ms`), `#3` `hc` (`13.737 ms` / `5.033 ms` / `3.589 ms`), `#4` `qsa` (`12.390 ms` / `4.200 ms` / `2.149 ms`).
+
 ### Matched A/B: Opt #194 (`17b9029`) vs Opt #193 (`6044d58`)
 
 | Case | Metric | `6044d58` (Opt #193) | `17b9029` (Opt #194) | Delta |

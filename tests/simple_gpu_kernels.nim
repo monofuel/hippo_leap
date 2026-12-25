@@ -18567,6 +18567,212 @@ proc testOpt195NativeFlashAttnAndQsaScore(stream: HippoStream) =
     discard stream
   echo "PASS: testOpt195NativeFlashAttnAndQsaScore"
 
+proc testOpt196DeltaNetC32WyAndConvVec4Z(stream: HippoStream) =
+  ## Verify Opt #196 zero-barrier Vec4 conv1d-with-Z and native CUDA C=32 V32 chunkwise WY DeltaNet parity.
+  const
+    NKHeads = 4
+    NVHeads = 8
+    HeadDim = 128
+    QDim = NKHeads * HeadDim
+    VDim = NVHeads * HeadDim
+    ConvDim = 2 * QDim + VDim
+    InStride = ConvDim + VDim
+    ConvK = 4
+    Eps = 1e-6'f32
+
+  # 1. Verify conv1dSiluSplitL2Norm128Vec4Kernel with zOut != nil (both FP16->FP16 and FP32->FP16, SeqLen=55 and SeqLen=97).
+  when HasWmma16:
+    if gpuSupportsWmma16():
+      for seqLen in [55, 97]:
+        for inIsFp16 in [true, false]:
+          var stInit = newSeq[float32]((ConvK - 1) * ConvDim)
+          var convW = newSeq[float32](ConvDim * ConvK)
+          var inp32 = newSeq[float32](seqLen * InStride)
+          var inp16 = newSeq[uint16](seqLen * InStride)
+          for i in 0 ..< stInit.len:
+            stInit[i] = float32(((i * 7 + 3) mod 17) - 8) * 0.04'f32
+          for i in 0 ..< convW.len:
+            convW[i] = float32(((i * 11 + 5) mod 19) - 9) * 0.05'f32
+          for i in 0 ..< inp32.len:
+            let v = quant.floatToHalf(float32(((i * 13 + 7) mod 23) - 11) * 0.05'f32)
+            inp16[i] = v
+            inp32[i] = quant.halfToFloat(v)
+
+          var stB = uploadGpuBuf(addr stInit[0], stInit.len * 4, stream)
+          var wB = uploadGpuBuf(addr convW[0], convW.len * 4, stream)
+          var inB = if inIsFp16: uploadGpuBuf(addr inp16[0], inp16.len * 2, stream)
+                    else: uploadGpuBuf(addr inp32[0], inp32.len * 4, stream)
+          var qB = allocGpuBuf(seqLen * QDim * 2)
+          var kB = allocGpuBuf(seqLen * QDim * 2)
+          var vB = allocGpuBuf(seqLen * VDim * 2)
+          var zB = allocGpuBuf(seqLen * VDim * 2)
+          defer:
+            freeGpuBuf(stB); freeGpuBuf(wB); freeGpuBuf(inB)
+            freeGpuBuf(qB); freeGpuBuf(kB); freeGpuBuf(vB); freeGpuBuf(zB)
+
+          gpuConv1dSiluSplitL2Norm(stB.devPtr, qB.devPtr, kB.devPtr, vB.devPtr, zB.devPtr,
+                                   inB.devPtr, wB.devPtr, InStride, NKHeads, HeadDim, VDim,
+                                   ConvK, seqLen, Eps, stream,
+                                   inIsFp16 = inIsFp16, outIsFp16 = true)
+          hippoStreamSynchronize(stream)
+
+          var gotQ = newSeq[uint16](seqLen * QDim)
+          var gotK = newSeq[uint16](seqLen * QDim)
+          var gotV = newSeq[uint16](seqLen * VDim)
+          var gotZ = newSeq[uint16](seqLen * VDim)
+          var gotSt = newSeq[float32](stInit.len)
+          hippoMemcpy(addr gotQ[0], qB.devPtr, gotQ.len * 2, HippoMemcpyDeviceToHost)
+          hippoMemcpy(addr gotK[0], kB.devPtr, gotK.len * 2, HippoMemcpyDeviceToHost)
+          hippoMemcpy(addr gotV[0], vB.devPtr, gotV.len * 2, HippoMemcpyDeviceToHost)
+          hippoMemcpy(addr gotZ[0], zB.devPtr, gotZ.len * 2, HippoMemcpyDeviceToHost)
+          hippoMemcpy(addr gotSt[0], stB.devPtr, gotSt.len * 4, HippoMemcpyDeviceToHost)
+
+          for t in [0, 1, 2, 15, 31, 32, seqLen - 1]:
+            for h in 0 ..< NKHeads:
+              var qv = newSeq[float64](HeadDim)
+              var kv = newSeq[float64](HeadDim)
+              var sqQ = 0.0'f64; var sqK = 0.0'f64
+              for d in 0 ..< HeadDim:
+                for isK in [false, true]:
+                  let ch = (if isK: QDim else: 0) + h * HeadDim + d
+                  var acc = 0.0'f64
+                  for k in 0 ..< ConvK:
+                    let tk = t - (ConvK - 1) + k
+                    let xv = if tk < 0: float64(stInit[(tk + ConvK - 1) * ConvDim + ch])
+                             else: float64(inp32[tk * InStride + ch])
+                    acc += xv * float64(convW[ch * ConvK + k])
+                  let sv = acc / (1.0'f64 + math.exp(-acc))
+                  if isK: kv[d] = sv; sqK += sv * sv
+                  else: qv[d] = sv; sqQ += sv * sv
+              let invQ = 1.0'f64 / math.sqrt(sqQ + float64(Eps))
+              let invK = 1.0'f64 / math.sqrt(sqK + float64(Eps))
+              for d in [0, 1, 63, 127]:
+                let eq = float32(qv[d] * invQ)
+                let ek = float32(kv[d] * invK)
+                doAssert approxEq(quant.halfToFloat(gotQ[t * QDim + h * HeadDim + d]), eq, 3e-3'f32),
+                  "opt196 conv1d Q mismatch seq=" & $seqLen & " in16=" & $inIsFp16 & " t=" & $t
+                doAssert approxEq(quant.halfToFloat(gotK[t * QDim + h * HeadDim + d]), ek, 3e-3'f32),
+                  "opt196 conv1d K mismatch seq=" & $seqLen & " in16=" & $inIsFp16 & " t=" & $t
+            for zc in [0, 3, 127, VDim - 1]:
+              let ez = inp32[t * InStride + ConvDim + zc]
+              doAssert approxEq(quant.halfToFloat(gotZ[t * VDim + zc]), ez, 1e-3'f32),
+                "opt196 conv1d Z mismatch seq=" & $seqLen & " in16=" & $inIsFp16 & " t=" & $t & " zc=" & $zc
+          for i in [0, 127, ConvDim - 1]:
+            for k in 0 ..< (ConvK - 1):
+              let expS = inp32[(seqLen - (ConvK - 1) + k) * InStride + i]
+              doAssert approxEq(gotSt[k * ConvDim + i], expS, 1e-4'f32),
+                "opt196 conv1d state mismatch seq=" & $seqLen
+
+  # 2. Verify C=32 V32 WY DeltaNet across partial & multi-chunk seqLens (32, 55, 70, 131) + FP16/FP32 + Sigmoid/SiLU.
+  when HasWmma16:
+    if gpuSupportsWmma16():
+      for (seqLen, qkv16, z16, useSig) in [
+          (32, true, true, true),
+          (55, true, false, true),
+          (70, true, true, false),
+          (131, false, true, true)]:
+        let nChunks32 = (seqLen + 31) div 32
+        let workBytes = 4 * NVHeads * nChunks32 * 4096 * 2 + NVHeads * nChunks32 * 1024 * 2 + NVHeads * nChunks32 * 4
+        if not canDeltaNetWyPrefill(HeadDim, HeadDim, NVHeads, seqLen, workBytes):
+          continue
+        var q32 = newSeq[float32](seqLen * QDim)
+        var k32 = newSeq[float32](seqLen * QDim)
+        var v32 = newSeq[float32](seqLen * VDim)
+        var z32 = newSeq[float32](seqLen * VDim)
+        var q16 = newSeq[uint16](seqLen * QDim)
+        var k16 = newSeq[uint16](seqLen * QDim)
+        var v16 = newSeq[uint16](seqLen * VDim)
+        var z16H = newSeq[uint16](seqLen * VDim)
+        var gH = newSeq[float32](seqLen * NVHeads)
+        var bH = newSeq[float32](seqLen * NVHeads)
+        var nwH = newSeq[float32](HeadDim)
+        var stInit = newSeq[float32](NVHeads * HeadDim * HeadDim)
+        for i in 0 ..< q32.len:
+          q16[i] = quant.floatToHalf(float32(((i * 7 + 3) mod 19) - 9) * 0.012'f32)
+          k16[i] = quant.floatToHalf(float32(((i * 11 + 5) mod 17) - 8) * 0.012'f32)
+          q32[i] = quant.halfToFloat(q16[i])
+          k32[i] = quant.halfToFloat(k16[i])
+        for i in 0 ..< v32.len:
+          v16[i] = quant.floatToHalf(float32(((i * 13 + 7) mod 23) - 11) * 0.02'f32)
+          z16H[i] = quant.floatToHalf(float32(((i * 5 + 1) mod 15) - 7) * 0.14'f32)
+          v32[i] = quant.halfToFloat(v16[i])
+          z32[i] = quant.halfToFloat(z16H[i])
+        for i in 0 ..< gH.len:
+          # Mix slow and aggressive decay rates (-0.02 down to -1.4).
+          gH[i] = -0.02'f32 - float32((i * 5) mod 19) * 0.075'f32
+          bH[i] = 0.05'f32 + float32((i * 3) mod 11) * 0.045'f32
+        for i in 0 ..< HeadDim:
+          nwH[i] = 0.75'f32 + float32(i mod 9) * 0.05'f32
+        for i in 0 ..< stInit.len:
+          stInit[i] = float32(((i * 17 + 11) mod 21) - 10) * 0.008'f32
+
+        var stRefB = uploadGpuBuf(addr stInit[0], stInit.len * 4, stream)
+        var stWyB = uploadGpuBuf(addr stInit[0], stInit.len * 4, stream)
+        var q32B = uploadGpuBuf(addr q32[0], q32.len * 4, stream)
+        var k32B = uploadGpuBuf(addr k32[0], k32.len * 4, stream)
+        var v32B = uploadGpuBuf(addr v32[0], v32.len * 4, stream)
+        var z32B = uploadGpuBuf(addr z32[0], z32.len * 4, stream)
+        var q16B = uploadGpuBuf(addr q16[0], q16.len * 2, stream)
+        var k16B = uploadGpuBuf(addr k16[0], k16.len * 2, stream)
+        var v16B = uploadGpuBuf(addr v16[0], v16.len * 2, stream)
+        var z16B = uploadGpuBuf(addr z16H[0], z16H.len * 2, stream)
+        var gB = uploadGpuBuf(addr gH[0], gH.len * 4, stream)
+        var bB = uploadGpuBuf(addr bH[0], bH.len * 4, stream)
+        var nwB = uploadGpuBuf(addr nwH[0], nwH.len * 4, stream)
+        var workB = allocGpuBuf(workBytes)
+        var outRefB = allocGpuBuf(seqLen * VDim * 4)
+        var outRawB = allocGpuBuf(seqLen * VDim * 4)
+        var outWy16B = allocGpuBuf(seqLen * VDim * 2)
+        defer:
+          freeGpuBuf(stRefB); freeGpuBuf(stWyB)
+          freeGpuBuf(q32B); freeGpuBuf(k32B); freeGpuBuf(v32B); freeGpuBuf(z32B)
+          freeGpuBuf(q16B); freeGpuBuf(k16B); freeGpuBuf(v16B); freeGpuBuf(z16B)
+          freeGpuBuf(gB); freeGpuBuf(bB); freeGpuBuf(nwB); freeGpuBuf(workB)
+          freeGpuBuf(outRefB); freeGpuBuf(outRawB); freeGpuBuf(outWy16B)
+
+        # Reference: exact recurrent FP32 path (workBuf = nil).
+        gpuDeltaNetStepGated(stRefB.devPtr, q32B.devPtr, k32B.devPtr, v32B.devPtr,
+                             gB.devPtr, bB.devPtr, z32B.devPtr, nwB.devPtr, outRefB.devPtr,
+                             NKHeads, NVHeads, HeadDim, HeadDim, seqLen, Eps, useSig, stream)
+        # Candidate: Opt #196 C=32 V32 WY path.
+        let wrote16 = gpuDeltaNetStepGated(
+          stWyB.devPtr,
+          (if qkv16: q16B.devPtr else: q32B.devPtr),
+          (if qkv16: k16B.devPtr else: k32B.devPtr),
+          (if qkv16: v16B.devPtr else: v32B.devPtr),
+          gB.devPtr, bB.devPtr,
+          (if z16: z16B.devPtr else: z32B.devPtr),
+          nwB.devPtr, outRawB.devPtr,
+          NKHeads, NVHeads, HeadDim, HeadDim, seqLen, Eps, useSig, stream,
+          workBuf = workB.devPtr, workBufBytes = workBytes,
+          outFp16 = outWy16B.devPtr,
+          qkvIsFp16 = qkv16, zIsFp16 = z16, outRawIsFp16 = qkv16)
+        doAssert wrote16
+        hippoStreamSynchronize(stream)
+
+        var refOut = newSeq[float32](seqLen * VDim)
+        var wyOut16 = newSeq[uint16](seqLen * VDim)
+        var refSt = newSeq[float32](stInit.len)
+        var wySt = newSeq[float32](stInit.len)
+        hippoMemcpy(addr refOut[0], outRefB.devPtr, refOut.len * 4, HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr wyOut16[0], outWy16B.devPtr, wyOut16.len * 2, HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr refSt[0], stRefB.devPtr, refSt.len * 4, HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr wySt[0], stWyB.devPtr, wySt.len * 4, HippoMemcpyDeviceToHost)
+
+        var maxOutDiff = 0.0'f32
+        for i in 0 ..< refOut.len:
+          let d = abs(quant.halfToFloat(wyOut16[i]) - refOut[i])
+          if d > maxOutDiff: maxOutDiff = d
+        var maxStDiff = 0.0'f32
+        for i in 0 ..< refSt.len:
+          let d = abs(wySt[i] - refSt[i])
+          if d > maxStDiff: maxStDiff = d
+        doAssert maxOutDiff <= 4e-3'f32,
+          "opt196 C32 WY out mismatch seq=" & $seqLen & " qkv16=" & $qkv16 & " maxDiff=" & $maxOutDiff
+        doAssert maxStDiff <= 2e-3'f32,
+          "opt196 C32 WY state mismatch seq=" & $seqLen & " qkv16=" & $qkv16 & " maxDiff=" & $maxStDiff
+  echo "PASS: testOpt196DeltaNetC32WyAndConvVec4Z"
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -18710,6 +18916,7 @@ proc main() =
   runSubTest(testOpt193FusedGateUpQ8_0PipeSwz)
   runSubTest(testOpt194MoeQ5kFlat128PipeSwz)
   runSubTest(testOpt195NativeFlashAttnAndQsaScore)
+  runSubTest(testOpt196DeltaNetC32WyAndConvVec4Z)
 
 when isMainModule:
   main()

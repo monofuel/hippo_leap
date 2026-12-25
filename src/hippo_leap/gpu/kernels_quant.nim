@@ -5214,6 +5214,18 @@ when HasWmma16:
       ## Load 16x16 FP16 tile from XOR-swizzled 32-stride shared sVT with zero bank conflicts.
       frag = cCudaLdmatrix16x16Swz32(sBase, rowOff.cint, colOff.cint)
 
+    template wmmaLoadTile16Swz128*(frag: var HippoWmmaTileFrag, sBase: ptr uint16, rowOff, colOff: int) =
+      ## Load 16x16 FP16 tile from XOR-swizzled 128-stride shared memory with zero bank conflicts.
+      frag = cCudaLdmatrix16x16Swz128(sBase, rowOff.cint, colOff.cint)
+
+    template wmmaLoadTile16TransSwz128*(frag: var HippoWmmaTileFrag, sBase: ptr uint16, kOff, dOff: int) =
+      ## Load transposed 16x16 FP16 tile from XOR-swizzled 128-stride shared memory with zero bank conflicts.
+      frag = cCudaLdmatrix16x16TransSwz128(sBase, kOff.cint, dOff.cint)
+
+    template wmmaLoadTile16TransSwz32*(frag: var HippoWmmaTileFrag, sBase: ptr uint16, kOff, dOff: int) =
+      ## Load transposed 16x16 FP16 tile from XOR-swizzled 32-stride shared memory with zero bank conflicts.
+      frag = cCudaLdmatrix16x16TransSwz32(sBase, kOff.cint, dOff.cint)
+
     template wmmaPackTileFromHalf16*(f: HippoWmmaHalf16): HippoWmmaTileFrag =
       ## Pack a row-major HippoWmmaHalf16 into native CUDA MMA fragment layout once before a loop.
       cCudaPackFrag4FromHalf16(f)
