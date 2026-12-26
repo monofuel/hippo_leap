@@ -3408,6 +3408,9 @@ when HippoWarpSize >= 32:
           let chunkBase = (int64(h) * int64(nChunks) + int64(cIdx)) * 4096'i64
           let lqBase = (int64(h) * int64(nChunks) + int64(cIdx)) * 1024'i64
 
+          let uSrcOff = chunkBase + int64(uRow) * 128'i64 + int64(vBase + uCol)
+          let pu0 = cast[ptr uint64](addr u0A[uSrcOff])[]
+          let svOff = int(uRow) * 16 + int(uCol)
           var xTmp0 {.noinit.}: WmmaX16Dev
           var xTmp1 {.noinit.}: WmmaX16Dev
           template ldWQ32x128(rOff: static int) =
@@ -3419,17 +3422,21 @@ when HippoWarpSize >= 32:
               wmmaLoad16BOutDev(addr xTmp1, addr qDec[srcOff], 1'i32)
               wmmaStore16BToLdsDev(addr sW[dstOff], addr xTmp0)
               wmmaStore16BToLdsDev(addr sQ[dstOff], addr xTmp1)
-          ldWQ32x128(0); ldWQ32x128(8); ldWQ32x128(16); ldWQ32x128(24)
+          ldWQ32x128(0); ldWQ32x128(8); ldWQ32x128(16)
+          block:
+            let ti = ldRow0 + 24'i32
+            let dstOff = int(ti) * 128 + swz128
+            let srcOff = chunkBase + int64(ti) * 128'i64 + int64(ldCol)
+            wmmaLoad16BOutDev(addr xTmp0, addr wWy[srcOff], 1'i32)
+            wmmaLoad16BOutDev(addr xTmp1, addr qDec[srcOff], 1'i32)
+            var u0v, u1v, u2v, u3v: cfloat
+            wmmaUnpackHalf4F32Dev(pu0, addr u0v, addr u1v, addr u2v, addr u3v)
+            sV[svOff] = u0v; sV[svOff + 1] = u1v; sV[svOff + 2] = u2v; sV[svOff + 3] = u3v
+            wmmaStore16BToLdsDev(addr sW[dstOff], addr xTmp0)
+            wmmaStore16BToLdsDev(addr sQ[dstOff], addr xTmp1)
 
           wmmaLoad16BOutDev(addr xTmp0, addr lqk[lqBase + int64(lqRow) * 32'i64 + int64(lqCol)], 1'i32)
           wmmaStore16BToLdsDev(addr sLq[int(lqRow) * 32 + swzLq32], addr xTmp0)
-
-          let uSrcOff = chunkBase + int64(uRow) * 128'i64 + int64(vBase + uCol)
-          let pu0 = cast[ptr uint64](addr u0A[uSrcOff])[]
-          let svOff = int(uRow) * 16 + int(uCol)
-          var u0v, u1v, u2v, u3v: cfloat
-          wmmaUnpackHalf4F32Dev(pu0, addr u0v, addr u1v, addr u2v, addr u3v)
-          sV[svOff] = u0v; sV[svOff + 1] = u1v; sV[svOff + 2] = u2v; sV[svOff + 3] = u3v
           hippoSyncthreads()
 
           let fBS0L = cCudaPackFrag4FromNativeAcc(aL0, aL1, aL2, aL3, aL4, aL5, aL6, aL7)

@@ -4,6 +4,19 @@
 
 **Date**: 2026-12-25 (verified live on Colab Blackwell G4, NVML verified, `Xid 0`, `4/4` native parity)
 
+### Matched A/B: Opt #210 (`3196813`) vs Opt #209 (`918fc03`) — Diagnostic Run (Reverted #210C in #211)
+
+| Case | Metric | `918fc03` (Opt #209) | `3196813` (Opt #210) | Delta |
+|:-----|:-------|---------------------:|---------------------:|------:|
+| `b4_mtp3_lora_stoch` | `wall_tok_s` | `431.21` | **`476.80`** | **+10.57%!!** (decode `25.99 -> 21.39 ms/step (-4.60 ms)`: `hc -2.74 ms`, `moe_router -0.94 ms`, `moe_exp -0.41 ms`) |
+| `pp512_base` | `pp_tok_s` | `11,948.24` | **`12,037.59`** | **+0.75%** (broke **12,000+**, `moe_exp -0.194 ms`) |
+| `pp2048_base` | `pp_tok_s` | `21,255.14` | **`21,994.18`** | **+3.48%** (`moe_exp -0.209 ms`, `deltanet -0.117 ms`) |
+| `pp55_base` | `pp_tok_s` | `2,861.61` | `2,856.91` | -0.16% (`moe_exp -0.169 ms`, canceled by `#210C` `moe_router +0.170 ms`) |
+| `b1_mtp3_lora_greedy` | `wall_tok_s` | `224.73` | `191.85` | -14.63% (step faster `13.23 -> 12.96 ms`, but `#210C` FP16 router WMMA at `seqLen=55` flipped prompt top-K, dropping MTP accept `71.7% -> 57.5%`) |
+| `b1_mtp3_lora_stoch` | `wall_tok_s` | `220.45` | `188.13` | -14.66% (same `#210C` `seqLen=55` FP16 router drift: `2.65 -> 2.19 tok/step`) |
+
+- **Root-cause fix in Opt #211:** Reverted `#210C` (`seqLen=55` FP16 router WMMA), kept `#210A` (`b4` `hc -2.74 ms`), `#210B` (`b4` fused single-launch `moe_router -0.94 ms`, switched to exact FP32 `xNorm` for bit-exact router parity), and `#210D` (`2T shfl Q8_0` `fusedGateUp`/`hcUp 16x64C4` + overlapped `kDec` `Stage2V16C32`), plus overlapped `u0A`/`lqk` loads with `ldWQ(24)` in `Stage2V16C32` (bit-exact). Benchmarked directly against clean `918fc03` with explicit greedy MTP acceptance + exact text parity verification.
+
 ### Matched A/B: Opt #209 (`918fc03`) vs Opt #208 (`7cd6025`)
 
 | Case | Metric | `7cd6025` (Opt #208) | `918fc03` (Opt #209) | Delta |

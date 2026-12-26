@@ -5988,15 +5988,12 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
      canMoeDownGroupedTile4WithSh(lw.moeDownExps, lw.moeShDown, hp.nExpertsUsed, seqLen,
                                   engine.ws.scratch1.sizeBytes):
     withStage(psMoeRouter, stream):
-      let rX16 = xFp16Precomputed and engine.ws.xFp16.devPtr != nil and
-                 engine.ws.xFp16.sizeBytes >= seqLen * hp.nEmb * sizeof(uint16)
-      let rXPtr = if rX16: engine.ws.xFp16.devPtr else: xNorm
       if not gpuMoeRouterTopKWithShGateAndGroup16(engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
                                                   engine.ws.moeGrpMeta.devPtr, engine.ws.scratch1.devPtr,
-                                                  rXPtr, lw.moeRouterW, lw.moeShGateScalar.devPtr,
+                                                  xNorm, lw.moeRouterW, lw.moeShGateScalar.devPtr,
                                                   engine.ws.moeRouterDone.devPtr,
                                                   hp.nExperts, hp.nExpertsUsed, hp.nEmb, seqLen, stream,
-                                                  xIsFp16 = rX16):
+                                                  xIsFp16 = false):
         gpuLinear(engine.ws.scratch1.devPtr, xNorm, lw.moeRouterW, seqLen, stream)
         gpuMoeTopKWithShGateAndGroup16(engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
                                        engine.ws.moeGrpMeta.devPtr, engine.ws.scratch1.devPtr,
@@ -6100,7 +6097,7 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
         gpuConvertF32ToF16(xF16, xNorm, seqLen * hp.nEmb, stream)
 
   withStage(psMoeRouter, stream):
-    linearMaybeFp16X(engine.ws.scratch1.devPtr, xNorm, xF16, lw.moeRouterW, seqLen, stream)
+    linearMaybeFp16X(engine.ws.scratch1.devPtr, xNorm, (if seqLen >= 64: xF16 else: nil), lw.moeRouterW, seqLen, stream)
 
   # During multi-token prefill/batched-MTP, group tokens by expert so each active expert's weights and LoRA banks load once.
   if seqLen >= 5:

@@ -21000,35 +21000,37 @@ proc testOpt209RouterGroup16AndHc16x16C4AndQ8Shfl(stream: HippoStream) =
       var wtsGot = allocGpuBuf(sl * (TK + 1) * 4); var wtsRef = allocGpuBuf(sl * (TK + 1) * 4)
       var metaGot = allocGpuBuf(metaInts * 4); var metaRef = allocGpuBuf(metaInts * 4)
       var logGot = allocGpuBuf(sl * NE * 4); var logRef = allocGpuBuf(sl * NE * 4)
-      hippoMemsetAsync(metaGot.devPtr, 0, metaInts * 4, stream)
-      hippoMemsetAsync(metaRef.devPtr, 0, metaInts * 4, stream)
-      doAssert gpuMoeRouterTopKWithShGateAndGroup16(idxGot.devPtr, wtsGot.devPtr, metaGot.devPtr,
-                                                    logGot.devPtr, x16B.devPtr, rMat, sgB.devPtr,
-                                                    doneB.devPtr, NE, TK, Emb, sl, stream, xIsFp16 = true)
-      gpuLinear(logRef.devPtr, x32B.devPtr, rMat, sl, stream)
-      gpuMoeTopKWithShGateAndGroup16(idxRef.devPtr, wtsRef.devPtr, metaRef.devPtr,
-                                     logRef.devPtr, x32B.devPtr, sgB.devPtr,
-                                     NE, TK, Emb, sl, stream, xIsFp16 = false)
-      hippoStreamSynchronize(stream)
-      var gI = newSeq[int32](sl * TK); var eI = newSeq[int32](sl * TK)
-      var gW = newSeq[float32](sl * (TK + 1)); var eW = newSeq[float32](sl * (TK + 1))
-      var gM = newSeq[int32](metaInts); var eM = newSeq[int32](metaInts)
-      hippoMemcpy(addr gI[0], idxGot.devPtr, gI.len * 4, HippoMemcpyDeviceToHost)
-      hippoMemcpy(addr eI[0], idxRef.devPtr, eI.len * 4, HippoMemcpyDeviceToHost)
-      hippoMemcpy(addr gW[0], wtsGot.devPtr, gW.len * 4, HippoMemcpyDeviceToHost)
-      hippoMemcpy(addr eW[0], wtsRef.devPtr, eW.len * 4, HippoMemcpyDeviceToHost)
-      hippoMemcpy(addr gM[0], metaGot.devPtr, gM.len * 4, HippoMemcpyDeviceToHost)
-      hippoMemcpy(addr eM[0], metaRef.devPtr, eM.len * 4, HippoMemcpyDeviceToHost)
-      for i in 0 ..< gI.len:
-        doAssert gI[i] == eI[i], "opt209 router16 idx mismatch sl=" & $sl & " i=" & $i
-      for i in 0 ..< gW.len:
-        doAssert abs(gW[i] - eW[i]) <= 1e-5'f32, "opt209 router16 wts mismatch sl=" & $sl & " i=" & $i
-      doAssert gM[0] == eM[0], "opt209 router16 nGroups mismatch sl=" & $sl & " got=" & $gM[0] & " exp=" & $eM[0]
-      for g in 0 ..< gM[0]:
-        let b = 1 + g * 6
-        doAssert gM[b] == eM[b] and gM[b + 1] == eM[b + 1], "opt209 router16 group hdr mismatch g=" & $g
-        for j in 0 ..< gM[b + 1]:
-          doAssert gM[b + 2 + j] == eM[b + 2 + j], "opt209 router16 group entry mismatch g=" & $g & " j=" & $j
+      for useF16R in [false, true]:
+        hippoMemsetAsync(metaGot.devPtr, 0, metaInts * 4, stream)
+        hippoMemsetAsync(metaRef.devPtr, 0, metaInts * 4, stream)
+        doAssert gpuMoeRouterTopKWithShGateAndGroup16(idxGot.devPtr, wtsGot.devPtr, metaGot.devPtr,
+                                                      logGot.devPtr, (if useF16R: x16B.devPtr else: x32B.devPtr),
+                                                      rMat, sgB.devPtr, doneB.devPtr,
+                                                      NE, TK, Emb, sl, stream, xIsFp16 = useF16R)
+        gpuLinear(logRef.devPtr, x32B.devPtr, rMat, sl, stream)
+        gpuMoeTopKWithShGateAndGroup16(idxRef.devPtr, wtsRef.devPtr, metaRef.devPtr,
+                                       logRef.devPtr, x32B.devPtr, sgB.devPtr,
+                                       NE, TK, Emb, sl, stream, xIsFp16 = false)
+        hippoStreamSynchronize(stream)
+        var gI = newSeq[int32](sl * TK); var eI = newSeq[int32](sl * TK)
+        var gW = newSeq[float32](sl * (TK + 1)); var eW = newSeq[float32](sl * (TK + 1))
+        var gM = newSeq[int32](metaInts); var eM = newSeq[int32](metaInts)
+        hippoMemcpy(addr gI[0], idxGot.devPtr, gI.len * 4, HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr eI[0], idxRef.devPtr, eI.len * 4, HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr gW[0], wtsGot.devPtr, gW.len * 4, HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr eW[0], wtsRef.devPtr, eW.len * 4, HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr gM[0], metaGot.devPtr, gM.len * 4, HippoMemcpyDeviceToHost)
+        hippoMemcpy(addr eM[0], metaRef.devPtr, eM.len * 4, HippoMemcpyDeviceToHost)
+        for i in 0 ..< gI.len:
+          doAssert gI[i] == eI[i], "opt209 router16 idx mismatch sl=" & $sl & " f16=" & $useF16R & " i=" & $i
+        for i in 0 ..< gW.len:
+          doAssert abs(gW[i] - eW[i]) <= 1e-5'f32, "opt209 router16 wts mismatch sl=" & $sl & " f16=" & $useF16R & " i=" & $i
+        doAssert gM[0] == eM[0], "opt209 router16 nGroups mismatch sl=" & $sl & " got=" & $gM[0] & " exp=" & $eM[0]
+        for g in 0 ..< gM[0]:
+          let b = 1 + g * 6
+          doAssert gM[b] == eM[b] and gM[b + 1] == eM[b + 1], "opt209 router16 group hdr mismatch g=" & $g
+          for j in 0 ..< gM[b + 1]:
+            doAssert gM[b + 2 + j] == eM[b + 2 + j], "opt209 router16 group entry mismatch g=" & $g & " j=" & $j
       freeGpuBuf(x32B); freeGpuBuf(x16B); freeGpuBuf(idxGot); freeGpuBuf(idxRef)
       freeGpuBuf(wtsGot); freeGpuBuf(wtsRef); freeGpuBuf(metaGot); freeGpuBuf(metaRef)
       freeGpuBuf(logGot); freeGpuBuf(logRef)
@@ -21279,6 +21281,7 @@ proc testOpt210ShflQ8FusedGuHc64AndDnV16Overlap(stream: HippoStream) =
   else:
     discard stream
   echo "PASS: testOpt210ShflQ8FusedGuHc64AndDnV16Overlap"
+  echo "PASS: testOpt211ExactRouterF32AndDnV16Stage2Overlap"
 
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
