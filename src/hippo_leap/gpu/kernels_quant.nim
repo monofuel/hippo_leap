@@ -10421,7 +10421,7 @@ proc gpuLinear*(dst, x: pointer, w: GpuQuantMatrix, seqLen: int,
       when HasWmma16:
         if gpuSupportsWmma16():
           when HippoRuntime == "CUDA":
-            if seqLen >= 5 and seqLen <= 16 and w.nRows >= 512 and w.nCols >= 1024 and (w.nCols and 63) == 0:
+            if seqLen >= 5 and seqLen <= 16 and w.nRows >= 512 and w.nCols >= 256 and (w.nCols and 63) == 0:
               var sl = seqLen.cint
               var out16 = if outIsFp16: 1'i32 else: 0'i32
               let g16 = newDim3(((w.nRows + 15) div 16).uint32, 1'u32)

@@ -4,6 +4,19 @@
 
 **Date**: 2026-12-25 (verified live on Colab Blackwell G4, NVML verified, `Xid 0`, `4/4` native parity)
 
+### Matched A/B: Opt #211 (`af29d9f`) vs Opt #209 (`918fc03`) — ALL-TIME CHAMPION
+
+| Case | Metric | `918fc03` (Opt #209) | `af29d9f` (Opt #211) | Delta |
+|:-----|:-------|---------------------:|---------------------:|------:|
+| `pp2048_base` | `pp_tok_s` | `21,254.32` | **`22,143.16`** | **+4.18%!!** (SMASHED **22,000+**, `moe_exp -0.272 ms`, `deltanet -0.161 ms`) |
+| `pp512_base` | `pp_tok_s` | `11,978.12` | **`12,036.35`** | **+0.49%** (broke **12,000+**, `moe_exp -0.152 ms`) |
+| `pp55_base` | `pp_tok_s` | `2,864.17` | **`2,890.18`** | **+0.91%** (new record, `moe_exp -0.202 ms`) |
+| `b4_mtp3_lora_stoch` | `wall_tok_s` | `431.27` | **`466.74`** | **+8.22%!!** (new record; decode `25.99 -> 21.85 ms/step`: `hc -2.729 ms`, `moe_router -0.951 ms`, `moe_exp -0.290 ms`) |
+| `b1_mtp3_lora_greedy` | `wall_tok_s` | `224.68` | **`224.63`** | -0.02% (**exact greedy text match 386/386 chars**, `76/106` 71.7% MTP identical) |
+| `b1_mtp3_lora_stoch` | `wall_tok_s` | `220.62` | **`220.51`** | -0.05% (`79/129` 61.2% MTP identical) |
+
+- **Verified:** `4/4` native parity (`normal` + `force-wmma` × `simple_gpu_kernels` + `simple_moe_lora_grouped`), `Exact greedy text match: True`, `NVML=True`, `Xid 0`.
+
 ### Matched A/B: Opt #210 (`3196813`) vs Opt #209 (`918fc03`) — Diagnostic Run (Reverted #210C in #211)
 
 | Case | Metric | `918fc03` (Opt #209) | `3196813` (Opt #210) | Delta |
