@@ -3455,21 +3455,24 @@ when HippoWarpSize >= 32:
           storeNative16(sPart, wPartBase, 16, ws1)
           hippoSyncthreads()
 
-          template ldKd32x128(rOff: static int) =
-            block:
-              let ti = ldRow0 + cint(rOff)
-              let dstOff = int(ti) * 128 + swz128
-              let srcOff = chunkBase + int64(ti) * 128'i64 + int64(ldCol)
-              wmmaLoad16BOutDev(addr xTmp0, addr kDec[srcOff], 1'i32)
-              wmmaStore16BToLdsDev(addr sKd[dstOff], addr xTmp0)
-          ldKd32x128(0); ldKd32x128(8); ldKd32x128(16); ldKd32x128(24)
-
           block:
+            let ti0 = ldRow0
+            let ti1 = ldRow0 + 8'i32
+            let ti2 = ldRow0 + 16'i32
+            let ti3 = ldRow0 + 24'i32
+            wmmaLoad16BOutDev(addr xTmp0, addr kDec[chunkBase + int64(ti0) * 128'i64 + int64(ldCol)], 1'i32)
+            wmmaLoad16BOutDev(addr xTmp1, addr kDec[chunkBase + int64(ti1) * 128'i64 + int64(ldCol)], 1'i32)
             template uNewVal(k: static int): cfloat =
               sV[svOff + k] - ((sPart[svOff + k] + sPart[512 + svOff + k]) +
                                (sPart[1024 + svOff + k] + sPart[1536 + svOff + k]))
-            cast[ptr uint64](addr sU[int(uRow) * 32 + swzU32])[] =
-              wmmaPackHalf4Dev(uNewVal(0), uNewVal(1), uNewVal(2), uNewVal(3))
+            let uPacked = wmmaPackHalf4Dev(uNewVal(0), uNewVal(1), uNewVal(2), uNewVal(3))
+            wmmaStore16BToLdsDev(addr sKd[int(ti0) * 128 + swz128], addr xTmp0)
+            wmmaStore16BToLdsDev(addr sKd[int(ti1) * 128 + swz128], addr xTmp1)
+            wmmaLoad16BOutDev(addr xTmp0, addr kDec[chunkBase + int64(ti2) * 128'i64 + int64(ldCol)], 1'i32)
+            wmmaLoad16BOutDev(addr xTmp1, addr kDec[chunkBase + int64(ti3) * 128'i64 + int64(ldCol)], 1'i32)
+            cast[ptr uint64](addr sU[int(uRow) * 32 + swzU32])[] = uPacked
+            wmmaStore16BToLdsDev(addr sKd[int(ti2) * 128 + swz128], addr xTmp0)
+            wmmaStore16BToLdsDev(addr sKd[int(ti3) * 128 + swz128], addr xTmp1)
           hippoSyncthreads()
 
           storeNative16(sPart, wPartBase, 0, qs0)

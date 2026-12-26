@@ -4,6 +4,20 @@
 
 **Date**: 2026-12-25 (verified live on Colab Blackwell G4, NVML verified, `Xid 0`, `4/4` native parity)
 
+### Matched A/B: Opt #209 (`918fc03`) vs Opt #208 (`7cd6025`)
+
+| Case | Metric | `7cd6025` (Opt #208) | `918fc03` (Opt #209) | Delta |
+|:-----|:-------|---------------------:|---------------------:|------:|
+| `pp2048_base` | `pp_tok_s` | `20,983.70` | **`21,929.91`** | **+4.51%** (new record! `deltanet 27.55 -> 26.63 ms (-0.92 ms)`, `hc -0.20 ms`) |
+| `pp512_base` | `pp_tok_s` | `11,862.57` | **`11,982.06`** | **+1.01%** (new record! `deltanet 10.41 -> 10.03 ms (-0.38 ms)`, `moe_exp -0.08 ms`, `hc -0.06 ms`) |
+| `pp55_base` | `pp_tok_s` | `2,835.94` | **`2,859.06`** | **+0.82%** (new record! `hc 2.83 -> 2.64 ms (-0.19 ms)`) |
+| `b1_mtp3_lora_greedy` | `wall_tok_s` | `224.68` | **`224.77`** | **+0.04%** (55-tok prefill `hc 2.80 -> 2.64 ms`) |
+| `b1_mtp3_lora_stoch` | `wall_tok_s` | `220.49` | **`220.50`** | **+0.00%** (55-tok prefill `hc 2.80 -> 2.63 ms`) |
+| `b4_mtp3_lora_stoch` | `wall_tok_s` | `452.07` | `433.79` | -4.04% (isolated culprit: `hc 3.70 -> 6.32 ms (+2.62 ms)` from `16x16C4` uncoalesced `.cs` epilogue + `kSplits4=32`; reverted in #210) |
+
+- **Confirmed keepers:** `2-block/SM` `deltaNet128WyStage2V16C32CudaKernel` restore for `nChunks >= 4` (`deltanet -0.92 ms` on `pp2048`, `-0.38 ms` on `pp512`) and 4-thread `shfl` `Q8_0` loader on `hcUp 16x128C4Q8_0` & `hcDown 4MBlk128Q8_0` (`hc -0.19 ms` on `pp55`, `-0.20 ms` on `pp2048`).
+- **Diagnostic catches fixed in Opt #210:** (1) revert `seqLen in 9..16` `hc` (`16x16C4` + `kSplits4=32`) back to `7cd6025` (`-2.62 ms` reclaim on `b4`); (2) wire fused single-launch `gpuMoeRouterTopKWithShGateAndGroup16` into `engine.nim:6000` (the mixed-quant `Q4K/Q5K/Q6K + Q8_0` branch `UD-Q4_K_XL` actually executes at `b4`!); (3) pass `xF16` to `moeRouterW` at `seqLen=55` (`engine.nim:6104`, unlocking `linearF32Wmma32x32PipeF16XKernel` on `pp55` & 55-tok prefill!); (4) overlap `kDec` `LDG.128` pairs with `uNew` in `Stage2V16C32` + 2-thread `shfl` `Q8_0` loader in `fusedGateUpQ8_0Wmma64{,x32}` & `hcUp 16x64C4Q8_0`.
+
 ### Matched A/B: Opt #208 (`7cd6025`) vs Opt #207 (`b1431b9`)
 
 | Case | Metric | `b1431b9` (Opt #207) | `7cd6025` (Opt #208) | Delta |
