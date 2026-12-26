@@ -4,6 +4,20 @@
 
 **Date**: 2026-12-25 (verified live on Colab Blackwell G4, NVML verified, `Xid 0`, `4/4` native parity)
 
+### Matched A/B: Opt #208 (`7cd6025`) vs Opt #207 (`b1431b9`)
+
+| Case | Metric | `b1431b9` (Opt #207) | `7cd6025` (Opt #208) | Delta |
+|:-----|:-------|---------------------:|---------------------:|------:|
+| `b4_mtp3_lora_stoch` | `wall_tok_s` | `379.90` | **`465.28`** | **+22.47%!!** (decode `26.04 -> 22.77 ms/step`: `deltanet 6.04 -> 3.48 ms (-42.5%)`, `qsa 2.12 -> 1.17 ms (-44.6%)`) |
+| `b1_mtp3_lora_stoch` | `wall_tok_s` | `193.22` | **`220.49`** | **+14.11%** (55-tok prefill `38.33 -> 35.55 ms`, `-7.3%`) |
+| `b1_mtp3_lora_greedy` | `wall_tok_s` | `219.68` | **`224.69`** | **+2.28%** (new record! 55-tok prefill `38.33 -> 35.54 ms`) |
+| `pp55_base` | `pp_tok_s` | `2,619.34` | **`2,831.88`** | **+8.11%** (new record, `3.36x` vs `843`! `deltanet 4.81 -> 3.88 ms`, `qsa 2.38 -> 1.81 ms`) |
+| `pp512_base` | `pp_tok_s` | `11,573.08` | **`11,900.66`** | **+2.83%** (new record! `deltanet 10.88 -> 10.24 ms`, `qsa 4.56 -> 4.07 ms`, `moe_exp 24.83 -> 24.46 ms`) |
+| `pp2048_base` | `pp_tok_s` | `20,880.54` | **`21,662.94`** | **+3.75%** (`qsa 12.36 -> 11.83 ms (-0.54 ms)`, `deltanet 27.60 -> 27.45 ms`) |
+
+- **6/6 blowout win** via `64T` `1M×2K` Split-K `16x16` Single/Dual/Triple `Q8_0` WMMA (`54` regs, `0` spills, `deltanet -42.5%` / `qsa -44.6%` on `b4` decode!), 4-thread warp-quad `shfl` `Q8_0` loader (`7 -> 4.25` LDGs, `0 LDG.U16`, `qsa -24%` on `pp55` & `-0.54 ms` on `pp2048`), and `pp512` `128x64` MoE Gate+Up restore (`-0.38 ms`).
+- Remaining `7cd6025` hotspots targeted in Opt #209: (1) `b4` decode `moe_router` (`1.663 ms` — 2-launch `linearF32Tile16` + 1-block `Group16` looping over 128 pairs 2x -> single-launch fused `257`-block `moeRouterTopKWithShGateAndGroup16` with O(1) `atomicOr` nibble grouping); (2) `b4` decode `hc` (`3.616 ms`, slower than `pp55`'s `2.812 ms` because `hcUp 64x16` launches only `32` blocks on 188 SMs & `hcDown` caps `kSplits4 <= 16` -> `128`-block `hcUp 16x16C4` + `kSplits4=32` `160`-block `hcDown` + `loOutFp16`); (3) `pp2048`/`pp512` `deltanet` (`Stage2V32C32` 1-blk/SM reg pressure gave back `~1.0-1.5 ms` on 68-chunk `pp2048` -> restore 2-blk/SM `Stage2V16C32` for `nChunks >= 4`); (4) 4-thread `shfl` `Q8_0` loader on `hcUp 16x128C4` & `hcDown 4MBlk128`.
+
 ### Matched A/B: Opt #207 (`b1431b9`) vs Opt #206 (`e279772`)
 
 | Case | Metric | `e279772` (Opt #206) | `b1431b9` (Opt #207) | Delta |

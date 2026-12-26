@@ -3594,7 +3594,13 @@ proc canUseFp16HcXn(hp: HParams, wDownInject, wDown, wInject, wUp: GpuQuantMatri
       return (qDown == GgmlTypeQ4K and qInj == GgmlTypeQ4K) or
              (qDown == GgmlTypeQ6K and qInj in [GgmlTypeQ4K, GgmlTypeQ6K])
     if isSmallBatch:
-      if wUp.qType != GgmlTypeQ4K or qInj != GgmlTypeQ4K or qDown notin [GgmlTypeQ4K, GgmlTypeQ6K]:
+      let upOk =
+        when HippoRuntime == "CUDA":
+          if seqLen <= 16: wUp.qType in [GgmlTypeQ4K, GgmlTypeQ6K, GgmlTypeQ8_0]
+          else: wUp.qType == GgmlTypeQ4K
+        else:
+          wUp.qType == GgmlTypeQ4K
+      if (not upOk) or qInj != GgmlTypeQ4K or qDown notin [GgmlTypeQ4K, GgmlTypeQ6K]:
         return false
       if effWantInj and ((lr + 63) div 64) < hc:
         return false
@@ -3640,7 +3646,11 @@ proc runHcMix(engine: var HippoEngine, hcStatePtr: pointer,
                     ((hp.nEmb + 63) div 64) * ((seqLen + 127) div 128) >= 64) or
                    (seqLen >= PrefillWmmaMinSeq and hc == 4 and lr == 256 and (hp.nEmb and 15) == 0 and
                     wUp.qType in [GgmlTypeQ4K, GgmlTypeQ6K, GgmlTypeQ8_0] and
-                    ((hp.nEmb + 63) div 64) * ((seqLen + 63) div 64) >= 32))
+                    ((hp.nEmb + 63) div 64) * ((seqLen + 63) div 64) >= 32) or
+                   (when HippoRuntime == "CUDA":
+                      seqLen >= 9 and seqLen <= 16 and hc == 4 and lr == 256 and (hp.nEmb and 15) == 0 and
+                      wUp.qType in [GgmlTypeQ4K, GgmlTypeQ6K, GgmlTypeQ8_0]
+                    else: false))
   if not xnPrecomputed:
     gpuHcGroupedRmsNorm(xn, hcStatePtr, wNorm.devPtr, hc, hp.nEmb, seqLen, hp.rmsEps, stream,
                         outFp16 = useFp16Xn)
@@ -5785,12 +5795,18 @@ proc runMoeFfn(engine: var HippoEngine, lw: GpuLayer, layerIdx: int, hp: HParams
                                           engine.ws.scratch1.sizeBytes):
     let moeXPtr = engine.ws.xFp16.devPtr
     withStage(psMoeRouter, stream):
-      gpuLinear(engine.ws.scratch1.devPtr, moeXPtr, lw.moeRouterW, seqLen, stream, xIsFp16 = true)
-      gpuMoeTopKWithShGateAndGroup16(engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
-                                     engine.ws.moeGrpMeta.devPtr, engine.ws.scratch1.devPtr,
-                                     moeXPtr, lw.moeShGateScalar.devPtr,
-                                     hp.nExperts, hp.nExpertsUsed, hp.nEmb, seqLen, stream,
-                                     xIsFp16 = true)
+      if not gpuMoeRouterTopKWithShGateAndGroup16(engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
+                                                  engine.ws.moeGrpMeta.devPtr, engine.ws.scratch1.devPtr,
+                                                  moeXPtr, lw.moeRouterW, lw.moeShGateScalar.devPtr,
+                                                  engine.ws.moeRouterDone.devPtr,
+                                                  hp.nExperts, hp.nExpertsUsed, hp.nEmb, seqLen, stream,
+                                                  xIsFp16 = true):
+        gpuLinear(engine.ws.scratch1.devPtr, moeXPtr, lw.moeRouterW, seqLen, stream, xIsFp16 = true)
+        gpuMoeTopKWithShGateAndGroup16(engine.ws.moeIndices.devPtr, engine.ws.moeWeights.devPtr,
+                                       engine.ws.moeGrpMeta.devPtr, engine.ws.scratch1.devPtr,
+                                       moeXPtr, lw.moeShGateScalar.devPtr,
+                                       hp.nExperts, hp.nExpertsUsed, hp.nEmb, seqLen, stream,
+                                       xIsFp16 = true)
     let tile4MaxGroups = ((seqLen + 3) div 4) + seqLen * hp.nExpertsUsed
     var guDeltaPtr: pointer = nil
     if hasMoeGu:

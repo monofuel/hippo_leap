@@ -3637,7 +3637,7 @@ proc gpuDeltaNetStepGated*(state, q, k, v, gate, beta, z, normW, output: pointer
                                 blockDim = newDim3(128'u32), stream = stream,
                                 args = hippoArgs(wWyP, u0P, kDecP, qDecP, lqkP, gDecP,
                                                  qPtr, kPtr, vPtr, gPtr, bPtr, nkh, nvh, sl, nc, qkv16Flag))
-              if nVHeads >= 16:
+              if nVHeads >= 16 and nChunks32 <= 3:
                 hippoLaunchKernel(deltaNet128WyStage2V32C32CudaKernel,
                                   gridDim = newDim3(4'u32, nVHeads.uint32),
                                   blockDim = newDim3(128'u32), stream = stream,
