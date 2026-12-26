@@ -2745,13 +2745,14 @@ when HippoWarpSize >= 32:
           let gEnd = hippoShfl(gVal, cLen - 1'i32)
           sG[lane] = gVal
           sB[lane] = bVal
-          let eg = if lane < cLen: hippoExpf(gVal) else: 0.0'f32
-          let ed = if lane < cLen: hippoExpf(gEnd - gVal) else: 0.0'f32
+          const Log2E = 1.4426950408889634'f32
+          let eg = if lane < cLen: wmmaFastExp2fDev(gVal * Log2E) else: 0.0'f32
+          let ed = if lane < cLen: wmmaFastExp2fDev((gEnd - gVal) * Log2E) else: 0.0'f32
           sEg[lane] = eg
           sEd[lane] = ed
           sBg[lane] = bVal * eg
           if lane == 0'i32:
-            cast[ptr UncheckedArray[cfloat]](gDecOut)[h * nChunks + cIdx] = hippoExpf(gEnd)
+            cast[ptr UncheckedArray[cfloat]](gDecOut)[h * nChunks + cIdx] = wmmaFastExp2fDev(gEnd * Log2E)
 
         let ldRow0 = tid shr 4'i32
         let ldCol = (tid and 15'i32) * 8'i32
@@ -2804,7 +2805,7 @@ when HippoWarpSize >= 32:
             let gR0 = sG[r0]; let gR1 = sG[r1]
             let gC0 = sG[c0]; let gC1 = sG[c1]; let gC2 = sG[c2]; let gC3 = sG[c3]
             template mLqk(rv, cv: cint, gR, gC, val: cfloat): cfloat =
-              if rv >= cv and rv < cLen: hippoExpf(gR - gC) * val else: 0.0'f32
+              if rv >= cv and rv < cLen: wmmaFastExp2fDev((gR - gC) * 1.4426950408889634'f32) * val else: 0.0'f32
             cast[ptr uint32](addr lqkDst[lqkBase + int64(r0) * 32'i64 + int64(c0)])[] =
               wmmaPackHalf2Dev(mLqk(r0, c0, gR0, gC0, hippoWmmaGetF32(qkAcc, 0)),
                                mLqk(r0, c1, gR0, gC1, hippoWmmaGetF32(qkAcc, 1)))
@@ -2830,7 +2831,7 @@ when HippoWarpSize >= 32:
             let gR1 = sG[r1]; let bR1 = sB[r1]
             let gC0 = sG[c0]; let gC1 = sG[c1]; let gC2 = sG[c2]; let gC3 = sG[c3]
             template mA(rv, cv: cint, gR, bR, gC, val: cfloat): cfloat =
-              if rv > cv and rv < cLen: bR * hippoExpf(gR - gC) * val
+              if rv > cv and rv < cLen: bR * wmmaFastExp2fDev((gR - gC) * 1.4426950408889634'f32) * val
               elif rv == cv: 1.0'f32
               else: 0.0'f32
             let l0 = int(cg) * 16 + int(ct2)
@@ -2884,7 +2885,7 @@ when HippoWarpSize >= 32:
           let sw0 = ((int(r0) shr 1) and 3) shl 3
           let sw1 = ((int(r1) shr 1) and 3) shl 3
           template mA10(rv: cint, gR, bR, gC, val: cfloat): cfloat =
-            if rv < cLen: bR * hippoExpf(gR - gC) * val else: 0.0'f32
+            if rv < cLen: bR * wmmaFastExp2fDev((gR - gC) * 1.4426950408889634'f32) * val else: 0.0'f32
           cast[ptr uint32](addr sT[int(r0) * 32 + (int(c0) xor sw0)])[] =
             wmmaPackHalf2Dev(mA10(r0, gR0, bR0, gC0, hippoWmmaGetF32(kk, 0)),
                              mA10(r0, gR0, bR0, gC1, hippoWmmaGetF32(kk, 1)))
@@ -2904,16 +2905,20 @@ when HippoWarpSize >= 32:
           cast[ptr uint64](addr lqkDst[lqkBase + int64(zRow) * 32'i64 + int64(zCol)])[] = 0'u64
           cast[ptr uint64](addr lqkDst[lqkBase + int64(zRow) * 32'i64 + int64(zCol + 4'i32)])[] = 0'u64
           var qIdx = lane
-          while qIdx < 1024'i32:
-            let ti = qIdx shr 5'i32
-            let col = (qIdx and 31'i32) * 4'i32
+          while qIdx < 512'i32:
+            let ti = qIdx shr 4'i32
+            let col = (qIdx and 15'i32) * 8'i32
             let swzC = int(col) xor ((int(ti) and 7) shl 3)
             let eg = sEg[ti]
-            let pq = cast[ptr uint64](addr sQ[int(ti) * 128 + swzC])[]
-            var q0, q1, q2, q3: cfloat
-            wmmaUnpackHalf4F32Dev(pq, addr q0, addr q1, addr q2, addr q3)
-            cast[ptr uint64](addr qDecDst[chunkElemBase + int64(ti) * 128'i64 + int64(col)])[] =
-              wmmaPackHalf4Dev(q0 * eg, q1 * eg, q2 * eg, q3 * eg)
+            let off = int(ti) * 128 + swzC
+            let pq0 = cast[ptr uint64](addr sQ[off])[]
+            let pq1 = cast[ptr uint64](addr sQ[off + 4])[]
+            var q0, q1, q2, q3, q4, q5, q6, q7: cfloat
+            wmmaUnpackHalf4F32Dev(pq0, addr q0, addr q1, addr q2, addr q3)
+            wmmaUnpackHalf4F32Dev(pq1, addr q4, addr q5, addr q6, addr q7)
+            wmmaStore16BNtDev(addr qDecDst[chunkElemBase + int64(ti) * 128'i64 + int64(col)],
+                              wmmaPackHalf4Dev(q0 * eg, q1 * eg, q2 * eg, q3 * eg),
+                              wmmaPackHalf4Dev(q4 * eg, q5 * eg, q6 * eg, q7 * eg))
             qIdx = qIdx + 32'i32
         hippoSyncthreads()
 
@@ -2946,24 +2951,31 @@ when HippoWarpSize >= 32:
         else:
           let subTid = tid - 64'i32
           var kIdx = subTid
-          while kIdx < 1024'i32:
-            let ti = kIdx shr 5'i32
-            let col = (kIdx and 31'i32) * 4'i32
+          while kIdx < 512'i32:
+            let ti = kIdx shr 4'i32
+            let col = (kIdx and 15'i32) * 8'i32
             let swzC = int(col) xor ((int(ti) and 7) shl 3)
             let off = int(ti) * 128 + swzC
             let ed = sEd[ti]
             let bg = sBg[ti]
             let bv = sB[ti]
-            let pk = cast[ptr uint64](addr sK[off])[]
-            var k0, k1, k2, k3: cfloat
-            wmmaUnpackHalf4F32Dev(pk, addr k0, addr k1, addr k2, addr k3)
-            cast[ptr uint64](addr kDecDst[chunkElemBase + int64(ti) * 128'i64 + int64(col)])[] =
-              wmmaPackHalf4Dev(k0 * ed, k1 * ed, k2 * ed, k3 * ed)
+            let pk0 = cast[ptr uint64](addr sK[off])[]
+            let pk1 = cast[ptr uint64](addr sK[off + 4])[]
+            var k0, k1, k2, k3, k4, k5, k6, k7: cfloat
+            wmmaUnpackHalf4F32Dev(pk0, addr k0, addr k1, addr k2, addr k3)
+            wmmaUnpackHalf4F32Dev(pk1, addr k4, addr k5, addr k6, addr k7)
+            wmmaStore16BNtDev(addr kDecDst[chunkElemBase + int64(ti) * 128'i64 + int64(col)],
+                              wmmaPackHalf4Dev(k0 * ed, k1 * ed, k2 * ed, k3 * ed),
+                              wmmaPackHalf4Dev(k4 * ed, k5 * ed, k6 * ed, k7 * ed))
             cast[ptr uint64](addr sK[off])[] = wmmaPackHalf4Dev(k0 * bg, k1 * bg, k2 * bg, k3 * bg)
-            let pv = cast[ptr uint64](addr sV[off])[]
-            var v0, v1, v2, v3: cfloat
-            wmmaUnpackHalf4F32Dev(pv, addr v0, addr v1, addr v2, addr v3)
+            cast[ptr uint64](addr sK[off + 4])[] = wmmaPackHalf4Dev(k4 * bg, k5 * bg, k6 * bg, k7 * bg)
+            let pv0 = cast[ptr uint64](addr sV[off])[]
+            let pv1 = cast[ptr uint64](addr sV[off + 4])[]
+            var v0, v1, v2, v3, v4, v5, v6, v7: cfloat
+            wmmaUnpackHalf4F32Dev(pv0, addr v0, addr v1, addr v2, addr v3)
+            wmmaUnpackHalf4F32Dev(pv1, addr v4, addr v5, addr v6, addr v7)
             cast[ptr uint64](addr sV[off])[] = wmmaPackHalf4Dev(v0 * bv, v1 * bv, v2 * bv, v3 * bv)
+            cast[ptr uint64](addr sV[off + 4])[] = wmmaPackHalf4Dev(v4 * bv, v5 * bv, v6 * bv, v7 * bv)
             kIdx = kIdx + 64'i32
         hippoSyncthreads()
 
@@ -3074,15 +3086,15 @@ when HippoWarpSize >= 32:
           gDecIn: ptr cfloat,
           nVHeads, seqLen, nChunks: cint, qScale: cfloat, outRawFp16Flag: cint)
           {.exportc, codegenDecl: "__global__ __launch_bounds__(128, 1) $# $#$#".} =
-        ## Opt #196: Native CUDA C=32 V32 (grid=(4, nVHeads)=128 blocks -> 1 wave on Blackwell, 0 SHFL, 0 STS.U16, Swz128/Swz32 + ldmatrix.trans).
+        ## Opt #196/#208C: Native CUDA C=32 V32 (128 blocks = 1 wave on 188 SMs, 4 barriers/chunk, sW/sKd aliasing, overlapped LDG.128, STG.128 NT, 0 idle warps).
         var sBuf {.hippoShared16.}: array[64 * 128, uint16]
-        var sKd {.hippoShared16.}: array[32 * 128, uint16]
+        var sPart {.hippoShared.}: array[4 * 32 * 32, cfloat]
         var sLq {.hippoShared16.}: array[32 * 32, uint16]
         var sU {.hippoShared16.}: array[32 * 32, uint16]
         var sV {.hippoShared.}: array[32 * 32, cfloat]
         let sW = cast[ptr UncheckedArray[uint16]](addr sBuf[0])
+        let sKd = cast[ptr UncheckedArray[uint16]](addr sBuf[0])
         let sQ = cast[ptr UncheckedArray[uint16]](addr sBuf[32 * 128])
-        let sPart = cast[ptr UncheckedArray[cfloat]](addr sBuf[0])
 
         let vBlk = cint(blockIdx.x)
         let h = cint(blockIdx.y)
@@ -3153,22 +3165,21 @@ when HippoWarpSize >= 32:
           let chunkBase = (int64(h) * int64(nChunks) + int64(cIdx)) * 4096'i64
           let lqBase = (int64(h) * int64(nChunks) + int64(cIdx)) * 1024'i64
 
-          var xTmp {.noinit.}: WmmaX16Dev
-          template ld32x128(rOff: static int) =
+          var xTmp0 {.noinit.}: WmmaX16Dev
+          var xTmp1 {.noinit.}: WmmaX16Dev
+          template ldWQ32x128(rOff: static int) =
             block:
               let ti = ldRow0 + cint(rOff)
               let dstOff = int(ti) * 128 + swz128
               let srcOff = chunkBase + int64(ti) * 128'i64 + int64(ldCol)
-              wmmaLoad16BOutDev(addr xTmp, addr wWy[srcOff], 1'i32)
-              wmmaStore16BToLdsDev(addr sW[dstOff], addr xTmp)
-              wmmaLoad16BOutDev(addr xTmp, addr qDec[srcOff], 1'i32)
-              wmmaStore16BToLdsDev(addr sQ[dstOff], addr xTmp)
-              wmmaLoad16BOutDev(addr xTmp, addr kDec[srcOff], 1'i32)
-              wmmaStore16BToLdsDev(addr sKd[dstOff], addr xTmp)
-          ld32x128(0); ld32x128(8); ld32x128(16); ld32x128(24)
+              wmmaLoad16BOutDev(addr xTmp0, addr wWy[srcOff], 1'i32)
+              wmmaLoad16BOutDev(addr xTmp1, addr qDec[srcOff], 1'i32)
+              wmmaStore16BToLdsDev(addr sW[dstOff], addr xTmp0)
+              wmmaStore16BToLdsDev(addr sQ[dstOff], addr xTmp1)
+          ldWQ32x128(0); ldWQ32x128(8); ldWQ32x128(16); ldWQ32x128(24)
 
-          wmmaLoad16BOutDev(addr xTmp, addr lqk[lqBase + int64(uRow) * 32'i64 + int64(uCol)], 1'i32)
-          wmmaStore16BToLdsDev(addr sLq[int(uRow) * 32 + swz32], addr xTmp)
+          wmmaLoad16BOutDev(addr xTmp0, addr lqk[lqBase + int64(uRow) * 32'i64 + int64(uCol)], 1'i32)
+          wmmaStore16BToLdsDev(addr sLq[int(uRow) * 32 + swz32], addr xTmp0)
 
           let uSrcOff = chunkBase + int64(uRow) * 128'i64 + int64(vBase0 + uCol)
           let pu0 = cast[ptr uint64](addr u0A[uSrcOff])[]
@@ -3205,13 +3216,21 @@ when HippoWarpSize >= 32:
           wmmaLoadTile16Swz128(fA1, addr sQ[0], 16, int(kWarpBase) + 16)
           let qs10 = wmmaMmaNative(fA1, fBS0H, wmmaMmaNative(fA0, fBS0L, hippoWmmaZeroF32()))
           let qs11 = wmmaMmaNative(fA1, fBS1H, wmmaMmaNative(fA0, fBS1L, hippoWmmaZeroF32()))
-          hippoSyncthreads()
 
           storeNative32(sPart, wPartBase, 0, 0, ws00)
           storeNative32(sPart, wPartBase, 0, 16, ws01)
           storeNative32(sPart, wPartBase, 16, 0, ws10)
           storeNative32(sPart, wPartBase, 16, 16, ws11)
           hippoSyncthreads()
+
+          template ldKd32x128(rOff: static int) =
+            block:
+              let ti = ldRow0 + cint(rOff)
+              let dstOff = int(ti) * 128 + swz128
+              let srcOff = chunkBase + int64(ti) * 128'i64 + int64(ldCol)
+              wmmaLoad16BOutDev(addr xTmp0, addr kDec[srcOff], 1'i32)
+              wmmaStore16BToLdsDev(addr sKd[dstOff], addr xTmp0)
+          ldKd32x128(0); ldKd32x128(8); ldKd32x128(16); ldKd32x128(24)
 
           block:
             template uNewVal(k: static int): cfloat =
@@ -3280,15 +3299,14 @@ when HippoWarpSize >= 32:
                          (sPart[2048 + svOff + k] + sPart[3072 + svOff + k])) + sV[svOff + k])
             let oIdx = (tBase + uRow) * vTokStride + h * 128'i32 + vBase0 + uCol
             if outRawFp16Flag != 0'i32:
-              cast[ptr uint64](addr o16[oIdx])[] =
-                wmmaPackHalf4Dev(outVal32(0), outVal32(1), outVal32(2), outVal32(3))
-              cast[ptr uint64](addr o16[oIdx + 4'i32])[] =
-                wmmaPackHalf4Dev(outVal32(4), outVal32(5), outVal32(6), outVal32(7))
+              wmmaStore16BNtDev(addr o16[oIdx],
+                                wmmaPackHalf4Dev(outVal32(0), outVal32(1), outVal32(2), outVal32(3)),
+                                wmmaPackHalf4Dev(outVal32(4), outVal32(5), outVal32(6), outVal32(7)))
             else:
               wmmaStoreF32x4Dev(addr o[oIdx], outVal32(0), outVal32(1), outVal32(2), outVal32(3))
               wmmaStoreF32x4Dev(addr o[oIdx + 4'i32], outVal32(4), outVal32(5), outVal32(6), outVal32(7))
-          if cIdx + 1'i32 < nChunks:
-            hippoSyncthreads()
+          # Barrier 5 eliminated (4 barriers/chunk): sW/sKd, sQ, sLq, sU are dead before Barrier 4;
+          # sV[svOff..svOff+7] is intra-thread; sPart write in cIdx+1 occurs after Barrier 1 of cIdx+1.
           cIdx = cIdx + 1'i32
 
         template storeS8Cuda(vB, kOff: cint, r0, r1, r2, r3, r4, r5, r6, r7: cfloat) =
@@ -3619,15 +3637,15 @@ proc gpuDeltaNetStepGated*(state, q, k, v, gate, beta, z, normW, output: pointer
                                 blockDim = newDim3(128'u32), stream = stream,
                                 args = hippoArgs(wWyP, u0P, kDecP, qDecP, lqkP, gDecP,
                                                  qPtr, kPtr, vPtr, gPtr, bPtr, nkh, nvh, sl, nc, qkv16Flag))
-              if getDeltaNetCuCount() >= 64 or gpuSupportsSmallWmma16():
-                hippoLaunchKernel(deltaNet128WyStage2V16C32CudaKernel,
-                                  gridDim = newDim3(8'u32, nVHeads.uint32),
+              if nVHeads >= 16:
+                hippoLaunchKernel(deltaNet128WyStage2V32C32CudaKernel,
+                                  gridDim = newDim3(4'u32, nVHeads.uint32),
                                   blockDim = newDim3(128'u32), stream = stream,
                                   args = hippoArgs(sPtr, oPtr, wWyP, u0P, kDecP, qDecP, lqkP, gDecP,
                                                    nvh, sl, nc, qs, outRaw16Flag))
               else:
-                hippoLaunchKernel(deltaNet128WyStage2V32C32CudaKernel,
-                                  gridDim = newDim3(4'u32, nVHeads.uint32),
+                hippoLaunchKernel(deltaNet128WyStage2V16C32CudaKernel,
+                                  gridDim = newDim3(8'u32, nVHeads.uint32),
                                   blockDim = newDim3(128'u32), stream = stream,
                                   args = hippoArgs(sPtr, oPtr, wWyP, u0P, kDecP, qDecP, lqkP, gDecP,
                                                    nvh, sl, nc, qs, outRaw16Flag))

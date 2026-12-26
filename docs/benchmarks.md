@@ -4,6 +4,20 @@
 
 **Date**: 2026-12-25 (verified live on Colab Blackwell G4, NVML verified, `Xid 0`, `4/4` native parity)
 
+### Matched A/B: Opt #207 (`b1431b9`) vs Opt #206 (`e279772`)
+
+| Case | Metric | `e279772` (Opt #206) | `b1431b9` (Opt #207) | Delta |
+|:-----|:-------|---------------------:|---------------------:|------:|
+| `pp55_base` | `pp_tok_s` | `2,572.19` | **`2,615.81`** | **+1.70%** (new record! `22.01 -> 21.62 ms/step`, `moe_exp 10.08 -> 9.70 ms`) |
+| `pp2048_base` | `pp_tok_s` | `20,878.22` | **`21,640.64`** | **+3.65%** (`100.64 -> 100.24 ms/step`, `moe_exp 41.97 -> 41.53 ms`, `-0.44 ms`) |
+| `b4_mtp3_lora_stoch` | `wall_tok_s` | `383.20` | **`395.70`** | **+3.26%** (55-tok prefill `38.86 -> 37.80 ms`, `moe_exp 20.76 -> 19.70 ms`, `-1.07 ms`) |
+| `b1_mtp3_lora_greedy` | `wall_tok_s` | `219.32` | **`219.69`** | **+0.17%** (55-tok prefill `39.39 -> 38.23 ms`, `moe_exp 20.88 -> 19.80 ms`) |
+| `b1_mtp3_lora_stoch` | `wall_tok_s` | `193.04` | **`193.34`** | **+0.16%** (55-tok prefill `39.40 -> 38.25 ms`) |
+| `pp512_base` | `pp_tok_s` | `11,699.13` | `11,678.75` | -0.17% (`moe_exp 24.47 -> 24.65 ms`, `+0.18 ms` from `64x64` doubling `X` reads; reverted in #208) |
+
+- **5/6 green** via `64x128` Flat128 MoE (`Q4_K`/`Q5_K`/`Q6_K`, `-0.44 ms` on `pp2048`) and zero-idle-warp `64x32` `4M×1N` Gate+Up + `128x32` `8M×1N` Down (`-0.38 ms` on `pp55_base`, `-1.08 ms` on `b1`/`b4` 55-tok prefill). Confirmed `b1`/`b4` vs `pp55_base` `2.04x` `moe_exp` ratio (`19.80` vs `9.70 ms`) is prompt expert diversity (~220 vs ~105 active experts) on the identical fused path.
+- Remaining `b1431b9` hotspots targeted in Opt #208: (1) `b4` decode (`seqLen=16`) `Q8_0` linear/dual/triple WMMA gap (`deltanet 5.99 ms` + `qsa 2.11 ms` = `31.6%` of `b4` wall falling back to scalar `Tile8` with `2x` weight reads!); (2) `deltanet` prefill (`27.51 ms` `pp2048`, `10.65 ms` `pp512`) via 4-thread `shfl` Q8_0 loader (`7 -> 4.25` LDGs, `0 LDG.U16`), WY Stage 1 `ex2.approx` + `STG.128` NT, and 4-barrier 1-wave `Stage2V32C32`; (3) revert `pp512` Gate+Up back to `128x64` (`-0.18 ms`).
+
 ### Matched A/B: Opt #206 (`e279772`) vs Opt #205 (`46b170c`)
 
 | Case | Metric | `46b170c` (Opt #205) | `e279772` (Opt #206) | Delta |

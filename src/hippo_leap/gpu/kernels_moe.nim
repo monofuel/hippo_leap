@@ -10617,7 +10617,12 @@ proc gpuMoePrefillGrouped*(dstOut, interBuf, x, indices, weights: pointer,
             case gateExps.qType
             of GgmlTypeQ4K:
               when HippoRuntime == "CUDA":
-                if gateExps.nRows >= 64 and (gateExps.nRows and 63) == 0:
+                if gateExps.nRows >= 128 and (gateExps.nRows and 127) == 0:
+                  let guGrid128 = newDim3((gateExps.nRows div 128).uint32, maxTilesF.uint32)
+                  hippoLaunchKernel(moeGateUpFlat128x64ParSkipQ4KF16XKernel, gridDim = guGrid128, blockDim = newDim3(512'u32), stream = stream,
+                                    args = hippoArgs(interPtr, xFlatPtr, gPtr, uPtr, cPtr, oPtr, aPtr, pPtr,
+                                                     nc, nr, tk, gsb, usb, dGuPtr))
+                elif gateExps.nRows >= 64 and (gateExps.nRows and 63) == 0:
                   let guGrid64 = newDim3((gateExps.nRows div 64).uint32, maxTilesF.uint32)
                   hippoLaunchKernel(moeGateUpFlat64x64ParSkipQ4KF16XKernel, gridDim = guGrid64, blockDim = blk256, stream = stream,
                                     args = hippoArgs(interPtr, xFlatPtr, gPtr, uPtr, cPtr, oPtr, aPtr, pPtr,
@@ -10632,7 +10637,12 @@ proc gpuMoePrefillGrouped*(dstOut, interBuf, x, indices, weights: pointer,
                                                    nc, nr, tk, gsb, usb, dGuPtr))
             of GgmlTypeQ5K:
               when HippoRuntime == "CUDA":
-                if gateExps.nRows >= 64 and (gateExps.nRows and 63) == 0:
+                if gateExps.nRows >= 128 and (gateExps.nRows and 127) == 0:
+                  let guGrid128 = newDim3((gateExps.nRows div 128).uint32, maxTilesF.uint32)
+                  hippoLaunchKernel(moeGateUpFlat128x64ParSkipQ5KF16XKernel, gridDim = guGrid128, blockDim = newDim3(512'u32), stream = stream,
+                                    args = hippoArgs(interPtr, xFlatPtr, gPtr, uPtr, cPtr, oPtr, aPtr, pPtr,
+                                                     nc, nr, tk, gsb, usb, dGuPtr))
+                elif gateExps.nRows >= 64 and (gateExps.nRows and 63) == 0:
                   let guGrid64 = newDim3((gateExps.nRows div 64).uint32, maxTilesF.uint32)
                   hippoLaunchKernel(moeGateUpFlat64x64ParSkipQ5KF16XKernel, gridDim = guGrid64, blockDim = blk256, stream = stream,
                                     args = hippoArgs(interPtr, xFlatPtr, gPtr, uPtr, cPtr, oPtr, aPtr, pPtr,
