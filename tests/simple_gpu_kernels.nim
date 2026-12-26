@@ -20639,6 +20639,138 @@ proc testOpt206Prefill16x64HcUp16x128QsaSwz128AndSparseLora(stream: HippoStream)
     discard stream
   echo "PASS: testOpt206Prefill16x64HcUp16x128QsaSwz128AndSparseLora"
 
+proc testOpt207MoeFlat64x128And64x64And4M1N32(stream: HippoStream) =
+  ## Verify Opt #207 CUDA flat-tile 64x128 (Q4K/Q5K/Q6K), 64x64 2-blk/SM (Q4K/Q5K), 64x32 4Mx1N (Q4K/Q5K), and 128x32 8Mx1N Down (Q4K/Q5K/Q6K) parity.
+  when HippoRuntime == "CUDA" and HasWmma16:
+    if not gpuSupportsWmma16():
+      echo "PASS: testOpt207MoeFlat64x128And64x64And4M1N32"
+      return
+    proc makeExpMat207(qType: int32, nExp, nRows, nCols, seed: int): GpuQuantMatrix =
+      let bb = case qType
+        of GgmlTypeQ4K: 144
+        of GgmlTypeQ5K: 176
+        else: 210
+      let rowBytes = (nCols div 256) * bb
+      let sliceBytes = nRows * rowBytes
+      var raw = newSeq[uint8](nExp * sliceBytes)
+      for b in 0 ..< (raw.len div bb):
+        let o = b * bb
+        case qType
+        of GgmlTypeQ4K:
+          raw[o] = 0x00'u8; raw[o + 1] = 0x28'u8; raw[o + 2] = 0x00'u8; raw[o + 3] = 0x24'u8
+          for i in 4 ..< 16: raw[o + i] = uint8((b * 3 + i + seed) and 0x1F)
+          for i in 16 ..< 144: raw[o + i] = uint8((b * 7 + i * 5 + seed) and 0xFF)
+        of GgmlTypeQ5K:
+          let d5 = quant.floatToHalf(0.003'f32 + float32((b + seed) mod 4) * 0.0005'f32)
+          let dm5 = quant.floatToHalf(0.012'f32 + float32((b * 3 + seed) mod 4) * 0.001'f32)
+          raw[o] = uint8(d5 and 0xFF'u16); raw[o + 1] = uint8(d5 shr 8)
+          raw[o + 2] = uint8(dm5 and 0xFF'u16); raw[o + 3] = uint8(dm5 shr 8)
+          for i in 4 ..< 16: raw[o + i] = uint8(((b * 3 + i + seed) mod 13) + 1)
+          for i in 16 ..< 176: raw[o + i] = uint8((b * 11 + i * 5 + seed) and 0xFF)
+        else:
+          for i in 0 ..< 192: raw[o + i] = uint8((b * 5 + i * 3 + seed) and 0xFF)
+          for i in 192 ..< 208: raw[o + i] = uint8(((b + i + seed) and 0x0F) - 8)
+          let d6 = quant.floatToHalf(0.003'f32 + float32((b + seed) mod 4) * 0.0005'f32)
+          raw[o + 208] = uint8(d6 and 0xFF'u16); raw[o + 209] = uint8(d6 shr 8)
+      GpuQuantMatrix(buf: uploadGpuBuf(addr raw[0], raw.len, stream),
+                     qType: qType, nCols: nCols, nRows: nRows,
+                     sliceBytes: sliceBytes, nSlices: nExp)
+
+    proc runTierCheck(tag: string, guQt, dnQt: int32, nExp, topK, seqLen, nCols, ff: int,
+                      skewed: bool, withLora: bool) =
+      var mGate = makeExpMat207(guQt, nExp, ff, nCols, 2071 + int(guQt))
+      var mUp = makeExpMat207(guQt, nExp, ff, nCols, 2072 + int(guQt))
+      var mDown = makeExpMat207(dnQt, nExp, nCols, ff, 2073 + int(dnQt))
+      var x32 = newSeq[float32](seqLen * nCols)
+      var x16 = newSeq[uint16](seqLen * nCols)
+      for i in 0 ..< x32.len:
+        let h = quant.floatToHalf(float32(((i * 7 + 3) mod 17) - 8) * 0.015'f32)
+        x16[i] = h; x32[i] = quant.halfToFloat(h)
+      var idx = newSeq[int32](seqLen * topK)
+      var wt = newSeq[float32](seqLen * topK)
+      for t in 0 ..< seqLen:
+        for k in 0 ..< topK:
+          if skewed:
+            # Mix hot experts (cnt > 128 on tier 128, cnt in 17..32 on tier 32) and sparse experts (cnt <= 16).
+            idx[t * topK + k] =
+              if k == 0 and (t mod 2 == 0): 0'i32
+              elif k == 1 and (t < 20): 1'i32
+              else: int32((t * 3 + k * 7 + 2) mod nExp)
+          else:
+            idx[t * topK + k] = int32((t * 5 + k * 3) mod nExp)
+          wt[t * topK + k] = 1.0'f32 / float32(topK)
+      var x32B = uploadGpuBuf(addr x32[0], x32.len * 4, stream)
+      var x16B = uploadGpuBuf(addr x16[0], x16.len * 2, stream)
+      var idxB = uploadGpuBuf(addr idx[0], idx.len * 4, stream)
+      var wtB = uploadGpuBuf(addr wt[0], wt.len * 4, stream)
+      let totalPairs = seqLen * topK
+      var cntB = allocGpuBuf(nExp * 4); var offB = allocGpuBuf((nExp + 1) * 4)
+      var actB = allocGpuBuf((totalPairs div 32 + nExp + 16) * 4)
+      var prsB = allocGpuBuf(totalPairs * 4)
+      var intB = allocGpuBuf(totalPairs * ff * 4)
+      var poB = allocGpuBuf(totalPairs * nCols * 2)
+      var dstB = allocGpuBuf(seqLen * nCols * 4)
+      var refB = allocGpuBuf(seqLen * nCols * 4)
+      var guBank: GpuMoeLoraBank
+      var tmpB, delB: GpuBuf
+      if withLora:
+        const R = 8
+        var aH = newSeq[uint16](nExp * R * nCols); var bH = newSeq[uint16](nExp * R * 2 * ff)
+        for i in 0 ..< aH.len: aH[i] = quant.floatToHalf(float32(((i * 5 + 1) mod 15) - 7) * 0.006'f32)
+        for i in 0 ..< bH.len: bH[i] = quant.floatToHalf(float32(((i * 9 + 3) mod 15) - 7) * 0.006'f32)
+        guBank = GpuMoeLoraBank(a: uploadGpuBuf(addr aH[0], aH.len * 2, stream),
+                                bT: uploadGpuBuf(addr bH[0], bH.len * 2, stream),
+                                nExperts: nExp, inDim: nCols, outDim: 2 * ff, rank: R, scale: 0.25'f32)
+        tmpB = allocGpuBuf(totalPairs * R * 4)
+        delB = allocGpuBuf(totalPairs * 2 * ff * 4)
+      doAssert gpuMoePrefillGrouped(dstB.devPtr, intB.devPtr, x32B.devPtr, idxB.devPtr, wtB.devPtr,
+                                    cntB.devPtr, offB.devPtr, actB.devPtr, prsB.devPtr,
+                                    mGate, mUp, mDown, nExp, topK, seqLen, stream,
+                                    pairOutBuf = poB.devPtr, pairOutBytes = poB.sizeBytes,
+                                    activeBufBytes = actB.sizeBytes, xFp16 = x16B.devPtr,
+                                    moeGu = guBank,
+                                    loraTmp = (if withLora: tmpB.devPtr else: nil),
+                                    loraGuDelta = (if withLora: delB.devPtr else: nil))
+      if withLora:
+        gpuMoeLoraGateUpDelta(delB.devPtr, tmpB.devPtr, x32B.devPtr,
+                              guBank.a.devPtr, guBank.bT.devPtr, idxB.devPtr,
+                              guBank.inDim, guBank.outDim, guBank.rank, topK, seqLen, guBank.scale, stream)
+        gpuMoeGateUpSilu(intB.devPtr, x32B.devPtr, idxB.devPtr, mGate, mUp, topK, seqLen, stream,
+                         dGateUp = delB.devPtr)
+      else:
+        gpuMoeGateUpSilu(intB.devPtr, x32B.devPtr, idxB.devPtr, mGate, mUp, topK, seqLen, stream)
+      gpuMoeDownSum(refB.devPtr, intB.devPtr, idxB.devPtr, wtB.devPtr, mDown, topK, seqLen, stream)
+      hippoStreamSynchronize(stream)
+      var got = newSeq[float32](seqLen * nCols); var exp = newSeq[float32](seqLen * nCols)
+      hippoMemcpy(addr got[0], dstB.devPtr, got.len * 4, HippoMemcpyDeviceToHost)
+      hippoMemcpy(addr exp[0], refB.devPtr, exp.len * 4, HippoMemcpyDeviceToHost)
+      for i in 0 ..< exp.len:
+        doAssert abs(got[i] - exp[i]) <= max(3e-2'f32, abs(exp[i]) * 4e-2'f32),
+          "opt207 " & tag & " mismatch i=" & $i & " got=" & $got[i] & " exp=" & $exp[i]
+      freeGpuBuf(mGate.buf); freeGpuBuf(mUp.buf); freeGpuBuf(mDown.buf)
+      freeGpuBuf(x32B); freeGpuBuf(x16B); freeGpuBuf(idxB); freeGpuBuf(wtB)
+      freeGpuBuf(cntB); freeGpuBuf(offB); freeGpuBuf(actB); freeGpuBuf(prsB)
+      freeGpuBuf(intB); freeGpuBuf(poB); freeGpuBuf(dstB); freeGpuBuf(refB)
+      if withLora:
+        freeGpuBuf(guBank.a); freeGpuBuf(guBank.bT); freeGpuBuf(tmpB); freeGpuBuf(delB)
+
+    # 1. Tier tileBn=128 (avg >= 48): Q4K, Q5K, Q6K Gate+Up and Down, skewed so cnt spans <=16, 65..128, and >128 multi-tile.
+    runTierCheck("bn128_q4k", GgmlTypeQ4K, GgmlTypeQ4K, 8, 4, 195, 512, 512, skewed = true, withLora = false)
+    runTierCheck("bn128_q5k", GgmlTypeQ5K, GgmlTypeQ5K, 8, 4, 195, 512, 512, skewed = true, withLora = false)
+    runTierCheck("bn128_q6k", GgmlTypeQ6K, GgmlTypeQ6K, 8, 4, 195, 512, 512, skewed = true, withLora = false)
+
+    # 2. Tier tileBn=64 (avg in 24..47): 64x64 2-blk/SM Gate+Up Q4K/Q5K.
+    runTierCheck("bn64_q4k", GgmlTypeQ4K, GgmlTypeQ4K, 8, 4, 65, 512, 256, skewed = true, withLora = false)
+    runTierCheck("bn64_q5k", GgmlTypeQ5K, GgmlTypeQ5K, 8, 4, 65, 512, 256, skewed = true, withLora = false)
+
+    # 3. Tier tileBn=32 (avg < 16): 64x32 4Mx1N Gate+Up (Q4K/Q5K) + 128x32 8Mx1N Down (Q4K/Q5K/Q6K), both pLen<=16 and pLen 17..32 + LoRA.
+    runTierCheck("bn32_q4k_sparse", GgmlTypeQ4K, GgmlTypeQ4K, 64, 4, 55, 512, 512, skewed = false, withLora = false)
+    runTierCheck("bn32_q5k_skew_lora", GgmlTypeQ5K, GgmlTypeQ5K, 20, 4, 55, 512, 512, skewed = true, withLora = true)
+    runTierCheck("bn32_q4k_q6k_skew", GgmlTypeQ4K, GgmlTypeQ6K, 20, 4, 55, 512, 512, skewed = true, withLora = false)
+  else:
+    discard stream
+  echo "PASS: testOpt207MoeFlat64x128And64x64And4M1N32"
+
 proc main() =
   ## Run all pure-Hippo kernel parity tests.
   let stream = hippoStreamCreate()
@@ -20792,6 +20924,7 @@ proc main() =
   runSubTest(testOpt204HcSeq55Swz64SparseLoraAndDn5Bar)
   runSubTest(testOpt205HcSplitK16x64C4FusedLoraAndDn4Bar)
   runSubTest(testOpt206Prefill16x64HcUp16x128QsaSwz128AndSparseLora)
+  runSubTest(testOpt207MoeFlat64x128And64x64And4M1N32)
 
 when isMainModule:
   main()

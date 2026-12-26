@@ -4,6 +4,20 @@
 
 **Date**: 2026-12-25 (verified live on Colab Blackwell G4, NVML verified, `Xid 0`, `4/4` native parity)
 
+### Matched A/B: Opt #206 (`e279772`) vs Opt #205 (`46b170c`)
+
+| Case | Metric | `46b170c` (Opt #205) | `e279772` (Opt #206) | Delta |
+|:-----|:-------|---------------------:|---------------------:|------:|
+| `pp55_base` | `pp_tok_s` | `2,003.27` | **`2,568.52`** | **+28.22%** (`28.13 -> 21.89 ms/step`, `deltanet 8.60 -> 4.79 ms`, `qsa 4.40 -> 2.36 ms`, `3.05x` vs `843`!) |
+| `pp512_base` | `pp_tok_s` | `11,499.84` | **`11,802.83`** | **+2.63%** (new record! `hc 4.96 -> 4.25 ms`, `deltanet 10.64 -> 10.47 ms`, `moe_exp 24.28 -> 24.19 ms`) |
+| `pp2048_base` | `pp_tok_s` | `20,674.79` | **`21,678.11`** | **+4.85%** (new record! `hc 13.63 -> 12.82 ms`, `deltanet 27.37 -> 27.22 ms`, `qsa 12.25 -> 12.19 ms`) |
+| `b4_mtp3_lora_stoch` | `wall_tok_s` | `382.52` | **`393.19`** | **+2.79%** (55-tok prefill `-22.2%`, `moe_lora_routed 5.93 -> 1.77 ms (-70.1%)`, decode `moe_exp 6.62 -> 6.43 ms`) |
+| `b1_mtp3_lora_greedy` | `wall_tok_s` | `219.20` | **`219.35`** | **+0.07%** (55-tok prefill `50.61 -> 39.38 ms`, decode `13.39 -> 13.23 ms/step`) |
+| `b1_mtp3_lora_stoch` | `wall_tok_s` | `203.23` | `193.00` | -5.03% (stoch MTP accept draw `2.40 -> 2.27 tok/step`; 55-tok prefill `-22.2%`) |
+
+- **New all-time records across all 3 prefill lengths** (`21,678 pp2048`, `11,803 pp512`, `2,569 pp55`) and `-22.2%` on `seqLen=55` LoRA prefill (`50.61 -> 39.38 ms`) via `64T` `16x64` `Swz64` `PipeW` `linear{Q4K,Q6K,Q8_0}` (`deltanet -3.81 ms`, `qsa -2.04 ms` on `pp55`), `256T` `3-block/SM` `16x128` 4-stream `HC Up` (`hc -0.81 ms` on `pp2048`, `-0.71 ms` on `pp512`), `Swz128` `0-SHFL` QSA scorer, and pair-parallel sparse CSR MoE LoRA (`moe_lora_routed 5.93 -> 1.77 ms`).
+- Remaining `e279772` prefill hotspots targeted in Opt #207: (1) `moe_exp` (`41.61 ms` `pp2048`, `24.19 ms` `pp512`, `10.03 ms` `pp55`, AND `20.90 ms` on `b1`/`b4` `seqLen=55` LoRA vs `10.03 ms` base!); (2) `deltanet` (`27.22 ms` `pp2048`, `10.47 ms` `pp512`, `4.79 ms` `pp55`); (3) `hc` (`12.82 ms` `pp2048`) & `qsa` (`12.19 ms` `pp2048`).
+
 ### Matched A/B: Opt #205 (`46b170c`) vs Opt #204 (`1d0f6f1`)
 
 | Case | Metric | `1d0f6f1` (Opt #204) | `46b170c` (Opt #205) | Delta |
