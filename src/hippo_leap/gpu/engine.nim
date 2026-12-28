@@ -185,6 +185,7 @@ when defined(linux):
       pleStart,
       pleEnd,
       fdIn = shard.mem.handle,
+      hasFsc = mount.hasFsc,
     )
     (res.resident, res.prefaultedBytes, res.elapsedMs, if res.aborted: res.reason else: "")
 

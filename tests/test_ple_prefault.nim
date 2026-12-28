@@ -36,9 +36,11 @@ proc main() =
   let pleSpan = 20'i64 * GiB
   let dAzem = evaluatePlePrefaultPolicy(pleSpan, 80'i64 * GiB, mAzem, "")
   doAssert dAzem.shouldRun and (not dAzem.syncMode) and ("nfs+fsc" in dAzem.reason)
+  doAssert "paced <=64 MB/s" in dAzem.reason and "no FADV_SEQUENTIAL" in dAzem.reason
 
   let dLocalOk = evaluatePlePrefaultPolicy(pleSpan, 40'i64 * GiB, mLocal, "")
   doAssert dLocalOk.shouldRun and (not dLocalOk.syncMode)
+  doAssert "no FADV_SEQUENTIAL" notin dLocalOk.reason
 
   let dTight = evaluatePlePrefaultPolicy(pleSpan, 24'i64 * GiB, mLocal, "")
   doAssert not dTight.shouldRun and ("MemAvailable" in dTight.reason)
@@ -52,7 +54,54 @@ proc main() =
   let dBgForce = evaluatePlePrefaultPolicy(pleSpan, 40'i64 * GiB, mAzem, "bg")
   doAssert dBgForce.shouldRun and (not dBgForce.syncMode)
 
+  # /proc/loadavg parsing.
+  doAssert abs(parseLoadAvg1("0.28 0.24 0.48 1/515 54951\n") - 0.28) < 1e-6
+  doAssert abs(parseLoadAvg1("834.12 201.44 88.10 12/21400 99123") - 834.12) < 1e-6
+  doAssert parseLoadAvg1("") < 0.0
+  doAssert parseLoadAvg1("not-a-float 0.1 0.2") < 0.0
+  doAssert parseLoadAvg1("-1.5 0.1 0.2") < 0.0
+
+  # Hysteresis loadavg guard: backoff >= 24, resume < 16, abort if >= 64 persists for >= 15s.
+  let g0 = evaluateLoadGuard(12.0, false, -1.0, 100.0)
+  doAssert g0.action == lgaProceed and (not g0.nextBackingOff) and g0.nextHighSinceSec < 0.0
+
+  let g1 = evaluateLoadGuard(24.0, false, -1.0, 101.0)
+  doAssert g1.action == lgaBackoff and g1.nextBackingOff and g1.nextHighSinceSec < 0.0
+
+  let g2 = evaluateLoadGuard(20.0, g1.nextBackingOff, g1.nextHighSinceSec, 102.0)
+  doAssert g2.action == lgaBackoff and g2.nextBackingOff
+
+  let g3 = evaluateLoadGuard(15.9, g2.nextBackingOff, g2.nextHighSinceSec, 103.0)
+  doAssert g3.action == lgaProceed and (not g3.nextBackingOff)
+
+  let gHi0 = evaluateLoadGuard(70.0, false, -1.0, 200.0)
+  doAssert gHi0.action == lgaBackoff and gHi0.nextBackingOff and abs(gHi0.nextHighSinceSec - 200.0) < 1e-6
+
+  let gHiMid = evaluateLoadGuard(90.0, gHi0.nextBackingOff, gHi0.nextHighSinceSec, 214.5)
+  doAssert gHiMid.action == lgaBackoff and abs(gHiMid.nextHighSinceSec - 200.0) < 1e-6
+
+  # Dropping below loadAbort resets sustained-abort timer while still backing off above loadHigh.
+  let gDrop = evaluateLoadGuard(40.0, gHiMid.nextBackingOff, gHiMid.nextHighSinceSec, 214.8)
+  doAssert gDrop.action == lgaBackoff and gDrop.nextHighSinceSec < 0.0
+
+  let gHiAgain = evaluateLoadGuard(65.0, gDrop.nextBackingOff, gDrop.nextHighSinceSec, 220.0)
+  doAssert gHiAgain.action == lgaBackoff and abs(gHiAgain.nextHighSinceSec - 220.0) < 1e-6
+  let gAbort = evaluateLoadGuard(80.0, gHiAgain.nextBackingOff, gHiAgain.nextHighSinceSec, 235.1)
+  doAssert gAbort.action == lgaAbort
+
+  # nfs+fsc pacing helpers.
+  doAssert abs(effectivePrefaultRateMBs(true) - PlePrefaultFscMaxMBs) < 1e-6
+  doAssert abs(effectivePrefaultRateMBs(false) - 0.0) < 1e-6
+  doAssert abs(effectivePrefaultRateMBs(true, 32.0) - 32.0) < 1e-6
+  doAssert effectivePrefaultChunkBytes(true) == PlePrefaultFscChunkBytes
+  doAssert effectivePrefaultChunkBytes(false) == PlePrefaultReadChunkBytes
+  doAssert computePacingSleepMs(1024 * 1024, 0.0, 64.0) == 16
+  doAssert computePacingSleepMs(1024 * 1024, 0.020, 64.0) == 0
+  doAssert computePacingSleepMs(1024 * 1024, 0.0, 0.0) == 0
+  doAssert computePacingSleepMs(512 * 1024 * 1024, 0.0, 1.0) == PlePrefaultMaxPacingSleepMs
+
   when defined(linux):
+    doAssert linuxLoadAvg1() >= 0.0
     let pid = $getCurrentProcessId()
     let tmpPath = getTempDir() / ("hippo_leap_ple_test_" & pid & ".bin")
     let symPath = getTempDir() / ("hippo_leap_ple_sym_" & pid & ".bin")
@@ -75,8 +124,13 @@ proc main() =
     let rOk = prefaultPleRangeStream(mf.mem, tmpPath, 0, fileBytes, minAvailRam = 0'i64, minThroughputMBs = 0.0)
     doAssert rOk.resident and (not rOk.aborted)
 
+    let rFscOk = prefaultPleRangeStream(mf.mem, tmpPath, 0, fileBytes, hasFsc = true,
+                                        minAvailRam = 0'i64, minThroughputMBs = 0.0)
+    doAssert rFscOk.resident and (not rFscOk.aborted)
+
     requestPlePrefaultStop()
-    let rStop = prefaultPleRangeStream(mf.mem, tmpPath, 0, fileBytes, minAvailRam = 0'i64, minThroughputMBs = 0.0)
+    let rStop = prefaultPleRangeStream(mf.mem, tmpPath, 0, fileBytes, hasFsc = true,
+                                       minAvailRam = 0'i64, minThroughputMBs = 0.0)
     doAssert rStop.aborted and (not rStop.resident) and ("stopped" in rStop.reason)
     resetPlePrefaultStop()
 

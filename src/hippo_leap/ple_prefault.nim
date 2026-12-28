@@ -9,6 +9,14 @@ const
   PlePrefaultMinRuntimeAvailBytes* = 8'i64 * 1024'i64 * 1024'i64 * 1024'i64
   PlePrefaultWindowBytes* = 64 * 1024 * 1024
   PlePrefaultReadChunkBytes* = 4 * 1024 * 1024
+  PlePrefaultFscChunkBytes* = 1 * 1024 * 1024
+  PlePrefaultFscMaxMBs* = 64.0
+  PlePrefaultMaxPacingSleepMs* = 2000
+  PlePrefaultLoadHigh* = 24.0
+  PlePrefaultLoadResume* = 16.0
+  PlePrefaultLoadAbort* = 64.0
+  PlePrefaultLoadAbortSec* = 15.0
+  PlePrefaultLoadBackoffPollMs* = 250
   PlePrefaultMinThroughputMBs* = 15.0
   PlePrefaultMinThroughputWindowBytes* = 16'i64 * 1024'i64 * 1024'i64
   PlePrefaultSlowWindowLimit* = 2
@@ -27,6 +35,11 @@ type
     ppmBackgroundForce
     ppmSync
 
+  LoadGuardAction* = enum
+    lgaProceed
+    lgaBackoff
+    lgaAbort
+
   PlePrefaultDecision* = object
     shouldRun*: bool
     syncMode*: bool
@@ -44,8 +57,14 @@ type
     path: string
     pleStart: int
     pleEnd: int
+    hasFsc: bool
+    maxRateMBs: float64
     minAvailRam: int64
     minThroughputMBs: float64
+    loadHigh: float64
+    loadResume: float64
+    loadAbort: float64
+    loadAbortSec: float64
 
 var
   plePrefaultStopFlag: Atomic[bool]
@@ -170,6 +189,65 @@ proc inspectPathMount*(path: string): MountInfo =
   else:
     MountInfo()
 
+proc parseLoadAvg1*(text: string): float64 =
+  ## Parse the 1-minute load average from Linux /proc/loadavg text, or return -1.0 if invalid.
+  let trimmed = text.strip()
+  if trimmed.len == 0:
+    return -1.0
+  let parts = trimmed.splitWhitespace()
+  if parts.len == 0:
+    return -1.0
+  try:
+    result = parseFloat(parts[0])
+    if result < 0.0:
+      return -1.0
+  except ValueError:
+    return -1.0
+
+proc evaluateLoadGuard*(load1: float64, backingOff: bool, highSinceSec, nowSec: float64,
+                        loadHigh = PlePrefaultLoadHigh,
+                        loadResume = PlePrefaultLoadResume,
+                        loadAbort = PlePrefaultLoadAbort,
+                        abortSec = PlePrefaultLoadAbortSec): tuple[
+    action: LoadGuardAction, nextBackingOff: bool, nextHighSinceSec: float64] =
+  ## Hysteresis load-average guard that backs off above loadHigh, resumes below loadResume, and aborts if >= loadAbort persists.
+  if load1 < 0.0 or loadHigh <= 0.0:
+    return (lgaProceed, false, -1.0)
+  if loadAbort > 0.0 and load1 >= loadAbort:
+    let since = if highSinceSec >= 0.0: highSinceSec else: nowSec
+    if abortSec >= 0.0 and (nowSec - since) >= abortSec:
+      return (lgaAbort, true, since)
+    return (lgaBackoff, true, since)
+  if load1 >= loadHigh:
+    return (lgaBackoff, true, -1.0)
+  if backingOff and load1 >= loadResume:
+    return (lgaBackoff, true, -1.0)
+  (lgaProceed, false, -1.0)
+
+proc computePacingSleepMs*(bytesRead: int64, chunkElapsedSec, maxRateMBs: float64): int =
+  ## Compute inter-chunk sleep milliseconds required to keep sequential reads at or below maxRateMBs.
+  if maxRateMBs <= 0.0 or bytesRead <= 0'i64:
+    return 0
+  let targetSec = (float64(bytesRead) / (1024.0 * 1024.0)) / maxRateMBs
+  let remSec = targetSec - max(0.0, chunkElapsedSec)
+  if remSec <= 0.0:
+    return 0
+  min(PlePrefaultMaxPacingSleepMs, int(remSec * 1000.0 + 0.5))
+
+proc effectivePrefaultRateMBs*(hasFsc: bool, maxRateOverride = -1.0): float64 =
+  ## Return the effective bandwidth cap in MB/s for PLE prefaulting (0.0 means uncapped).
+  if maxRateOverride >= 0.0:
+    return maxRateOverride
+  if hasFsc:
+    return PlePrefaultFscMaxMBs
+  0.0
+
+proc effectivePrefaultChunkBytes*(hasFsc: bool): int =
+  ## Return the per-pread chunk size in bytes (smaller on nfs+fsc to avoid netfs copy-to-cache bursts).
+  if hasFsc:
+    return PlePrefaultFscChunkBytes
+  PlePrefaultReadChunkBytes
+
 proc evaluatePlePrefaultPolicy*(pleSpan, availRam: int64, mount: MountInfo, envOpt: string,
                                 minHeadroom = PlePrefaultMinHeadroomBytes): PlePrefaultDecision =
   ## Decide whether and how to prefault a host-mmap'd PLE table without blocking or thrashing RAM/fscache.
@@ -196,10 +274,13 @@ proc evaluatePlePrefaultPolicy*(pleSpan, availRam: int64, mount: MountInfo, envO
       if mount.hasFsc: &"nfs+fsc:{mount.mountPoint}"
       elif mount.found: &"{mount.fsType}:{mount.mountPoint}"
       else: "unknown"
+    let paceTag =
+      if mount.hasFsc: &", paced <={int(PlePrefaultFscMaxMBs)} MB/s, no FADV_SEQUENTIAL"
+      else: ""
     return PlePrefaultDecision(
       shouldRun: true,
       syncMode: false,
-      reason: &"non-blocking background prefault ({mountTag}, stall guard <{int(PlePrefaultMinThroughputMBs)} MB/s)",
+      reason: &"non-blocking background prefault ({mountTag}{paceTag}, load guard >={int(PlePrefaultLoadHigh)}/<{int(PlePrefaultLoadResume)} abort>={int(PlePrefaultLoadAbort)}, stall guard <{int(PlePrefaultMinThroughputMBs)} MB/s)",
     )
   of ppmBackgroundForce:
     if availRam > 0'i64 and availRam < pleSpan + minHeadroom:
@@ -264,20 +345,71 @@ when defined(linux):
       return 0'i64
     0'i64
 
+  proc linuxLoadAvg1*(): float64 =
+    ## Return Linux 1-minute load average from /proc/loadavg, or -1.0 if unavailable.
+    if not fileExists("/proc/loadavg"):
+      return -1.0
+    try:
+      return parseLoadAvg1(readFile("/proc/loadavg"))
+    except IOError, OSError:
+      return -1.0
+
+  proc sleepInterruptibleMs(totalMs: int): bool =
+    ## Sleep up to totalMs in short slices, returning false immediately if stop was requested.
+    var rem = totalMs
+    while rem > 0:
+      if isPlePrefaultStopRequested():
+        return false
+      let step = min(rem, 50)
+      sleep(step)
+      rem -= step
+    not isPlePrefaultStopRequested()
+
+  proc waitForLoadGuard(loadBackingOff: var bool, loadHighSince: var float64,
+                        loadHigh, loadResume, loadAbort, loadAbortSec: float64): string =
+    ## Wait while host load1 exceeds hysteresis bounds, returning an abort reason or "" to proceed.
+    while true:
+      if isPlePrefaultStopRequested():
+        return "stopped on shutdown/drain"
+      let curLoad1 = linuxLoadAvg1()
+      let lg = evaluateLoadGuard(
+        curLoad1, loadBackingOff, loadHighSince, epochTime(),
+        loadHigh = loadHigh, loadResume = loadResume,
+        loadAbort = loadAbort, abortSec = loadAbortSec,
+      )
+      loadBackingOff = lg.nextBackingOff
+      loadHighSince = lg.nextHighSinceSec
+      case lg.action
+      of lgaProceed:
+        return ""
+      of lgaAbort:
+        return &"host loadavg sustained >={loadAbort:.0f} (load1={curLoad1:.1f})"
+      of lgaBackoff:
+        if not sleepInterruptibleMs(PlePrefaultLoadBackoffPollMs):
+          return "stopped on shutdown/drain"
+
   proc prefaultPleRangeStream*(mmapBase: pointer, path: string, pleStart, pleEnd: int,
                                fdIn: cint = -1'i32,
+                               hasFsc: bool = false,
+                               maxRateMBs: float64 = -1.0,
                                minAvailRam: int64 = PlePrefaultMinRuntimeAvailBytes,
-                               minThroughputMBs: float64 = PlePrefaultMinThroughputMBs): PlePrefaultResult =
-    ## Sequentially warm cold pages of a host-mmap'd PLE range with stop, RAM-headroom, and stall guards.
+                               minThroughputMBs: float64 = PlePrefaultMinThroughputMBs,
+                               loadHigh: float64 = PlePrefaultLoadHigh,
+                               loadResume: float64 = PlePrefaultLoadResume,
+                               loadAbort: float64 = PlePrefaultLoadAbort,
+                               loadAbortSec: float64 = PlePrefaultLoadAbortSec): PlePrefaultResult =
+    ## Warm cold pages of a host-mmap'd PLE range with stop, RAM-headroom, nfs+fsc pacing, loadavg, and stall guards.
     let pleSpan = pleEnd - pleStart
     if mmapBase == nil or pleSpan <= 0:
       return PlePrefaultResult(resident: false, aborted: true, reason: "invalid PLE mmap range")
 
     let baseBytes = cast[ptr UncheckedArray[byte]](mmapBase)
     let t0 = epochTime()
+    let chunkBytes = effectivePrefaultChunkBytes(hasFsc)
+    let rateCapMBs = effectivePrefaultRateMBs(hasFsc, maxRateMBs)
     const WindowPages = PlePrefaultWindowBytes div PleZeroCopyPageBytes
     var mcVec = newSeq[uint8](WindowPages)
-    var readBuf = newSeq[byte](PlePrefaultReadChunkBytes)
+    var readBuf = newSeq[byte](chunkBytes)
     var fd = fdIn
     var ownedFd = false
     if fd < 0 and path.len > 0:
@@ -290,21 +422,31 @@ when defined(linux):
       if ownedFd and fd >= 0:
         discard cPleCloseFd(fd)
 
-    discard cPlePosixMadvise(cast[pointer](addr baseBytes[pleStart]), csize_t(pleSpan), LinuxMadvSequential)
-    if fd >= 0:
-      discard cPlePosixFadvise(fd, int64(pleStart), int64(pleSpan), LinuxFadvSequential)
+    if hasFsc:
+      # Never enable FADV_SEQUENTIAL/MADV_SEQUENTIAL on nfs+fsc: kernel readahead amplifies netfs 2C workqueue bursts.
+      discard cPlePosixMadvise(cast[pointer](addr baseBytes[pleStart]), csize_t(pleSpan), LinuxMadvRandom)
+      if fd >= 0:
+        discard cPlePosixFadvise(fd, int64(pleStart), int64(pleSpan), LinuxFadvRandom)
+    else:
+      discard cPlePosixMadvise(cast[pointer](addr baseBytes[pleStart]), csize_t(pleSpan), LinuxMadvSequential)
+      if fd >= 0:
+        discard cPlePosixFadvise(fd, int64(pleStart), int64(pleSpan), LinuxFadvSequential)
 
     var prefaulted = 0'i64
     var consecutiveSlow = 0
+    var loadBackingOff = false
+    var loadHighSince = -1.0
+
     var wOff = pleStart
     while wOff < pleEnd:
-      if isPlePrefaultStopRequested():
+      let wAbort = waitForLoadGuard(loadBackingOff, loadHighSince, loadHigh, loadResume, loadAbort, loadAbortSec)
+      if wAbort.len > 0:
         return PlePrefaultResult(
           resident: false,
           prefaultedBytes: prefaulted,
           elapsedMs: (epochTime() - t0) * 1000.0,
           aborted: true,
-          reason: "stopped on shutdown/drain",
+          reason: wAbort,
         )
       if minAvailRam > 0'i64:
         let curAvail = linuxAvailRamBytes()
@@ -330,30 +472,32 @@ when defined(linux):
             break
 
       if not allRes:
-        let tw0 = epochTime()
         var wPrefaulted = 0'i64
+        var wReadSec = 0.0
         if fd >= 0:
           var rOff = wOff
           while rOff < wOff + wLen:
-            if isPlePrefaultStopRequested():
+            let cAbort = waitForLoadGuard(loadBackingOff, loadHighSince, loadHigh, loadResume, loadAbort, loadAbortSec)
+            if cAbort.len > 0:
               return PlePrefaultResult(
                 resident: false,
                 prefaultedBytes: prefaulted,
                 elapsedMs: (epochTime() - t0) * 1000.0,
                 aborted: true,
-                reason: "stopped on shutdown/drain",
+                reason: cAbort,
               )
-            let toRead = min(PlePrefaultReadChunkBytes, wOff + wLen - rOff)
+            let toRead = min(chunkBytes, wOff + wLen - rOff)
+            let tc0 = epochTime()
             let got = cPlePread(fd, addr readBuf[0], csize_t(toRead), int64(rOff))
+            let chunkSec = epochTime() - tc0
             if got <= 0:
               break
             rOff += got
             wPrefaulted += int64(got)
             prefaulted += int64(got)
-        else:
-          var pOff = wOff
-          while pOff < wOff + wLen:
-            if isPlePrefaultStopRequested():
+            wReadSec += chunkSec
+            let paceMs = computePacingSleepMs(int64(got), chunkSec, rateCapMBs)
+            if paceMs > 0 and not sleepInterruptibleMs(paceMs):
               return PlePrefaultResult(
                 resident: false,
                 prefaultedBytes: prefaulted,
@@ -361,17 +505,44 @@ when defined(linux):
                 aborted: true,
                 reason: "stopped on shutdown/drain",
               )
-            let pByte = cast[ptr byte](addr baseBytes[pOff])
-            var v: byte
-            {.emit: [v, " = *(volatile unsigned char*)", pByte, ";"].}
-            readBuf[0] = readBuf[0] xor v
-            pOff += PleZeroCopyPageBytes
-          wPrefaulted = int64(wLen)
-          prefaulted += int64(wLen)
+        else:
+          var pOff = wOff
+          while pOff < wOff + wLen:
+            let cAbort = waitForLoadGuard(loadBackingOff, loadHighSince, loadHigh, loadResume, loadAbort, loadAbortSec)
+            if cAbort.len > 0:
+              return PlePrefaultResult(
+                resident: false,
+                prefaultedBytes: prefaulted,
+                elapsedMs: (epochTime() - t0) * 1000.0,
+                aborted: true,
+                reason: cAbort,
+              )
+            let sliceStart = pOff
+            let sliceEnd = min(sliceStart + chunkBytes, wOff + wLen)
+            let tc0 = epochTime()
+            while pOff < sliceEnd:
+              let pByte = cast[ptr byte](addr baseBytes[pOff])
+              var v: byte
+              {.emit: [v, " = *(volatile unsigned char*)", pByte, ";"].}
+              readBuf[0] = readBuf[0] xor v
+              pOff += PleZeroCopyPageBytes
+            let chunkSec = epochTime() - tc0
+            let sliceBytes = int64(sliceEnd - sliceStart)
+            wPrefaulted += sliceBytes
+            prefaulted += sliceBytes
+            wReadSec += chunkSec
+            let paceMs = computePacingSleepMs(sliceBytes, chunkSec, rateCapMBs)
+            if paceMs > 0 and not sleepInterruptibleMs(paceMs):
+              return PlePrefaultResult(
+                resident: false,
+                prefaultedBytes: prefaulted,
+                elapsedMs: (epochTime() - t0) * 1000.0,
+                aborted: true,
+                reason: "stopped on shutdown/drain",
+              )
 
-        let wElapsed = epochTime() - tw0
-        if minThroughputMBs > 0.0 and wPrefaulted >= PlePrefaultMinThroughputWindowBytes and wElapsed > 0.0:
-          let mbPerSec = (float64(wPrefaulted) / (1024.0 * 1024.0)) / wElapsed
+        if minThroughputMBs > 0.0 and wPrefaulted >= PlePrefaultMinThroughputWindowBytes and wReadSec > 0.0:
+          let mbPerSec = (float64(wPrefaulted) / (1024.0 * 1024.0)) / wReadSec
           if mbPerSec < minThroughputMBs:
             inc consecutiveSlow
             if consecutiveSlow >= PlePrefaultSlowWindowLimit:
@@ -404,8 +575,14 @@ when defined(linux):
         plePrefaultBgCfg.path,
         plePrefaultBgCfg.pleStart,
         plePrefaultBgCfg.pleEnd,
+        hasFsc = plePrefaultBgCfg.hasFsc,
+        maxRateMBs = plePrefaultBgCfg.maxRateMBs,
         minAvailRam = plePrefaultBgCfg.minAvailRam,
         minThroughputMBs = plePrefaultBgCfg.minThroughputMBs,
+        loadHigh = plePrefaultBgCfg.loadHigh,
+        loadResume = plePrefaultBgCfg.loadResume,
+        loadAbort = plePrefaultBgCfg.loadAbort,
+        loadAbortSec = plePrefaultBgCfg.loadAbortSec,
       )
       let pfMiB = int((res.prefaultedBytes + 512'i64 * 1024'i64) div (1024'i64 * 1024'i64))
       if res.aborted:
@@ -417,8 +594,14 @@ when defined(linux):
       stdout.flushFile()
 
   proc startPleBackgroundPrefault*(mmapBase: pointer, path: string, pleStart, pleEnd: int,
+                                   hasFsc: bool = false,
+                                   maxRateMBs: float64 = -1.0,
                                    minAvailRam: int64 = PlePrefaultMinRuntimeAvailBytes,
-                                   minThroughputMBs: float64 = PlePrefaultMinThroughputMBs): bool =
+                                   minThroughputMBs: float64 = PlePrefaultMinThroughputMBs,
+                                   loadHigh: float64 = PlePrefaultLoadHigh,
+                                   loadResume: float64 = PlePrefaultLoadResume,
+                                   loadAbort: float64 = PlePrefaultLoadAbort,
+                                   loadAbortSec: float64 = PlePrefaultLoadAbortSec): bool =
     ## Spawn a non-blocking background thread to warm the PLE mmap range if one is not already active.
     if mmapBase == nil or pleEnd <= pleStart:
       return false
@@ -429,8 +612,14 @@ when defined(linux):
       path: path,
       pleStart: pleStart,
       pleEnd: pleEnd,
+      hasFsc: hasFsc,
+      maxRateMBs: maxRateMBs,
       minAvailRam: minAvailRam,
       minThroughputMBs: minThroughputMBs,
+      loadHigh: loadHigh,
+      loadResume: loadResume,
+      loadAbort: loadAbort,
+      loadAbortSec: loadAbortSec,
     )
     createThread(plePrefaultBgThread, pleBgPrefaultWorker)
     true
@@ -440,14 +629,30 @@ else:
     ## Non-Linux stub returning 0.
     0'i64
 
+  proc linuxLoadAvg1*(): float64 =
+    ## Non-Linux stub returning -1.0.
+    -1.0
+
   proc startPleBackgroundPrefault*(mmapBase: pointer, path: string, pleStart, pleEnd: int,
+                                   hasFsc: bool = false,
+                                   maxRateMBs: float64 = -1.0,
                                    minAvailRam: int64 = PlePrefaultMinRuntimeAvailBytes,
-                                   minThroughputMBs: float64 = PlePrefaultMinThroughputMBs): bool =
+                                   minThroughputMBs: float64 = PlePrefaultMinThroughputMBs,
+                                   loadHigh: float64 = PlePrefaultLoadHigh,
+                                   loadResume: float64 = PlePrefaultLoadResume,
+                                   loadAbort: float64 = PlePrefaultLoadAbort,
+                                   loadAbortSec: float64 = PlePrefaultLoadAbortSec): bool =
     ## Non-Linux stub returning false.
     discard mmapBase
     discard path
     discard pleStart
     discard pleEnd
+    discard hasFsc
+    discard maxRateMBs
     discard minAvailRam
     discard minThroughputMBs
+    discard loadHigh
+    discard loadResume
+    discard loadAbort
+    discard loadAbortSec
     false

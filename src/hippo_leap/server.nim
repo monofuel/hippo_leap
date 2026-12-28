@@ -175,7 +175,8 @@ when UseHippoEngine:
     let envOpt = getEnv("HIPPO_LEAP_PREFAULT_PLE", "")
     let decision = evaluatePlePrefaultPolicy(pleSpan, availRam, mount, envOpt)
     if decision.shouldRun and not decision.syncMode:
-      if startPleBackgroundPrefault(w.pleMmapBase, w.pleShardPath, w.pleRangeStart, w.pleRangeEnd):
+      if startPleBackgroundPrefault(w.pleMmapBase, w.pleShardPath, w.pleRangeStart, w.pleRangeEnd,
+                                    hasFsc = mount.hasFsc):
         echo &"PLE table background prefault started: {pleMiB} MiB ({decision.reason}; server already ready)"
       else:
         echo &"PLE table on demand-paged mmap: {pleMiB} MiB (background prefault not started)"
