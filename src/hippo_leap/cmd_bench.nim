@@ -327,6 +327,8 @@ proc cmdBench*(args: seq[string]) =
           echo &"PLE table: resident ({pleMiB} MiB, prefaulted {pfMiB} MiB in {ctx.engine.weights.plePrefaultMs / 1000.0:.2f}s)"
         else:
           echo &"PLE table: resident ({pleMiB} MiB, already cached)"
+      else:
+        echo &"PLE table: demand-paged mmap ({pleMiB} MiB)"
     if ctx.engine.kv.hostKv:
       echo "Host-mapped KV/indexer cache: enabled (pinned zero-copy host RAM)"
     if ctx.engine.kv.kvQuantQ8:

@@ -489,6 +489,11 @@ type
     plePrefaultedBytes*: int64
     plePrefaultMs*: float64
     pleResident*: bool
+    pleShardPath*: string
+    pleMmapBase*: pointer
+    pleRangeStart*: int
+    pleRangeEnd*: int
+    plePrefaultSkipReason*: string
     layers*: seq[GpuLayer]
     mtp*: GpuMtpWeights
     loaded*: bool

@@ -23,6 +23,7 @@ var
   inferMtpDrafts*: int = 0
   inferDefaultMaxTokens*: int = 256
   inferMaxContext*: int = 0
+  inferConfiguredSlots*: int = 1
   inferKvQuant*: string = "f16"
   inferBaseModelId*: string = ""
   inferServedModelName*: string = ""
@@ -58,6 +59,52 @@ proc setServerState*(state: ServerState) =
   serverLifecycleState = state
   if state == ssDraining:
     serverDrainRequested = true
+  release(serverStateLock)
+
+proc resetServerLifecycle*(state: ServerState = ssLoading) =
+  ## Reset lifecycle state, active count, and drain flag at server startup or in tests.
+  initServerState()
+  acquire(serverStateLock)
+  serverLifecycleState = state
+  serverDrainRequested = (state == ssDraining)
+  activeRequestCount = 0
+  release(serverStateLock)
+
+proc markServerReady*(): bool =
+  ## Transition the server from loading to ready unless drain/shutdown was already requested.
+  initServerState()
+  acquire(serverStateLock)
+  defer: release(serverStateLock)
+  if serverDrainRequested or serverLifecycleState == ssDraining:
+    return false
+  serverLifecycleState = ssReady
+  true
+
+proc publishInferenceReady*(ctxPtr: ptr InferenceContext, sched: BatchScheduler,
+                            startupLoraActive: bool, startupLoraName, startupLoraPath: string): bool =
+  ## Atomically publish loaded inference globals and transition to ready unless draining.
+  initServerState()
+  acquire(serverStateLock)
+  defer: release(serverStateLock)
+  if serverDrainRequested or serverLifecycleState == ssDraining:
+    return false
+  inferCtx = ctxPtr
+  inferScheduler = sched
+  inferStartupLoraActive = startupLoraActive
+  inferStartupLoraName = startupLoraName
+  inferStartupLoraPath = startupLoraPath
+  serverLifecycleState = ssReady
+  true
+
+proc takeSchedulerForShutdown*(): BatchScheduler =
+  ## Atomically detach the active batch scheduler pointer for safe shutdown.
+  if not serverStateInit:
+    result = inferScheduler
+    inferScheduler = nil
+    return
+  acquire(serverStateLock)
+  result = inferScheduler
+  inferScheduler = nil
   release(serverStateLock)
 
 proc getServerState*(): ServerState =
@@ -165,7 +212,7 @@ proc currentServedModelId*(): string =
   var activeLora = false
   var activeName = ""
   var activePath = ""
-  if inferCtx != nil and inferCtx[].loaded:
+  if getServerState() != ssLoading and inferCtx != nil and inferCtx[].loaded:
     let st = activeLoraStatus(inferCtx[])
     activeLora = st.active
     activeName = st.name
@@ -259,15 +306,16 @@ proc healthHandler*(request: Request) {.gcsafe.} =
   {.cast(gcsafe).}:
     let st = getServerState()
     let activeReqs = getActiveRequests()
-    let loaded = inferCtx != nil and inferCtx[].loaded
+    let canReadCtx = st != ssLoading and inferCtx != nil and inferCtx[].loaded
+    let loaded = canReadCtx
     let modelId = inferBaseModelId
     let servedModelId = currentServedModelId()
-    let visionReady = loaded and hasVision(inferCtx[])
-    var parallelSlots = 1
+    let visionReady = canReadCtx and hasVision(inferCtx[])
+    var parallelSlots = max(1, inferConfiguredSlots)
     var mtpDrafts = 0
-    if inferScheduler != nil:
+    if st == ssReady and inferScheduler != nil:
       parallelSlots = inferScheduler[].maxSlots
-    if inferMtpDrafts > 0 and loaded:
+    if inferMtpDrafts > 0 and canReadCtx:
       when UseHippoEngine:
         if hasMtp(inferCtx[].engine):
           mtpDrafts = inferMtpDrafts
@@ -294,7 +342,7 @@ proc healthHandler*(request: Request) {.gcsafe.} =
       "kv_quant": inferKvQuant,
       "vision": visionReady,
     }
-    if loaded:
+    if canReadCtx:
       let pc = prefixCacheStats(inferCtx[])
       healthObj["prefix_cache"] = %*{
         "enabled": pc.enabled,
@@ -332,9 +380,10 @@ proc listModelsHandler*(request: Request) {.gcsafe.} =
   var seenIds: seq[string]
   let nowTs = epochTime().int
   {.cast(gcsafe).}:
+    let isLoading = getServerState() == ssLoading
     let baseId = if inferBaseModelId.len > 0:
       inferBaseModelId
-    elif inferCtx != nil and inferCtx[].loaded:
+    elif (not isLoading) and inferCtx != nil and inferCtx[].loaded:
       inferCtx[].model.hparams.arch & " (" & $inferCtx[].model.hparams.nVocab & " vocab)"
     else:
       DefaultModel
@@ -379,7 +428,7 @@ proc listLorasHandler*(request: Request) {.gcsafe.} =
   var activeNode = newJNull()
   var availNode = newJArray()
   {.cast(gcsafe).}:
-    if inferCtx != nil and inferCtx[].loaded:
+    if getServerState() != ssLoading and inferCtx != nil and inferCtx[].loaded:
       let st = activeLoraStatus(inferCtx[])
       if st.active:
         activeNode = %*{
@@ -407,13 +456,17 @@ proc loadLoraHandler*(request: Request) {.gcsafe.} =
   var headers: HttpHeaders
   headers["Content-Type"] = "application/json"
   {.cast(gcsafe).}:
+    if not beginActiveRequest():
+      let msg = if getServerState() == ssLoading: "server is loading" else: "server is draining"
+      jsonError(request, 503, msg, "server_error")
+      return
+  defer:
+    {.cast(gcsafe).}:
+      endActiveRequest()
+  {.cast(gcsafe).}:
     if inferCtx == nil or not inferCtx[].loaded:
       jsonError(request, 503, "model not loaded", "server_error")
       return
-    if not beginActiveRequest():
-      jsonError(request, 503, "server is draining or loading", "server_error")
-      return
-    defer: endActiveRequest()
     var path = ""
     var name = ""
     var scale = 1.0'f32
@@ -489,13 +542,17 @@ proc unloadLoraHandler*(request: Request) {.gcsafe.} =
   var headers: HttpHeaders
   headers["Content-Type"] = "application/json"
   {.cast(gcsafe).}:
+    if not beginActiveRequest():
+      let msg = if getServerState() == ssLoading: "server is loading" else: "server is draining"
+      jsonError(request, 503, msg, "server_error")
+      return
+  defer:
+    {.cast(gcsafe).}:
+      endActiveRequest()
+  {.cast(gcsafe).}:
     if inferCtx == nil or not inferCtx[].loaded:
       jsonError(request, 503, "model not loaded", "server_error")
       return
-    if not beginActiveRequest():
-      jsonError(request, 503, "server is draining or loading", "server_error")
-      return
-    defer: endActiveRequest()
     if inferScheduler != nil:
       swapLoraBatched(inferScheduler, BatchLoraReq(change: true, clearToBase: true))
     else:
@@ -512,6 +569,20 @@ proc chatCompletionsHandler*(request: Request) {.gcsafe.} =
   ## Handle POST /v1/chat/completions with multi-turn ChatML, tools, reasoning split, sampling, and SSE.
   var headers: HttpHeaders
   headers["Content-Type"] = "application/json"
+
+  {.cast(gcsafe).}:
+    if not beginActiveRequest():
+      let msg = if getServerState() == ssLoading: "server is loading" else: "server is draining"
+      jsonError(request, 503, msg, "server_error")
+      return
+  defer:
+    {.cast(gcsafe).}:
+      endActiveRequest()
+
+  {.cast(gcsafe).}:
+    if inferCtx == nil or not inferCtx[].loaded:
+      jsonError(request, 503, "model not loaded", "server_error")
+      return
 
   var parsed: ParsedChatReq
   try:
@@ -532,14 +603,6 @@ proc chatCompletionsHandler*(request: Request) {.gcsafe.} =
   var startedInThink = false
 
   {.cast(gcsafe).}:
-    if inferCtx == nil or not inferCtx[].loaded:
-      jsonError(request, 503, "model not loaded", "server_error")
-      return
-    if not beginActiveRequest():
-      jsonError(request, 503, "server is draining or loading", "server_error")
-      return
-    defer: endActiveRequest()
-
     let maxTok = if parsed.maxTokens.isSome: parsed.maxTokens.get else: inferDefaultMaxTokens
 
     if inferScheduler == nil:
@@ -650,6 +713,21 @@ proc chatCompletionsHandler*(request: Request) {.gcsafe.} =
 
 proc createResponseHandler*(request: Request) {.gcsafe.} =
   ## Handle POST /v1/responses using openai_leap types with tools, reasoning split, sampling, and SSE.
+  {.cast(gcsafe).}:
+    initServerState()
+    if not beginActiveRequest():
+      let msg = if getServerState() == ssLoading: "server is loading" else: "server is draining"
+      jsonError(request, 503, msg, "server_error")
+      return
+  defer:
+    {.cast(gcsafe).}:
+      endActiveRequest()
+
+  {.cast(gcsafe).}:
+    if inferCtx == nil or not inferCtx[].loaded:
+      jsonError(request, 503, "model not loaded", "server_error")
+      return
+
   var parsed: ParsedResponseReq
   try:
     parsed = parseResponseRequest(request.body)
@@ -658,15 +736,6 @@ proc createResponseHandler*(request: Request) {.gcsafe.} =
     return
 
   {.cast(gcsafe).}:
-    initServerState()
-    if inferCtx == nil or not inferCtx[].loaded:
-      jsonError(request, 503, "model not loaded", "server_error")
-      return
-    if not beginActiveRequest():
-      jsonError(request, 503, "server is draining or loading", "server_error")
-      return
-    defer: endActiveRequest()
-
     var priorTurns: seq[ChatTurn]
     if parsed.previousResponseId.isSome:
       let prevOpt = getStoredResponse(responseStore, parsed.previousResponseId.get)
